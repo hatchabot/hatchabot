@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { as, crashWorld, makeWorld, seedRunningAgent, type World } from './support/world.js';
-import { applyReconcileRule, reconcileAgents, RUNTIME_MISSING_REASON } from '../src/orchestrator/lifecycle/reconcile.js';
-import { allowEmptyHere, copyOf, DOCKER_HOLD, dockerHoldOf, dockerHoldWords, EVENTS_KEPT, markFailedFirstSetups, SETUP_PURGED, volumeGoneWords, volumesUnansweredWords } from '../src/orchestrator/coordination/dockerHold.js';
+import { applyReconcileRule, reconcileAgents, reconcileEventLog, RUNTIME_MISSING_REASON } from '../src/orchestrator/lifecycle/reconcile.js';
+import { allowEmptyHere, copyingWords, copyOf, DOCKER_HOLD, dockerHoldOf, dockerHoldWords, EVENTS_KEPT, markFailedFirstSetups, SETUP_PURGED, volumeGoneWords, volumesUnansweredWords } from '../src/orchestrator/coordination/dockerHold.js';
 import { renderRefusalOf, renderRefusedRecently } from '../src/orchestrator/coordination/renderRefusals.js';
 import { createAgentRecord, provisionAgent, runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
 import { ChannelSetupRequired } from '../src/channels/channel.js';
@@ -16,6 +16,10 @@ import { quietOperations } from './helpers/quietOperations.js';
 import { until } from './helpers/until.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { hibernateAgent, wakeAgent, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
+import { rollbackMarkPath, takeRollbackMark } from '../src/store/rollbackMark.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 /**
  * HB-1733: a Docker that answers with none of this machine's agents is not
@@ -44,7 +48,7 @@ async function onAnotherDocker(w: World, ...ids: string[]) {
   for (const id of ids) await w.provider.destroy(refOf(w, id), { purge: true });
 }
 const deps = (w: World): ProvisionDeps => ({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
-const reconcile = (w: World, context?: string) => reconcileAgents(w.store, w.providers, () => {}, { dockerContext: () => context });
+const reconcile = (w: World, context?: string) => reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {}, dockerContext: () => context });
 const HELD = /^Held: Hatchabot's Docker \(the docker context "desktop-linux"\) has none of this machine's agents, neither container nor volume, so they are likely on another Docker\. Set DOCKER_CONTEXT=<the context that has them> in \.env, then restart Hatchabot/;
 
 describe('reconcile holds this machine\'s agents while its Docker has none of them (HB-1733)', () => {
@@ -59,7 +63,7 @@ describe('reconcile holds this machine\'s agents while its Docker has none of th
     w.store.setAgentState(porch, 'FAILED', RUNTIME_MISSING_REASON);
     await onAnotherDocker(w, kitchen, garden, porch);
     const events: Array<[string, Record<string, unknown>]> = [];
-    await reconcileAgents(w.store, w.providers, (e, d) => { events.push([e, d]); }, { dockerContext: () => 'desktop-linux' });
+    await reconcileAgents(w.store, w.providers, (e, d) => { events.push([e, d]); }, { markedRunning: () => {}, dockerContext: () => 'desktop-linux' });
     const words = dockerHoldWords('desktop-linux');
     expect(words).toMatch(HELD);
     expect(words).toContain('Retry, Start and Rebuild wait until then, so that no empty volume is made under its name here');
@@ -230,7 +234,7 @@ describe('once the Docker has them, it goes on as before (HB-1733)', () => {
     // The kitchen's volume lands (docker run … tar xzf into it).
     await w.provider.importState(refOf(w, kitchen), Buffer.from('pancakes on sundays'));
     const events: string[] = [];
-    await reconcileAgents(w.store, w.providers, (e) => { events.push(e); });
+    await reconcileAgents(w.store, w.providers, (e) => { events.push(e); }, { markedRunning: () => {} });
     expect(events).toContain('reconcile.docker_released');
     expect(eventLabel('reconcile.docker_released', {})).toBe("its volume is on Hatchabot's Docker again: no longer held");
     // Let go, then judged by its container as before: gone, so Retry.
@@ -313,6 +317,7 @@ describe('a failed first setup\'s Retry, on a machine with no other agent\'s vol
     w.channel.provision = async (req: { agentId: string }) => {
       await opts.during?.();
       if (opts.parked?.()) throw new ChannelSetupRequired('paste a token', req.agentId);
+      await w.secrets.put('chan/kitchen', 'made-up-kitchen-token');
       return { accountId: 'kitchenbot', secretRef: 'chan/kitchen', deepLink: 'https://t.me/kitchenbot' };
     };
   }
@@ -321,7 +326,6 @@ describe('a failed first setup\'s Retry, on a machine with no other agent\'s vol
    * purged the volume it made, its runtime ref kept. `aroundPurge`: runs that purge, inside the setup's reservation.
    */
   async function failedFirstSetup(w: World, aroundPurge?: (purge: () => Promise<void>) => Promise<void>): Promise<string> {
-    await w.secrets.put('chan/kitchen', 'made-up-kitchen-token');
     botStep(w);
     const start = vi.spyOn(w.provider, 'start').mockRejectedValueOnce(new ProviderError('mock start failure', 'The agent could not start. Try again?'));
     const destroy = w.provider.destroy.bind(w.provider);
@@ -487,7 +491,7 @@ describe('the hold\'s edges (HB-1733 review 1)', () => {
     w.store.setAgentHost(kitchen, 'h2');
     w.db!.prepare('UPDATE agents SET runtime_ref = NULL WHERE id = ?').run(garden);
     const events: Array<[string, Record<string, unknown>]> = [];
-    await reconcileAgents(w.store, w.providers, (e, d) => { events.push([e, d]); });
+    await reconcileAgents(w.store, w.providers, (e, d) => { events.push([e, d]); }, { markedRunning: () => {} });
     expect(dockerHoldOf(w.store, kitchen)).toBeUndefined();
     expect(dockerHoldOf(w.store, garden)).toBeUndefined();
     expect(dockerHoldOf(w.store, porch)).toBeDefined();
@@ -524,13 +528,37 @@ describe('the hold\'s edges (HB-1733 review 1)', () => {
 
   it('#5: Delete of a held agent leaves its bot out of the pool, and says why', async () => {
     const { w, kitchen } = await twoHeld();
+    const rowSecretRef = w.store.getChannelForAgent(kitchen)!.secretRef;
     const release = vi.spyOn(w.channel, 'release');
     const r = await send(w, 'DELETE' as 'POST', `/v1/agents/${kitchen}`);
     expect(r.statusCode, r.body).toBe(200);
     expect(w.store.getAgent(kitchen)?.state).toBe('DELETED');
     expect(w.channel.pool.entries.map((e: { username: string }) => e.username)).not.toContain('kitchenbot');
     // Given up as to a copy: no goodbye, no idle name, through a bot its container may still answer on.
-    expect(release).toHaveBeenCalledExactlyOnceWith('kitchenbot', { reason: 'moved', agentId: kitchen });
+    expect(release).toHaveBeenCalledExactlyOnceWith('kitchenbot', { reason: 'moved', agentId: kitchen, rowSecretRef });
+  });
+
+  it('HB-1741: "Rebuild here, empty" chosen and no rebuild since, then archived: its bot goes back to the pool as for one not held, and the choice stays for its restore', async () => {
+    const { w, kitchen } = await twoHeld();
+    expect(allowEmptyHere(w.store, kitchen)).toBe(true);
+    const r = await send(w, 'POST', `/v1/agents/${kitchen}/archive`, {});
+    expect(r.statusCode, r.body).toBe(200);
+    expect(r.json().botReturn).toEqual({ username: 'kitchenbot', outcome: 'pool' });
+    expect(w.channel.pool.entries.map((e: { username: string }) => e.username)).toContain('kitchenbot');
+    expect(w.store.listEvents([kitchen], 50).some((e) => e.event === 'bot.not_parked')).toBe(false);
+    expect(w.store.getAgent(kitchen)?.state).toBe('ARCHIVED');
+    expect(dockerHoldOf(w.store, kitchen)).toMatchObject({ here: true });
+  });
+
+  it('HB-1741: "Rebuild here, empty" chosen and no rebuild since, then deleted: its bot is parked as for one not held', async () => {
+    const { w, kitchen } = await twoHeld();
+    expect(allowEmptyHere(w.store, kitchen)).toBe(true);
+    const release = vi.spyOn(w.channel, 'release');
+    const r = await send(w, 'DELETE' as 'POST', `/v1/agents/${kitchen}`);
+    expect(r.statusCode, r.body).toBe(200);
+    expect(w.store.getAgent(kitchen)?.state).toBe('DELETED');
+    expect(w.channel.pool.entries.map((e: { username: string }) => e.username)).toContain('kitchenbot');
+    expect(release).not.toHaveBeenCalledWith('kitchenbot', { reason: 'moved', agentId: kitchen });
   });
 
   it('#7b: a busy agent, or one with an operation under way, gets the row but keeps its state: its run\'s own end judges it', async () => {
@@ -582,7 +610,7 @@ describe('HB-1739: an agent that had a volume, whose volume is not on this Docke
   it('reconcile holds the one whose volume is gone, with words of its own volume naming the context asked and both ways on; the one whose container alone is gone is missing as before, and its Retry brings it back on its own volume; the running one runs', async () => {
     const { w, kitchen, garden, porch, words } = await split();
     const events: Array<[string, Record<string, unknown>]> = [];
-    await reconcileAgents(w.store, w.providers, (e, d) => { events.push([e, d]); }, { dockerContext: () => 'desktop-linux' });
+    await reconcileAgents(w.store, w.providers, (e, d) => { events.push([e, d]); }, { markedRunning: () => {}, dockerContext: () => 'desktop-linux' });
     // The move only where the others' volumes are too; else a copy of its own volume, named, as its playbook entry says; else "Rebuild here, empty" and its newest backup (review 1 #3, review 2 #1).
     expect(words(kitchen)).toMatch(ALONE);
     expect(words(kitchen)).toContain('Otherwise (its data gone: its volume removed by hand, or a first setup that never finished), choose "Rebuild here, empty", then restore its newest backup.');
@@ -767,7 +795,7 @@ describe('HB-1739: an agent that had a volume, whose volume is not on this Docke
     expect(dockerHoldOf(w.store, kitchen)).toBeDefined();
     await w.provider.importState(refOf(w, kitchen), Buffer.from('pancakes on sundays'));
     const events: string[] = [];
-    await reconcileAgents(w.store, w.providers, (e) => { events.push(e); });
+    await reconcileAgents(w.store, w.providers, (e) => { events.push(e); }, { markedRunning: () => {} });
     expect(events).toContain('reconcile.docker_released');
     expect(dockerHoldOf(w.store, kitchen)).toBeUndefined();
     expect(w.store.getAgent(kitchen)).toMatchObject({ state: 'FAILED', stateReason: RUNTIME_MISSING_REASON });
@@ -846,6 +874,38 @@ describe('HB-1739 review 1', () => {
     expect(markFailedFirstSetups(w.store)).toEqual([shed]);
     await reconcile(w, 'desktop-linux');
     expect(dockerHoldOf(w.store, shed)).toBeUndefined();
+  });
+
+  it('HB-1741 #3: a first setup that failed on this release, then a rollback (its mark dropped) and the older release\'s Retry parked on its bot, then this release again: marked again at the start, not held by the sweep, and its token\'s setup provisions it', async () => {
+    const w = await house();
+    w.provider.context = 'desktop-linux';
+    await seedRunningAgent(w, { id: 'porch', slug: 'porch', accountId: 'porchbot' });
+    const start = w.provider.start.bind(w.provider);
+    w.provider.start = async () => { throw new Error('made-up: the gateway did not come up'); };
+    const shed = createAgentRecord(w.store, { ownerId: w.owner, name: 'Shed', aiProfileId: 'p1', hostId: 'h1' }).id;
+    w.store.setAgentWebOnly(shed, true);
+    await runProvisionSteps({ ...deps(w), log: trail(w) }, shed);
+    w.provider.start = start;
+    expect(w.store.agentHold(shed, SETUP_PURGED)).toBeDefined();
+    // Rolled back after it: the mark's fate is drop.
+    const dir = mkdtempSync(join(tmpdir(), 'hb-hold-rollback-'));
+    try {
+      const dbPath = join(dir, 'fixture.sqlite');
+      writeFileSync(rollbackMarkPath(dbPath), `${new Date(Date.now() + 60_000).toISOString()}\n`);
+      takeRollbackMark(w.store, dbPath);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+    expect(w.store.agentHold(shed, SETUP_PURGED)).toBeUndefined();
+    // The older release's Retry, parked on its bot (it writes no event of a run).
+    parkOnBot(w, shed);
+    // This release's start, as src/index.ts runs it: the marks, then the boot's reconcile.
+    expect(markFailedFirstSetups(w.store)).toEqual([shed]);
+    await reconcile(w, 'desktop-linux');
+    expect(dockerHoldOf(w.store, shed)).toBeUndefined();
+    expect(w.store.getAgent(shed)).toMatchObject({ state: 'PROVISIONING' });
+    // Its answer in: the setup goes on to RUNNING, its volume made here.
+    w.store.setAgentPendingAction(shed, null);
+    expect((await runProvisionSteps(deps(w), shed)).agent).toMatchObject({ state: 'RUNNING' });
+    expect(w.store.agentHold(shed, SETUP_PURGED)).toBeUndefined();
   });
 
   it('#2: at the start, a first setup that failed before the mark was written is marked from its trail, so its Retry provisions it to RUNNING, never asking whether its volume is elsewhere; marking again changes nothing', async () => {
@@ -1031,10 +1091,177 @@ describe('HB-1739 review 1', () => {
     expect(dockerHoldOf(w.store, garden)).toMatchObject({ alone: true });
     for (const id of [kitchen, garden]) w.provider.goneVolumes.delete(refOf(w, id));
     const setupWaits = vi.fn();
-    await reconcileAgents(w.store, w.providers, () => {}, { dockerContext: () => 'desktop-linux', setupWaits });
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {}, dockerContext: () => 'desktop-linux', setupWaits });
     expect(setupWaits.mock.calls).toEqual([[kitchen]]);
     for (const id of [kitchen, garden]) expect(dockerHoldOf(w.store, id)).toBeUndefined();
     expect(w.store.getAgent(porch)).toMatchObject({ state: 'RUNNING' });
   });
 });
 
+
+describe('HB-1743: a copy into a held agent\'s volume made while Hatchabot runs does not let the hold go before it ends', () => {
+  /**
+   * The kitchen held by itself (its volume not on this Docker, the porch's
+   * is); then a copy into its volume begins, by hand, with Hatchabot
+   * running: its volume is there from the copy's first byte, and the copy's
+   * container, which is not Hatchabot's, has it mounted until it ends.
+   */
+  async function copying() {
+    const w = await house();
+    w.provider.context = 'desktop-linux';
+    const kitchen = await seedRunningAgent(w, { id: 'kitchen', slug: 'kitchen', accountId: 'kitchenbot', memory: 'pancakes on sundays' });
+    const porch = await seedRunningAgent(w, { id: 'porch', slug: 'porch', accountId: 'porchbot' });
+    await onAnotherDocker(w, kitchen);
+    await reconcile(w, 'desktop-linux');
+    const words = w.store.getAgent(kitchen)!.stateReason!;
+    expect(dockerHoldOf(w.store, kitchen)).toMatchObject({ alone: true });
+    // The copy has begun: half its files, and its container on the volume.
+    await w.provider.importState(refOf(w, kitchen), Buffer.from('pancakes on'));
+    w.provider.othersOn.set(refOf(w, kitchen), ['made-up-copy']);
+    return { w, kitchen, porch, words };
+  }
+
+  it('the sweep keeps it held, stopped, its reason and its Retry and Start refusals naming the copy\'s container, and says why on its timeline once; once that container has stopped it is let go, and Retry brings it back on the whole copy', async () => {
+    const { w, kitchen, words } = await copying();
+    const events: Array<[string, Record<string, unknown>]> = [];
+    await reconcileAgents(w.store, w.providers, (e, d) => { events.push([e, d]); }, { markedRunning: () => {}, dockerContext: () => 'desktop-linux' });
+    expect(dockerHoldOf(w.store, kitchen)).toMatchObject({ alone: true, copying: ['made-up-copy'] });
+    // Its words alone said to copy its volume, which its owner is doing: they say who still writes into it (S14 review 1 #2).
+    const kept = copyingWords(['made-up-copy'], 'desktop-linux');
+    expect(kept).toContain("a container that is not Hatchabot's (made-up-copy) can still write into it, so a copy into it may not have finished: it is let go once that container has stopped. If it is no copy, stop it (docker --context desktop-linux stop made-up-copy).");
+    expect(w.store.getAgent(kitchen)).toMatchObject({ state: 'STOPPED', stateReason: kept });
+    expect(events.filter(([e]) => e === 'reconcile.hold_kept')).toEqual([['reconcile.hold_kept', { agentId: kitchen, others: ['made-up-copy'] }]]);
+    expect(events.some(([e]) => e === 'reconcile.docker_released')).toBe(false);
+    expect(eventLabel('reconcile.hold_kept', { others: ['made-up-copy'] })).toMatch(/^still held: its volume is on Hatchabot's Docker now, but a container that is not Hatchabot's \(made-up-copy\) can still write into it \(running, paused or not started yet, mounted read-write\), so a copy into it may not have finished/);
+    // The page is given the copy's container and its context, so its 🐳 notice gives the copy's words, not the hold's own (HB-1759); a Retry and a Start are refused, naming the container, nothing made.
+    expect(((await send(w, 'GET', '/v1/agents')).json() as Array<{ id: string; dockerHold?: unknown }>).find((a) => a.id === kitchen)?.dockerHold)
+      .toEqual({ context: 'desktop-linux', alone: true, copying: ['made-up-copy'], copyingContext: 'desktop-linux' });
+    const made = vi.spyOn(w.provider, 'provision');
+    for (const asked of ['provision', 'start']) {
+      const refused = await send(w, 'POST', `/v1/agents/${kitchen}/${asked}`, {});
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toEqual({ error: kept, held: 'docker' });
+    }
+    // Written once on its timeline while it lasts, not at every pass.
+    const log = reconcileEventLog(w.store, () => {});
+    await reconcileAgents(w.store, w.providers, log, { markedRunning: () => {}, dockerContext: () => 'desktop-linux' });
+    await reconcileAgents(w.store, w.providers, log, { markedRunning: () => {}, dockerContext: () => 'desktop-linux' });
+    expect(w.store.listEvents([kitchen], 50).filter((e) => e.event === 'reconcile.hold_kept')).toHaveLength(1);
+    // The copy ends: its container goes (--rm), the whole volume is there.
+    await w.provider.importState(refOf(w, kitchen), Buffer.from('pancakes on sundays'));
+    w.provider.othersOn.delete(refOf(w, kitchen));
+    await reconcile(w, 'desktop-linux');
+    expect(dockerHoldOf(w.store, kitchen)).toBeUndefined();
+    expect(made).not.toHaveBeenCalled();
+    expect((await send(w, 'POST', `/v1/agents/${kitchen}/provision`, {})).statusCode).toBe(202);
+    await until('the kitchen is back', () => w.store.getAgent(kitchen)?.state === 'RUNNING');
+    expect((await w.provider.exportState(refOf(w, kitchen))).toString()).toBe('pancakes on sundays');
+  });
+
+  it('a setup parked on its bot with its answer in is not queued while the copy runs; it is once the copy\'s container is gone', async () => {
+    const { w, kitchen } = await copying();
+    w.store.setAgentState(kitchen, 'FAILED', RUNTIME_MISSING_REASON);
+    w.store.setAgentState(kitchen, 'PROVISIONING');
+    w.store.setAgentPendingAction(kitchen, { type: 'bot_token', instructions: 'made-up: paste a token', received: true });
+    const setupWaits = vi.fn();
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {}, dockerContext: () => 'desktop-linux', setupWaits });
+    expect(setupWaits).not.toHaveBeenCalled();
+    expect(dockerHoldOf(w.store, kitchen)).toBeDefined();
+    w.provider.othersOn.delete(refOf(w, kitchen));
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {}, dockerContext: () => 'desktop-linux', setupWaits });
+    expect(setupWaits.mock.calls).toEqual([[kitchen]]);
+  });
+
+  it('a setup or rebuild that reaches it while the copy runs (the boot\'s resumed one, a token come in) is refused at its provision, in words that name the copy\'s container, keeps it held, and makes nothing', async () => {
+    const { w, kitchen, words } = await copying();
+    const kept = copyingWords(['made-up-copy'], 'desktop-linux');
+    const made = vi.spyOn(w.provider, 'provision');
+    expect(await rebuildAgent(deps(w), kitchen)).toMatchObject({ state: 'STOPPED', stateReason: kept });
+    w.store.setAgentState(kitchen, 'FAILED', words);
+    expect((await runProvisionSteps(deps(w), kitchen)).agent).toMatchObject({ state: 'FAILED', stateReason: kept });
+    expect(made).not.toHaveBeenCalled();
+    expect(dockerHoldOf(w.store, kitchen)).toMatchObject({ alone: true, copying: ['made-up-copy'] });
+  });
+
+  it('a copy made with docker create and docker cp, its container made and not started, keeps it held; one that has exited, or a container that mounts the volume read-only, does not (S14 review 1 #2, #5)', async () => {
+    const { w, kitchen, words } = await copying();
+    w.provider.othersOn.set(refOf(w, kitchen), [{ name: 'made-up-copy', state: 'created' }]);
+    await reconcile(w, 'desktop-linux');
+    expect(dockerHoldOf(w.store, kitchen)).toMatchObject({ copying: ['made-up-copy'] });
+    expect(w.store.getAgent(kitchen)!.stateReason).toBe(copyingWords(['made-up-copy'], 'desktop-linux'));
+    // It has ended (or it was a backup of the owner's that only reads): let go, its Retry offered on the copy.
+    w.provider.othersOn.set(refOf(w, kitchen), [{ name: 'made-up-copy', state: 'exited' }, { name: 'made-up-backup-reader', readOnly: true }]);
+    await reconcile(w, 'desktop-linux');
+    expect(dockerHoldOf(w.store, kitchen)).toBeUndefined();
+    expect(w.store.getAgent(kitchen)).toMatchObject({ state: 'FAILED', stateReason: RUNTIME_MISSING_REASON });
+  });
+
+  it('its volume gone again while the copy\'s container was named: the hold no longer names it, and its reason is the hold\'s own words again', async () => {
+    const { w, kitchen, words } = await copying();
+    await reconcile(w, 'desktop-linux');
+    expect(dockerHoldOf(w.store, kitchen)?.copying).toEqual(['made-up-copy']);
+    w.provider.othersOn.delete(refOf(w, kitchen));
+    await w.provider.destroy(refOf(w, kitchen), { purge: true });
+    await reconcile(w, 'desktop-linux');
+    expect(dockerHoldOf(w.store, kitchen)).toMatchObject({ alone: true });
+    expect(dockerHoldOf(w.store, kitchen)?.copying).toBeUndefined();
+    expect(w.store.getAgent(kitchen)!.stateReason).toBe(words);
+  });
+
+  it('a Docker that does not say which containers have the volume decides nothing: kept, and said', async () => {
+    const { w, kitchen } = await copying();
+    w.provider.othersOn.delete(refOf(w, kitchen));
+    w.provider.othersOnVolume = async () => { throw new ProviderError('made-up: ps did not answer', "Couldn't ask Docker which containers have its volume."); };
+    const events: Array<[string, Record<string, unknown>]> = [];
+    await reconcileAgents(w.store, w.providers, (e, d) => { events.push([e, d]); }, { markedRunning: () => {}, dockerContext: () => 'desktop-linux' });
+    expect(dockerHoldOf(w.store, kitchen)).toBeDefined();
+    expect(events.filter(([e]) => e === 'reconcile.hold_kept')).toEqual([['reconcile.hold_kept', { agentId: kitchen, unanswered: 'made-up: ps did not answer' }]]);
+    expect(eventLabel('reconcile.hold_kept', { unanswered: 'x' })).toMatch(/^still held: its volume is on Hatchabot's Docker now, but Docker did not say which containers can write into it/);
+  });
+
+  it('held while the Docker had none of the agents: a copy into one\'s volume keeps that one held too, and is asked only for the one whose volume is there', async () => {
+    const w = await house();
+    w.provider.context = 'desktop-linux';
+    const kitchen = await seedRunningAgent(w, { id: 'kitchen', slug: 'kitchen', accountId: 'kitchenbot', memory: 'pancakes on sundays' });
+    const porch = await seedRunningAgent(w, { id: 'porch', slug: 'porch', accountId: 'porchbot' });
+    await onAnotherDocker(w, kitchen, porch);
+    await reconcile(w, 'desktop-linux');
+    expect(w.store.getAgent(kitchen)!.stateReason).toMatch(HELD);
+    await w.provider.importState(refOf(w, kitchen), Buffer.from('pancakes'));
+    w.provider.othersOn.set(refOf(w, kitchen), ['made-up-copy']);
+    const asked = vi.spyOn(w.provider, 'othersOnVolume');
+    await reconcile(w, 'desktop-linux');
+    expect(asked.mock.calls).toEqual([[refOf(w, kitchen)]]);
+    expect(dockerHoldOf(w.store, kitchen)).toBeDefined();
+    expect(dockerHoldOf(w.store, porch)).toBeDefined();
+  });
+
+  it('held on one context, moved as its words ask, a copy container on the new one: its reason and its Retry and Start refusals name the new context in the stop command, and no longer say the Docker has none of the agents (S14 review 2 #1)', async () => {
+    const w = await house();
+    w.provider.context = 'desktop-linux';
+    const kitchen = await seedRunningAgent(w, { id: 'kitchen', slug: 'kitchen', accountId: 'kitchenbot', memory: 'pancakes on sundays' });
+    const porch = await seedRunningAgent(w, { id: 'porch', slug: 'porch', accountId: 'porchbot' });
+    await onAnotherDocker(w, kitchen, porch);
+    await reconcile(w, 'desktop-linux');
+    expect(dockerHoldOf(w.store, kitchen)).toMatchObject({ context: 'desktop-linux' });
+    // DOCKER_CONTEXT=default in .env and a restart: the kitchen's volume is there, a container still writing into it.
+    w.provider.context = 'default';
+    await w.provider.importState(refOf(w, kitchen), Buffer.from('pancakes'));
+    w.provider.othersOn.set(refOf(w, kitchen), ['made-up-copy']);
+    await reconcile(w, 'default');
+    const reason = w.store.getAgent(kitchen)!.stateReason!;
+    expect(reason).toBe(copyingWords(['made-up-copy'], 'default'));
+    expect(reason).toContain('(docker --context default stop made-up-copy)');
+    expect(reason).toContain('its volume is on Hatchabot\'s Docker (the docker context "default") now');
+    expect(reason).not.toContain('desktop-linux');
+    expect(reason).not.toMatch(HELD);
+    for (const asked of ['provision', 'start']) {
+      const refused = await send(w, 'POST', `/v1/agents/${kitchen}/${asked}`, {});
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toEqual({ error: reason, held: 'docker' });
+    }
+    // And a setup that reaches it is refused in the same words, from the provision's guard.
+    w.store.setAgentState(kitchen, 'FAILED', reason);
+    expect((await runProvisionSteps(deps(w), kitchen)).agent).toMatchObject({ state: 'FAILED', stateReason: reason });
+  });
+});

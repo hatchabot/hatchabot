@@ -1,3 +1,4 @@
+import { credentialPatterns } from './credentialPatterns.js';
 import { callJson, cleanField, ConnectorError, type ChannelConnector, type ConnectorField, type FetchLike, type VerifiedChannel } from './connector.js';
 
 /**
@@ -9,11 +10,11 @@ import { callJson, cleanField, ConnectorError, type ChannelConnector, type Conne
 
 const FIELDS: ConnectorField[] = [
   {
-    key: 'botToken', label: 'Bot token', pattern: /^xoxb-[A-Za-z0-9-]{20,}$/,
+    key: 'botToken', label: 'Bot token', pattern: credentialPatterns.slackBot,
     help: 'It starts with xoxb- and is on the app\'s "OAuth & Permissions" page, after you install the app to your workspace.',
   },
   {
-    key: 'appToken', label: 'App-level token', pattern: /^xapp-[A-Za-z0-9-]{20,}$/,
+    key: 'appToken', label: 'App-level token', pattern: credentialPatterns.slackApp,
     help: 'It starts with xapp- and is made on the app\'s "Basic Information" page, under App-Level Tokens, with the connections:write scope.',
   },
 ];
@@ -23,7 +24,7 @@ const NEEDED_SCOPES = ['chat:write', 'im:history', 'im:read', 'im:write', 'app_m
 
 /** xapp-1-A0123ABCD-… → A0123ABCD */
 export function slackAppIdFromAppToken(appToken: string): string | undefined {
-  const m = /^xapp-\d+-(A[A-Z0-9]+)-/.exec(appToken);
+  const m = credentialPatterns.slackAppId.exec(appToken);
   return m?.[1];
 }
 

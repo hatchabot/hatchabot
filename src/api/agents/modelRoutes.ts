@@ -1,8 +1,10 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { keptSaid } from '../../orchestrator/lifecycle/memoryLimits.js';
 import { assessModelChange } from '../../orchestrator/usage/modelLedger.js';
 import { ownCheaperSwitches, ownModelOverClass } from '../../orchestrator/usage/budgets.js';
+import { modelRebuildReason } from '../../domain/sourceRules.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { VOLUME_GONE } from '../../providers/provider.js';
 import { zodMessage, type RouteContext } from '../routeContext.js';
@@ -18,8 +20,9 @@ const SetModel = z.object({ model: z.string().nullish() });
  * service's (`ctx.settings`, src/orchestrator/lifecycle/agentSettings.ts).
  */
 export function registerModelRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, ownedAgent, ledgered } = ctx;
-  const { modelChoiceProblem, applyModelToRuntime } = ctx.settings.models;
+  const { store, ledgered } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
+  const { modelChoiceProblem, modelChoiceCheck, keepModelJudged, applyModelToRuntime } = ctx.settings.models;
   const { detachClassIfDrifted } = ctx.settings.classes;
 
   // ---- live model change (no rebuild) --------------------------------------
@@ -41,7 +44,9 @@ export function registerModelRoutes(app: FastifyInstance, ctx: RouteContext): vo
       // Not on the source's menu (400), or a model Anthropic refuses for the
       // Claude Code version this agent's OpenClaw presents on a subscription
       // (409) — a cleared pin's default included (modelChoiceProblem, HB-0555).
-      const problem = await modelChoiceProblem(agent, profile, model);
+      // While a rebuild waits (a source switch's), the image it lands on is
+      // what counts, not the container it runs now (HB-1787).
+      const { problem, read, writeProblem } = await modelChoiceCheck(agent, profile, model);
       if (problem) return reply.code(problem.status).send({ error: problem.error });
       // A class dropped here takes its memory limits with it (HB-0561).
       // Its class still applying a change: it leaves once that is done ('pending').
@@ -49,13 +54,18 @@ export function registerModelRoutes(app: FastifyInstance, ctx: RouteContext): vo
       // with the model, so a restart between the two leaves it to the next
       // start rather than to some later rebuild (HB-0809).
       const dropped = await ledgered(req, 'model', [agent.id], () => store.transact(() => {
+        const conflict = writeProblem?.();
+        if (conflict) return { conflict };
         // Set by hand after a class ended its budget's switch: it wins for the rest of the month (HB-1477 review).
-        if ((store.getAgent(agent.id)?.model ?? null) !== model) ownModelOverClass(store, agent.id);
+        if ((agent.model ?? null) !== model) ownModelOverClass(store, agent.id);
         // Chosen by hand, the budget's own cheaper model included: its switch is theirs now (HB-1709).
         ownCheaperSwitches(store, agent.id);
         store.setAgentModel(agent.id, model, { apply: true });
+        // The image its check judged for the rebuild that waits, kept for it: an image moved since is judged again then (HB-1787).
+        keepModelJudged(agent.id, read);
         return detachClassIfDrifted(agent.id);
       }, 'immediate'));
+      if ('conflict' in dropped) return reply.code(409).send({ error: dropped.conflict });
       const classDetached = dropped.detached;
       const applied = effectiveModel(store.getAgent(agent.id)!, profile);
       const how = await applyModelToRuntime(agent.id);
@@ -65,7 +75,8 @@ export function registerModelRoutes(app: FastifyInstance, ctx: RouteContext): vo
       if (how === 'gone') return reply.code(409).send({ error: `${VOLUME_GONE} The model is recorded, but a Rebuild would make a fresh, empty volume: find out where its files went first.`, model: applied, volumeGone: true, classDetached, ...kept });
       // failed: the runtime refused it, so the agent still answers on its old
       // model until a retry or a rebuild (the manager said ✅ without it, audit #077).
-      return { model: applied, live: how === 'live', staged: how === 'staged', rebuild: how === 'rebuild', failed: how === 'failed', classDetached, ...kept };
+      const rebuildReason = modelRebuildReason(how);
+      return { model: applied, live: how === 'live', staged: how === 'staged', rebuild: !!rebuildReason, ...(rebuildReason && { rebuildReason }), failed: how === 'failed', classDetached, ...kept };
     },
   );
 

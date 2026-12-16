@@ -14,7 +14,9 @@ import { mayNameWearer, type WearerViewer } from '../../domain/botWearer.js';
 import type { Channel, DiscordBotRow } from '../../domain/types.js';
 export type { DiscordBotRow } from '../../domain/types.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import { retireChatSecrets, withSpareSecret } from '../../store/chatSecrets.js';
 import type { Store } from '../../store/store.js';
+import { botMayAnswerElsewhere, copyElsewhere } from '../coordination/dockerHold.js';
 
 export const discordPoolRef = (applicationId: string) => `discord-pool/${applicationId}`;
 /** Where a parked bot's secret lives: one namespace per app. Slack's holds both tokens as JSON. */
@@ -22,10 +24,27 @@ export const poolRef = (kind: 'discord' | 'slack', applicationId: string) => `${
 
 
 /**
+ * A spare kept for an archived agent (`archivedFor`) that a downloaded copy
+ * of it, or its container on its other Docker, may answer on (HB-1766): only
+ * that agent's Unarchive wears it again (agentRecords.ts restore), beside the
+ * copy, as its Start would. No pick of it by name takes it (chatBots.ts
+ * parkedBotToTake), and the pages offer it to nobody (spareBots.ts
+ * `restoreOnly`); its delete forgets it with its token (agentRecords.ts
+ * remove). Judged as it is asked: a hold let go since frees it to be picked.
+ */
+export function restoreOnly(store: Pick<Store, 'getAgent' | 'agentHold'>, b: Pick<DiscordBotRow, 'archivedFor'>): boolean {
+  if (!b.archivedFor) return false;
+  const agent = store.getAgent(b.archivedFor);
+  return !!agent && (copyElsewhere(agent) || botMayAnswerElsewhere(store, agent.id));
+}
+
+/**
  * Park an agent's Discord bot: its token moves from the agent's secret to the
  * pool's, and the row remembers what the last check knew. Best-effort by
  * contract — a caller that cannot park still removes the channel — but a
  * failure is thrown so the caller can fall back to deleting the token.
+ * Called while the agent's channel row still names the bot (a removal, an
+ * archive, a delete), so the bot is worn or parked throughout.
  */
 export async function parkDiscordBot(
   deps: { store: Store; secrets: SecretStore },
@@ -33,6 +52,31 @@ export async function parkDiscordBot(
   row: Channel,
   opts: { archivedFor?: string } = {},
 ): Promise<DiscordBotRow> {
+  const { parked, token } = await stageDiscordPark(deps, ownerId, row, opts);
+  await withSpareSecret(deps.store.rawDb(), deps.secrets, parked.secretRef, token, commit => {
+    commit(ref => {
+      const prior = deps.store.getDiscordBot(parked.applicationId)?.secretRef;
+      parked.secretRef = ref;
+      deps.store.upsertDiscordBot(parked);
+      // Until detach finishes the channel must still name a readable token.
+      deps.store.rawDb().prepare('UPDATE channels SET secret_ref = ? WHERE id = ? AND secret_ref = ?')
+        .run(ref, row.id, row.secretRef);
+      return [prior, row.secretRef];
+    });
+  });
+  return parked;
+}
+
+/** Read the departing bot’s credential and prepare the spare row while the channel still
+ * names it. A swap uses withSpareSecret to replace the channel and commit this row in one
+ * synchronous turn. Another paste or park can always see where the bot belongs (HB-1752). */
+export async function stageDiscordPark(
+  /** Only whom the bot served is read from the store: staging writes nothing there. */
+  deps: { store: Pick<Store, 'listMemberships' | 'memberIdentities'>; secrets: SecretStore },
+  ownerId: string,
+  row: Channel,
+  opts: { archivedFor?: string } = {},
+) {
   const st = (row.settings ?? {}) as Record<string, unknown>;
   const kind = row.kind === 'slack' ? 'slack' : 'discord';
   // Whom it served: the people linked to the departing agent on that app, so
@@ -45,7 +89,7 @@ export async function parkDiscordBot(
     .slice(0, 64);
   const token = await deps.secrets.get(row.secretRef);
   const ref = poolRef(kind, row.accountId);
-  await deps.secrets.put(ref, token);
+
   // Taken from the shared pool → returned to it. Without this, a house bot
   // became the private bot of whoever used it last (2026-09-25).
   const fromShared = st.pooledShared === true;
@@ -64,9 +108,7 @@ export async function parkDiscordBot(
     archivedFor: opts.archivedFor,
     kind,
   };
-  deps.store.upsertDiscordBot(parked);
-  if (row.secretRef !== ref) await deps.secrets.delete(row.secretRef).catch(() => {});
-  return parked;
+  return { parked, token };
 }
 
 /** Who is shown a parked bot: the naming rule's viewer (`wearerViewer`), their account, and whether the app renames its bots. */
@@ -121,4 +163,21 @@ export function publicDiscordBot(b: DiscordBotRow, viewer: PoolViewer) {
     archivedFor: b.archivedFor && !wearerNamed ? true as const : b.archivedFor,
     kind: b.kind ?? 'discord',
   };
+}
+
+/** The exact spare chosen before checking its credentials with the platform. */
+export function sameParkedApp(current: DiscordBotRow | undefined, expected: DiscordBotRow): boolean {
+  return !!current && current.secretRef === expected.secretRef && current.ownerId === expected.ownerId &&
+    current.addedAt === expected.addedAt && current.archivedFor === expected.archivedFor &&
+    (current.kind ?? 'discord') === (expected.kind ?? 'discord');
+}
+
+/** Forget the current version of this spare and its unowned credential together. */
+export async function removeParkedApp(store: Pick<Store, 'rawDb' | 'getDiscordBot' | 'deleteDiscordBot'>, secrets: SecretStore, spare: DiscordBotRow): Promise<void> {
+  retireChatSecrets(store.rawDb(), secrets, () => {
+    const current = store.getDiscordBot(spare.applicationId);
+    if (!sameParkedApp(current, spare)) return [];
+    store.deleteDiscordBot(spare.applicationId);
+    return [spare.secretRef];
+  });
 }

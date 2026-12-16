@@ -1,83 +1,20 @@
-// The agent sheet's forms belong to one agent at a time (HB-0644), checked for check-web.mjs.
-// One set of edit forms serves every agent; whose they are is the page's editAgentId, which
-// changes whenever another agent's forms are filled (prepareEdit). A save or a read learns
-// its agent once, at the press, from its handle (sheetSave(), sheetRead(): f.id), and what
-// comes back goes into the forms only through that handle, which refuses an answer for
-// an agent no longer shown or for a read asked again since (web/app/sheetstate.js, forAgent).
-// So, in the page's scripts:
+// Each pane owns its DOM and requests for one opening (HB-1671).
+// 1. A continuation or deferred callback must use the session it captured before the await.
+// 2. Late calls that fill controls looked up by document ID need the opening's draw or fill.
+// 3. Late writes to editErr go through the handle.
+// 4. sheetFill and sheetSave record baselines and save revisions.
+// 5. Take read handles, save handles and button holds at the start of the operation.
+// 6. A late document lookup that enables a button can enable one in the next opening.
+// 7. A hold or a list save is released in its own finally so another press can proceed.
 //
-// 1. No async function reads editAgentId, before its first await or after, and no function
-//    that runs later does: one an async function makes (a closure runs later), one handed to
-//    a call that runs it later (LATER, and the page's own, found by deferringParams:
-//    v2FollowOp's onEnd, handOverBot's say, saveFromServer's check, pageSignedIn's show,
-//    setupSignIn's onToken, a read's own test given to sheetRead), by name too (`.then(done)`),
-//    or one set as an element's onload. By then it may name another agent, and an answer read
-//    against it lands on that agent's forms (HB-0584: one agent's folders sent to another;
-//    HB-0590: one agent's model menu drawn for another). The handles read it, in plain
-//    functions, at the press. A listener (addEventListener) set by a plain function is a press
-//    of its own: it reads the agent when its event comes.
-// 2. After an await, nothing draws into the edit forms but inside a handle's draw or fill:
-//    no call of sheetFill, or of a function that fills the forms (formFillers: a plain
-//    function that takes an element of the edit dialog by its id, or calls one that does,
-//    unless NOT_FILLERS names it, with why), and none of them is handed to a call that runs
-//    it later.
-// 3. Nothing touches the shared error box (editErr: $('editErr'), $(`editErr`),
-//    getElementById('editErr')) after an await but inside a handle's draw or fill (or by its
-//    fail): written by hand, an error lands under another agent's forms, or under forms out
-//    of sight. Taking it is enough, as an element held to write later is one written.
-// 4. The unsaved-edit baselines are noted only by sheetFill (v2SheetBaseline) and a save's
-//    press only by sheetSave (v2SheetSaving), so a fill cannot forget one on some path.
-// 5. No handle is taken after an await or in a function that runs later (sheetSave(),
-//    sheetRead() there): it would be for the agent shown by then, not the one pressed for.
-//    LATE_READS names the reads that mean to be (a list read again for the agent shown). Nor,
-//    there, is a button held (`.hold()`, sheetPress()), or set as an agent has it
-//    (sheetButton()) but inside a handle's draw or fill: for the agent shown by then, it holds
-//    or sets that agent's button for this one's press (HB-1484).
-// 6. No element of the edit dialog is turned on or off (`$('x').disabled = …`, or its
-//    `disabled` attribute removed, set or toggled) after an await or in a function that runs
-//    later but inside a handle's draw or fill (HB-1484). The forms' buttons are shared too:
-//    given back by hand in a save's finally, A's answer turned B's button on under B's forms,
-//    over B's own lock (the model button's "Apply the source change first", audit #050) or
-//    B's own save still out. A press holds its button through its handle (f.hold) and gives it
-//    back with f.done(), which sets it only while the forms are still its agent's, and as that
-//    agent has it (sheetButton, in web/app/sheetstate.js). OWN_BUTTON names the functions,
-//    and the one button each, that have a guard of their own, with why.
-// 7. Every button held (`.hold('x')`), or pressed or set as an agent has it (sheetPress('x'),
-//    sheetButton('x')) when it is the edit dialog's, is one the page's SHEET_BUTTONS lists, by
-//    name: a fill for another agent sets each one listed there for it (prepareEdit), and a
-//    button left out would stay off under B's forms for A's press, with nothing to give it back.
-// 8. A function that holds a button gives it back in a finally of its own, whenever that
-//    finally runs (not in a branch, a loop, a catch or an optional call there): `f.hold()`
-//    with `f.done()`, and `const end = sheetPress()` with `end(…)`. Else an answer that
-//    throws, or a done skipped (`finally { if (f.shown()) f.done(); }`), leaves the press
-//    counted and the button off for its agent until the page is loaded again. A list save
-//    (`f.redraws('data')`) is held the same way, to `f.done()`: one never ended is out for
-//    good, and the list's legacy × refused for its agent (f.busy) until a reload (HB-1485).
-//
-// "After an await" is in source order, within the function the await is in. What this does
-// not see, so a review must:
-// - a helper called after an await that reads editAgentId itself, when it draws nothing
-//   into the forms (one that draws is a filler, unless NOT_FILLERS names it);
-// - an element taken before the await and written after (`const el = $('x'); await …;
-//   el.innerHTML = …`, a button held in a variable and enabled again in a finally), and the
-//   forms' own elements written by hand after one other than their `disabled` (rule 6);
-// - a function under another name (`const b = v2SheetBaseline; b()`, a method of an object);
-// - a loop's second pass: what stands before an await in a loop's body runs after it the
-//   next time round;
-// - an element of the forms made by the page (a list's rows, their buttons), not in web/index.html;
-// - a draw or fill of something that is not a handle: `x.draw(fn)` passes for any x;
-// - a button of another form than the edit dialog's (the Schedule form's Add is cronDlg's:
-//   addCronJob gives it back by its own agent, cronAgentId, through sheetPress);
-// - a button set by hand at a fill or a read's start (before any await) for the agent shown:
-//   whether it is set as its agent has it (sheetButton) is for review; and a button turned on
-//   or off another way (`Object.assign(el, { disabled })`, a `[disabled]` selector);
-// - a button named by a variable (`sheetPress(button, …)`, `sheetButton(button, …)`: rule 7
-//   checks a literal only), and a helper of the page's that calls `sheetButton(b, id)` with
-//   them, called after an await: rule 5 sees only a call of sheetButton itself;
-// - a hold given back in a finally that a path leaves out (a return between the hold and its
-//   try, or one in the finally before its done): rule 8 asks that the done is in the finally
-//   and in no branch of it, not that every path reaches it.
+// The AST walk follows direct calls and callbacks deferred by the browser or the page.
+// It uses source order within each function. It cannot establish every path through
+// a loop or finally, resolve arbitrary function aliases, see a current-subject lookup
+// hidden inside an otherwise synchronous helper, or prove that a method named draw
+// belongs to a handle. The browser scenarios exercise retained elements, generated rows,
+// concurrent requests, signal cancellation and the real dialog lifecycle.
 import { parseAst } from 'vite';
+import { freeNames } from './web-sinks.mjs';
 
 const FN = /^(?:FunctionDeclaration|FunctionExpression|ArrowFunctionExpression)$/;
 /** Calls whose function argument runs later, not at once. The page's own are found (deferringParams). */
@@ -89,7 +26,7 @@ const LATER_PROPS = new Set(['onload', 'onerror', 'onmessage']);
 const GUARDED = new Set(['draw', 'fill']);
 /** The one caller each may have. */
 const ONLY_IN = { v2SheetBaseline: 'sheetFill', v2SheetSaving: 'sheetSave' };
-/** The handles: they read editAgentId at the press, which is what they are for. */
+/** The handles: they capture the active pane at the press, which is what they are for. */
 const SHEET_HANDLES = ['forAgent', 'sheetSave', 'sheetRead', 'sheetFill'];
 /**
  * Functions that touch the forms but draw no answer of one agent's into another's: not fillers
@@ -100,34 +37,30 @@ const SHEET_HANDLES = ['forAgent', 'sheetSave', 'sheetRead', 'sheetFill'];
 const NOT_FILLERS = {
   pageClearLast: 'another person signed in: every form is emptied, whoever it was filled for',
   sharingForget: 'signed out, or another person: every sharing list is emptied, whoever it was read for',
+  restorePaneFields: 'applies the supplied live opening’s draft only to that opening',
+  reconcileSheetControls: 'synchronously reconciles the supplied live opening with the same agent’s record',
   v2RenderSheet: 'draws the sheet of the agent shown, v2AgentId, read when it runs: a redraw of the view',
 };
 /** Reads run later on purpose, for whichever agent is shown then (rule 5), and why. */
 const LATE_READS = {
   // None now: a members list read again once a member is removed (kick) or web chat shared goes through the press's handle (HB-1487).
 };
-/** Async functions whose form has a guard of its own, not a handle's (rule 2), and why. */
-const OWN_GUARD = {
-  addCronJob: "the Schedule form is its own: its agent is cronAgentId, asked after the answer",
-};
 /**
- * Functions that turn an edit dialog's button on or off after an await outside a handle (rule 6):
+ * Functions that turn a mounted form's button on or off after an await outside a handle (rule 6):
  * function → that button → why it stays the agent's. Any other element they turn is held to the rule.
  */
 const OWN_BUTTON = {
   // None now: the web chat's Share button is held and set through the handles too (HB-1489).
 };
 const ownButtonIn = (table) => (top, id) => Object.hasOwn(table, top) && Object.hasOwn(table[top], id);
-/** The page's list of the forms' buttons a press may hold (rule 7). */
-const BUTTONS_LIST = 'SHEET_BUTTONS';
-/** The handle that makes a hold and its end (rule 8: it keeps the end for f.done()), and the calls that turn an element's attribute (rule 6). */
+/** The handle that makes a hold and its end (rule 7: it keeps the end for f.done()), and the calls that turn an element's attribute (rule 6). */
 const HOLDS_IN = 'sheetSave';
 const ATTRIBUTE_CALLS = new Set(['removeAttribute', 'setAttribute', 'toggleAttribute']);
 const literal = (a) => a?.type === 'Literal' && typeof a.value === 'string' ? a.value
   : a?.type === 'TemplateLiteral' && !a.expressions.length ? a.quasis[0].value.cooked : null;
 
 /**
- * Rule 8: the holds a function takes (`f.hold('x')`, `const end = sheetPress('x')`) that no finally
+ * Rule 7: the holds a function takes (`f.hold('x')`, `const end = sheetPress('x')`) that no finally
  * of its own gives back (`f.done()`, `end(…)`), each with its call. Functions inside it are their own.
  */
 function holdsNotGivenBack(fn) {
@@ -183,12 +116,11 @@ function children(n, visit) {
 
 /** Where a function's own first await ends (not one in a function inside it): Infinity when it has none. */
 function firstAwaitEnd(fn) {
-  let at = Infinity, end = Infinity;
+  let end = Infinity;
   const scan = (n) => {
     if (FN.test(n.type)) return;
-    if ((n.type === 'AwaitExpression' || (n.type === 'ForOfStatement' && n.await)) && n.start < at) {
-      at = n.start; end = n.type === 'AwaitExpression' ? n.end : n.start;
-    }
+    if (n.type === 'AwaitExpression') end = Math.min(end, n.end);
+    if (n.type === 'ForOfStatement' && n.await) end = Math.min(end, n.start);
     children(n, scan);
   };
   children(fn.body.type === 'BlockStatement' ? fn.body : { body: [fn.body] }, scan);
@@ -207,17 +139,10 @@ function elementId(n) {
   return null;
 }
 
-/**
- * The ids of the edit dialog's elements in the page (web/index.html): the forms the sheet borrows. Not the
- * dialog's own: opening, closing or asking whether it is open fills nothing, and $('editDlg') would make
- * every function that closes it, or asks agentPrefix whether it is shown, one that fills the forms (HB-1625).
- */
+/** IDs cloned into a pane. The inert template is outside every mounted form. */
 export function sheetFormIds(html) {
-  const start = html.search(/<dialog\b[^>]*\bid="editDlg"/);
-  if (start < 0) return [];
-  const body = html.slice(start, html.indexOf('</dialog>', start));
-  if (body.indexOf('<dialog', 1) >= 0) throw new Error('sheetFormIds: a dialog inside editDlg, so where it ends is not known');
-  return [...new Set([...body.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]))].filter((id) => id !== 'editDlg');
+  const body = /<template\b[^>]*\bid="sheetForms"[^>]*>([\s\S]*?)<\/template>/.exec(html)?.[1] ?? '';
+  return [...new Set([...body.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]))];
 }
 
 /** The page's top-level functions, declared or a const's: name → its function. */
@@ -365,7 +290,7 @@ function analyse(scripts, formIds) {
 
 /**
  * @param {{ name: string, code: string }[]} scripts the page's scripts (web/app/)
- * @param {{ formIds?: string[], ownButtons?: Record<string, Record<string, string>>, lateReads?: Record<string, string> }} [opts] the edit dialog's element ids (sheetFormIds); and, for a test, the exemptions in place of the page's (OWN_BUTTON, LATE_READS)
+ * @param {{ formIds?: string[], ownButtons?: Record<string, Record<string, string>>, lateReads?: Record<string, string> }} [opts] mounted edit control IDs (sheetFormIds); and, for a test, the exemptions in place of the page's (OWN_BUTTON, LATE_READS)
  * @returns {string[]} what is wrong, one line each
  */
 export function sheetStateProblems(scripts, { formIds = [], ownButtons = OWN_BUTTON, lateReads = LATE_READS } = {}) {
@@ -385,48 +310,32 @@ export function sheetStateProblems(scripts, { formIds = [], ownButtons = OWN_BUT
         && n.right.type === 'Identifier' && fns.has(n.right.name)) runLater.add(n.right.name);
     }, deferring);
   }
-  // The buttons a press may hold (rule 7): the keys of the page's SHEET_BUTTONS.
-  const listed = new Set();
-  for (const { ast } of parsed) for (const st of ast.body) {
-    if (st.type !== 'VariableDeclaration') continue;
-    for (const d of st.declarations) {
-      if (d.id.type !== 'Identifier' || d.id.name !== BUTTONS_LIST || d.init?.type !== 'ObjectExpression') continue;
-      for (const p of d.init.properties) {
-        if (p.type === 'Property' && !p.computed) listed.add(p.key.type === 'Identifier' ? p.key.name : String(p.key.value));
-      }
-    }
-  }
   const forms = new Set(formIds);
   const problems = [];
   for (const { name, code, ast } of parsed) {
     const line = (pos) => code.slice(0, pos).split('\n').length;
     const say = (n, ctx, what, id = 'HB-0644') => problems.push(`${name}:${line(n.start)}: ${ctx.top || 'code'} ${what} (${id})`);
-    // Rule 6: an element of the edit dialog turned on or off (its id) after an await, outside a handle.
+    // Rule 6: an element of the mounted form turned on or off (its id) after an await, outside a handle.
     const switched = (n, ctx, after, el) => {
       const id = elementId(el);
       if (id !== null && forms.has(id) && after && !ctx.guarded && !ownButton(ctx.top, id)) {
         say(n, ctx, `turns ${id} on or off after an await: by then the forms may be another agent's, with a lock or a press of its own on it. Hold it through the handle (f.hold) and give it back with f.done(), or set it in f.draw / f.fill as its agent has it (sheetButton)`, 'HB-1484');
       }
     };
-    const unlisted = (n, ctx, what, held) => say(n, ctx, `${what} ${held === null ? 'a button not named by its id' : held}, which ${BUTTONS_LIST} does not list: a fill for another agent sets each listed button for it (prepareEdit), and one left out stays off under that agent's forms for this press. Name it there, with its lock (or null)`, 'HB-1484');
+    let statement, free;
     const on = (n, ctx, after) => {
-      if (n.type === 'Identifier' && n.name === 'editAgentId' && (ctx.inAsync || ctx.late)) {
-        say(n, ctx, `reads editAgentId ${ctx.late ? 'in a function that runs later' : 'in an async function'}: by its answer it may name another agent. Take the agent from a handle at the press (sheetSave(), sheetRead(): f.id)`);
+      if (after && n.type === 'Identifier' && ['v2AgentId', 'sheetSession', 'scheduleSession'].includes(n.name)) {
+        if (!free) {
+          free = new Set();
+          freeNames(code.slice(statement.start, statement.end), node => free.add(statement.start + node.start));
+        }
+        if (free.has(n.start)) say(n, ctx, `reads the current sheet (${n.name}) after an await or in deferred work. Capture its opening before starting the operation`, 'HB-1671');
       }
       if (n.type === 'AssignmentExpression' && n.left.type === 'MemberExpression' && !n.left.computed && n.left.property.name === 'disabled') switched(n, ctx, after, n.left.object);
       if (n.type !== 'CallExpression' && n.type !== 'NewExpression') return;
       const c = n.callee;
       if (c.type === 'MemberExpression' && !c.computed && ATTRIBUTE_CALLS.has(c.property.name) && literal(n.arguments[0]) === 'disabled') switched(n, ctx, after, c.object);
       const holds = c.type === 'MemberExpression' && !c.computed && c.property.name === 'hold';
-      if (holds) {
-        const held = literal(n.arguments[0]);
-        if (held === null || !listed.has(held)) unlisted(n, ctx, 'holds', held);
-      }
-      // Rule 7 for a press or a set by name: a literal id of the edit dialog's (the Schedule form's Add is cronDlg's).
-      if (c.type === 'Identifier' && (c.name === 'sheetPress' || c.name === 'sheetButton')) {
-        const held = literal(n.arguments[0]);
-        if (held !== null && forms.has(held) && !listed.has(held)) unlisted(n, ctx, c.name === 'sheetPress' ? 'presses' : 'sets', held);
-      }
       // Rule 5 for the buttons: held, or set as an agent has it, for the agent shown by then.
       const button = holds ? '.hold' : c.type === 'Identifier' && (c.name === 'sheetPress' || c.name === 'sheetButton') ? c.name : null;
       if (button && after && !ctx.guarded) {
@@ -435,7 +344,7 @@ export function sheetStateProblems(scripts, { formIds = [], ownButtons = OWN_BUT
       if (elementId(n) === 'editErr' && after && !ctx.guarded) {
         say(n, ctx, "touches the shared error box after an await: say it through the handle (f.fail), or in f.draw / f.fill, which refuse an answer for forms no longer its agent's");
       }
-      if (c.type === 'Identifier' && draws(c.name) && after && !ctx.guarded && !(ctx.top in OWN_GUARD)) {
+      if (c.type === 'Identifier' && draws(c.name) && after && !ctx.guarded) {
         say(n, ctx, `calls ${c.name} after an await, which draws into the edit forms: they may be another agent's by then. Draw in the handle's f.draw / f.fill, which refuse an answer for forms no longer its agent's`);
       }
       const later = laterAt(n, deferring);
@@ -453,8 +362,10 @@ export function sheetStateProblems(scripts, { formIds = [], ownButtons = OWN_BUT
     };
     for (const st of ast.body) {
       const top = topName(st);
+      statement = st;
+      free = null;
       walk(st, startCtx(top, runLater.has(top)), on, deferring);
-      // Rule 8: each hold given back in a finally of its own function (the handle's own, sheetSave, keeps its ends for f.done()).
+      // Rule 7: each hold given back in a finally of its own function (the handle's own, sheetSave, keeps its ends for f.done()).
       if (top === HOLDS_IN) continue;
       const left = [];
       const scanFns = (n) => { if (FN.test(n.type)) left.push(...holdsNotGivenBack(n)); else children(n, scanFns); };

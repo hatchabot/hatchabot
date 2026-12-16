@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { CONSOLE_IDENTITY_DOMAIN, consoleIdentityPattern } from '../domain/consoleIdentityShape.js';
 
 /**
  * Who is at an agent's OpenClaw console (2026-09-30): the real Control UI for
@@ -40,7 +41,7 @@ export const GUEST_SCOPES = ['operator.read', 'operator.write'] as const;
 export const OWNER_ROLE = 'hatchabot-owner';
 export const GUEST_ROLE = 'hatchabot-guest';
 /** Every name ends here; `.invalid` is reserved, so no real mailbox is ever implied. */
-const IDENTITY_DOMAIN = 'hatchabot.invalid';
+const IDENTITY_DOMAIN = CONSOLE_IDENTITY_DOMAIN;
 
 export type ConsoleRole = 'owner' | 'guest';
 
@@ -55,9 +56,11 @@ export function consoleIdentity(secret: string, role: ConsoleRole, userId: strin
   return `${role}-${hmac(secret, `console-identity\0${role}\0${userId}`).slice(0, 24)}@${IDENTITY_DOMAIN}`;
 }
 
+const wholeIdentity = new RegExp(`^${consoleIdentityPattern.source}$`);
+
 /** Is this one of ours, of that role (the shape only — the proxy is what vouches)? */
 export function isConsoleIdentity(s: unknown, role?: ConsoleRole): s is string {
-  return typeof s === 'string' && new RegExp(`^(${role ?? 'owner|guest'})-[0-9a-f]{24}@hatchabot\\.invalid$`).test(s);
+  return typeof s === 'string' && wholeIdentity.test(s) && (role === undefined || s.startsWith(role + '-'));
 }
 
 /**
@@ -69,11 +72,7 @@ export function guestConsoleSessionKey(secret: string, slug: string, userId: str
   return `agent:${slug}:guest:${hmac(secret, `console-session\0${userId}`).slice(0, 16)}`;
 }
 
-/** OpenClaw versions whose gateway has named roles, identity profiles and trusted-proxy device approval (verified on 2026.9.6). */
-export function supportsConsoleIdentity(openclawVersion: string | undefined): boolean {
-  const m = /^(\d{4})\.(\d+)/.exec(openclawVersion ?? '');
-  return !!m && (Number(m[1]) > 2026 || (Number(m[1]) === 2026 && Number(m[2]) >= 9));
-}
+export { supportsConsoleIdentity } from './compatibility.js';
 
 /** A placeholder proxy address (TEST-NET-1: never a real peer) for when none is known yet; the first console open replaces it. */
 export const NO_PROXY_YET = '192.0.2.1';

@@ -1,3 +1,4 @@
+import { credentialPatterns } from './credentialPatterns.js';
 import { callJson, cleanField, ConnectorError, type ChannelConnector, type ConnectorField, type FetchLike, type VerifiedChannel } from './connector.js';
 
 /**
@@ -9,7 +10,7 @@ import { callJson, cleanField, ConnectorError, type ChannelConnector, type Conne
 
 const FIELDS: ConnectorField[] = [
   {
-    key: 'token', label: 'Bot token', pattern: /^[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{20,}$/,
+    key: 'token', label: 'Bot token', pattern: credentialPatterns.discordBot,
     help: 'It is on the application\'s "Bot" page: press Reset Token and copy it.',
   },
 ];

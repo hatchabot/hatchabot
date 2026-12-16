@@ -1,13 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { testWorld } from './helpers/testWorld.js';
 import { ConnectorError, type ChannelConnector } from '../src/channels/connector.js';
+import { DOCKER_HOLD } from '../src/orchestrator/coordination/dockerHold.js';
+import { KEPT_FOR_RESTORE } from '../src/orchestrator/channels/botChanges.js';
 
 /** Adding, changing and removing Slack and Discord on an agent, with fake platforms. */
 
 const OWNER = 'o';
 const H = { 'x-hatchabot-owner': OWNER };
 
-function fakeConnector(kind: 'slack' | 'discord', firstAccount = kind === 'slack' ? 'U0BOT' : '1234567890123456789'): ChannelConnector {
+/** The fake Discord platform's bot (fakeConnector's first account) and a member's Discord id: Discord-shaped, 15 digits or more, as the code requires (ID_SHAPE). */
+const DISCORD_APP = '1234567890123456789';
+const MEMBER = '3000000000000000001';
+function fakeConnector(kind: 'slack' | 'discord', firstAccount = kind === 'slack' ? 'U0BOT' : DISCORD_APP): ChannelConnector {
   return {
     kind, label: kind === 'slack' ? 'Slack' : 'Discord',
     fields: [{ key: 'token', label: 'Token', pattern: /^ok-/, help: 'starts with ok-' }],
@@ -215,7 +220,7 @@ describe('changing and removing', () => {
     expect(r.statusCode).toBe(202);
     expect(r.json().parked).toBe(true);
     expect(store.getChannelForAgent(id, 'discord')).toBeUndefined();
-    expect([...secrets.map.keys()]).toEqual(['discord-pool/1234567890123456789']);
+    expect([...secrets.map.keys()]).toEqual([store.getDiscordBot('1234567890123456789')!.secretRef]);
     const parked = store.getDiscordBot('1234567890123456789')!;
     expect(parked).toMatchObject({ ownerId: OWNER, botName: 'Bot' });
     expect(parked.servers.length).toBeGreaterThan(0); // what the last check knew travels with it
@@ -248,7 +253,7 @@ describe('changing and removing', () => {
     const r = await inject('DELETE', `/v1/agents/${id}/channels/slack`);
     expect(r.statusCode).toBe(202);
     expect(r.json().parked).toBe(true);
-    expect([...secrets.map.keys()]).toEqual(['slack-pool/U0BOT']);
+    expect([...secrets.map.keys()]).toEqual([store.getDiscordBot('U0BOT')!.secretRef]);
     expect(store.getDiscordBot('U0BOT')).toMatchObject({ kind: 'slack', ownerId: OWNER, botName: 'Bot' });
     // It is offered back: the pool view for Slack lists it, Discord's does not.
     expect((await inject('GET', '/v1/slack-apps')).json().bots.map((b: any) => b.applicationId)).toEqual(['U0BOT']);
@@ -271,7 +276,7 @@ describe('changing and removing', () => {
     expect(secrets.map.size).toBe(2);
     const r = await inject('DELETE', `/v1/agents/${id}`);
     expect(r.statusCode).toBeLessThan(300);
-    expect([...secrets.map.keys()].sort()).toEqual(['discord-pool/1', 'slack-pool/U0BOT']);
+    expect([...secrets.map.keys()].sort()).toEqual([store.getDiscordBot('1')!.secretRef, store.getDiscordBot('U0BOT')!.secretRef]);
     expect(store.getDiscordBot('1')?.botName).toBe('Bot');
     expect(store.getDiscordBot('U0BOT')).toMatchObject({ kind: 'slack', ownerId: OWNER });
     // Opting out of recycling discards it too.
@@ -293,7 +298,7 @@ describe('a delete that forgets its bots (?recycleBot=0, the CLI\'s --no-recycle
     expect((await inject('POST', `/v1/agents/${mine}/channels/discord`, { pooled: APP })).statusCode).toBe(202);
     expect((await inject('DELETE', `/v1/agents/${mine}?recycleBot=0`)).statusCode).toBeLessThan(300);
     expect(store.getDiscordBot(APP)).toMatchObject({ ownerId: OWNER, secretRef: `discord-pool/${APP}` });
-    expect(secrets.map.get(`discord-pool/${APP}`)).toBe('ok-good');
+    expect(secrets.map.get(store.getDiscordBot(APP)!.secretRef)).toBe('ok-good');
     expect(secrets.map.has(`channel/${mine}/discord`)).toBe(false);
     // The house's: back to the house, not the private bot of whoever used it last.
     expect((await inject('DELETE', `/v1/discord-bots/${APP}`)).statusCode).toBe(200);
@@ -302,7 +307,7 @@ describe('a delete that forgets its bots (?recycleBot=0, the CLI\'s --no-recycle
     expect((await inject('POST', `/v1/agents/${house}/channels/discord`, { pooled: APP })).statusCode).toBe(202);
     expect((await inject('DELETE', `/v1/agents/${house}?recycleBot=0`)).statusCode).toBeLessThan(300);
     expect(store.getDiscordBot(APP)).toMatchObject({ ownerId: null });
-    expect(secrets.map.get(`discord-pool/${APP}`)).toBe('ok-good');
+    expect(secrets.map.get(store.getDiscordBot(APP)!.secretRef)).toBe('ok-good');
     // Pasted: the owner's own, forgotten as asked.
     expect((await inject('DELETE', `/v1/discord-bots/${APP}`)).statusCode).toBe(200);
     const pasted = add();
@@ -313,6 +318,119 @@ describe('a delete that forgets its bots (?recycleBot=0, the CLI\'s --no-recycle
   });
 });
 
+/**
+ * A spare bot kept for an archived agent (`archivedFor`), at that agent's
+ * delete: decided by the delete route, which knows whether a copy was
+ * downloaded or its other Docker may answer, and leaves none kept for the
+ * tombstone (HB-1661 reviews 1 #2 and 2). Before, the scrub offered it
+ * whatever the owner asked.
+ */
+describe("a delete leaves no spare bot kept for the archived agent: offered, or the copy's (HB-1661 reviews 1 #2 and 2)", () => {
+  const DISCORD = '1234567890123456789';
+  async function archivedWithSpares(over: Record<string, unknown> = {}) {
+    const w = await setup();
+    const id = w.add({ state: 'ARCHIVED', runtimeRef: null, ...over });
+    await w.secrets.put(`discord-pool/${DISCORD}`, 'ok-good');
+    await w.secrets.put('slack-pool/U0BOT', 'ok-good');
+    // Its owner's Discord bot, and a house Slack app (taken from the shared pool).
+    w.store.upsertDiscordBot({ applicationId: DISCORD, secretRef: `discord-pool/${DISCORD}`, ownerId: OWNER, servers: [], warnings: [], addedAt: 'now', kind: 'discord', archivedFor: id });
+    w.store.upsertDiscordBot({ applicationId: 'U0BOT', secretRef: 'slack-pool/U0BOT', ownerId: null, servers: [], warnings: [], addedAt: 'now', kind: 'slack', archivedFor: id });
+    onTestFinished(() => w.f.close());
+    return { ...w, id };
+  }
+
+  it('offers them to the next agent', async () => {
+    const { store, id, inject } = await archivedWithSpares();
+    expect((await inject('DELETE', `/v1/agents/${id}`)).statusCode).toBeLessThan(300);
+    expect(store.getDiscordBot(DISCORD)).toMatchObject({ ownerId: OWNER, archivedFor: undefined });
+    expect(store.getDiscordBot('U0BOT')).toMatchObject({ ownerId: null, archivedFor: undefined });
+  });
+
+  // Where a kept bot came from is not recorded: one taken from the owner's
+  // own spare bots, forgotten, could not be got back. Offered, the owner can
+  // remove it there (review 2 #2).
+  it('?recycleBot=0 offers them too, their tokens kept', async () => {
+    const { store, secrets, id, inject } = await archivedWithSpares();
+    expect((await inject('DELETE', `/v1/agents/${id}?recycleBot=0`)).statusCode).toBeLessThan(300);
+    expect(store.getDiscordBot(DISCORD)).toMatchObject({ ownerId: OWNER, archivedFor: undefined });
+    expect(secrets.map.get(`discord-pool/${DISCORD}`)).toBe('ok-good');
+    expect(store.getDiscordBot('U0BOT')).toMatchObject({ ownerId: null, archivedFor: undefined });
+    expect(secrets.map.get('slack-pool/U0BOT')).toBe('ok-good');
+  });
+
+  // A restore that could not wear its kept bot leaves it kept, and the next archive keeps another (review 2 #4).
+  it('offers every one kept for it, two of a kind among them', async () => {
+    const { store, secrets, id, inject } = await archivedWithSpares();
+    await secrets.put('discord-pool/second-kitchen-app', 'ok-good');
+    store.upsertDiscordBot({ applicationId: 'second-kitchen-app', secretRef: 'discord-pool/second-kitchen-app', ownerId: OWNER, servers: [], warnings: [], addedAt: 'now', kind: 'discord', archivedFor: id });
+    expect(store.discordBotsArchivedFor(id, 'discord')).toHaveLength(2);
+    expect((await inject('DELETE', `/v1/agents/${id}`)).statusCode).toBeLessThan(300);
+    expect(store.getDiscordBot(DISCORD)).toMatchObject({ archivedFor: undefined });
+    expect(store.getDiscordBot('second-kitchen-app')).toMatchObject({ archivedFor: undefined });
+    expect(store.getDiscordBot('U0BOT')).toMatchObject({ archivedFor: undefined });
+  });
+
+  // The copy holds their tokens, as it does the bots it wore: the bots are the copy's now (review 2 #1).
+  it('a downloaded copy may answer on them: forgotten, their tokens too, even a house bot and on ?recycleBot=0, unless ?recycleBot=1', async () => {
+    const kept = await archivedWithSpares({ exportedAt: '2026-12-01T08:00:00.000Z' });
+    kept.store.setAgentExportedAt(kept.id, '2026-12-01T08:00:00.000Z');
+    expect((await kept.inject('DELETE', `/v1/agents/${kept.id}?recycleBot=0`)).statusCode).toBeLessThan(300);
+    expect(kept.store.getAgent(kept.id)?.state).toBe('DELETED');
+    expect(kept.store.getDiscordBot(DISCORD)).toBeUndefined();
+    expect(kept.store.getDiscordBot('U0BOT')).toBeUndefined();
+    expect(kept.secrets.map.has(`discord-pool/${DISCORD}`)).toBe(false);
+    expect(kept.secrets.map.has('slack-pool/U0BOT')).toBe(false);
+
+    const asked = await archivedWithSpares();
+    asked.store.setAgentExportedAt(asked.id, '2026-12-01T08:00:00.000Z');
+    expect((await asked.inject('DELETE', `/v1/agents/${asked.id}?recycleBot=1`)).statusCode).toBeLessThan(300);
+    expect(asked.store.getDiscordBot(DISCORD)).toMatchObject({ archivedFor: undefined });
+    expect(asked.store.getDiscordBot('U0BOT')).toMatchObject({ archivedFor: undefined });
+  });
+
+  // HB-1766, the delete's half: a stopped agent's own Discord bot, its copy downloaded, was parked for the next agent beside the copy.
+  it("a stopped agent's Discord bot, a copy of it downloaded, is not parked nor said goodbye on, unless ?recycleBot=1", async () => {
+    const told: string[] = [];
+    const w = await setup({ dm: async (_secret, to) => { told.push(to); return true; } });
+    onTestFinished(() => w.f.close());
+    const worn = async () => {
+      const id = w.add({ runtimeRef: null });
+      await w.secrets.put(`channel/${id}/discord`, 'ok-good');
+      w.store.insertChannel({ id: `d-${id}`, agentId: id, kind: 'discord', accountId: DISCORD, secretRef: `channel/${id}/discord`, deepLink: 'x', createdAt: 'now', settings: { botName: 'Bot' } });
+      w.store.bindMemberIdentity(id, OWNER, 'discord', '3000000000000000001');
+      w.store.setAgentExportedAt(id, '2026-12-01T08:00:00.000Z');
+      return id;
+    };
+    const copied = await worn();
+    expect((await w.inject('DELETE', `/v1/agents/${copied}`)).statusCode).toBeLessThan(300);
+    expect(w.store.getDiscordBot(DISCORD)).toBeUndefined();
+    expect(w.secrets.map.has(`channel/${copied}/discord`)).toBe(false);
+    expect(told).toEqual([]);
+    const asked = await worn();
+    expect((await w.inject('DELETE', `/v1/agents/${asked}?recycleBot=1`)).statusCode).toBeLessThan(300);
+    expect(w.store.getDiscordBot(DISCORD)).toMatchObject({ ownerId: OWNER });
+    expect(told).toEqual(['3000000000000000001']);
+  });
+
+  // Its other Docker may answer on them (a Docker hold), as a downloaded copy may (review 2 #6).
+  it("an agent held on its other Docker: its worn Discord bot is not parked, and its spare is forgotten, without ?recycleBot=1", async () => {
+    const w = await setup();
+    onTestFinished(() => w.f.close());
+    const id = w.add({ runtimeRef: null });
+    await w.secrets.put(`channel/${id}/discord`, 'ok-good');
+    w.store.insertChannel({ id: `d-${id}`, agentId: id, kind: 'discord', accountId: DISCORD, secretRef: `channel/${id}/discord`, deepLink: 'x', createdAt: 'now', settings: { botName: 'Bot' } });
+    await w.secrets.put('slack-pool/U0BOT', 'ok-good');
+    w.store.upsertDiscordBot({ applicationId: 'U0BOT', secretRef: 'slack-pool/U0BOT', ownerId: OWNER, servers: [], warnings: [], addedAt: 'now', kind: 'slack', archivedFor: id });
+    w.store.setAgentHold(id, DOCKER_HOLD, JSON.stringify({ was: 'STOPPED', at: '2026-12-01T08:00:00.000Z' }));
+    expect((await w.inject('DELETE', `/v1/agents/${id}`)).statusCode).toBeLessThan(300);
+    expect(w.store.getAgent(id)?.state).toBe('DELETED');
+    expect(w.store.getDiscordBot(DISCORD)).toBeUndefined();
+    expect(w.secrets.map.has(`channel/${id}/discord`)).toBe(false);
+    expect(w.store.getDiscordBot('U0BOT')).toBeUndefined();
+    expect(w.secrets.map.has('slack-pool/U0BOT')).toBe(false);
+  });
+});
+
 describe('the Discord bot pool', () => {
   it('parks a bot by token (checked, never returned), lists it, and an agent attaches it without pasting', async () => {
     const { store, secrets, add, inject } = await setup();
@@ -320,7 +438,7 @@ describe('the Discord bot pool', () => {
     expect(parked.statusCode).toBe(200);
     expect(JSON.stringify(parked.json())).not.toContain('ok-good');
     expect(parked.json().bot).toMatchObject({ applicationId: '1234567890123456789', botName: 'Bot', mine: true, shared: false });
-    expect(secrets.map.get('discord-pool/1234567890123456789')).toBe('ok-good');
+    expect(secrets.map.get(store.getDiscordBot('1234567890123456789')!.secretRef)).toBe('ok-good');
     expect((await inject('POST', '/v1/discord-bots', { token: 'ok-good' })).statusCode).toBe(409); // already parked
     expect((await inject('POST', '/v1/discord-bots', { token: 'ok-bad' })).statusCode).toBe(400);
     const list = (await inject('GET', '/v1/discord-bots')).json();
@@ -516,7 +634,7 @@ describe('a spare of the same app: swap, archive and restore (2026-09-25)', () =
     const waiting = new Promise<void>((resolve) => { entered = resolve; });
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const get = w.secrets.get.bind(w.secrets);
-    w.secrets.get = async (ref) => {
+    w.secrets.get = async ref => {
       const value = await get(ref);
       if (ref === secretRef) { entered(); await gate; }
       return value;
@@ -524,6 +642,7 @@ describe('a spare of the same app: swap, archive and restore (2026-09-25)', () =
     const restoring = Promise.resolve(w.inject('POST', `/v1/agents/${id}/restore`, {}));
     try {
       await waiting;
+      expect(w.store.getChannelForAgent(id, kind)).toBeUndefined();
       const deletion = await w.inject('DELETE', `/v1/agents/${id}`);
       expect(deletion.statusCode, deletion.body).toBe(409);
       expect(w.store.getAgent(id)?.state).toBe('ARCHIVED');
@@ -533,6 +652,28 @@ describe('a spare of the same app: swap, archive and restore (2026-09-25)', () =
       expect(w.store.getChannelForAgent(id, kind)?.accountId).toBe(accountId);
       expect(w.secrets.map.get(`channel/${id}/${kind}`)).toBe('ok-good');
     } finally { release(); await restoring; await w.f.close(); }
+  });
+
+  it.each(['discord', 'slack'] as const)('Restore leaves a %s spare whose reservation changed during verification', async kind => {
+    const w = await setup();
+    const id = w.add({ state: 'ARCHIVED' });
+    const accountId = kind === 'discord' ? '1234567890123456789' : 'U0BOT';
+    const ref = kind + '-pool/' + accountId;
+    const spare = { applicationId: accountId, secretRef: ref, ownerId: OWNER, servers: [], warnings: [], addedAt: 'now', kind, archivedFor: id };
+    await w.secrets.put(ref, 'ok-good');
+    w.store.upsertDiscordBot(spare);
+    const get = w.secrets.get.bind(w.secrets);
+    w.secrets.get = async key => {
+      const value = await get(key);
+      if (key === ref) w.store.upsertDiscordBot({ ...spare, archivedFor: 'another-agent' });
+      return value;
+    };
+    try {
+      expect((await w.inject('POST', `/v1/agents/${id}/restore`, {})).statusCode).toBe(202);
+      expect(w.store.getChannelForAgent(id, kind)).toBeUndefined();
+      expect(w.store.getDiscordBot(accountId)?.archivedFor).toBe('another-agent');
+      expect(await get(ref)).toBe('ok-good');
+    } finally { await w.f.close(); }
   });
 
   it('swap moves the agent onto a parked app, parks the old one, keeps the people linked; restore takes a kept app back', async () => {
@@ -596,7 +737,117 @@ describe('a spare of the same app: swap, archive and restore (2026-09-25)', () =
     const events = store.listEvents([id], 50).filter((e) => e.event === 'channel.park_failed' || e.event === 'channel.detached');
     expect(events.map((e) => e.event).sort()).toEqual(['channel.detached', 'channel.park_failed']);
     expect(events.find((e) => e.event === 'channel.park_failed')!.detail).toMatchObject({ kind: 'discord', error: expect.stringContaining(`No secret stored under ref "channel/${id}/discord"`) });
-    expect(events.find((e) => e.event === 'channel.detached')!.detail).toEqual({ kind: 'discord', accountId: '1234567890123456789', parked: true, told: 0, archived: true });
+    expect(events.find((e) => e.event === 'channel.detached')!.detail).toEqual({ kind: 'discord', accountId: '1234567890123456789', parked: false, told: 0, archived: true });
+  });
+
+  // HB-1766, the archive's half (review 1 #2): kept for the archived agent,
+  // token and all, as any archive's are, so its Unarchive wears them again;
+  // but nobody is told it no longer answers there, as it may, and no other
+  // agent takes them by name, as a copy may answer on them.
+  it.each(['a downloaded copy', 'its other Docker'] as const)('an archive whose bots %s may answer on keeps its Discord bot and Slack app for its restore alone, tells nobody, and its restore wears them again', async (why) => {
+    const told: string[] = [];
+    const { store, secrets, add, inject, f } = await setup({ dm: async (_secret, to) => { told.push(to); return true; } });
+    onTestFinished(() => f.close());
+    const id = add();
+    expect((await inject('POST', `/v1/agents/${id}/channels/discord`, { token: 'ok-good' })).statusCode).toBe(202);
+    expect((await inject('POST', `/v1/agents/${id}/channels/slack`, { token: 'ok-good' })).statusCode).toBe(202);
+    store.bindMemberIdentity(id, OWNER, 'discord', MEMBER);
+    if (why === 'a downloaded copy') store.setAgentExportedAt(id, '2026-12-01T08:00:00.000Z');
+    else store.setAgentHold(id, DOCKER_HOLD, JSON.stringify({ was: 'STOPPED', at: '2026-12-01T08:00:00.000Z' }));
+    const archived = await inject('POST', `/v1/agents/${id}/archive`, {});
+    expect(archived.statusCode, archived.body).toBeLessThan(300);
+    expect(store.getAgent(id)?.state).toBe('ARCHIVED');
+    expect(store.getChannelForAgent(id, 'discord')).toBeUndefined();
+    expect(store.getChannelForAgent(id, 'slack')).toBeUndefined();
+    expect(store.getDiscordBot(DISCORD_APP)).toMatchObject({ archivedFor: id, kind: 'discord' });
+    expect(store.getDiscordBot('U0BOT')).toMatchObject({ archivedFor: id, kind: 'slack' });
+    expect(secrets.map.get(store.getDiscordBot(DISCORD_APP)!.secretRef)).toBe('ok-good');
+    expect(secrets.map.get(store.getDiscordBot('U0BOT')!.secretRef)).toBe('ok-good');
+    expect(told).toEqual([]);
+    const whyWord = why === 'a downloaded copy' ? 'a copy was downloaded' : 'held';
+    const said = store.listEvents([id], 50).filter((e) => e.event === 'bot.kept_for_restore' || e.event === 'channel.detached' || e.event === 'bot.not_parked')
+      .map((e) => [e.event, e.detail]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    expect(said).toEqual([
+      ['bot.kept_for_restore', { kind: 'discord', why: whyWord }],
+      ['bot.kept_for_restore', { kind: 'slack', why: whyWord }],
+      ['channel.detached', { kind: 'discord', accountId: DISCORD_APP, parked: true, told: 0, archived: true }],
+      ['channel.detached', { kind: 'slack', accountId: 'U0BOT', parked: true, told: 0, archived: true }],
+    ]);
+    // Decided with the stop, with no Telegram bot to record (review 1 #3).
+    expect(store.listOperations([id]).find((o) => o.kind === 'archive')?.params).toMatchObject({ othersElsewhere: whyWord });
+
+    // Another agent of the owner's: neither offered nor taken by name, in either app.
+    const other = add();
+    const listed = (await inject('GET', '/v1/discord-bots')).json();
+    expect(listed.bots).toEqual([expect.objectContaining({ applicationId: DISCORD_APP, archivedFor: id, restoreOnly: true })]);
+    expect(listed.availableBots).toBe(0);
+    const picked = await inject('POST', `/v1/agents/${other}/channels/discord`, { pooled: DISCORD_APP });
+    expect(picked.statusCode).toBe(409);
+    expect(picked.json().error).toMatch(/only that agent takes it back, when it is restored/);
+    expect((await inject('POST', `/v1/agents/${other}/channels/slack`, { pooled: 'U0BOT' })).statusCode).toBe(409);
+    expect((await inject('POST', `/v1/agents/${other}/channels/discord`, { pooled: 'first' })).statusCode).toBe(404);
+    // Nor by a pasted token of it (review 2 #1), refused before the token is stored: the kept row and its token stay.
+    const stored: string[] = [];
+    const put = secrets.put.bind(secrets);
+    secrets.put = async (ref: string, value: string) => { stored.push(ref); return put(ref, value); };
+    for (const [kind, app] of [['discord', DISCORD_APP], ['slack', 'U0BOT']] as const) {
+      const pasted = await inject('POST', `/v1/agents/${other}/channels/${kind}`, { token: 'ok-good' });
+      expect([pasted.statusCode, pasted.json().error], kind).toEqual([409, KEPT_FOR_RESTORE]);
+      expect(store.getChannelForAgent(other, kind), kind).toBeUndefined();
+      expect(secrets.map.has(`channel/${other}/${kind}`), kind).toBe(false);
+      expect(store.getDiscordBot(app), kind).toMatchObject({ archivedFor: id, secretRef: `${kind}-pool/${app}` });
+      expect(secrets.map.get(store.getDiscordBot(app)!.secretRef), kind).toBe('ok-good');
+    }
+    expect(stored).toEqual([]);
+    secrets.put = put;
+
+    // Its own restore wears both again, as for any archive. Held, it is refused until the hold is settled, the bots still kept.
+    if (why === 'its other Docker') {
+      const refused = await inject('POST', `/v1/agents/${id}/restore`, {});
+      expect(refused.statusCode).toBe(409);
+      expect(store.getDiscordBot(DISCORD_APP)).toMatchObject({ archivedFor: id });
+      store.rawDb().prepare('DELETE FROM agent_holds WHERE agent_id = ?').run(id);
+      expect((await inject('GET', '/v1/discord-bots')).json().bots).toEqual([expect.not.objectContaining({ restoreOnly: true })]);
+    }
+    expect((await inject('POST', `/v1/agents/${id}/restore`, {})).statusCode).toBe(202);
+    expect(store.getChannelForAgent(id, 'discord')?.accountId).toBe(DISCORD_APP);
+    expect(store.getChannelForAgent(id, 'slack')?.accountId).toBe('U0BOT');
+    expect(store.getDiscordBot(DISCORD_APP)).toBeUndefined();
+    expect(store.getDiscordBot('U0BOT')).toBeUndefined();
+  });
+
+  it("an archive with no copy that may answer keeps its Discord bot for its restore as before: its people told, and another agent may take it by name", async () => {
+    const told: string[] = [];
+    const { store, add, inject, f } = await setup({ dm: async (_secret, to) => { told.push(to); return true; } });
+    onTestFinished(() => f.close());
+    const id = add();
+    expect((await inject('POST', `/v1/agents/${id}/channels/discord`, { token: 'ok-good' })).statusCode).toBe(202);
+    store.bindMemberIdentity(id, OWNER, 'discord', MEMBER);
+    expect((await inject('POST', `/v1/agents/${id}/archive`, {})).statusCode).toBeLessThan(300);
+    expect(told).toEqual([MEMBER]);
+    expect(store.listOperations([id]).find((o) => o.kind === 'archive')?.params).toMatchObject({ othersElsewhere: false });
+    expect((await inject('GET', '/v1/discord-bots')).json().bots).toEqual([expect.not.objectContaining({ restoreOnly: true })]);
+    const other = add();
+    expect((await inject('POST', `/v1/agents/${other}/channels/discord`, { pooled: DISCORD_APP })).statusCode).toBe(202);
+  });
+
+  it('a pasted token of a kept bot whose archived agent gets a copy while the token is stored is refused under the lock, the kept row whole (review 2 #1)', async () => {
+    const { store, secrets, add, inject } = await setup();
+    const id = add();
+    expect((await inject('POST', `/v1/agents/${id}/channels/discord`, { token: 'ok-good' })).statusCode).toBe(202);
+    expect((await inject('POST', `/v1/agents/${id}/archive`, {})).statusCode).toBeLessThan(300);
+    const other = add();
+    const find = store.getDiscordBot.bind(store);
+    store.getDiscordBot = app => {
+      if (store.rawDb().inTransaction) store.setAgentExportedAt(id, '2026-12-01T08:00:00.000Z');
+      return find(app);
+    };
+    const pasted = await inject('POST', `/v1/agents/${other}/channels/discord`, { token: 'ok-good' });
+    expect([pasted.statusCode, pasted.json().error]).toEqual([409, KEPT_FOR_RESTORE]);
+    expect(store.getChannelForAgent(other, 'discord')).toBeUndefined();
+    expect(secrets.map.has(`channel/${other}/discord`)).toBe(false);
+    expect(store.getDiscordBot(DISCORD_APP)).toMatchObject({ archivedFor: id, secretRef: `discord-pool/${DISCORD_APP}` });
+    expect(secrets.map.get(store.getDiscordBot(DISCORD_APP)!.secretRef)).toBe('ok-good');
   });
 });
 

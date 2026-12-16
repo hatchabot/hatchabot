@@ -50,11 +50,7 @@ function readable<T>(entry: EnvSetting, parse: (value: string | null, dflt: stri
   function read(env?: NodeJS.ProcessEnv): T {
     return parseValue(readSetting(entry.name, env));
   }
-  /** The text in force, unparsed: a live value, else the environment's, else the default. */
-  function raw(env?: NodeJS.ProcessEnv): string | null {
-    return readSetting(entry.name, env) ?? entry.default;
-  }
-  return Object.assign(entry, { read, parse: parseValue, raw });
+  return Object.assign(entry, { read, parse: parseValue });
 }
 
 function positiveNumber(value: string | null, dflt: string | null): number {
@@ -82,9 +78,13 @@ function asWritten(value: string | null): string | undefined {
   return value ?? undefined;
 }
 
-/** The same, for a setting whose default is a value. */
-function asWrittenText(value: string | null): string {
-  return value ?? '';
+/**
+ * A docker name (an image, a prefix): missing or empty takes the default, as
+ * the shell scripts' `${NAME:-default}` does, since docker refuses an empty
+ * one; anything else as written (HB-1731).
+ */
+function nameOrDefault(value: string | null, dflt: string | null): string {
+  return value || (dflt ?? '');
 }
 
 export const CHANNEL_HANDLER_TIMEOUT_DEFAULT_MS = 1_800_000;
@@ -255,11 +255,11 @@ export const envSettings = {
   ),
   image: readable(
     s('runtime', 'HATCHABOT_IMAGE', 'hatchabot-runtime:latest', 'The image agents run on. A version tag or a digest here is a pin: it stays the fleet default, and Promote is off until this names a repository\'s :latest (HB-1256).'),
-    asWrittenText,
+    nameOrDefault,
   ),
   prefix: readable(
     s('runtime', 'HATCHABOT_PREFIX', 'hatchabot', 'Name prefix for containers and volumes. Change only to run two installations on one machine.'),
-    asWrittenText,
+    nameOrDefault,
   ),
   managedBy: readable(
     s('managed', 'HATCHABOT_MANAGED_BY', null, 'Who runs this install, shown in the app.'),
@@ -473,8 +473,8 @@ export const ENV_SETTINGS: EnvSetting[] = [
  * setting nobody documented.
  */
 export const ENV_INTERNAL: string[] = [
-  // given to agent containers
-  'HATCHABOT_AGENT_TOKEN', 'HATCHABOT_HOST_NAME', 'HATCHABOT_MEMORY_CAP',
+  // given to agent containers (HATCHABOT_ENV_B64: the carrier of values with a line break, envLines.ts)
+  'HATCHABOT_AGENT_TOKEN', 'HATCHABOT_HOST_NAME', 'HATCHABOT_MEMORY_CAP', 'HATCHABOT_ENV_B64',
   // the CLI's own config
   'HATCHABOT_URL', 'HATCHABOT_TOKEN', 'HATCHABOT_REFRESH_TOKEN', 'HATCHABOT_BOT_TOKEN', 'HATCHABOT_CWD', 'HATCHABOT_DEV_DIR', 'HATCHABOT_CLI',
   // installer, upgrade and release scripts

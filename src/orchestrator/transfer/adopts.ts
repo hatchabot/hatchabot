@@ -4,7 +4,8 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { applyWorkspace, botPollState, findExistingBot, inspectWorkspace } from './adopt.js';
-import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import type { OperationRecorder } from '../coordination/operations.js';
 import { listCrons } from '../schedules/crons.js';
 import { discoverOpenclawAgents, quiesceOpenclawBots, restartByHand } from './openclawImport.js';
@@ -108,6 +109,11 @@ export interface AdoptsDeps {
    * out); the quick pass's re-point waits ADOPT_PASS_TURN_WAIT_MS.
    */
   withCoreFilesTurn: <T>(agentId: string, fn: () => Promise<T>, waitMs?: number) => Promise<T>;
+  /**
+   * What a Start runs once it is up (the after-start's startHooksFor), for an
+   * agent an adopt started again: its waiting app install among it (HB-1756).
+   */
+  afterStart: (agentId: string) => void;
 }
 
 export function createAdopts(deps: AdoptsDeps): Adopts {
@@ -270,7 +276,7 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
       const ran = adoptRan.get(key) ?? { ms: 0 };
       if (a.state !== 'RUNNING' || !a.runtimeRef) { adoptRan.set(key, { ms: ran.ms, at }); adoptLastTry.delete(key); adoptRefused.delete(key); continue; }
       adoptRan.set(key, { ms: ran.ms + (ran.seen === undefined ? 0 : now - ran.seen), seen: now, at });
-      if (isBusy(a.id)) continue;
+      if (agentWorkRefusal(a.id)) continue;
       // Its day starts when it is first found running, not at the adopt
       // (one started two days later got a single try), and a gateway that did
       // not answer is looked at again hourly, not every pass: each look held
@@ -362,7 +368,7 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
     adoptInto: async (agent, path) => {
       const res = await applyWorkspace(
         { store, operations: deps.operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(agent.hostId), channel: deps.channel,
-          log: trace(agent.id) },
+          log: trace(agent.id), afterStart: deps.afterStart },
         agent.id,
         path,
       );

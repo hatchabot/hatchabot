@@ -10,6 +10,7 @@
  * scenarios are in scripts/ui/, run in the order UI_FILES (below) lists.
  *
  *   node scripts/ui-clickthrough.mjs           # all scenarios; exit 1 on a failure
+ *   node scripts/ui-clickthrough.mjs --shuffle   # print a replayable seed; --shuffle=42 with the same --only replays it
  *   node scripts/ui-clickthrough.mjs --keep    # keep the work dir (the page + Chrome's DOM dump)
  *   node scripts/ui-clickthrough.mjs --check   # only check the scenario files (each parses, none left out
  *                                              # of UI_FILES, no name twice), with no Chrome
@@ -23,14 +24,17 @@
  * own runners do (rootless, no docker there). Results travel out of the page as a data attribute on
  * <html>, read from Chrome's --dump-dom.
  */
-import { spawn } from 'node:child_process';
+import { runChrome } from './ui-chrome-pipe.mjs';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readPage } from './page-source.mjs';
+import { pageWithScripts } from './inline-scripts.mjs';
 import { sheetFormIds, sheetStarters } from './sheet-state.mjs';
-import { joinScenarios, onlyPatterns, pickScenarios, readUiFiles, scenarioIndex, strayUiFiles, uiFileProblems, uiFilesIn } from './ui-scenarios.mjs';
+import { joinScenarios, onlyPatterns, pickScenarios, readUiFiles, scenarioIndex, shuffleSeed, strayUiFiles, uiFileProblems, uiFilesIn } from './ui-scenarios.mjs';
+import { checkReadShape, installRecorder, legacyRequests } from './ui-request-stub.mjs';
+import { runPageServer } from './ui-page-server.mjs';
 import { STUB } from '../docs/deck/shot-data.mjs';
 
 // Headless Chrome, pinned to a digest so CI runs the image it was reviewed with
@@ -39,6 +43,17 @@ import { STUB } from '../docs/deck/shot-data.mjs';
 // Fully qualified: podman refuses a short name it would have to guess the registry of.
 const CHROME_IMAGE = 'docker.io/zenika/alpine-chrome@sha256:eb3378c1ed0079f94db054a5fe1aaa790a254ec0d6bbc67eda052420d86a179d';
 const CONTAINER_CLI = process.env.CONTAINER_CLI || 'docker';
+// Ten minutes for all UI work, including the server and any incomplete-DOM retries.
+// CI also supplies minute 14 of its 15-minute job: slower checkout/install/pull
+// consumes the available time, while the last minute is reserved for bounded teardown.
+const interrupted = new AbortController();
+const limit = Math.min(10 * 60_000, process.env.HB_UI_DEADLINE_MS ? Number(process.env.HB_UI_DEADLINE_MS) - Date.now() : Infinity);
+if (!Number.isFinite(limit) || limit <= 0) throw new Error('UI job deadline already expired or invalid');
+const deadline = setTimeout(() => interrupted.abort(new Error('overall UI deadline reached')), limit);
+deadline.unref();
+for (const [signal, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) {
+  process.once(signal, () => { process.exitCode = 128 + n; interrupted.abort(new Error(signal)); });
+}
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const keep = process.argv.includes('--keep');
 const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
@@ -47,7 +62,16 @@ const STUB_SETS_VERSION = "window.HATCHABOT_VERSION = '__VERSION__';";
 const icon = `data:image/png;base64,${readFileSync(join(root, 'web', 'icons', 'icon-192.png')).toString('base64')}`;
 // The page with its scripts (web/app/, HB-0811) in place, each still a script of its own: the file
 // opens here as file://, and the join page in a srcdoc frame, where an address names nothing.
-const page = readPage(join(root, 'web', 'index.html')).replaceAll('src="/icons/icon-192.png"', `src="${icon}"`);
+// Exercise the interval after start.js while the last script is still downloading.
+const beforeStartScript = `$('v2ReportLink').click();
+window.__earlyReportClick = [$('v2ReportLink').disabled, $('reportDlg').open];`;
+const beforeInstallScript = `$('v2AvatarBtn').click();
+window.__earlyAccountClick = [$('v2AvatarBtn').disabled, $('v2AcctPop').hidden];`;
+const page = pageWithScripts(readFileSync(join(root, 'web', 'index.html'), 'utf8'), name => {
+  const code = readFileSync(join(root, 'web', 'app', name), 'utf8');
+  if (name === 'start.js') return beforeStartScript + '\n' + code;
+  return name === 'pwa.js' ? beforeInstallScript + '\n' + code : code;
+}).replaceAll('src="/icons/icon-192.png"', `src="${icon}"`);
 // The invite page, for the scenarios that open it in a frame; as JSON with no "<" so it cannot end the <script> it sits in.
 const joinPage = JSON.stringify(readPage(join(root, 'web', 'join.html'))).replaceAll('<', '\\u003c');
 // What a page from before an upgrade gets for each of its scripts (web/upgraded.js, HB-0894), the same way.
@@ -69,29 +93,7 @@ const RECORDER = `(() => {
   window.__pageLoops = [];
   window.setInterval = function (...args) { const id = nativeInterval.apply(window, args); window.__pageLoops.push(id); return id; };
   document.addEventListener('DOMContentLoaded', () => { window.setInterval = nativeInterval; }, { once: true });
-  const stubFetch = window.fetch;
-  window.__calls = []; window.__override = {}; window.__confirms = []; window.__confirmAnswer = true; window.__movedResult = true;
-  window.fetch = async (input, init = {}) => {
-    const url = String(typeof input === 'string' ? input : input.url);
-    const path = url.split('?')[0];
-    const method = (init.method || 'GET').toUpperCase();
-    let body; try { body = init.body ? JSON.parse(init.body) : undefined; } catch { body = init.body; }
-    window.__calls.push({ method, path, url, body, headers: init.headers || {} });
-    const json = (b, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
-    // Scripted answers: window.__answer['POST /v1/x'] = [{ status, body }, …], taken in order.
-    const q = (window.__answer || {})[method + ' ' + path];
-    // { reject: 'Failed to fetch' }: the request never reached the server (fetch rejects).
-    if (q && q.length) { const a = q.shift(); if (a.reject) throw new TypeError(a.reject); return json(a.body ?? {}, a.status ?? 200); }
-    if (method === 'GET') {
-      if (path in window.__override) return json(window.__override[path]);
-      if (/\\/crons$/.test(path)) return json({ crons: window.__crons || [] });
-      return stubFetch(input, init);
-    }
-    if (/\\/move$/.test(path) && /\\/agents\\//.test(path)) return json({ ok: true, group: body?.group ?? '' });
-    if (path === '/v1/groups/move') return json({ ok: true, moved: window.__movedResult });
-    if (/\\/agents\\/[^/]+$/.test(path) && method === 'PATCH') return json({ ok: true, ...body });
-    return json({ ok: true });
-  };
+  (${installRecorder.toString()})(window, ${JSON.stringify(legacyRequests)}, ${checkReadShape.toString()});
   // __confirmAnswer: true or false, or a function of the question asked, called once its words are in __confirms.
   const confirmSays = (text) => { window.__confirms.push(text); return typeof window.__confirmAnswer === 'function' ? window.__confirmAnswer(text) : window.__confirmAnswer; };
   window.confirm = confirmSays;
@@ -211,11 +213,15 @@ const UI_FILES = [
   'shared.js', // the toolkit, and the page's poll and forever loops stopped; defines auditHold
   'first-suite.js', // const T: the suite as it began and grew: home, View by, drag, the browser panel, groups, bulk, archive, schedule, settings, images, backups, cards, usage
   'data-files-context.js', // the 2026-10-23 list: the Data tab, Files, the console opening at once, own bots only, Context now
-  'pages-chat-skills-console.js', // dialogs, sign-out, web chat and sharing, skills, voice, the console (math, approvals, tabs), health, second factor, import
+  'page-dialogs-and-sharing.js', // dialogs, sign-out, web chat, shared copies, inbox and invitations
+  'pages-chat-skills-console.js', // skills, voice, the console (math, approvals, tabs), chat sharing and health
+  'second-factor-and-import.js', // second factor, public access and template import
+  'machine-and-model-defaults.js', // new-device notices, compressed swap and default models for new agents
   'activity.js', // View by → Activity: Unread and each agent's last line
   'costs.js', // cost badges and View by → Cost; defines tipText, costFixture, costCleanup
   'steward-budgets-adopt-apps.js', // the token steward, budgets, Adopt, apps and connections; defines withAgents, agentsCleanup
   'runners-and-browsers.js', // what the server could not do is said; the page's own confirm dialog
+  'capability-alerts.js',
   'one-interface.js', // what only the classic look had, on the home screen; the keyboard
   'operations.js', // long operations: Working on, Activity's rows, recovery, readiness
   'access.js', // what each agent can reach, Alerts, the problem report; defines accOv, accRow
@@ -237,6 +243,7 @@ const UI_FILES = [
   'held-reads.js', // answers that come back out of order; defines heldReads
   'later-fixes.js', // single fixes since, each with its scenario; a desktop scenario with no better place goes at the end
   'phone.js', // const P: what has to fit a phone, run at 360 and 390 px
+  'bulk-detach.js', // desktop and phone: detaching chat apps from selected agents
   'landscape.js', // const L: a rotated phone
   'run.js', // runs the window's suite, scenario by scenario, and reports
 ];
@@ -264,36 +271,32 @@ const picked = (() => {
   console.log(`--only: ${some.length} scenario${some.length === 1 ? '' : 's'}: ${some.map((s) => s.name).join(', ')}`);
   return some;
 })();
-const SCENARIOS = joinScenarios(uiFiles, picked?.map((s) => s.name));
+const seed = shuffleSeed(process.argv.slice(2));
+if (seed !== undefined) console.log(`Replay the scenario order with --shuffle=${seed}`);
+const SCENARIOS = joinScenarios(uiFiles, picked?.map((s) => s.name), seed);
 if (process.argv.includes('--check')) {
   console.log(`${scenarioIndex(uiFiles).length} scenarios in ${uiFiles.length} files of scripts/ui/: each file parses, none is left out of UI_FILES, no name is used twice`);
   process.exit(0);
 }
-const work = mkdtempSync(join(tmpdir(), 'hb-ui-'));
+// The same pinned browser and CI gate. --only keeps the selected broad scenarios.
+const serverOnly = process.argv.includes('--server-only');
+let work;
 // The work dir goes however the run ends (HB-1310), unless --keep asks for it: at an exit, and at a
 // signal (Ctrl-C, a timeout's or a runner's stop), which ends the Chrome container under way first.
 // Each Chrome run is waited on without blocking (runChrome), so a signal is heard while one runs: a
 // run killed in the middle of one left its folder, 141 of them on the dev machine.
-let chrome;
 const removeWork = () => {
-  if (keep) return;
+  if (keep || !work) return;
   try { rmSync(work, { recursive: true, force: true }); } catch (err) { console.error(`could not remove ${work}: ${err.message}`); }
 };
 process.on('exit', removeWork);
-for (const [signal, n] of [['SIGINT', 2], ['SIGTERM', 15], ['SIGHUP', 1]]) {
-  process.on(signal, () => { try { chrome?.kill(signal); } catch { /* gone already */ } process.exit(128 + n); });
-}
-/** One headless Chrome run: its stdout (Chrome's DOM dump), or what it wrote before it failed. */
-const runChrome = (args) => new Promise((resolve) => {
-  const out = [];
-  let size = 0;
-  const child = chrome = spawn(CONTAINER_CLI, args, { stdio: ['ignore', 'pipe', 'inherit'] });
-  child.stdout.on('data', (b) => { size += b.length; if (size <= 64 * 1024 * 1024) out.push(b); else child.kill(); });
-  const done = () => { if (chrome === child) chrome = undefined; resolve(Buffer.concat(out).toString('utf8')); };
-  child.on('error', done);
-  child.on('close', done);
-});
 try {
+  if (serverOnly || (!picked && process.argv.includes('--with-server'))) {
+    await runPageServer(CONTAINER_CLI, CHROME_IMAGE, interrupted.signal);
+    interrupted.signal.throwIfAborted();
+  }
+  if (serverOnly) process.exit(0);
+  work = mkdtempSync(join(tmpdir(), 'hb-ui-'));
   // Only this scenario needs an HTTP origin. Its fixture and the browser
   // share container loopback, so nothing listens on the machine running CI.
   const cacheTest = !picked || picked.some(s => s.name === 'consoleLaunchAfterUpgrade');
@@ -337,7 +340,9 @@ try {
   // Each window runs one suite (run.js picks it by the size): with --only, one that runs none of the
   // scenarios picked is not opened.
   let failed = 0, total = 0;
-  for (const [label, size, suite] of [['desktop', '1400,1000', 'T'], ['phone 360', '360,800', 'P'], ['phone 390', '390,844', 'P'], ['phone landscape', '844,390', 'L']]) {
+  // Maximum silence per scenario (or page load). The phone sweep visits every
+  // screen in one scenario; landscape covers a few controls and gets a shorter wait.
+  for (const [label, size, suite, seconds] of [['desktop', '1400,1000', 'T', 60], ['phone 360', '360,800', 'P', 90], ['phone 390', '390,844', 'P', 90], ['phone landscape', '844,390', 'L', 30]]) {
     const want = picked?.filter((s) => s.suite === suite).map((s) => s.name);
     if (want && !want.length) continue;
     let dom = '';
@@ -348,13 +353,13 @@ try {
       // timer is pending (measured 2026-10-23) — 30 min ran out on the dev
       // runner, and the page reported nothing (also seen 2026-10-09). A page
       // that still runs out names the scenario it was on (data-ui-running).
-      dom = await runChrome([
-        'run', '--rm', '--shm-size=1g', '-v', `${work}:/w`,
+      dom = await runChrome(CONTAINER_CLI, [
+        '--rm', '--shm-size=1g', '-v', `${work}:/w`,
         ...(cacheTest && suite === 'T' ? ['--network', 'none', '--entrypoint', '/bin/sh', CHROME_IMAGE, '-ec',
           'busybox nc -ll -p 18765 -e /w/console-cache/serve.sh & exec "$(command -v chromium-browser || command -v chromium)" "$@"', 'sh'] : [CHROME_IMAGE]),
-        '--no-sandbox', '--headless', '--disable-gpu', '--disable-dev-shm-usage', '--hide-scrollbars',
+        '--no-sandbox', '--headless', '--disable-gpu', '--disable-dev-shm-usage', '--hide-scrollbars', '--enable-logging=stderr',
         `--window-size=${size}`, '--virtual-time-budget=7200000', '--dump-dom', 'file:///w/page.html?ui=classic',
-      ]);
+      ], { label, timeoutMs: seconds * 1000, signal: interrupted.signal });
     }
     if (keep) writeFileSync(join(work, `dom-${label.replace(' ', '-')}.html`), dom);
     const m = /data-ui-results="([^"]*)"/.exec(dom);
@@ -378,6 +383,11 @@ try {
   }
   console.log(`${total - failed}/${total} passed${keep ? ` · kept ${work}` : ''}`);
   process.exitCode = failed ? 1 : 0;
+} catch (err) {
+  if (!interrupted.signal.aborted) throw err;
+  process.exitCode ||= 1;
+  console.error(err.message);
 } finally {
+  clearTimeout(deadline);
   removeWork();
 }

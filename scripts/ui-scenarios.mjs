@@ -4,6 +4,7 @@
  * lists them into the one function the page runs. Here they are only read, checked and joined;
  * nothing runs.
  */
+import { createHash, randomInt } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
@@ -39,14 +40,38 @@ export function strayUiFiles(dir) {
     .map((e) => e.name + (e.isDirectory() ? '/' : '')).sort();
 }
 
+/** Without a value pick a seed once. The printed option is also valid input. */
+export function shuffleSeed(argv) {
+  const options = argv.filter(arg => arg === '--shuffle' || arg.startsWith('--shuffle='));
+  if (!options.length) return undefined;
+  if (options.length === 1) {
+    if (options[0] === '--shuffle') return randomInt(2 ** 32);
+    const value = options[0].slice('--shuffle='.length);
+    if (/^\d+$/.test(value) && Number(value) < 2 ** 32) return Number(value);
+  }
+  throw new Error('Give --shuffle once, optionally with an integer seed from 0 to 4294967295.');
+}
+
 /**
  * The code the page runs: the files' statements, in their order, in one function called at once.
  * With `only` (--only's names), a statement before the last file (run.js) leaves the others out of
  * the run: each stays in its suite, not enumerable, for a scenario that calls another (T.x()).
  */
-export function joinScenarios(files, only) {
+export function joinScenarios(files, only, seed) {
   const parts = files.map((f) => f.text);
   if (only) parts.splice(Math.max(0, parts.length - 1), 0, onlyStatement(only));
+  if (seed !== undefined) {
+    // Order by a seeded key per name. A --only subset keeps its order from the full replay.
+    const ranked = scenarioIndex(files).filter(s => s.suite && (!only || only.includes(s.name)))
+      .map(s => ({ ...s, rank: createHash('sha256').update(seed + ' ' + s.name).digest('hex') }))
+      .sort((a, b) => a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0);
+    const orders = ['T', 'P', 'L'].map(key => ranked.filter(s => s.suite === key).map(s => s.name));
+    parts.splice(parts.length - 1, 0, `  for (const [i, suite] of [T, P, L].entries()) {
+    for (const name of ${JSON.stringify(orders)}[i]) {
+      const run = suite[name]; delete suite[name]; suite[name] = run;
+    }
+  }\n`);
+  }
   return `(() => {\n${parts.join('')}})();`;
 }
 

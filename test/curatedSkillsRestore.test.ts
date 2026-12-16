@@ -31,7 +31,7 @@ async function fixture(before: string[] | undefined) {
   writeFileSync(join(directory, date, agentArchiveName(ref)), 'backup-memory');
   w.store.setAgentCuratedSkills(id, ['gog']);
   w.store.setAgentCuratedSkillsApplied(id, before);
-  return { w, id, ref, date, deps: { store: w.store, operations: quietOperations(w.store), provider: w.provider } };
+  return { w, id, ref, date, deps: { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), provider: w.provider } };
 }
 
 describe('skill apply metadata follows whole-volume backup restoration', () => {

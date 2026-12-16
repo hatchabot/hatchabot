@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { gate } from './support/patchWorld.js';
+import { sourceDatabase } from './helpers/sourceDatabase.js';
+import * as workState from '../src/store/agentWorkState.js';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { createAgentDefinition, type AgentDefinition } from '../src/orchestrator/definition/agentDefinition.js';
@@ -33,8 +36,7 @@ interface World {
   agent(id: string, o?: { state?: 'STOPPED'; parent?: string; params?: TemplateParam[]; values?: Record<string, string>; soul?: string; agents?: string }): Agent;
 }
 
-function world(): World {
-  const store = new Store(new Database(':memory:'));
+function world(beforeTurn?: (id: string) => Promise<void>, store = new Store(new Database(':memory:'))): World {
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const w = { store, files: new Map(), failWrites: new Set(), landsButFails: new Set(), outOfReach: new Set(), asked: [] } as unknown as World;
@@ -62,7 +64,7 @@ function world(): World {
   const turns = createCoreFileTurns({ store, agentGone: (id) => !store.getAgent(id) });
   w.d = createAgentDefinition({
     store, providerFor: () => provider as never, trace: () => () => {},
-    withCoreFilesTurn: (id, fn, waitMs) => { w.asked.push(`turn ${id}`); return turns.withCoreFilesTurn(id, fn, waitMs); },
+    withCoreFilesTurn: async (id, fn, waitMs) => { w.asked.push(`turn ${id}`); if (beforeTurn) await beforeTurn(id); return turns.withCoreFilesTurn(id, fn, waitMs); },
     freshRunning: turns.freshRunning,
     syncDocsHeld: async (a) => { w.asked.push(`sync ${a.id}`); },
   });
@@ -213,6 +215,77 @@ describe('a master\'s definition pushed to its children', () => {
     // A push takes it for the same reason, and its name is true of both.
     expect(w.store.listSnapshots('c').map((s) => s.label)).toEqual(['before its setup values or definition changed']);
     expect(w.asked).toEqual(['turn c', 'sync c']);
+  });
+
+  it('words a held child’s result for its owner when the master read finishes', async () => {
+    const w = world(), m = w.agent('m', { soul: 'Fixture rules' });
+    w.agent('c', { parent: 'm' });
+    w.store.insertOperation({ id: 'held', kind: 'move-host', agentId: 'c', params: {}, status: 'held',
+      bootId: 'fixture', requestedAt: 'now', updatedAt: 'now', outcome: 'Fixture recovery.' });
+    const push = (owner: string) => w.d.push.push(w.store.getAgent(m.id)!, owner, (id) => {
+      const a = w.store.getAgent(id);
+      return a?.ownerId === owner ? a : undefined;
+    });
+    const pending = push(OWNER);
+    w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('next', 'c');
+    expect(await pending).toEqual({ ok: true, body: { pushed: 0, results: [{ id: 'c', name: 'Agent c', ok: false,
+      error: 'Not found' }] } });
+    w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('next', 'm');
+    expect(await push('next')).toEqual({ ok: true, body: { pushed: 0, results: [{ id: 'c', name: 'Agent c', ok: false,
+      error: 'Fixture recovery. Choose what to do on its page first (Alerts).' }] } });
+  });
+
+  it.each(['held', 'running', 'busy', 'none'])('projects a finished child after its sibling settles (%s)', async state => {
+    const pause = gate();
+    const w = world(async id => { if (id === 'slow') { pause.reach(); await pause.held; } });
+    const master = w.agent('m', { soul: 'Fixture rules' });
+    w.agent('c', { parent: 'm', state: 'STOPPED' });
+    w.agent('done', { parent: 'm' });
+    w.agent('slow', { parent: 'm' });
+    const push = (owner: string) => w.d.push.push(w.store.getAgent(master.id)!, owner, id => {
+      const row = w.store.getAgent(id);
+      return row?.ownerId === owner ? row : undefined;
+    });
+    const former = push(OWNER);
+    await pause.reached;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(w.asked).toContain('sync done');
+    w.store.rawDb().prepare('UPDATE agents SET owner_id = ?, name = ? WHERE id = ?').run('next', 'Renamed', 'done');
+    const move = w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?');
+    move.run('next', 'c');
+    const release = state === 'busy' ? markBusy('c') : undefined;
+    try {
+      if (state === 'held' || state === 'running') w.store.insertOperation({ id: 'move', agentId: 'c',
+        kind: 'move-host', status: state, params: {}, bootId: 'fixture', requestedAt: 'now', updatedAt: 'now' });
+      pause.open();
+      expect(await former).toEqual({ ok: true, body: { pushed: 1, results: [
+        { id: 'c', name: 'Agent c', ok: false, error: 'Not found' }, { id: 'done', name: 'Agent done', ok: false, error: 'Not found' }, { id: 'slow', name: 'Agent slow', ok: true },
+      ] } });
+      move.run('next', master.id);
+      expect(await push('next')).toEqual({ ok: true, body: { pushed: 1, results: [
+        { id: 'c', name: 'Agent c', ok: false, error: 'not running (STOPPED)' }, { id: 'done', name: 'Renamed', ok: true },
+      ] } });
+    } finally { pause.open(); release?.(); }
+  });
+
+  it.each(['before', 'after'])('projects the master and children from one ownership snapshot (adopt %s the master read)', async when => {
+    const db = sourceDatabase(), writer = db.open();
+    const w = world(undefined, db.store);
+    const master = w.agent('m', { soul: 'Fixture rules' });
+    w.agent('child', { parent: 'm', state: 'STOPPED' });
+    const read = workState.agentOwnerId;
+    const lookup = vi.spyOn(workState, 'agentOwnerId').mockImplementation((store, id) => {
+      if (id === master.id && when === 'before') writer.adoptLocalOwnerData('next', OWNER);
+      const owner = read(store, id);
+      if (id === master.id && when === 'after') writer.adoptLocalOwnerData('next', OWNER);
+      return owner;
+    });
+    try {
+      expect(await w.d.push.push(master, OWNER, id => w.store.getAgent(id))).toEqual(when === 'before' ? { ok: false, status: 404, error: 'Not found' } : { ok: true, body: {
+        pushed: 0, results: [{ id: 'child', name: 'Agent child', ok: false, error: 'not running (STOPPED)' }],
+      } });
+      expect(w.store.getAgent(master.id)?.ownerId).toBe('next');
+    } finally { lookup.mockRestore(); }
   });
 
   it('refuses a master with no children of this owner, and one with nothing to push', async () => {

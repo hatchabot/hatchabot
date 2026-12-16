@@ -1,5 +1,9 @@
+// @ts-expect-error The live register is plain JavaScript.
+import { liveCapabilityChecks } from '../scripts/capability-scenario.mjs';
+import { capabilityContainer, stubCapabilityProbe } from './helpers/capabilityContainer.js';
+import { answerCommand } from './helpers/answerCommand.js';
 import { provisionRunning } from './helpers/provisionRunning.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { testWorld } from './helpers/testWorld.js';
 import { agentHealth, doctorLint } from '../src/orchestrator/health/health.js';
@@ -51,6 +55,15 @@ describe('doctorLint', () => {
     expect(d.findings).toEqual([
       { checkId: 'core/doctor/websearch', severity: 'warning', message: 'no provider enabled' },
     ]);
+  });
+
+  it('masks a config warning before cutting its message to 300 characters', async () => {
+    const p = new MockProvider();
+    const ref = await seedRuntime(p);
+    const prefix = 'x'.repeat(280);
+    const message = prefix + ['guest-' + 'c'.repeat(24), 'hatchabot.invalid'].join('@') + 'y'.repeat(20);
+    answerCommand(p, 'doctor --lint --json --non-interactive', JSON.stringify({ findings: [{ message }] }));
+    expect((await doctorLint(p, ref))!.findings[0]!.message).toBe(prefix + '<redacted>' + 'y'.repeat(10));
   });
 
   it('does NOT mute a NEW security-check finding under the same checkId', async () => {
@@ -180,12 +193,18 @@ describe('doctorLint', () => {
   });
 });
 
+function healthReply(provider: MockProvider, stdout: string) {
+  provider.execResponses.set('health', { code: 0, stdout, stderr: '' });
+}
+
 describe('agentHealth', () => {
   it('reports healthy when the gateway is ok and Telegram is connected', async () => {
     const p = new MockProvider();
     const ref = await seedRuntime(p);
-    p.execResponses.set('health', { code: 0, stdout: HEALTHY, stderr: '' });
+    healthReply(p, HEALTHY);
+    const exec = vi.spyOn(p, 'exec');
     const h = await agentHealth(p, ref);
+    expect(exec.mock.calls[0]).toEqual([ref, ['health', '--json', '--timeout', '8000']]);
     expect(h).toMatchObject({ reachable: true, status: 'healthy', ok: true });
     expect(h.telegram).toMatchObject({ connected: true });
     // Bounds the wait explicitly.
@@ -195,7 +214,7 @@ describe('agentHealth', () => {
   it('reports degraded when Telegram is disconnected, surfacing the last error', async () => {
     const p = new MockProvider();
     const ref = await seedRuntime(p);
-    p.execResponses.set('health', { code: 0, stdout: DEGRADED, stderr: '' });
+    healthReply(p, DEGRADED);
     const h = await agentHealth(p, ref);
     expect(h.status).toBe('degraded');
     expect(h.telegram).toMatchObject({ connected: false, lastError: 'auth failed', reconnectAttempts: 3 });
@@ -281,13 +300,13 @@ async function world(state = 'RUNNING') {
   const runtimeRef = await seedRuntime(provider);
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: state as any, aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
   await register();
-  return { provider, f };
+  return { provider, store, f };
 }
 
 describe('GET /v1/agents/:id/health', () => {
   it('returns the live health for a RUNNING agent', async () => {
     const { provider, f } = await world();
-    provider.execResponses.set('health', { code: 0, stdout: HEALTHY, stderr: '' });
+    healthReply(provider, HEALTHY);
     const res = await f.inject({ method: 'GET', url: '/v1/agents/a1/health', headers: as });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ status: 'healthy', reachable: true });
@@ -304,4 +323,154 @@ describe('GET /v1/agents/:id/health', () => {
     const res = await f.inject({ method: 'GET', url: '/v1/agents/a1/health', headers: { 'x-hatchabot-owner': 'someone-else' } });
     expect(res.statusCode).toBe(404);
   });
+});
+
+it('Check all receives only normalized health and keeps independent findings after a failed config read', async () => {
+  const { f, store, provider } = await world();
+  store.insertChannel({ id: 'bot', kind: 'telegram', agentId: 'a1', accountId: 'garden', secretRef: 'fixture', deepLink: '', createdAt: 'now' });
+  const raw = { ok: true, private: 'private-sentinel', plugins: { loaded: ['telegram'], errors: [{ id: 'active-memory', error: 'private-sentinel' }, 'private-sentinel: failed', 'telegram: private-sentinel'] },
+    eventLoop: { degraded: true, reasons: ['delay: private-sentinel'] },
+    channels: { telegram: { lastError: 'unknown account private-sentinel', connected: true, accounts: [{ accountId: 'garden', connected: false, private: 'private-sentinel' }] } } };
+  const mark = provider.execLog.length;
+  const shell = stubCapabilityProbe(provider, async (_ref, script, opts) => {
+    expect(opts).toEqual({ secret: true, imageShell: true, timeoutMs: 40000 });
+    const out = capabilityContainer(script, { 'health --json --timeout 8000': raw });
+    expect(out.calls).toEqual(['health --json --timeout 8000', 'gateway call config.get --params {} --json']);
+    expect(out.stdout).not.toContain('private-sentinel');
+    expect(Object.keys(JSON.parse(out.stdout)).sort()).toEqual(['connected.telegram', 'health', 'plugin.active-memory', 'plugin.llama-cpp',
+      'plugin.memory-core', 'plugin.telegram', 'tool.gog']);
+    return { code: 0, stdout: out.stdout, stderr: '' };
+  });
+  const res = await f.inject({ url: '/v1/agents/a1/health?doctor=1', headers: as });
+  expect(res.json()).toMatchObject({ reachable: true, status: 'degraded', telegram: { connected: true, lastError: 'Telegram reported an error' },
+    pluginErrors: ['active-memory', 'Plugin error', 'telegram'], eventLoop: { reasons: ['Event loop warning'] },
+    capabilityAlerts: expect.arrayContaining(["Automatic memory recall isn't loaded", "Telegram isn't connected"]) });
+  expect(shell).toHaveBeenCalledOnce();
+  expect(provider.execLog.slice(mark).map(argv => argv[0])).toEqual(['doctor']);
+  expect(store.agentHold('a1', 'capability-alerts')).toContain("Telegram isn't connected");
+  await f.close();
+});
+
+it.each(['rename', 'storage error'])('Check all keeps the same runtime health and doctor lint after a %s', async change => {
+  const { f, store, provider } = await world();
+  const mark = provider.execLog.length;
+  stubCapabilityProbe(provider, async () => {
+    if (change === 'rename') store.setAgentName('a1', 'Garden');
+    else vi.spyOn(store, 'recordEvent').mockImplementationOnce(() => { throw new Error('fixture write failure'); });
+    return { code: 0, stderr: '', stdout: JSON.stringify({ health: { reachable: true, status: 'healthy' }, memory: false }) };
+  });
+  const response = await f.inject({ url: '/v1/agents/a1/health?doctor=1', headers: as });
+  expect(response.json()).toMatchObject({ reachable: true, status: 'healthy' });
+  expect(provider.execLog.slice(mark).map(argv => argv[0])).toEqual(['doctor']);
+  expect(store.agentHold('a1', 'capability-alerts')).toBeUndefined();
+  expect(store.listEvents(['a1']).filter(e => e.event.startsWith('capability.'))).toEqual([]);
+  await f.close();
+});
+
+it('discards health read from a runtime replaced while Check all was waiting', async () => {
+  const { f, store, provider } = await world();
+  const mark = provider.execLog.length;
+  stubCapabilityProbe(provider, async () => {
+    store.setAgentRuntimeRef('a1', 'fixture-replacement');
+    return { code: 0, stderr: '', stdout: JSON.stringify({ health: { reachable: true, status: 'healthy' }, memory: false }) };
+  });
+  const response = await f.inject({ url: '/v1/agents/a1/health?doctor=1', headers: as });
+  expect(response.json()).toMatchObject({ reachable: false, status: 'unreachable' });
+  expect(provider.execLog.slice(mark)).toEqual([]);
+  expect(store.agentHold('a1', 'capability-alerts')).toBeUndefined();
+  await f.close();
+});
+
+it('scopes capability findings on the roster, timeline and activity feed to their owner', async () => {
+  const { f, store } = await world();
+  const piece = "The garden-notes command isn't available";
+  store.setAgentHold('a1', 'capability-alerts', JSON.stringify({ 'tool.garden-notes': piece }));
+  store.recordEvent('a1', 'capability.missing', { piece });
+  store.insertMembership({ id: 'seat', agentId: 'a1', userId: 'member', role: 'user', status: 'active', webChat: true });
+  for (const who of [OWNER, 'member', 'unrelated']) {
+    const get = (url: string) => f.inject({ url, headers: { 'x-hatchabot-owner': who } });
+    const roster = await get('/v1/agents');
+    expect(roster.statusCode).toBe(200);
+    expect(roster.json().map((a: { id: string }) => a.id)).toEqual(who === 'unrelated' ? [] : ['a1']);
+    expect(roster.body.includes(piece)).toBe(who === OWNER);
+    const timeline = await get('/v1/agents/a1/events');
+    expect(timeline.statusCode).toBe(who === OWNER ? 200 : 404);
+    expect(timeline.body.includes(piece)).toBe(who === OWNER);
+    const events = await get('/v1/events?agentId=a1');
+    expect(events.statusCode).toBe(200);
+    expect(events.body.includes('capability.missing')).toBe(who !== 'unrelated');
+    expect(events.body.includes(piece)).toBe(who === OWNER);
+  }
+  await f.close();
+});
+
+it('accepts a capability preview only from the owner and preserves saved alert state', async () => {
+  const { f, store, provider } = await world();
+  store.insertMembership({ id: 'seat', agentId: 'a1', userId: 'member', role: 'user', status: 'active', webChat: true });
+  const label = "Memory search isn't using the built-in engine";
+  const hold = JSON.stringify({ memory: label });
+  store.setAgentHold('a1', 'capability-alerts', hold);
+  store.setAgentAttentionAck('a1', 'capability:' + label);
+  store.recordEvent('a1', 'capability.missing', { piece: label });
+  const ack = store.getAgent('a1')!.attentionAck;
+  const timeline = store.listEvents(['a1']);
+  const probe = stubCapabilityProbe(provider, async () => ({ code: 0, stderr: '', stdout: JSON.stringify({ memory: true }) }));
+  const preview = (who: string) => f.inject({ url: '/v1/agents/a1/health?capabilities=1', headers: { 'x-hatchabot-owner': who } });
+  for (const who of ['member', 'unrelated']) {
+    expect.soft((await preview(who)).statusCode).toBe(404);
+    expect.soft(probe).not.toHaveBeenCalled();
+  }
+  const response = await preview(OWNER);
+  expect(response.statusCode).toBe(200);
+  expect(response.json().checks.memory).toBe(true);
+  expect(probe).toHaveBeenCalledOnce();
+  expect.soft(store.agentHold('a1', 'capability-alerts')).toBe(hold);
+  expect.soft(store.getAgent('a1')!.attentionAck).toEqual(ack);
+  expect.soft(store.listEvents(['a1'])).toEqual(timeline);
+  await f.close();
+});
+
+it('the promotion read uses owner settings for a keyless agent with a peer and skips an ambiguous candidate', async () => {
+  const { f, store, provider } = await world();
+  const agent = store.getAgent('a1')!;
+  store.insertMembership({ id: 'owner', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active' });
+  store.insertAgent({ ...agent, id: 'peer', slug: 'peer', state: 'STOPPED' });
+  store.setAgentPeers('a1', ['peer']);
+  store.recordAppliedSearchKey('a1', 'none');
+  const cli = stubCapabilityProbe(provider, async (_ref, script) => {
+    const { stdout } = capabilityContainer(script, {
+      'gateway call config.get --params {} --json': { valid: true, config: {
+        agents: { entries: { kitchen: {} } }, memory: { search: { provider: 'local' } }, tools: { web: { search: { provider: 'duckduckgo' } } },
+      } },
+      'health --json --timeout 8000': { plugins: { loaded: ['active-memory', 'llama-cpp', 'memory-core'], errors: [] } },
+      'plugins list --json': [{ id: 'duckduckgo' }],
+    }, { HOME: '/fixture-home' }, '2026.9.8');
+    return { code: 0, stderr: '', stdout };
+  });
+  const get = async (path: string) => {
+    const res = await f.inject({ url: path, headers: as });
+    return { status: res.statusCode, json: res.json() };
+  };
+  const preview = await get('/v1/agents/a1/health?capabilities=1');
+  expect(preview.json).toMatchObject({ search: 'duckduckgo', checks: { search: null, searchInstalled: true, 'tool.call-agent': false } });
+  const paths: string[] = [];
+  const checks = await liveCapabilityChecks(async (path: string) => {
+    paths.push(path);
+    if (path === '/v1/agents') return { status: 200, json: [
+      { ...agent, id: 'shared', role: 'user' }, { ...agent, id: 'ambiguous', role: 'owner', botUsername: 'garden' },
+      { ...agent, role: 'owner' },
+    ] };
+    if (path.includes('/ambiguous/')) return { status: 200, json: { search: null, checks: { search: null, memory: true, inventory: true } } };
+    return get(path);
+  });
+  expect(paths).toEqual(['/v1/agents', '/v1/agents/ambiguous/health?capabilities=1', '/v1/agents/a1/health?capabilities=1']);
+  expect(checks).toContainEqual(['added command on PATH', false, 'missing']);
+  expect(cli).toHaveBeenCalledTimes(2);
+  expect(store.listEvents(['a1']).filter(e => e.event.startsWith('capability.'))).toEqual([]);
+  store.setAgentPeers('a1', []);
+  store.setAgentCuratedSkills('a1', []);
+  const healthy = await liveCapabilityChecks(get, 'a1');
+  expect(healthy).toContainEqual(['Search activation is unreported by OpenClaw 2026.9.8', true, 'unknown']);
+  expect(healthy.every(([, ok]: [string, boolean]) => ok)).toBe(true);
+  await f.close();
 });

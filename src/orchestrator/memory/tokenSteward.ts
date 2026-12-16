@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { cappedModelOf, compactAgent, CompactError, finishInterruptedCompactions, syncContextCap, type CompactDeps, type CompactMode } from './compaction.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 import type { ChangeMeta } from '../usage/modelLedger.js';
@@ -60,7 +60,7 @@ export function createTokenSteward(deps: TokenStewardDeps): TokenSteward {
    * last N lines (seconds); "summarise" runs in the background.
    */
   const compact: TokenSteward['compact'] = async (agent, mode, lines, meta) => {
-    if (isBusy(agent.id)) return refused(409, 'It is busy (rebuilding or moving) — try again shortly.');
+    if (agentWorkRefusal(agent.id)) return refused(409, 'It is busy (rebuilding or moving) — try again shortly.');
     try {
       const out = await compactAgent({ store, provider: providerFor(agent.hostId), tell: deps.tell, log: (e, d) => trace(agent.id)(e, d) }, agent,
         { mode, ...(lines !== undefined ? { lines } : {}), meta: { by: meta.by, via: meta.via, ...(meta.why ? { why: meta.why } : {}), ...(meta.proposalId ? { proposalId: meta.proposalId } : {}) } });
@@ -103,7 +103,7 @@ export function createTokenSteward(deps: TokenStewardDeps): TokenSteward {
     const now = new Date().toISOString();
     store.setContextCap(agent.id, raw, now);
     let outcome = 'pending';
-    if (agent.state === 'RUNNING' && agent.runtimeRef && !isBusy(agent.id)) {
+    if (agent.state === 'RUNNING' && agent.runtimeRef && !agentWorkRefusal(agent.id)) {
       const r = await syncContextCap({ store, provider: providerFor(agent.hostId), log: (e, d) => trace(agent.id)(e, d) }, agent, agent.runtimeRef).catch(() => 'failed' as const);
       outcome = r === 'applied' || r === 'removed' || r === 'unchanged' || r === 'skipped' ? 'applied' : r;
     }

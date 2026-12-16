@@ -10,13 +10,12 @@
 import { createHash } from 'node:crypto';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { listDrills } from '../src/orchestrator/backups/drills.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
-import { systemPathWithout } from './helpers/scriptEnv.js';
+import { readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // These run the restore drill on real sets: 1-2 s alone, past vitest's 5 s
@@ -25,7 +24,7 @@ vi.setConfig({ testTimeout: 30_000 });
 
 const dirs: string[] = [];
 afterAll(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
-const tmp = (p: string) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push(d); return d; };
+const tmp = (p: string) => { const d = readerHome(p); dirs.push(d); return d; };
 const repo = resolve(import.meta.dirname, '..');
 
 function drillWorld() {
@@ -50,7 +49,7 @@ function drillWorld() {
 // container or a volume never answers (90 s, past any test's own time: a run
 // that ends at all did not wait for it; exec'd, so a time limit's TERM ends it).
   writeFileSync(join(bin, 'docker'), `#!/usr/bin/env bash
-echo "$*" >> "${log}"
+echo "$*" >> ${shellWord(log)}
 labelled() {
   local f="" a e n o st at times=""
   for a in "$@"; do case "$a" in label=*) f="\${a#label=}";; *'{{.Label '*) times=1 ;; esac; done
@@ -76,7 +75,7 @@ case "$1" in
     if [ -n "\${DRILL_RUN_HANG:-}" ]; then
       case "$*" in *--sig-proxy=false*) ;; *) trap '' TERM ;; esac
       touch "\$DRILL_RUN_HANG"; n=0
-      while [ $n -lt 600 ] && [ -d "${root}" ]; do sleep 0.1; n=$((n + 1)); done
+      while [ $n -lt 600 ] && [ -d ${shellWord(root)} ]; do sleep 0.1; n=$((n + 1)); done
       exit 0
     fi
     [ -z "\${DRILL_SLOW:-}" ] || { touch "\$DRILL_SLOW"; sleep 2; }
@@ -111,11 +110,7 @@ exit 0
   };
   const run = (env: Record<string, string> = {}, args: string[] = []) => spawnSync('bash', [join(install, 'scripts', 'restore-drill.sh'), ...args], {
     encoding: 'utf8',
-    env: {
-      HOME: home, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: backups,
-      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
-      ...env,
-    },
+    env: scriptEnv(home, `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, { HATCHABOT_BACKUP_DIR: backups, ...env }),
   });
   const dockerLog = () => (existsSync(log) ? readFileSync(log, 'utf8') : '');
   const records = () => (existsSync(join(backups, 'drills')) ? readdirSync(join(backups, 'drills')).filter((f) => f.endsWith('.json')).sort() : []);
@@ -180,10 +175,12 @@ describe('the drill writes a record of every run', () => {
     expect(runs).toHaveLength(2);
     for (const l of runs) {
       for (const flag of ['--network none', '--memory 1g', '--memory-swap 1g', '--cpus 1', '--pids-limit 256', '--security-opt no-new-privileges', '--entrypoint bash', `--label hatchabot.restore-drill=${w.owner()}`]) expect(l, flag).toContain(flag);
-      const mounts = [...l.matchAll(/-v (\S+)/g)].map((m) => m[1]!);
+      // The set's folder (which may hold a space) out of the line first, so every `-v` is counted as before.
+      const flat = l.replaceAll(d, 'SET');
+      const mounts = [...flat.matchAll(/-v (\S+)/g)].map((m) => m[1]!);
       expect(mounts).toHaveLength(2);
       expect(mounts[0]).toMatch(/^hatchabot-restore-drill-\d+-\d+:\/data$/);
-      expect(mounts[1]).toMatch(new RegExp(`^${d}/hatchabot-(kitchen-1|notes-2)-vol\\.tgz:/in/vol\\.tgz:ro$`));
+      expect(mounts[1]).toMatch(/^SET\/hatchabot-(kitchen-1|notes-2)-vol\.tgz:\/in\/vol\.tgz:ro$/);
       expect(l).not.toContain(`${d}:`);
     }
     // The larger archive first (the old drill's one restore).
@@ -217,8 +214,8 @@ describe('the drill writes a record of every run', () => {
     writeFileSync(join(w.root, 'bin', 'timeout'), `#!/usr/bin/env bash
 o=(); k=(); while :; do case "$1" in --foreground) o=(--foreground); shift ;; -k) k=(-k "$2"); shift 2 ;; *) break ;; esac; done
 d="$1"; shift
-if [ "$d" = 45 ]; then echo "$*" >> "${w.root}/bounded.log"; k=(-k 1); d=1; fi
-exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
+if [ "$d" = 45 ]; then echo "$*" >> ${shellWord(`${w.root}/bounded.log`)}; k=(-k 1); d=1; fi
+exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
 `, { mode: 0o755 });
     const started = join(w.root, 'restoring');
     const c = spawn('bash', [join(w.install, 'scripts', 'restore-drill.sh')], {
@@ -266,7 +263,7 @@ exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
     writeFileSync(join(w.root, 'bin', 'timeout'), `#!/usr/bin/env bash
 o=(); k=(); while :; do case "$1" in --foreground) o=(--foreground); shift ;; -k) k=(-k 1); shift 2 ;; *) break ;; esac; done
 d="$1"; shift; [ "$d" != 900 ] || d=1
-exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
+exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
 `, { mode: 0o755 });
     const r = w.run({ DRILL_RUN_HANG: join(w.root, 'restoring') });
     expect(r.status).toBe(1);
@@ -282,10 +279,10 @@ exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
     const bin = join(w.root, 'bin');
     // gtimeout as a shim: the restore's 15 minutes made one second, the rest as asked.
     writeFileSync(join(bin, 'gtimeout'), `#!/usr/bin/env bash
-echo "$*" >> "${w.root}/gtimeout.log"
+echo "$*" >> ${shellWord(`${w.root}/gtimeout.log`)}
 o=(); k=(); while :; do case "$1" in --foreground) o=(--foreground); shift ;; -k) k=(-k 1); shift 2 ;; *) break ;; esac; done
 d="$1"; shift; [ "$d" != 900 ] || d=1
-exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
+exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
 `, { mode: 0o755 });
     symlinkSync(process.execPath, join(bin, 'node'));
     const r = w.run({ DRILL_RUN_HANG: join(w.root, 'restoring'), PATH: `${bin}:${systemPathWithout(join(w.root, 'system'), ['timeout', 'gtimeout'])}` });
@@ -510,7 +507,7 @@ exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
     w.set('2026-10-07', { 'hatchabot-kitchen-1-vol': LAYOUT }, { state: 'complete' });
     w.set('2026-10-08', { 'hatchabot-kitchen-1-vol': LAYOUT }, { state: 'running' });
     const nodeLog = join(w.root, 'node.log');
-    writeFileSync(join(w.root, 'bin', 'node'), `#!/bin/sh\nfor a in "$@"; do case "$a" in */secret-key.env) echo "$a" >> "${nodeLog}" ;; esac; done\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.root, 'bin', 'node'), `#!/bin/sh\nfor a in "$@"; do case "$a" in */secret-key.env) echo "$a" >> ${shellWord(nodeLog)} ;; esac; done\nexec ${shellWord(process.execPath)} "$@"\n`, { mode: 0o755 });
     const r = w.run({ HATCHABOT_SECRET_KEY: 'not-a-real-key-for-tests' });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(w.lastRecord()).toMatchObject({ set: '2026-10-07', result: 'passed' });
@@ -530,7 +527,7 @@ exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
     const reads = join(w.root, 'record-reads.log');
     for (const tool of ['sed', 'awk']) {
       const real = spawnSync('sh', ['-c', `PATH=/usr/bin:/bin command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
-      writeFileSync(join(w.root, 'bin', tool), `#!/bin/sh\ncase "$*" in *drills/20*) echo ${tool} >> ${JSON.stringify(reads)} ;; esac\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 });
+      writeFileSync(join(w.root, 'bin', tool), `#!/bin/sh\ncase "$*" in *drills/20*) echo ${tool} >> ${shellWord(reads)} ;; esac\nexec ${shellWord(real)} "$@"\n`, { mode: 0o755 });
     }
     const r = w.run({ HATCHABOT_SECRET_KEY: 'not-a-real-key-for-tests' });
     expect(r.status, r.stdout + r.stderr).toBe(0);
@@ -608,7 +605,7 @@ exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
       renameSync(w.backups, nightly);
       if (mac) {
         writeFileSync(join(w.root, 'bin', 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
-        writeFileSync(join(w.install, '.env'), `FIXTURE_ROOT=${w.root}\nHATCHABOT_BACKUP_DIR="$FIXTURE_ROOT/nightly"\n`);
+        writeFileSync(join(w.install, '.env'), `FIXTURE_ROOT=${shellWord(w.root)}\nHATCHABOT_BACKUP_DIR="$FIXTURE_ROOT/nightly"\n`);
       } else {
         writeFileSync(join(w.install, '.env'), `HATCHABOT_BACKUP_DIR=${nightly}\n`);
       }
@@ -648,8 +645,8 @@ if [ "$1 $2" = 'context inspect' ]; then
   case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
   echo "context \\"$name\\": context not found: fixture" >&2; exit 1
 fi
-echo "$to" >> "${to}"
-exec "${join(w.root, 'bin', 'docker')}" "$@"
+echo "$to" >> ${shellWord(to)}
+exec ${shellWord(join(w.root, 'bin', 'docker'))} "$@"
 `, { mode: 0o755 });
     mkdirSync(join(w.install, 'data'));
     const run = (env: Record<string, string> = {}) => w.run({ PATH: `${front}:${join(w.root, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`, ...env });
@@ -704,7 +701,8 @@ describe('the drill lock', () => {
     // too: the race, every time.
     writeFileSync(join(bin, 'cat'), `#!/usr/bin/env bash
 text="$(/bin/cat "$@")" || exit
-case "$1" in */.lock/pid) [ -e "${gate}/$DRILL" ] || { : > "${gate}/$DRILL"; for _ in $(seq 1 400); do [ "$(ls "${gate}" | wc -l)" -ge 2 ] && break; sleep 0.01; done; } ;; esac
+gate=${shellWord(gate)}
+case "$1" in */.lock/pid) [ -e "$gate/$DRILL" ] || { : > "$gate/$DRILL"; for _ in $(seq 1 400); do [ "$(ls "$gate" | wc -l)" -ge 2 ] && break; sleep 0.01; done; } ;; esac
 printf '%s\\n' "$text"
 `, { mode: 0o755 });
     const source = readFileSync(join(repo, 'scripts', 'restore-drill.sh'), 'utf8');
@@ -813,12 +811,12 @@ describe('every docker call the drill makes has a time limit (HB-1374)', () => {
     const front = join(w.root, 'front'); mkdirSync(front);
     writeFileSync(join(front, 'timeout'), `#!/usr/bin/env bash
 o=(); k=(); while :; do case "$1" in --foreground) o=(--foreground); shift ;; -k) k=(-k 1); shift 2 ;; *) break ;; esac; done
-d="$1"; shift; echo "$d $*" >> "${w.root}/timeout.log"; case "$d" in 60|120) d=1 ;; esac
-exec "${realTimeout}" "\${o[@]}" "\${k[@]}" "$d" "$@"
+d="$1"; shift; echo "$d $*" >> ${shellWord(`${w.root}/timeout.log`)}; case "$d" in 60|120) d=1 ;; esac
+exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
 `, { mode: 0o755 });
     writeFileSync(join(front, 'docker'), `#!/usr/bin/env bash
 case " $* " in *" \${DRILL_HANG:-no call} "*) [ -z "\${DRILL_STUBBORN:-}" ] || trap '' TERM; exec sleep 120 ;; esac
-exec "${join(w.root, 'bin', 'docker')}" "$@"
+exec ${shellWord(join(w.root, 'bin', 'docker'))} "$@"
 `, { mode: 0o755 });
     const run = (hang?: string, stubborn = false) => {
       const r = spawnSync('bash', [join(w.install, 'scripts', 'restore-drill.sh')], {

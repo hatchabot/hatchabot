@@ -6,9 +6,13 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { testWorld } from './helpers/testWorld.js';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
+import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { MACHINE, ownCheaperSwitches, runBudgets } from '../src/orchestrator/usage/budgets.js';
 import { createMonthlyBudgets } from '../src/orchestrator/usage/monthlyBudgets.js';
 import type { ModelApplied } from '../src/domain/sourceRules.js';
+import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 
 const id = 'kitchen', owner = 'household', month = '2026-10';
 const own = 'claude-opus-4-8', cheap = 'claude-haiku-4-5';
@@ -129,7 +133,7 @@ it.each(['pause', 'already stopped', 'cheaper', 'refusal', 'restore', 'reapply r
       cheaper: [downgrade],
       refusal: [downgrade, refusal],
       restore: [restore],
-      'reapply refusal': [restore, claim, ['getAgent', 'getBudgetPause', 'modelGeneration', 'getAgent', 'getAIProfile'], refusal],
+      'reapply refusal': [restore, claim, ['getAgent', 'getBudgetPause', 'getAIProfile', 'modelGeneration', 'getAgent', 'getAIProfile'], refusal],
     };
     expect(reads()).toEqual(decisions[action]);
     expect(warn).not.toHaveBeenCalledWith(expect.anything(), 'budget.pass_failed');
@@ -278,7 +282,7 @@ it.each(['POST', 'PATCH'] as const)('locks the owner model write and class-ended
     verify(2);
     // The model write's revision is written in its UPDATE (HB-1709), so it is
     // no read at all; the switches still open on it are read to become theirs.
-    const ownerReads = ['getAgent', 'getBudgetPause', 'openBudgetPauses', 'getAgent'];
+    const ownerReads = ['getAgent', 'getAIProfile', 'getBudgetPause', 'openBudgetPauses', 'getAgent'];
     expect(reads()).toEqual([method === 'POST' ? ownerReads : ['getAgent', ...ownerReads]]);
     expect(response.statusCode, response.body).toBe(200);
     expect(store.getBudgetPause(id, month)?.resumedBy).toBe('owner');
@@ -390,6 +394,233 @@ it.each([
     expect(store.listOperations([id]).filter(op => op.kind === 'rebuild')).toEqual([]);
     expect(store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', pausedAt: change === 'replaced' ? '2026-10-12T12:00:01Z' : at });
     expect(store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+  } finally { await routes.stop(); await w.f.close(); }
+});
+
+// HB-1717 (1): the moment after the one above. Start's checks passed and its
+// runtime was asked to start; the other connection writes while the container
+// starts. The authorization is judged again once the runtime answers, in the
+// transaction that would say RUNNING: no longer held, the container is stopped
+// again under the Start's lock, the record never says RUNNING, and the pause
+// (or the one that took its place) stays open. Before, the agent ran over its
+// budget until the next pass stopped it.
+it.each(['lowered again', 'replaced'] as const)('a budget resume whose pause is %s while its runtime starts is stopped again', async change => {
+  const { store, other, provider } = await house();
+  const w = testWorld({ store, localOwner: owner, provider });
+  const routes = await w.register();
+  try {
+    const ref = store.getAgent(id)!.runtimeRef!;
+    await provider.stop(ref);
+    store.setAgentState(id, 'STOPPED');
+    store.setBudget(id, owner, 20, 'pause', at);
+    store.addBudgetPause(id, month, id, at);
+    store.setBudget(id, owner, 100, 'pause', at);
+    const start = provider.start.bind(provider);
+    const starts = vi.spyOn(provider, 'start').mockImplementation(async r => {
+      await start(r);
+      if (change === 'lowered again') other.setBudget(id, owner, 20, 'pause', '2026-10-12T12:00:01Z');
+      else other.addBudgetPause(id, month, id, '2026-10-12T12:00:01Z');
+    });
+    const stop = vi.spyOn(provider, 'stop');
+    await routes.services.usage.budgets.runPass({ record: false });
+    expect(starts).toHaveBeenCalledTimes(1);
+    expect(stop.mock.calls).toEqual([[ref]]);
+    expect((await provider.status(ref)).phase).toBe('stopped');
+    expect(store.getAgent(id)?.state).toBe('STOPPED');
+    expect(store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', pausedAt: change === 'replaced' ? '2026-10-12T12:00:01Z' : at });
+    expect(store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    expect(store.listEvents([id], 50).map(e => e.event)).toContain('budget.resume_called_off');
+    expect(store.listEvents([id], 50).map(e => e.event)).not.toContain('budget.resumed');
+  } finally { await routes.stop(); await w.f.close(); }
+});
+
+// HB-1717 (2): a resume that owed a rebuild queued it, authorized; the queue
+// had no free slot (another rebuild ran), and while it waited the other
+// connection wrote. At its turn the queue judges the authorization again under
+// the write lock: no longer held, nothing is rebuilt or started, the rebuild
+// stays owed for the next start, and the pause stays open. Before, the slot
+// looked only for a pending budget stop, and the rebuilt agent ran over its
+// budget until the next pass stopped it.
+it.each(['lowered again', 'replaced'] as const)('a rebuild a budget resume queued, its pause %s before its turn, is not run', async change => {
+  const { store, other, provider } = await house();
+  const w = testWorld({ store, localOwner: owner, provider });
+  const routes = await w.register();
+  const queue = routes.services.lifecycle.queue;
+  const atOnce = queue.atOnce();
+  try {
+    const ref = store.getAgent(id)!.runtimeRef!;
+    await provider.stop(ref);
+    store.setAgentState(id, 'STOPPED');
+    store.setBudget(id, owner, 20, 'pause', at);
+    store.addBudgetPause(id, month, id, at);
+    store.setRebuildOnStart(id, at);
+    store.setAgentWebOnly(id, true); // rebuilt with no chat app
+    await w.secrets.put('example', 'made-up-source-key');
+    store.setBudget(id, owner, 100, 'pause', at);
+    queue.setAtOnce(0);
+    const start = vi.spyOn(provider, 'start');
+    await routes.services.usage.budgets.runPass({ record: false });
+    expect(queue.isQueued(id)).toBe(true);
+    if (change === 'lowered again') other.setBudget(id, owner, 20, 'pause', '2026-10-12T12:00:01Z');
+    else other.addBudgetPause(id, month, id, '2026-10-12T12:00:01Z');
+    queue.setAtOnce(atOnce);
+    await queue.inFlight(id);
+    expect(start).not.toHaveBeenCalled();
+    expect((await provider.status(ref)).phase).toBe('stopped');
+    expect(store.getAgent(id)?.state).toBe('STOPPED');
+    // The rebuild it did not run is owed again, for its next start: a later mark than the one it was queued for (HB-1717 review 1 #3a).
+    expect(Date.parse(store.getAgent(id)!.rebuildOnStart!)).toBeGreaterThan(Date.parse(at));
+    expect(store.listEvents([id], 50).map(e => e.event)).toContain('rebuild.owed');
+    expect(store.listOperations([id]).filter(op => op.kind === 'rebuild')).toMatchObject([{ status: 'rolled_back', outcome: expect.stringContaining('budget') }]);
+    expect(store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', pausedAt: change === 'replaced' ? '2026-10-12T12:00:01Z' : at });
+    expect(store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    expect(store.listEvents([id], 50).map(e => e.event)).toContain('rebuild.skipped');
+  } finally { queue.setAtOnce(atOnce); await routes.stop(); await w.f.close(); }
+});
+
+// HB-1717 (2): the same queue slot with nothing changed: the resume is still
+// authorized at its turn, the rebuild runs and brings the agent up.
+it('a rebuild a budget resume queued, still authorized at its turn, runs', async () => {
+  const { store, provider } = await house();
+  const w = testWorld({ store, localOwner: owner, provider });
+  const routes = await w.register();
+  const queue = routes.services.lifecycle.queue;
+  const atOnce = queue.atOnce();
+  try {
+    const ref = store.getAgent(id)!.runtimeRef!;
+    await provider.stop(ref);
+    store.setAgentState(id, 'STOPPED');
+    store.setBudget(id, owner, 20, 'pause', at);
+    store.addBudgetPause(id, month, id, at);
+    store.setRebuildOnStart(id, at);
+    store.setAgentWebOnly(id, true); // rebuilt with no chat app
+    await w.secrets.put('example', 'made-up-source-key');
+    store.setBudget(id, owner, 100, 'pause', at);
+    queue.setAtOnce(0);
+    await routes.services.usage.budgets.runPass({ record: false });
+    expect(queue.isQueued(id)).toBe(true);
+    queue.setAtOnce(atOnce);
+    await queue.inFlight(id);
+    expect(store.getAgent(id)?.state).toBe('RUNNING');
+    expect(store.listOperations([id]).filter(op => op.kind === 'rebuild')).toMatchObject([{ status: 'succeeded' }]);
+  } finally { queue.setAtOnce(atOnce); await routes.stop(); await w.f.close(); }
+});
+
+// HB-1763 (1): the moment after the one above. The resume's rebuild passed its
+// turn and runs (about a minute in a real one); the other connection writes as
+// its new container starts. The rebuild's end judges the resume again, in the
+// transaction that would say RUNNING: no longer held, the new container is
+// stopped again, the record never says RUNNING, and the pause (or the one in
+// its place) stays open. A container that will not stop is recorded running,
+// for the next pass. Before, the rebuilt agent ran over its budget until the
+// next pass stopped it.
+it.each([
+  ['lowered again', 'stops'], ['replaced', 'stops'], ['replaced', 'restarts'], ['replaced', 'loses hook reply'], ['lowered again', 'will not stop'],
+] as const)('a rebuild a budget resume queued, its pause %s during its own run, is stopped again at its end (it %s)', async (change, stops) => {
+  const { db, store, other, provider } = await house();
+  const w = testWorld({ store, localOwner: owner, provider });
+  const routes = await w.register();
+  const queue = routes.services.lifecycle.queue;
+  try {
+    const ref = store.getAgent(id)!.runtimeRef!;
+    await provider.stop(ref);
+    store.setAgentState(id, 'STOPPED');
+    store.setBudget(id, owner, 20, 'pause', at);
+    store.addBudgetPause(id, month, id, at);
+    store.setRebuildOnStart(id, at);
+    store.setAgentWebOnly(id, true); // rebuilt with no chat app
+    await w.secrets.put('example', 'made-up-source-key');
+    store.setBudget(id, owner, 100, 'pause', at);
+    // The rebuild's own start of its new container: the other connection writes as it answers.
+    const start = provider.start.bind(provider);
+    const crash = join(db.name, '..', 'at-start.sqlite');
+    const started: string[] = [];
+    vi.spyOn(provider, 'start').mockImplementation(async r => {
+      await start(r);
+      started.push(r.split('#')[0]!);
+      if (change === 'lowered again') other.setBudget(id, owner, 20, 'pause', '2026-10-12T12:00:01Z');
+      else other.addBudgetPause(id, month, id, '2026-10-12T12:00:01Z');
+      if (stops === 'restarts') await db.backup(crash);
+    });
+    if (stops === 'loses hook reply') {
+      const shell = provider.execShell.bind(provider);
+      vi.spyOn(provider, 'execShell').mockImplementation(async (...args) => {
+        if (args[1].includes('timeout 300 bash')) throw new Error('fixture lost reply');
+        return shell(...args);
+      });
+    }
+    const stop = provider.stop.bind(provider);
+    const stopped: string[] = [];
+    vi.spyOn(provider, 'stop').mockImplementation(async r => {
+      stopped.push(r.split('#')[0]!);
+      if (stops === 'will not stop' && started.includes(r.split('#')[0]!)) throw new Error('the daemon did not answer');
+      return stop(r);
+    });
+    await routes.services.usage.budgets.runPass({ record: false });
+    await queue.inFlight(id);
+    expect(started).toHaveLength(1);
+    const rebuiltRef = started[0]!;
+    if (stops === 'restarts') {
+      const reopened = new Database(crash);
+      try {
+        const recovered = new Store(reopened);
+        const op = recovered.listOperations([id])[0]!;
+        recovered.updateOperation(op.id, { bootId: 'previous' });
+        await start(rebuiltRef); // The runtime was running at the crash point.
+        await resumeOperations({ store: recovered, operations: quietOperations(recovered), opsDoor: NO_OPS_DOOR,
+          secrets: w.secrets, channel: {} as never, providerForHost: () => provider, afterStart: () => {}, sleep: async () => {} });
+        expect(recovered.getOperation(op.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringContaining('budget pause') });
+        expect(recovered.getAgent(id)?.state).toBe('STOPPED');
+        expect((await provider.status(rebuiltRef)).phase).toBe('stopped');
+        expect(recovered.getBudgetPause(id, month)?.pausedAt).toBe('2026-10-12T12:00:01Z');
+      } finally { reopened.close(); }
+      return;
+    }
+    if (stops === 'loses hook reply') {
+      expect((await provider.status(rebuiltRef)).phase).toBe('stopped');
+      expect(store.getAgent(id)).toMatchObject({ state: 'STOPPED', rebuildOnStart: expect.any(String) });
+      expect(store.listOperations([id])[0]?.status).toBe('succeeded');
+      return;
+    }
+    expect(stopped).toContain(rebuiltRef);
+    expect((await provider.status(rebuiltRef)).phase).toBe(stops === 'stops' ? 'stopped' : 'running');
+    expect(store.getAgent(id)).toMatchObject({ state: stops === 'stops' ? 'STOPPED' : 'RUNNING', runtimeRef: rebuiltRef });
+    // Its rebuild was made: nothing more is owed for its next start.
+    expect(store.getAgent(id)?.rebuildOnStart).toBeUndefined();
+    expect(store.listOperations([id]).filter(op => op.kind === 'rebuild')).toMatchObject([{ status: 'succeeded', outcome: expect.stringContaining('budget pause is in force again') }]);
+    expect(store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', pausedAt: change === 'replaced' ? '2026-10-12T12:00:01Z' : at });
+    expect(store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    const called = store.listEvents([id], 50).find(e => e.event === 'budget.resume_called_off');
+    expect(called?.detail).toMatchObject({ stopped: stops === 'stops', rebuilt: true });
+    expect(eventLabel('budget.resume_called_off', called?.detail)).toMatch(stops === 'stops' ? /as its rebuild ended, and it was stopped again/ : /as its rebuild ended .*could not be stopped again/);
+    expect(store.listEvents([id], 50).map(e => e.event)).not.toContain('budget.resumed');
+  } finally { await routes.stop(); await w.f.close(); }
+});
+
+// HB-1717 (1): the container could not be stopped again. The record says what
+// runs (RUNNING), and the pause stays open, so the next pass stops it as it
+// stops any running agent over its budget; the resume is not counted.
+it('a budget resume called off as its runtime starts, whose container will not stop, is left running for the next pass', async () => {
+  const { store, other, provider } = await house();
+  const w = testWorld({ store, localOwner: owner, provider });
+  const routes = await w.register();
+  try {
+    const ref = store.getAgent(id)!.runtimeRef!;
+    await provider.stop(ref);
+    store.setAgentState(id, 'STOPPED');
+    store.setBudget(id, owner, 20, 'pause', at);
+    store.addBudgetPause(id, month, id, at);
+    store.setBudget(id, owner, 100, 'pause', at);
+    const start = provider.start.bind(provider);
+    vi.spyOn(provider, 'start').mockImplementation(async r => { await start(r); other.setBudget(id, owner, 20, 'pause', '2026-10-12T12:00:01Z'); });
+    vi.spyOn(provider, 'stop').mockRejectedValue(new Error('the daemon did not answer'));
+    await routes.services.usage.budgets.runPass({ record: false });
+    expect((await provider.status(ref)).phase).toBe('running');
+    expect(store.getAgent(id)?.state).toBe('RUNNING');
+    expect(store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', pausedAt: at });
+    expect(store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    const called = store.listEvents([id], 50).find(e => e.event === 'budget.resume_called_off');
+    expect(called?.detail).toMatchObject({ stopped: false });
   } finally { await routes.stop(); await w.f.close(); }
 });
 
@@ -510,4 +741,36 @@ it('settles a confirmed provider stop against the intent still on disk after the
   expect(store.getBudgetPause(id, month)).toBeUndefined();
   expect(store.getAgent(id)?.state).toBe('RUNNING'); // the replacement still awaits reconcile
   expect((await status(store.getAgent(id)!.runtimeRef!)).phase).toBe('stopped');
+});
+
+// HB-1717 review 1 #2: the boot's settle of an owner's Start a restart cut
+// off waits on each runtime's status a few seconds at most: one on a runner
+// that does not answer reads as not seen, and its hold is kept for a pass.
+// Before, each waited out the Docker timeout (a minute), and the cut-off
+// pauses and the operations the boot resumes after it waited with it.
+it("the boot's settle waits a bounded time on a runtime that does not answer, and keeps the owner's Start for a pass", async () => {
+  const { store, provider, warn } = await house();
+  const ref = store.getAgent(id)!.runtimeRef!;
+  store.setAgentState(id, 'STOPPED');
+  const intent = JSON.stringify({ at, ref, host: 'h1' });
+  store.setAgentHold(id, 'owner-start', intent);
+  vi.spyOn(provider, 'status').mockImplementation(() => new Promise(() => {}));
+  const boot = createMonthlyBudgets({ store, providerFor: () => provider, trace: () => () => {}, inFlight: () => false,
+    tell: async () => true, chatReaches: () => false, secretOf: async () => '', startStopped: async () => ({ ok: true }),
+    applyModelToRuntime: async () => 'live', subscriptionRuntimeProblem: async () => undefined, pausedReplyEveryMs: 0, warn, bootStatusMs: 20 });
+  onTestFinished(() => boot.stop());
+  expect(await boot.settleOwnerStarts()).toEqual([]);
+  expect(store.agentHold(id, 'owner-start')).toBe(intent);
+  expect(store.getAgent(id)?.state).toBe('STOPPED');
+}, 2_000);
+
+// The boot's settle answers the agents it marked running, which the boot owes what follows a start.
+it("the boot's settle answers the agents whose owner's Start it found running and marked so", async () => {
+  const { store, service } = await house();
+  const ref = store.getAgent(id)!.runtimeRef!;
+  store.setAgentState(id, 'STOPPED');
+  store.setAgentHold(id, 'owner-start', JSON.stringify({ at, ref, host: 'h1' }));
+  expect(await service.settleOwnerStarts()).toEqual([id]);
+  expect(store.getAgent(id)?.state).toBe('RUNNING');
+  expect(store.agentHold(id, 'owner-start')).toBeUndefined();
 });

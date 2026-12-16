@@ -1,21 +1,24 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi, onTestFinished } from 'vitest';
+import * as classRoutes from '../src/api/agents/classRoutes.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { testWorld } from './helpers/testWorld.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { LOCAL_OWNER } from '../src/api/principal.js';
 import { fresh } from './helpers/oneAgentStore.js';
+import { deferred } from './helpers/agentRoutesWorld.js';
 import { routeWorld } from './helpers/unjailedRoutes.js';
 
 const OWNER = 'user-o';
 const H = { 'x-hatchabot-owner': OWNER };
 
-async function world() {
+async function world(beforeRegister?: (store: ReturnType<typeof testWorld>['store']) => void) {
   const { store, provider, f, register } = testWorld();
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', models: ['claude-sonnet-5', 'claude-fable-5'], secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } as any }, env: {} });
   await provider.start(runtimeRef);
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as any);
+  beforeRegister?.(store);
   await register();
   return { store, provider, f };
 }
@@ -75,6 +78,152 @@ describe('agent classes', () => {
     const b = (await f.inject({ method: 'POST', url: '/v1/agent-classes', headers: H, payload: { name: 'Heavy' } })).json().class.id;
     const ren = await f.inject({ method: 'PUT', url: `/v1/agent-classes/${b}`, headers: H, payload: { name: 'Light' } });
     expect(ren.statusCode).toBe(400);
+  });
+
+  it('lets a class owner edit a split-owner class while its foreign member still awaits recovery (HB-1819)', async () => {
+    const { store, f } = await world(store => {
+      store.upsertAgentClass({ id: 'light', ownerId: 'user-pond', name: 'Light', model: 'claude-sonnet-5' });
+      store.setAgentClassIf('a1', null, 'light');
+      store.setAgentHold('a1', 'class-detach', 'light');
+      vi.spyOn(store, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    });
+    onTestFinished(() => f.close());
+    const result = await f.inject({ method: 'PUT', url: '/v1/agent-classes/light', headers: { 'x-hatchabot-owner': 'user-pond' },
+      payload: { name: 'School' } });
+    expect(result.statusCode, result.body).toBe(200);
+    expect(result.json()).toMatchObject({ applied: 0, class: { name: 'School' } });
+    expect(store.agentHold('a1', 'class-detach')).toBe('light');
+    expect(store.getAgent('a1')?.model).toBeUndefined();
+  });
+
+  it('refuses a split-owner member’s foreign class like an absent one before reading settings or taking a hold or queue (HB-1829)', async () => {
+    const register = classRoutes.registerClassRoutes;
+    const registration = vi.spyOn(classRoutes, 'registerClassRoutes').mockImplementationOnce((app, ctx) => {
+      vi.spyOn(ctx.settings.sourceHolds, 'withSourceHold');
+      vi.spyOn(ctx.settings.classes, 'inClassQueue');
+      register(app, ctx);
+    });
+    onTestFinished(() => registration.mockRestore());
+    const { store, f } = await world();
+    onTestFinished(() => f.close());
+    const { sourceHolds, classes } = registration.mock.calls[0]![1].settings;
+    const owner = 'user-pond';
+    const classId = 'pond-class';
+    store.upsertAgentClass({ id: classId, ownerId: owner, name: 'Pond', aiProfileId: 'pond-source' });
+    expect(store.setAgentClassIf('a1', null, classId)).toBe(true);
+    const assign = () => f.inject({ method: 'POST', url: '/v1/agents/a1/class', headers: H, payload: { classId } });
+
+    // Start the owner's deletion as the assignment reads its destination.
+    const db = store.rawDb();
+    const prepare = db.prepare.bind(db);
+    let deletion: Promise<number> | undefined;
+    let startDelete = true;
+    const reads: string[] = [];
+    const statements = vi.spyOn(db, 'prepare').mockImplementation(sql => {
+      if (/SELECT .* FROM agent_classes/i.test(sql)) {
+        reads.push(sql);
+        if (startDelete) {
+          startDelete = false; // Delete now reads ownership synchronously during injection.
+          deletion = f.inject({ method: 'DELETE', url: '/v1/agent-classes/' + classId,
+            headers: { 'x-hatchabot-owner': owner } }).then(r => r.statusCode);
+        }
+      }
+      return prepare(sql);
+    });
+    const foreign = await assign();
+    expect(await deletion).toBe(200);
+    expect(foreign.statusCode).toBe(404);
+    expect(foreign.json()).toEqual({ error: 'No such class.' });
+    const firstRead = reads[0]!;
+    // Only the owner's delete reads settings, before and inside its queue.
+    const settingsRead = expect.stringMatching(/^SELECT \* FROM agent_classes\b/i);
+    expect(reads).toEqual([firstRead, firstRead, settingsRead, firstRead, settingsRead]);
+    reads.length = 0;
+    const absent = await assign();
+    expect([absent.statusCode, absent.body]).toEqual([foreign.statusCode, foreign.body]);
+    expect(reads).toEqual([firstRead]);
+    expect(sourceHolds.withSourceHold).not.toHaveBeenCalled();
+    // Only the owner's delete entered the queue, once.
+    expect(vi.mocked(classes.inClassQueue).mock.calls.map(([ids]) => ids)).toEqual([[classId]]);
+    statements.mockRestore();
+    expect(store.getAgentClass(classId)).toBeUndefined();
+    expect(firstRead).toMatch(/owner_id = \? AND id = \?/);
+    const plan = db.prepare('EXPLAIN QUERY PLAN ' + firstRead).all(OWNER, classId);
+    expect(plan).toEqual([expect.objectContaining({ detail: expect.stringMatching(/COVERING INDEX agent_classes_owner_id \(owner_id=\? AND id=\?\)/) })]);
+  });
+
+  it("HB-1832: foreign and missing deletes answer 404 outside the owner's busy class queue", async () => {
+    const editing = deferred();
+    const release = deferred();
+    const register = classRoutes.registerClassRoutes;
+    const registration = vi.spyOn(classRoutes, 'registerClassRoutes').mockImplementationOnce((app, ctx) => {
+      const classes = ctx.settings.classes;
+      const queue = classes.inClassQueue;
+      vi.spyOn(classes, 'inClassQueue').mockImplementationOnce((ids, work) => queue(ids, async () => {
+        editing.resolve();
+        await release.promise;
+        return work();
+      })).mockImplementation(() => { throw Error('A refused delete joined the queue'); });
+      register(app, ctx);
+    });
+    onTestFinished(() => registration.mockRestore());
+    const { store, f } = await world();
+    onTestFinished(() => f.close());
+    store.upsertAgentClass({ id: 'pantry', ownerId: OWNER, name: 'Pantry' });
+    const edit = f.inject({ method: 'PUT', url: '/v1/agent-classes/pantry', headers: H,
+      payload: { name: 'Kitchen' } }).then(response => response.statusCode);
+    await editing.promise;
+    try {
+      for (const id of ['pantry', 'absent']) {
+        const response = await f.inject({ method: 'DELETE', url: '/v1/agent-classes/' + id, headers: as('user-pond') });
+        expect(response.statusCode, response.body).toBe(404);
+        expect(response.json()).toEqual({ error: 'Not found' });
+      }
+      expect(registration.mock.calls[0]![1].settings.classes.inClassQueue).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve();
+      expect(await edit).toBe(200);
+    }
+    expect(store.getAgentClass('pantry')?.name).toBe('Kitchen');
+  });
+
+  it('HB-1832: an admitted delete rechecks ownership before revealing a pending detach, as at admission', async () => {
+    const caller = 'user-pond';
+    const register = classRoutes.registerClassRoutes;
+    const registration = vi.spyOn(classRoutes, 'registerClassRoutes').mockImplementationOnce((app, ctx) => {
+      const queue = ctx.settings.classes.inClassQueue;
+      vi.spyOn(ctx.settings.classes, 'inClassQueue').mockImplementationOnce((ids, work) => queue(ids, async () => {
+        // The id now belongs to the member's owner. Its refused detach is still due.
+        ctx.store.deleteAgentClass('pantry');
+        ctx.store.upsertAgentClass({ id: 'pantry', ownerId: OWNER, name: 'Pantry', model: 'claude-sonnet-5' });
+        ctx.store.setAgentClassIf('a1', null, 'pantry');
+        return work();
+      }));
+      register(app, ctx);
+    });
+    onTestFinished(() => registration.mockRestore());
+    const { store, f } = await world(store => {
+      store.upsertAgentClass({ id: 'pantry', ownerId: caller, name: 'Pantry', model: 'claude-sonnet-5' });
+      store.setAgentClassIf('a1', null, 'pantry');
+      store.setAgentHold('a1', 'class-detach', 'pantry');
+      vi.spyOn(store, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    });
+    onTestFinished(() => f.close());
+    const remove = (id: string, owner: string) => f.inject({ method: 'DELETE', url: '/v1/agent-classes/' + id, headers: as(owner) });
+    const missing = await remove('absent', caller);
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json()).toEqual({ error: 'Not found' });
+    const queued = await remove('pantry', caller);
+    const foreign = await remove('pantry', caller);
+    for (const response of [queued, foreign]) {
+      expect([response.statusCode, response.body]).toEqual([missing.statusCode, missing.body]);
+    }
+    expect(registration.mock.calls[0]![1].settings.classes.inClassQueue).toHaveBeenCalledTimes(1);
+    const owner = await remove('pantry', OWNER);
+    expect(owner.statusCode, owner.body).toBe(409);
+    expect(owner.json().error).toMatch(/busy.*try again/i);
+    expect(store.getAgentClass('pantry')?.ownerId).toBe(OWNER);
+    expect(store.agentHold('a1', 'class-detach')).toBe('pantry');
   });
 
   it('a class whose model the target source cannot run leaves the agent UNTOUCHED (no half-switch)', async () => {
@@ -196,6 +345,85 @@ describe('a set_class card from the Hatchabot agent (audit #097)', () => {
     broker.setMode(true);
     return broker;
   }
+
+  it.each(['source', 'destination', 'current class'] as const)('refuses a busy %s before a compatibility check can span the detach retry (HB-1819)', async busy => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const { store, provider, f } = await world(store => {
+      store.insertAIProfile({ ...store.getAIProfile('p1')!, id: 'p2', name: 'Garden plan', kind: 'subscription', model: 'claude-opus-5-5', models: ['claude-opus-5-5'] });
+      store.upsertAgentClass({ id: 'light', ownerId: OWNER, name: 'Light', aiProfileId: 'p2', model: 'claude-opus-5-5' });
+      store.upsertAgentClass({ ...store.getAgentClass('light')!, id: 'other', name: 'Other' });
+      store.insertAgent({ ...store.getAgent('a1')!, id: 'pond', name: 'Pond', slug: 'pond' });
+      store.setAgentModel('a1', 'claude-fable-5');
+      const drifting = busy === 'destination' ? 'pond' : 'a1';
+      store.setAgentClassIf(drifting, null, 'light');
+      store.setAgentHold(drifting, 'class-detach', 'light');
+      vi.spyOn(store, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    });
+    onTestFinished(() => f.close());
+    const readImage = provider.currentImageInfo.bind(provider);
+    const check = vi.spyOn(provider, 'currentImageInfo').mockImplementation(async image => {
+      await vi.advanceTimersByTimeAsync(10_000);
+      return { ...(await readImage(image)), openclawVersion: '2026.10.1' };
+    });
+    const response = await f.inject({ method: 'POST', url: '/v1/agents/a1/class', headers: H, payload: { classId: busy === 'source' ? 'other' : 'light' } });
+    expect(response.statusCode, response.body).toBe(409);
+    expect(response.json().error).toMatch(/pending detach/i);
+    expect(check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.getAgent('a1')?.classId).toBeUndefined();
+    expect(store.getAgent('a1')?.model).toBe('claude-fable-5');
+  });
+
+  it('checks membership again when a held member returns during the compatibility check (HB-1819)', async () => {
+    const { store, provider, f } = await world(store => {
+      store.insertAIProfile({ ...store.getAIProfile('p1')!, id: 'p2', kind: 'subscription', model: 'claude-opus-5-5' });
+      store.upsertAgentClass({ id: 'light', ownerId: OWNER, name: 'Light', aiProfileId: 'p2' });
+      store.insertAgent({ ...store.getAgent('a1')!, id: 'pond', name: 'Pond', slug: 'pond' });
+      store.setAgentClassIf('pond', null, 'light');
+      store.setAgentHold('pond', 'class-detach', 'light');
+      vi.spyOn(store, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    });
+    onTestFinished(() => f.close());
+    store.setAgentClassIf('pond', 'light', null);
+    const get = provider.currentImageInfo.bind(provider);
+    vi.spyOn(provider, 'currentImageInfo').mockImplementationOnce(async image => {
+      expect(store.setAgentClassIf('pond', null, 'light')).toBe(true);
+      return { ...(await get(image)), openclawVersion: '2026.10.1' };
+    });
+    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/class', headers: H, payload: { classId: 'light' } });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json().error).toMatch(/pending detach/i);
+    expect(store.getAgent('a1')?.classId).toBeUndefined();
+  });
+
+  it('refuses queued membership changes from the sheet, bulk Set class and the manager during recovery (HB-1819)', async () => {
+    const { store, f } = await world(store => {
+      for (const id of ['light', 'other']) store.upsertAgentClass({ id, ownerId: OWNER, name: id, model: 'claude-sonnet-5' });
+      store.insertAgent({ ...store.getAgent('a1')!, id: 'garden', name: 'Garden', slug: 'garden' });
+      store.setAgentClassIf('a1', null, 'light');
+      store.setAgentHold('a1', 'class-detach', 'light');
+      vi.spyOn(store, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    });
+    onTestFinished(() => f.close());
+    const before = [store.getAgent('a1'), store.getAgent('garden')];
+    // Bulk and the sheet both POST once per selected agent.
+    const assign = (id: string, classId: string | null) => f.inject({ method: 'POST', url: '/v1/agents/' + id + '/class', headers: H, payload: { classId } });
+    for (const [id, to] of [['a1', 'light'], ['garden', 'light'], ['a1', 'other'], ['a1', null]] as const) {
+      const reply = await assign(id, to);
+      expect(reply.statusCode, reply.body).toBe(409);
+      expect(reply.json().error).toMatch(/busy.*pending detach.*try again/i);
+    }
+    const broker = await brokerFor(f);
+    const card = await broker.handleTool('set_class', { agent: 'a1', class: 'light' }, WHO) as any;
+    const receipt = await broker.confirm(card.pending.confirmId, 'confirm', WHO);
+    expect(receipt.ok && receipt.text).toMatch(/busy.*pending detach.*try again/i);
+    const deleted = await f.inject({ method: 'DELETE', url: '/v1/agent-classes/light', headers: H });
+    expect(deleted.statusCode, deleted.body).toBe(409);
+    expect(store.getAgentClass('light')).toBeDefined();
+    expect([store.getAgent('a1'), store.getAgent('garden')]).toEqual(before);
+    expect(store.agentHold('a1', 'class-detach')).toBe('light');
+  });
 
   it('confirmed after the class changed, it applies nothing and says what changed; a fresh card applies the class as it is', async () => {
     const { store, f } = await world();

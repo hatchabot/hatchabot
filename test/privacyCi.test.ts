@@ -74,9 +74,9 @@ beforeEach(() => {
           create table memberships (channel_user_id text, display_name text);`);
   d.prepare('insert into agents values (?, ?)').run('Mapleford Helper', 'mapleford-helper');
   d.prepare('insert into agents values (?, ?)').run('Condo B', 'condo-b');
-  d.prepare('insert into accounts values (?, ?)').run('someone@example.org', '987654321');
+  d.prepare('insert into accounts values (?, ?)').run('someone@example.org', 'acctAA');
   d.prepare('insert into accounts values (?, ?)').run('owner@example.org', null);
-  d.prepare('insert into memberships values (?, ?)').run('123456789012', 'Quillon Varga');
+  d.prepare('insert into memberships values (?, ?)').run('membAA', 'Quillon Varga');
   d.close();
   env = join(dir, '.env');
   writeFileSync(env, `HATCHABOT_SECRET_KEY=${MADE_UP}\nHATCHABOT_AUTH=identity\n`);
@@ -366,7 +366,7 @@ describe('a value hidden in an encoding is found decoded (HB-0070)', () => {
 
   it('a typographic apostrophe splits words as a plain one does', () => {
     const d = new Database(db);
-    d.prepare('insert into memberships values (?, ?)').run('123456789013', "Ilse O'Rourke");
+    d.prepare('insert into memberships values (?, ?)').run('m2', "Ilse O'Rourke");
     d.close();
     const notes = join(dir, 'notes.md');
     writeFileSync(notes, '### Fixed\nThanks to Ilse O\u2019Rourke.\n');

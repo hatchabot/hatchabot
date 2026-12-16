@@ -33,6 +33,7 @@ async function crossDaemonWorld(): Promise<{ w: World; target: MockProvider; dep
   w.provider.daemonId = async () => 'daemon-source';
   target.daemonId = async () => 'daemon-target';
   const deps = {
+    afterStart: () => {},
     store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: channelStub,
     source: w.provider, target, sleep: async () => {},
   };
@@ -172,6 +173,7 @@ describe('moveAgentToHost — across two daemons', () => {
     });
     const target = new MockProvider({ failOn: 'provision' });
     const deps = {
+      afterStart: () => {},
       store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: channelStub,
       source: w.provider, target, sleep: async () => {},
     };
@@ -189,7 +191,7 @@ describe('moveAgentToHost — across two daemons', () => {
     const w = await makeWorld();
     w.store.insertHost({ id: 'h2', ownerId: w.owner, kind: 'cloud', provider: 'mock', name: 'Runner', settings: {}, createdAt: 'now' });
     const target = new MockProvider({ failOn: 'provision' });
-    const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: channelStub, source: w.provider, target, sleep: async () => {} };
+    const deps = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: channelStub, source: w.provider, target, sleep: async () => {} };
     const id = await seedRunningAgent(w);
     const start = w.provider.start.bind(w.provider);
     w.provider.start = async () => { throw new Error('the port is taken'); };
@@ -217,7 +219,7 @@ describe('moveAgentToHost — across two daemons', () => {
     const w = await makeWorld();
     w.store.insertHost({ id: 'h2', ownerId: w.owner, kind: 'cloud', provider: 'mock', name: 'Runner', settings: {}, createdAt: 'now' });
     const target = new MockProvider({ failOn: 'provision' });
-    const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: channelStub, source: w.provider, target, sleep: async () => {} };
+    const deps = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: channelStub, source: w.provider, target, sleep: async () => {} };
     const id = await seedRunningAgent(w);
     w.store.setAgentState(id, 'STOPPED');
     await moveAgentToHost(deps, id, 'h2').catch(() => {});
@@ -234,7 +236,7 @@ describe('moveAgentToHost — across two daemons', () => {
     const id = await seedRunningAgent(w);
     const start = w.provider.start.bind(w.provider);
     w.provider.start = async () => { throw new Error('the port is taken'); };
-    const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: channelStub, source: w.provider, target: bad, sleep: async () => {} };
+    const deps = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: channelStub, source: w.provider, target: bad, sleep: async () => {} };
     await moveAgentToHost(deps, id, 'h2').catch(() => {});
     expect(w.store.getAgent(id)!.stateReason).toMatch(/did not start again/);
     w.provider.start = start;
@@ -394,7 +396,7 @@ it('host move quiesces a stale STOPPED record before snapshot',async()=>{
  let copiedRunning=false;const exp=w.provider.exportState.bind(w.provider);
  w.provider.exportState=async r=>{copiedRunning=(await w.provider.status(r)).phase==='running';return exp(r);};
  try {
-  await moveAgentToHost({store:w.store,operations:quietOperations(w.store), opsDoor: NO_OPS_DOOR,secrets:w.secrets,channel:w.channel,source:w.provider,target,sleep:async()=>{}},id,'h2');
+  await moveAgentToHost({ afterStart: () => {}, store:w.store,operations:quietOperations(w.store), opsDoor: NO_OPS_DOOR,secrets:w.secrets,channel:w.channel,source:w.provider,target,sleep:async()=>{}},id,'h2');
   expect(copiedRunning).toBe(false);
   expect(await w.provider.status(ref)).toMatchObject({phase:'absent'});
  } finally {await w.f.close();}
@@ -448,7 +450,7 @@ describe('moving between machines on this Hatchabot (audit #081, #085, #086, #08
     await w.secrets.put('ai/p2', 'made-up-second-credential');
     w.store.setAgentAIProfile(id, 'p2');
     const target = new MockProvider({ failOn: 'start' });
-    await expect(moveAgentToHost({ ...base, source: w.provider, target }, id, 'h2')).rejects.toThrow(/rolled back/);
+    await expect(moveAgentToHost({ afterStart: () => {}, ...base, source: w.provider, target }, id, 'h2')).rejects.toThrow(/rolled back/);
     expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h1', state: 'RUNNING', aiProfileId: 'p2', appliedProfileId: 'p1', appliedModel: 'claude-opus-4-8' });
   });
 
@@ -458,7 +460,7 @@ describe('moving between machines on this Hatchabot (audit #081, #085, #086, #08
     runner(w, '2');
     const target = runner(w, '3');
     w.store.setAgentHost(id, 'h2');
-    const base = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {} };
+    const base = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {} };
     setStepHookForTests((_op, step) => { if (step === 'host-flipped') throw new SimulatedCrash(); });
     await expect(moveAgentToHost({ ...base, source: w.provider, target }, id, 'h3')).rejects.toBeInstanceOf(SimulatedCrash);
     setStepHookForTests(undefined);
@@ -520,7 +522,7 @@ describe('moving between machines on this Hatchabot (audit #081, #085, #086, #08
     await w.provider.stop(ref);
     w.store.setAgentState(id, 'STOPPED');
     const target = runner(w, '2');
-    const moved = await moveAgentToHost({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2');
+    const moved = await moveAgentToHost({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2');
     expect(moved.state).toBe('STOPPED');
     expect(hasHookRun(target)).toBe(false);
     expect(w.store.getAgent(id)?.rebuildHookDue).toBeTruthy();
@@ -533,7 +535,7 @@ describe('moving between machines on this Hatchabot (audit #081, #085, #086, #08
     const w = await world();
     const id = await seedRunningAgent(w);
     const target = runner(w, '2');
-    await moveAgentToHost({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2');
+    await moveAgentToHost({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2');
     expect(hasHookRun(target)).toBe(true);
     expect(w.store.getAgent(id)?.rebuildHookDue).toBeUndefined();
   });

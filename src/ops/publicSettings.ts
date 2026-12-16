@@ -5,10 +5,14 @@ import { promisify } from 'node:util';
 
 export const PUBLIC_SETTINGS = ['HATCHABOT_PUBLIC_ACCESS', 'HATCHABOT_PUBLIC_ACCESS_URL', 'AGENTCLAW_PUBLIC_ACCESS', 'AGENTCLAW_PUBLIC_ACCESS_URL'];
 
-/** Read back what the service manager would load. Only the verdict comes out of the reader. */
-export async function verifyPublicSettingsOff(path: string, platform = process.platform, node = process.execPath): Promise<void> {
+/**
+ * Read back what the service manager would load. Only the verdict comes out of
+ * the reader. `timeoutMs`: how long the reader may take (the stop gives it what
+ * it has left: HB-1750).
+ */
+export async function verifyPublicSettingsOff(path: string, platform = process.platform, node = process.execPath, timeoutMs = 4000): Promise<void> {
   const run = promisify(execFile);
-  const options = { timeout: 4000, env: { PATH: '/usr/bin:/bin' } };
+  const options = { timeout: Math.max(1, Math.floor(timeoutMs)), env: { PATH: '/usr/bin:/bin' } };
   let verdict: string;
   if (platform === 'darwin') {
     // The launchd job sources the file with bash. Only pass a snapshot whose lines are

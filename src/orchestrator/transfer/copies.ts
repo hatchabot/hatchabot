@@ -1,3 +1,4 @@
+import { requireSettledClass } from '../coordination/classDetach.js';
 import { randomUUID } from 'node:crypto';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import type { Agent, Host } from '../../domain/types.js';
@@ -8,7 +9,7 @@ import { markBusy, whileBusy } from '../coordination/busy.js';
 import { claimFirstContact } from '../members/claim.js';
 import { modelOverrideProblem } from '../../domain/sourceRules.js';
 import { generateDeployKey } from '../apps/gitSource.js';
-import { moveIdFrom, receiveMove } from './migrate.js';
+import { receiveMove } from './migrate.js';
 import { beginOperation, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { exportTemplate, importTemplate, LEGACY_TEMPLATE_FORMAT, readCloneMemory, readTemplate, TEMPLATE_FORMAT } from './template.js';
@@ -46,7 +47,7 @@ export const imageChoice = (q: string | undefined, mayBuild: boolean) => ({
  */
 export interface Copies {
   /** The whole agent as a file, under its busy flag for the whole read (exportAgent). */
-  download(agent: Agent): Promise<{ filename: string; data: Buffer; dropped: string[] }>;
+  download(agent: Agent, machineOwner?: boolean): Promise<{ filename: string; data: Buffer; dropped: string[] }>;
   /** Its template, with what it mentions (`personal`) and the files changed outside the editor (`edited`). */
   template(agent: Agent, includeMemory: boolean): ReturnType<typeof exportTemplate>;
   /** What a template would mention, without making it. */
@@ -56,7 +57,7 @@ export interface Copies {
   /** Is this file a template (else a full copy)? Read off the event loop where it must be read whole (peekFormat). */
   isTemplate(data: Buffer): Promise<boolean>;
   /** Restore a full copy as the same agent, on `host` (importAgent): its bot, members and memory. */
-  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer, o: { ownerId: string; aiProfileId?: string; image?: string; onOperation: (id: string) => void; onEnvLeftOut?: (names: string[]) => void }): Promise<Agent>;
+  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer, o: { ownerId: string; aiProfileId?: string; image?: string; recordMoveOperation?: (id: string) => void; onOperation: (id: string, agentId: string) => void; onEnvLeftOut?: (names: string[]) => void }): Promise<Agent>;
   /** A template stood up as a fresh agent the importer owns, with its setup answers' credentials and repo bindings. */
   importTemplateFile(host: { id: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; name?: string; values?: Record<string, string>; onRow?: () => void; webOnly?: boolean }): Promise<{ agent: Agent; needs: unknown }>;
   /**
@@ -110,6 +111,11 @@ export interface CopiesDeps {
   logError: (detail: Record<string, unknown>, msg: string) => void;
   /** An agent's core-files turn (the agent files service's, files.ts): the one its definition's writes take. */
   withCoreFilesTurn: <T>(agentId: string, fn: () => Promise<T>) => Promise<T>;
+  /**
+   * What a Start runs once it is up (the after-start's startHooksFor), for a
+   * full copy restored running: its waiting app install among it (HB-1756).
+   */
+  afterStart: (agentId: string) => void;
 }
 
 export function createCopies(deps: CopiesDeps): Copies {
@@ -260,14 +266,16 @@ export function createCopies(deps: CopiesDeps): Copies {
     // It stops a running agent for the copy and starts it again when the
     // copy fails. A restart in the copy left it stopped with no file: kept
     // from before the stop, the next start starts it again (HB-1479).
-    download: (agent) => whileBusy(agent.id, 'download', async () => {
-      const kept = store.getAgent(agent.id)?.state === 'RUNNING' ? randomUUID() : undefined;
+    download: (agent, machineOwner) => whileBusy(agent.id, 'download', async () => {
+      const current = store.getAgent(agent.id);
+      if (current) requireSettledClass(store, current);
+      const kept = current?.state === 'RUNNING' ? randomUUID() : undefined;
       if (kept) store.setAgentHold(agent.id, 'download-stop', kept);
       try {
         return await exportAgent(
           { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel, opsDoor: NO_OPS_DOOR,
-            log: trace(agent.id) },
-          agent.id,
+            log: trace(agent.id), afterStart: deps.afterStart },
+          agent.id, undefined, machineOwner,
         );
       } finally {
         if (kept) store.clearAgentHold(agent.id, 'download-stop', kept);
@@ -281,7 +289,7 @@ export function createCopies(deps: CopiesDeps): Copies {
       return { personal, edited };
     },
 
-    receiveMove: (moveHeader, ownerId) => receiveMove(store, moveIdFrom(moveHeader), ownerId),
+    receiveMove: (moveHeader, ownerId) => receiveMove(store, moveHeader, ownerId),
 
     isTemplate: async (data) => [TEMPLATE_FORMAT, LEGACY_TEMPLATE_FORMAT].includes(await peekFormat(data) as string),
 
@@ -291,7 +299,7 @@ export function createCopies(deps: CopiesDeps): Copies {
       { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(host.id), channel: deps.channel, log: trace(), embedder: deps.embedder() },
       body,
       { ownerId: o.ownerId, aiProfileId: o.aiProfileId, hostId: host.id, ...imageChoice(o.image, store.ownsHost(host, o.ownerId)), verifyToken: deps.verifyImportedToken,
-        onOperation: o.onOperation, onEnvLeftOut: o.onEnvLeftOut, watchOwner: watchImportedOwner },
+        recordMoveOperation: o.recordMoveOperation, onOperation: o.onOperation, onEnvLeftOut: o.onEnvLeftOut, watchOwner: watchImportedOwner, afterStart: deps.afterStart },
     ),
 
     importTemplateFile: async (host, body, o) => {

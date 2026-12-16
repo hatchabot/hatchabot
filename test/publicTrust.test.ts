@@ -380,7 +380,7 @@ describe('who a public request acts as', () => {
     const owner = await h.addAccount('owner', { owner: true });
     await h.sessions.publicAccess.evaluate();
     const now = Date.now();
-    const card = (id: string, method: string, path: string) => h!.store.putMgmtProposal({
+    const card = (id: string, method: string, path: string) => h!.store.mgmtCards.putMgmtProposal({
       id, ownerId: owner.id, chatId: 0, fromUserId: 0, messageId: 0, tool: 'x',
       resolved: { rest: { call: { method, path, body: {} }, card: 'A change' } },
       summary: 'A change', createdAtMs: now, expiresAtMs: now + 3600_000, status: 'pending', source: 'agent',

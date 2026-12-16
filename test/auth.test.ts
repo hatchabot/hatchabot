@@ -124,7 +124,7 @@ describe('CLI tokens', () => {
     const app = Fastify();
     await registerInstallSignIn(app, {
       password: 'pw', secret: SECRET, mode: 'password',
-      cliTokenOwner: (t) => store.ownerForCliToken(t),
+      cliToken: (t) => store.resolveCliToken(t),
     });
     app.get('/v1/whoami', async (req) => principalOf(req));
 

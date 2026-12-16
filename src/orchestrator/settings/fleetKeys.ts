@@ -1,4 +1,4 @@
-import type { SecretStore } from '../../secrets/secretStore.js';
+import { SecretNotFoundError, type SecretStore } from '../../secrets/secretStore.js';
 
 /**
  * Fleet-wide search key (Brave), following the media-key pattern: stored
@@ -8,6 +8,13 @@ import type { SecretStore } from '../../secrets/secretStore.js';
  * Verified in the runtime dist that OpenClaw reads this name (2026-09-04).
  */
 export const SEARCH_KEY_REF = 'media/brave-api-key';
+
+export function currentSearchKey(secrets: Pick<SecretStore, 'get'>) {
+  return secrets.get(SEARCH_KEY_REF).catch((err) => {
+    if (err instanceof SecretNotFoundError) return undefined;
+    throw err;
+  });
+}
 
 /** SecretStore ref for the fleet-wide media-understanding key (Gemini) —
  *  voice-note transcription for every agent. See buildRuntimeSpec. */

@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import { putPath, readerHome, readerOptions } from './helpers/scriptEnv.js';
 import { consoleActivity, cronJobOfKey, cronRunsSignature, markQuietTasks, quietTaskIds, sessionsReadShell } from '../src/orchestrator/conversation/unread.js';
 
 describe('unread: what counts as console activity', () => {
@@ -63,12 +63,14 @@ describe('a conversation known only by its origin (#58)', () => {
 
 describe('reading the session records', () => {
   it('reads the agent SQLite first, the sessions.json an upgrade left behind only when the store has no session table (review, 2026-10-22)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-unread-both-'));
+    const root = readerHome('hb-unread-both-');
     try {
       const base = join(root, 'agents', 'to-do-agent');
       mkdirSync(join(base, 'sessions'), { recursive: true });
       mkdirSync(join(base, 'agent'), { recursive: true });
-      const sh = () => execFileSync('sh', ['-c', sessionsReadShell('to-do-agent').replaceAll('/home/node/.openclaw', root)], { encoding: 'utf8' });
+      // The fixture folder is the shell's cwd and named `.`: its own name is never in the source (HB-1771).
+      const opts = readerOptions(root);
+      const sh = () => execFileSync('sh', ['-c', putPath(sessionsReadShell('to-do-agent'), '/home/node/.openclaw', '.')], { ...opts, env: { ...opts.env, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` } });
       expect(sh()).toBe('{}');
       writeFileSync(join(base, 'sessions', 'sessions.json'), JSON.stringify({ 'agent:to-do-agent:main': { updatedAt: 1 } }));
       expect(JSON.parse(sh())).toEqual({ 'agent:to-do-agent:main': { updatedAt: 1 } });

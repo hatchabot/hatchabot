@@ -1,3 +1,9 @@
+import { capabilityContainer } from './helpers/capabilityContainer.js';
+import { capabilityShell } from '../src/openclaw/capabilityRead.js';
+import { MemSecrets } from './helpers/memSecrets.js';
+import { SEARCH_KEY_REF } from '../src/orchestrator/settings/fleetKeys.js';
+import { createHash } from 'node:crypto';
+import { capabilitySettings } from '../src/orchestrator/health/capabilities.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
@@ -36,11 +42,12 @@ interface World {
   agent(id: string, opts?: { owner?: string; state?: Agent['state'] }): Agent;
 }
 
-function world(opts: { timers?: { bootMs: number; everyMs: number } } = {}): World {
-  const store = new Store(new Database(':memory:'));
-  store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+function world(opts: { secrets?: MemSecrets; path?: string; probe?: RuntimeProvider['execShell']; timers?: { bootMs: number; everyMs: number } } = {}): World {
+  const store = new Store(new Database(opts.path ?? ':memory:'));
+  if (!store.getHost('h1')) store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   const w = { store, live: new Map(), updates: [], measured: [], traced: [], warned: [], inFlight: new Set() } as unknown as World;
   const provider = {
+    execShell: opts.probe,
     resources: {
       updateMemory: async (ref: string, memory: string, swap?: string) => {
         w.updates.push(ref);
@@ -53,7 +60,7 @@ function world(opts: { timers?: { bootMs: number; everyMs: number } } = {}): Wor
     execShellOnVolume: async (ref: string) => { w.measured.push(ref); return { code: 0, stdout: '4096\n', stderr: '' }; },
   } as unknown as RuntimeProvider;
   w.svc = createHealthChecks({
-    store,
+    store, secrets: opts.secrets ?? new MemSecrets(),
     providerFor: () => provider,
     trace: (agentId) => (event) => { w.traced.push({ event, agentId }); },
     inLimitsTurn: (_id, fn) => fn(),
@@ -117,6 +124,63 @@ describe('the Setup log and Activity', () => {
   });
 });
 
+it('derives the expected search key, memory engine, optional plugins and added commands from this agent', () => {
+  const w = world();
+  const agent = w.agent('garden');
+  expect(capabilitySettings(w.store, agent, null)).toMatchObject({ memory: 'local', plugins: ['active-memory', 'memory-core', 'llama-cpp'], tools: ['gog'] });
+  expect(capabilitySettings(w.store, { ...agent, curatedSkills: [] }, null).tools).toEqual([]);
+  w.store.recordAppliedSearchKey(agent.id, 'none');
+  expect(capabilitySettings(w.store, agent, null).searchPolicy).toEqual({ own: [], fleetOn: true, fleetKey: undefined, awaitingFleetKey: false });
+  w.store.recordAppliedSearchKey(agent.id, 'own');
+  w.store.insertChannel({ id: 'chat', kind: 'slack', agentId: agent.id, accountId: 'app', secretRef: 'fixture', deepLink: '', createdAt: 'now' });
+  const enabled = { ...agent, embedMode: 'shared' as const, browser: true, curatedSkills: ['gog'] };
+  expect(capabilitySettings(w.store, enabled, null)).toMatchObject({ searchPolicy: { fleetOn: true }, memory: 'openai-compatible', channels: [{ kind: 'slack', accountId: 'hatchabot' }],
+    plugins: ['active-memory', 'memory-core', 'browser', 'slack'], tools: ['gog'] });
+  expect(capabilitySettings(w.store, { ...enabled, ops: true }, null).searchPolicy).toBeUndefined();
+});
+
+it('checks only running agents, preserves an unread finding, and records one event at each change', async () => {
+  const probe = vi.fn<RuntimeProvider['execShell']>();
+  const w = world({ probe });
+  const a = w.agent('garden');
+  w.agent('hall', { state: 'STOPPED' });
+  w.agent('porch', { state: 'STOPPED' });
+  w.store.setHibernated('porch', 'now');
+  w.store.recordAppliedSearchKey(a.id, 'own');
+  const check = async (pieces: object) => {
+    probe.mockResolvedValue({ code: 0, stdout: JSON.stringify(pieces), stderr: '' });
+    await w.svc.capabilitySweep();
+  };
+  await check({ expectedSearch: 'brave', search: false });
+  await check({ expectedSearch: 'brave', search: false });
+  await check({});
+  const why = "Brave search isn't loaded";
+  expect(w.store.agentHold(a.id, 'capability-alerts')).toBe(JSON.stringify({ search: why }));
+  expect(w.svc.timeline(a, 10).events.map(e => [e.event, e.label])).toEqual([['capability.missing', why]]);
+  w.store.setAgentAttentionAck(a.id, 'capability:' + why);
+  await check({ expectedSearch: 'brave', search: true });
+  await check({ expectedSearch: 'brave', search: true });
+  expect(w.store.agentHold(a.id, 'capability-alerts')).toBeUndefined();
+  expect(w.store.getAgent(a.id)?.attentionAck).toBeUndefined();
+  expect(w.svc.timeline(a, 10).events.map(e => e.event)).toEqual(['capability.fixed', 'capability.missing']);
+  expect(probe.mock.calls.map(([ref]) => ref)).toEqual(Array(5).fill(a.runtimeRef));
+  expect(probe.mock.calls.every(([, , opts]) => Number(opts?.timeoutMs) > 0)).toBe(true);
+  expect(w.svc.feed(OTHER, 10, a.id)).toEqual([]);
+});
+
+it('clears the missing search package when it is installed even with activation still unknown', async () => {
+  const probe = vi.fn<RuntimeProvider['execShell']>();
+  const w = world({ probe });
+  const a = w.agent('garden');
+  w.store.recordAppliedSearchKey(a.id, 'own');
+  for (const installed of [false, true]) {
+    probe.mockResolvedValue({ code: 0, stderr: '', stdout: JSON.stringify({ expectedSearch: 'brave', searchInstalled: installed }) });
+    await w.svc.capabilitySweep();
+    expect(!!w.store.agentHold(a.id, 'capability-alerts')).toBe(!installed);
+  }
+  expect(w.svc.timeline(a, 10).events.map(e => e.event)).toEqual(['capability.fixed', 'capability.missing']);
+});
+
 describe('the posture', () => {
   it('compares with the owner\'s last snapshot before today, and only says so when there was one', () => {
     const w = world();
@@ -177,13 +241,13 @@ describe('the limits check', () => {
 
   it('a runner whose docker does not answer leaves its agents counted as not read (HB-1106)', async () => {
     const store = new Store(new Database(':memory:'));
-    store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+    if (!store.getHost('h1')) store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Agent a1', slug: 'a1', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now', runtimeRef: 'rt-a1' } as never);
     const provider = {
       resources: { updateMemory: async () => {}, memoryLimitsLive: async () => { throw new Error('cannot connect to the Docker daemon'); }, compressedSwap: async () => undefined },
     } as unknown as RuntimeProvider;
     const svc = createHealthChecks({
-      store, providerFor: () => provider, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {},
+      store, secrets: new MemSecrets(), providerFor: () => provider, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {},
     });
     const sum = await svc.limitsCheck();
     expect(sum).toMatchObject({ checked: 0, unread: 1 });
@@ -208,7 +272,7 @@ describe('the limits check', () => {
         compressedSwap: async () => undefined,
       },
     }) as unknown as RuntimeProvider;
-    const svc = createHealthChecks({ store, providerFor: prov, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {} });
+    const svc = createHealthChecks({ store, secrets: new MemSecrets(), providerFor: prov, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {} });
     let sum = await svc.limitsCheck();
     expect(sum).toMatchObject({ checked: 0, unread: 0, away: 2, noContainer: 1 });
     expect(limitsCheckLine(sum)).toEqual({ level: 'ok', text: expect.stringMatching(/: 0 agents checked; not checked now: 2 agents on a machine that is not answering \(asleep or offline\), 1 stopped agent with no container yet \(made when it starts\)$/) });
@@ -242,10 +306,10 @@ esac
 exit 0
 `, { mode: 0o755 });
       const store = new Store(new Database(':memory:'));
-      store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'docker', name: 'box', settings: {}, createdAt: 'now' });
+      if (!store.getHost('h1')) store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'docker', name: 'box', settings: {}, createdAt: 'now' });
       for (const id of ['s1', 's2']) store.insertAgent({ id, ownerId: OWNER, name: `Agent ${id}`, slug: id, state: 'STOPPED', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now', runtimeRef: `docker://hatchabot-${id}-4141abcd` } as never);
       const prov = new LocalDockerProvider({ volumeEvent: () => {}, docker: join(d, 'docker'), image: 'test-image:latest' });
-      const svc = createHealthChecks({ store, providerFor: () => prov, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {} });
+      const svc = createHealthChecks({ store, secrets: new MemSecrets(), providerFor: () => prov, trace: () => () => {}, inLimitsTurn: (_id, fn) => fn(), inFlight: () => false, limitsCheckFile: undefined, warn: () => {} });
       // Pruned: docker names each one it has not got.
       writeFileSync(mode, 'gone');
       let sum = await svc.limitsCheck();
@@ -300,4 +364,114 @@ describe('the limits check\'s timers', () => {
     w.svc.stop();
     expect(vi.getTimerCount()).toBe(0);
   });
+});
+
+it('bounds timeline and findings, retaining the previous tools when the inventory or result overflows', async () => {
+  const probe = vi.fn<RuntimeProvider['execShell']>();
+  const w = world({ probe });
+  const agent = w.agent('garden');
+  const sweep = async (addedTools: string[], extras = {}) => {
+    probe.mockResolvedValue({ code: 0, stderr: '', stdout: JSON.stringify({
+      addedTools, ...Object.fromEntries(addedTools.map(tool => ['tool.' + tool, false])), ...extras,
+    }) });
+    await w.svc.capabilitySweep();
+  };
+  const tools = Array.from({ length: 24 }, (_, i) => 'command' + i);
+  w.store.recordEvent(agent.id, 'agent.started');
+  await sweep(tools);
+  const prior = w.store.agentHold(agent.id, 'capability-alerts');
+  expect(Object.keys(JSON.parse(prior!))).toHaveLength(24);
+  await sweep(Array.from({ length: 100 }, (_, i) => 'different' + i), { 'tool.command0': true });
+  await sweep([], { private: 'x'.repeat(32769) });
+  expect(w.store.agentHold(agent.id, 'capability-alerts')).toBe(prior);
+  expect(w.svc.timeline(agent, 200).events.map(e => e.event)).toEqual(['capability.missing', 'agent.started']);
+});
+
+it('bounds a second sweep waiting for a pending check without starting an overlapping read', async () => {
+  vi.useFakeTimers();
+  let finish!: () => void;
+  const probe = vi.fn<RuntimeProvider['execShell']>().mockImplementation(() => new Promise(resolve => {
+    finish = () => resolve({ code: 0, stdout: '{}', stderr: '' });
+  }));
+  const w = world({ probe });
+  w.agent('garden');
+  const first = w.svc.capabilitySweep();
+  await vi.advanceTimersByTimeAsync(0);
+  let settled = false;
+  const second = w.svc.capabilitySweep().then(() => { settled = true; });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(settled).toBe(false);
+  expect(probe).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(41000);
+  expect(settled).toBe(true);
+  expect(probe).toHaveBeenCalledTimes(1);
+  await second;
+  finish();
+  await first;
+});
+
+it('retains an unknown chat finding across restart only for the same account', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'hb-capability-db-'));
+  const path = join(folder, 'test.db');
+  const probe = vi.fn<RuntimeProvider['execShell']>();
+  let w = world({ path, probe });
+  try {
+    const a = w.agent('garden');
+    const attach = (accountId: string) => w.store.insertChannel({ id: accountId, kind: 'telegram', agentId: a.id, accountId, secretRef: 'fixture', deepLink: '', createdAt: 'now' });
+    attach('first-bot');
+    probe.mockResolvedValue({ code: 0, stderr: '', stdout: '{"connected.telegram":false,"route.telegram":false}' });
+    await w.svc.capabilitySweep();
+    w.store.rawDb().close();
+    w = world({ path, probe });
+    probe.mockResolvedValue({ code: 0, stderr: '', stdout: '{}' });
+    await w.svc.capabilitySweep();
+    expect(w.store.agentHold(a.id, 'capability-alerts')).toContain("Telegram isn't connected");
+    w.store.deleteChannelForAgent(a.id);
+    attach('next-bot');
+    await w.svc.capabilitySweep();
+    expect(w.store.agentHold(a.id, 'capability-alerts')).toBeUndefined();
+    expect(w.svc.timeline(a, 10).events.map(e => e.event)).toEqual(['capability.fixed', 'capability.missing']);
+  } finally { w.store.rawDb().close(); rmSync(folder, { recursive: true, force: true }); }
+});
+
+it('uses the watcher selection for a rotated fleet key and a manually configured provider', () => {
+  const w = world();
+  const a = w.agent('garden');
+  w.store.recordAppliedSearchKey(a.id, 'fleet');
+  const mark = createHash('sha256').update('new fixture').digest('hex').slice(0, 16);
+  const report = (provider: string, held: string, fleetKey?: string) => {
+    const { stdout } = capabilityContainer(capabilityShell(capabilitySettings(w.store, a, fleetKey)), {
+      'gateway call config.get --params {} --json': { valid: true, config: { tools: { web: { search: { provider } } } } },
+      'plugins list --json': [{ id: 'duckduckgo', enabled: true, status: 'loaded' }],
+      'health --json --timeout 8000': { plugins: { loaded: ['duckduckgo'], errors: [] } },
+    }, { BRAVE_API_KEY: held });
+    return JSON.parse(stdout);
+  };
+  expect(report('duckduckgo', 'old fixture').expectedSearch).toBeUndefined();
+
+  expect(report('duckduckgo', 'old fixture', mark)).toMatchObject({ expectedSearch: 'duckduckgo', search: true });
+  expect(report('duckduckgo', 'new fixture', mark)).toMatchObject({ expectedSearch: 'brave', search: false });
+  const manual = report('gemini', 'new fixture', mark);
+  expect(manual.expectedSearch).toBeNull();
+  expect(manual.search).toBeUndefined();
+});
+
+it('uses the current fleet key before a quota check saves its new fingerprint', async () => {
+  const secrets = new MemSecrets();
+  await secrets.put(SEARCH_KEY_REF, 'new fixture');
+  const w = world({ secrets, probe: async (_ref, script) => {
+    const { stdout } = capabilityContainer(script, {
+      'gateway call config.get --params {} --json': { valid: true, config: { tools: { web: { search: {} } } } },
+      'plugins list --json': [{ id: 'brave' }],
+      'health --json --timeout 8000': { plugins: { loaded: [], errors: [] } },
+    }, { BRAVE_API_KEY: 'new fixture' });
+    return { code: 0, stdout, stderr: '' };
+  } });
+  const agent = w.agent('garden');
+  w.store.recordAppliedSearchKey(agent.id, 'fleet');
+  const keyMark = createHash('sha256').update('old fixture').digest('hex').slice(0, 16);
+  w.store.setOwnerPref('__machine__', 'webSearch', JSON.stringify({ active: 'brave', keyMark }));
+  await w.svc.capabilitySweep();
+  expect(w.store.agentHold(agent.id, 'capability-alerts')).not.toContain('DuckDuckGo');
+  expect(await w.svc.check(agent, false, true)).toMatchObject({ search: 'brave', checks: { searchInstalled: true, search: null } });
 });

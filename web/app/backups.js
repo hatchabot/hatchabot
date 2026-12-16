@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: loadBackups, v2LoadReadinessPaint, v2PaintRecovery, v2Readiness, v2RecoveryOf */
+/* offers: loadBackups, v2Readiness, v2RecoveryOf */
 
 let bkPollTimer = null;
 
@@ -67,7 +67,7 @@ async function loadBackups() {
         </div>`;
       });
       return html`<div style="padding:8px 0;border-top:1px solid var(--line)">
-        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:10px">
+        <div class="phone-wrap" style="display:flex;align-items:baseline;justify-content:space-between;gap:10px">
           <div><b>${b.date}</b> · ${fmtBytes(b.sizeBytes)} · ${b.volumes.length} agent${b.volumes.length === 1 ? '' : 's'}${warn}</div>
           ${b.foreign ? '' : html`<button class="hbtn" ${onAction('click', 'pruneBackup', [`${b.date ?? ''}`])}>Delete set</button>`}
         </div>
@@ -116,26 +116,28 @@ async function pruneBackup(date) {
 
 // Hard gate: restoring overwrites the agent's ENTIRE memory with the backup and
 // discards everything since. Make the owner type the name to mean it.
-async function restoreFromBackup(agentId, date, name) {
-  const typed = await askText(
+async function restoreFromBackup(agentId, date, name, opening = $('aiDlg')) {
+  const request = openingRequest(opening);
+  const typed = await request.text(
     `Restore “${name}” from the ${date} backup?\n\n` +
     `This REPLACES the agent's entire memory with that night's copy and ` +
     `DISCARDS everything it has learned since. The agent is stopped for the ` +
     `swap and restarted after.\n\n` +
     `Type the agent's name to confirm:`,
-    { value: '' },
   );
-  if (typed === null) return;
+  if (!request.ok() || typed === null) return;
   if (typed.trim() !== name) { toast('Name did not match — restore cancelled.', 8000); return; }
   try {
     let r;
-    try { r = await api('/v1/backups/restore', { method: 'POST', body: { agentId, date } }); }
-    catch (e) {
+    try { r = await api('/v1/backups/restore', { signal: request.signal, requestSession: request, method: 'POST', body: { agentId, date } }); }
+    catch (e) { if (!request.ok()) return;
       // A set made by another install or under an earlier key: the server says why, and goes ahead on a yes.
       if (e.code !== 'other_key') throw e;
-      if (!await askConfirm(`${e.message}\n\nRestore “${name}” from it anyway?`)) { toast('Not restored.', 6000); return; }
-      r = await api('/v1/backups/restore', { method: 'POST', body: { agentId, date, otherKey: true } });
+      if (!await request.confirm(`${e.message}\n\nRestore “${name}” from it anyway?`)) { if (request.ok()) toast('Not restored.', 6000); return; }
+      if (!request.ok()) return;
+      r = await api('/v1/backups/restore', { signal: request.signal, requestSession: request, method: 'POST', body: { agentId, date, otherKey: true } });
     }
+    if (!request.ok()) return;
     // Since v2.156.0 it goes on on the server (202); how it ended — and what
     // putting its current bot and members back undid — comes as a toast.
     if (r?.operation?.status === 'held') {
@@ -155,8 +157,8 @@ async function restoreFromBackup(agentId, date, name) {
       toast(`Restored “${name}” from ${date}${r.running ? ' — restarting' : ''}.${(r.undone || []).map(u => ' ' + u).join('')}`, (r.undone || []).length ? 20000 : 12000);
     }
     await refresh(true);
-    return true; // under way (the Recovery row closes its choices)
-  } catch (e) { toast(e.message, 30000); }
+    return request.ok(); // under way (the Recovery row closes its choices)
+  } catch (e) { if (!request.ok()) return; toast(e.message, 30000); }
 }
 
 // ---- Recovery readiness (docs/recovery-readiness-design.md) -------------------
@@ -185,21 +187,27 @@ const v2ReadinessSig = () => JSON.stringify([(v2Readiness?.agents || []).map(r =
 async function v2LoadReadinessPaint(force = false) {
   const before = v2ReadinessSig();
   await v2LoadReadiness(force);
-  if (v2ReadinessSig() === before) return;
-  renderV2();
+  if (v2ReadinessSig() !== before) renderV2();
   const row = $('v2RecoveryRow'); if (row) void v2PaintRecovery(row.dataset.agent);
 }
 const RECOVERY_BAD = ['stale', 'not covered', 'drill failed'];
 
 /** The guided restore open in the agent's Recovery row: { id, date, sets } (sets: the ones a restore can use). */
-let v2RecoveryChoice = null;
+
 async function v2PaintRecovery(id) {
+  const session = sheetSession;
+  if (session?.id !== id) return;
   if (!v2Readiness) await v2LoadReadiness(true);
-  const el = $('v2RecoveryRow'); if (!el || el.dataset.agent !== id) return;
+  if (session.lifetime.signal.aborted) return;
+  const el = session.field('v2RecoveryRow'); if (!el || el.dataset.agent !== id) return;
   const r = v2RecoveryOf(id), a = v2Find(id);
+  const pick = session.recoveryChoice?.id === id ? session.recoveryChoice : null;
+  const signature = JSON.stringify([!!a, r?.line, r?.status, !!r?.latestUsable, v2Readiness?.canRestore, pick && a?.state, pick]);
+  if (signature === session.recoverySignature) return;
+  session.recoverySignature = signature;
+  const focused = el.contains(document.activeElement) && document.activeElement;
   if (!r || !a) { el.innerHTML = '<span class="sub">Nothing is known about its backups yet.</span>'; return; }
   const can = !!v2Readiness.canRestore && !!r.latestUsable;
-  const pick = v2RecoveryChoice?.id === id ? v2RecoveryChoice : null;
   const guided = pick ? (() => {
     const sets = pick.sets || [];
     if (!sets.length) return html`<div class="sub" style="flex-basis:100%">Loading the backups that hold it…</div>`;
@@ -220,6 +228,11 @@ async function v2PaintRecovery(id) {
     ${can ? html`<button type="button" id="v2RecoveryBtn" aria-expanded="${String(!!pick)}" ${onAction('click', 'v2RecoveryToggle', [`${id ?? ''}`])}>Restore…</button>` : ''}
     ${!v2Readiness.canRestore && r.latestUsable ? html`<span class="sub" style="flex-basis:100%">Only this machine's owner can restore it.</span>` : ''}
     ${guided}`;
+  if (focused) {
+    const same = [...el.querySelectorAll('button, input')].find(control => focused.id ? control.id === focused.id :
+      control.tagName === focused.tagName && control.name === focused.name && control.value === focused.value && control.dataset.onClick === focused.dataset.onClick);
+    (same || session.field('v2RecoveryBtn'))?.focus();
+  }
 }
 /**
  * Restore… opens the guided restore with this install's own newest usable
@@ -228,33 +241,39 @@ async function v2PaintRecovery(id) {
  * asks first (restoreFromBackup).
  */
 async function v2RecoveryToggle(id) {
-  if (v2RecoveryChoice?.id === id) { v2RecoveryChoice = null; void v2PaintRecovery(id); return; }
+  const session = sheetSession;
+  if (session?.id !== id) return;
+  if (session.recoveryChoice?.id === id) { session.recoveryChoice = null; void v2PaintRecovery(id); return; }
   const r = v2RecoveryOf(id);
-  v2RecoveryChoice = { id, date: (r?.ownLatest || r?.latestUsable)?.date, sets: [] };
+  session.recoveryChoice = { id, date: (r?.ownLatest || r?.latestUsable)?.date, sets: [] };
   void v2PaintRecovery(id);
   try {
-    const one = await api(`/v1/backups/readiness?agentId=${encodeURIComponent(id)}`);
+    const one = await session.request(`/v1/backups/readiness?agentId=${encodeURIComponent(id)}`);
     const sets = (one?.agents || []).find(x => x.agentId === id)?.restorable || [];
-    if (v2RecoveryChoice?.id !== id) return;
-    v2RecoveryChoice.sets = sets;
-    if (!sets.some(x => x.date === v2RecoveryChoice.date)) v2RecoveryChoice.date = (sets.find(x => !x.otherKey) || sets[0])?.date;
-    if (!sets.length) { v2RecoveryChoice = null; toast('No backup that holds it could be found now.', 8000); }
-  } catch (e) { v2RecoveryChoice = null; toast(e.message, 8000); }
+    if (session.recoveryChoice?.id !== id) return;
+    session.recoveryChoice.sets = sets;
+    if (!sets.some(x => x.date === session.recoveryChoice.date)) session.recoveryChoice.date = (sets.find(x => !x.otherKey) || sets[0])?.date;
+    if (!sets.length) { session.recoveryChoice = null; toast('No backup that holds it could be found now.', 8000); }
+  } catch (e) { if (session.lifetime.signal.aborted) return; session.recoveryChoice = null; toast(e.message, 8000); }
   void v2PaintRecovery(id);
 }
 async function v2RecoveryChoose(id, date) {
-  if (v2RecoveryChoice?.id !== id) return;
-  v2RecoveryChoice.date = date;
+  const session = sheetSession;
+  if (session?.id !== id) return;
+  if (session.recoveryChoice?.id !== id) return;
+  session.recoveryChoice.date = date;
   await v2PaintRecovery(id);
-  [...document.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')].find(i => i.value === date)?.focus(); // the keyboard stays on the choice
+  [...session.root.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')].find(i => i.value === date)?.focus(); // the keyboard stays on the choice
 }
 /** The chosen date into the existing restore (its typed-name confirm and /v1/backups/restore). */
 async function v2RecoveryGo(id) {
-  const a = v2Find(id), date = v2RecoveryChoice?.id === id ? v2RecoveryChoice.date : null;
+  const session = sheetSession;
+  if (session?.id !== id) return;
+  const a = v2Find(id), date = session.recoveryChoice?.id === id ? session.recoveryChoice.date : null;
   if (!a || !date) return;
   // A wrong name or Cancel restores nothing: the choices stay open.
-  if (!(await restoreFromBackup(id, date, a.name))) return;
-  v2RecoveryChoice = null;
+  if (!(await restoreFromBackup(id, date, a.name, session))) return;
+  session.recoveryChoice = null;
   void v2PaintRecovery(id);
   void v2LoadReadinessPaint(true);
 }
@@ -336,3 +355,15 @@ async function setDrillEvery(every) {
     await loadReadiness();
   } catch (e) { toast(e.message, 12000); $('bkDrillEvery').value = v2Readiness?.drill?.every || 'off'; }
 }
+
+registerPageHooks('backups', {
+  sheetDrawn(a) {
+    if ($('v2RecoveryRow')) void v2PaintRecovery(a.id);
+  },
+  fleetReceived() { void v2LoadReadinessPaint(); },
+});
+
+registerActions({
+  pruneBackup, restoreFromBackup, runBackupNow, runDrillNow, setDrillEvery, v2RecoveryChoose,
+  v2RecoveryGo, v2RecoveryToggle,
+});

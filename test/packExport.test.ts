@@ -84,10 +84,10 @@ async function exportWorld() {
   store.setAgentState('a1', 'RUNNING');
   provider.stateStore.set(runtimeRef, Buffer.from('made-up saved state'));
   const events: Array<{ event: string; detail: Record<string, unknown> }> = [];
-  const deps: ProvisionDeps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, provider, secrets: { get: async () => { throw new Error('Unexpected secret read'); }, put: async () => {}, delete: async () => {} },
+  const deps: ProvisionDeps & { afterStart: (agentId: string) => void } = { afterStart: () => {}, store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, provider, secrets: { get: async () => { throw new Error('Unexpected secret read'); }, put: async () => {}, delete: async () => {} },
     channel: { kind: 'telegram' } as ProvisionDeps['channel'], sleep: async () => {}, log: (event, detail) => { events.push({ event, detail }); } };
   const copies = createCopies({ ...deps, channel: deps.channel as never, providerFor: () => provider, trace: () => deps.log!, embedder: () => undefined,
-    kickProvision: () => {}, forgetAgent: () => {}, logError: () => {}, withCoreFilesTurn: (_id, fn) => fn() });
+    kickProvision: () => {}, forgetAgent: () => {}, logError: () => {}, withCoreFilesTurn: (_id, fn) => fn(), afterStart: () => {} });
   const reopen = () => { db.close(); db = new Database(file); return new Store(db); };
   return { store, provider, deps, events, copies, runtimeRef, reopen };
 }

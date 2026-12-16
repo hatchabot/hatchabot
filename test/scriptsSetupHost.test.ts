@@ -1,3 +1,4 @@
+import { copyRuntimePins } from './helpers/runtimePinsFixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -26,6 +27,7 @@ function host(label = '2026.9.8', os = 'Linux') {
   const root = mkdtempSync(join(tmpdir(), 'hb-setup-host-')); dirs.push(root);
   const app = join(root, 'app'), bin = join(root, 'bin'), home = join(root, 'home'), log = join(root, 'calls.log');
   for (const d of [join(app, 'scripts'), join(app, 'docker'), join(app, 'node_modules', '.bin'), bin, home]) mkdirSync(d, { recursive: true });
+  copyRuntimePins(app);
   writeFileSync(join(app, 'scripts', 'setup-host.sh'), readFileSync('scripts/setup-host.sh'), { mode: 0o755 });
   writeFileSync(join(app, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
   writeFileSync(join(app, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=2026.9.8\n');
@@ -161,6 +163,15 @@ describe('scripts/setup-host.sh brings an older :latest up to this release\'s de
     }
   });
 
+  it.each(['2026.9.8', '2026.7.1'])('keeps installed %s beside a prefixed Dockerfile default', installed => {
+    const h = host(installed);
+    writeFileSync(join(h.app, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=v2026.7.1\n');
+    const r = h.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(h.calls()).not.toContain('build on default');
+    expect(r.stdout).toContain('keeping the existing :latest');
+  });
+
   it('an older label is fetched; the same or a newer one is kept', () => {
     const older = host('2026.7.1'); const ro = older.run();
     expect(ro.stdout).toContain('carries OpenClaw 2026.7.1');
@@ -217,7 +228,7 @@ exit 0`);
     expect(r.stdout).toContain('The runtime image is pinned to made-up-runtime:2026.7.1 (HATCHABOT_IMAGE) — keeping it.');
     expect(imageCalls(here)).toEqual(['inspect made-up-runtime:2026.7.1']);
     // Not an OpenClaw version's own image (HB-1376): packages, another name, a digest.
-    for (const pin of ['made-up-runtime:2026.7.1-plus-jq', 'made-up-runtime:my-trial', `made-up-runtime@sha256:${'ab'.repeat(32)}`, `made-up-runtime:2026.7.1@sha256:${'ab'.repeat(32)}`]) {
+    for (const pin of ['made-up-runtime:2026.8.1000', 'made-up-runtime:2026.7.1-plus-jq', 'made-up-runtime:my-trial', `made-up-runtime@sha256:${'ab'.repeat(32)}`, `made-up-runtime:2026.7.1@sha256:${'ab'.repeat(32)}`]) {
       const gone = imageHost('hatchabot-runtime:latest=2026.9.8');
       env(gone, `HATCHABOT_IMAGE=${pin}\n`);
       const g = gone.run();

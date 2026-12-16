@@ -38,9 +38,7 @@
 // 8. What a file offers the page's other files (HB-1625). The page's scripts are classic, not modules: each top-level
 //    name of one is every other's to use, with nothing to say which are meant to be. A file names those it offers in
 //    a comment, `/* offers: a, b, c */` (offersOf; a file that offers nothing needs none), and crossFileUses lists each
-//    name a file takes from another file of its page, once, at its first use. The action table (the object given to
-//    ACTIONS in web/app/actions.js) is left out: the page's markup reaches those names through actionFor, and
-//    check-web holds the table to the markup and to the definitions (checkHandlers).
+//    name a file takes from another file of its page, once, at its first use. Each feature registers its own actions.
 import { parseAst as parseScript } from 'vite';
 
 /**
@@ -213,13 +211,71 @@ function bindingNames(p) {
  * @param {string} code
  * @returns {{ name: string, line: number }[]}
  */
-export function topNames(code) {
+export function topNames(code, { mutableOnly = false } = {}) {
   const out = [], lineAt = linesOf(code);
   for (const st of parseAst(code).body) {
+    if (mutableOnly && !(st.type === 'VariableDeclaration' && st.kind !== 'const')) continue;
     if ((st.type === 'FunctionDeclaration' || st.type === 'ClassDeclaration') && st.id) out.push({ name: st.id.name, line: lineAt(st.start) });
     else if (st.type === 'VariableDeclaration') for (const d of st.declarations) for (const name of bindingNames(d.id)) out.push({ name, line: lineAt(d.start) });
   }
   return out;
+}
+
+/** Each feature registers its own top-level functions in a literal at script load. */
+export function registeredActions(code, fail, file) {
+  const ast = parseAst(code), body = ast.body;
+  const functions = new Map();
+  const tableBinding = body.flatMap(st => st.declarations ?? []).find(d => d.id.name === 'pageActions')?.id;
+  const declaration = name => body.find(st => st.type === 'FunctionDeclaration' && st.id.name === name);
+  const lookup = declaration('actionFor');
+  const result = lookup?.body.body.find(st => st.type === 'ReturnStatement')?.argument;
+  const lookupTable = result?.type === 'MemberExpression' && result.computed && result.property.type === 'Identifier'
+    && result.property.name === lookup.params[0]?.name ? result.object : null;
+  for (const st of body) {
+    if (st.type === 'FunctionDeclaration') functions.set(st.id.name, 0);
+    if (st.type === 'VariableDeclaration') for (const d of st.declarations) {
+      if (d.id.type === 'Identifier' && FUNCTION.test(d.init?.type)) functions.set(d.id.name, d.end);
+    }
+  }
+  const calls = new Set(body.filter(st => st.type === 'ExpressionStatement').map(st => st.expression));
+  const directRegistrations = new Set([...calls].filter(call => call.type === 'CallExpression' && call.callee.name === 'registerActions').map(call => call.callee));
+  if (file === 'core.js') directRegistrations.add(declaration('registerActions')?.id);
+  const names = [];
+  walk(ast, (node, within) => {
+    // Core owns the table, but only the markup dispatcher may call a registered action by name.
+    const name = node.type === 'Identifier' ? node.name : node.type === 'MemberExpression' ? globalKey(node) : null;
+    const inRegistry = file === 'core.js' && (within[0] === 'registerActions' || node === lookupTable);
+    if (file && ((name === 'actionFor' && node !== lookup?.id && !(file === 'actions.js' && within[0] === 'runActions')) ||
+        (name === 'pageActions' && node !== tableBinding && !inRegistry))) {
+      fail('only the markup dispatcher may look up a page action');
+    }
+    if (name === 'registerActions' && !directRegistrations.has(node)) {
+      fail('call registerActions directly so the feature registration can be checked');
+    }
+    if (node.type !== 'CallExpression' || node.callee.name !== 'registerActions') return;
+    const [table] = node.arguments;
+    if (!calls.has(node) || node.arguments.length !== 1 || table?.type !== 'ObjectExpression') {
+      fail('registerActions needs a top-level call with an object of local functions');
+      return;
+    }
+    for (const prop of table.properties) {
+      if (!prop.shorthand || prop.value.type !== 'Identifier') {
+        fail('registerActions entries must be shorthand names of local functions');
+        continue;
+      }
+      const name = prop.value.name;
+      if (!functions.has(name)) fail(`the action table names "${name}", which is not defined as a top-level function in this script`);
+      else if (functions.get(name) > node.start) fail(`the action "${name}" is registered before its function is initialized`);
+      names.push(name);
+    }
+  });
+  return names;
+}
+
+const GLOBAL_ALIASES = new Set(['window', 'self', 'globalThis']);
+function globalKey(member) {
+  const key = member.property;
+  return key.type === 'TemplateLiteral' && !key.expressions.length ? key.quasis[0].value.cooked : propName(member);
 }
 
 const FUNCTION = /^(FunctionDeclaration|FunctionExpression|ArrowFunctionExpression)$/;
@@ -251,15 +307,54 @@ function lexical(statements) {
  * and its own names, a block's, a loop's, a catch's, a class's), its own top level included:
  * what it takes from the page's other scripts, or from window.
  * @param {string} code
- * @returns {{ name: string, line: number }[]}
+ * @returns {{ name: string, line: number, write: boolean }[]}
  */
-export function freeNames(code) {
+export function freeNames(code, onFree = undefined, { globalNames, file, onProblem } = {}) {
+  const ast = parseAst(code);
   const out = [], lineAt = linesOf(code);
   const bound = (chain, n) => chain.some((s) => s.has(n));
+  function reference(node, chain, write = false) {
+    if (!bound(chain, node.name)) {
+      out.push({ name: node.name, line: lineAt(node.start), write });
+      onFree?.(node);
+    }
+  }
+  // Keep possible aliases with their lexical bindings. Resolve after visiting all declarations:
+  // a callback may be declared before the alias it will use when called.
+  const aliases = new WeakMap();
+  function recordAlias(id, value, chain) {
+    if (!globalNames || id?.type !== 'Identifier' || !value) return;
+    if (!['Identifier', 'MemberExpression', 'ChainExpression'].includes(value.type)) return;
+    const scope = chain.findLast(s => s.has(id.name));
+    if (!scope) return;
+    if (!aliases.has(scope)) aliases.set(scope, new Map());
+    const names = aliases.get(scope);
+    if (!names.has(id.name)) names.set(id.name, []);
+    names.get(id.name).push({ value, chain });
+  }
+  function globalReceiver(node, chain, seen = new Set()) {
+    if (node.type === 'ChainExpression') return globalReceiver(node.expression, chain, seen);
+    if (node.type === 'MemberExpression') return GLOBAL_ALIASES.has(globalKey(node)) && globalReceiver(node.object, chain, seen);
+    if (node.type !== 'Identifier') return false;
+    const scope = chain.findLast(s => s.has(node.name));
+    if (!scope) return GLOBAL_ALIASES.has(node.name);
+    const sources = aliases.get(scope)?.get(node.name);
+    if (!sources || seen.has(sources)) return false;
+    seen.add(sources);
+    return sources.some(source => globalReceiver(source.value, source.chain, seen));
+  }
+  function member(node, chain, write = false) {
+    const key = node.property, name = globalKey(node);
+    if (globalNames && (globalNames.has(name) || (!name && node.computed && key.type !== 'Literal'))) {
+      out.push({ name, line: lineAt(key.start), write, receiver: node.object, chain });
+    }
+    visit(node.object, chain);
+    if (node.computed) visit(key, chain);
+  }
   // A pattern that declares: only its defaults and computed keys are read.
   function declares(p, chain) {
     if (!p) return;
-    if (p.type === 'AssignmentPattern') { declares(p.left, chain); visit(p.right, chain); }
+    if (p.type === 'AssignmentPattern') { recordAlias(p.left, p.right, chain); declares(p.left, chain); visit(p.right, chain); }
     else if (p.type === 'ObjectPattern') for (const q of p.properties) { if (q.type === 'RestElement') declares(q.argument, chain); else { if (q.computed) visit(q.key, chain); declares(q.value, chain); } }
     else if (p.type === 'ArrayPattern') p.elements.forEach((e) => declares(e, chain));
     else if (p.type === 'RestElement') declares(p.argument, chain);
@@ -271,6 +366,8 @@ export function freeNames(code) {
     else if (p.type === 'ArrayPattern') p.elements.forEach((e) => writes(e, chain));
     else if (p.type === 'AssignmentPattern') { writes(p.left, chain); visit(p.right, chain); }
     else if (p.type === 'RestElement') writes(p.argument, chain);
+    else if (p.type === 'Identifier') reference(p, chain, true);
+    else if (p.type === 'MemberExpression') member(p, chain, true);
     else visit(p, chain);
   }
   function block(statements, chain) {
@@ -318,17 +415,26 @@ export function freeNames(code) {
       case 'ForStatement': case 'ForInStatement': case 'ForOfStatement': {
         const d = node.init ?? node.left;
         const inner = d?.type === 'VariableDeclaration' && d.kind !== 'var' ? [...chain, lexical([d])] : chain;
-        for (const k of ['init', 'left', 'test', 'update', 'right', 'body']) visit(node[k], inner);
+        if (node.left && node.left.type !== 'VariableDeclaration') writes(node.left, inner);
+        else visit(node.left, inner);
+        for (const k of ['init', 'test', 'update', 'right', 'body']) visit(node[k], inner);
         return;
       }
       case 'CatchClause': visit(node.body, [...chain, new Set(bindingNames(node.param))]); return;
-      case 'VariableDeclaration': for (const d of node.declarations) { declares(d.id, chain); visit(d.init, chain); } return;
+      case 'VariableDeclaration':
+        for (const d of node.declarations) { recordAlias(d.id, d.init, chain); declares(d.id, chain); visit(d.init, chain); }
+        return;
       case 'LabeledStatement': visit(node.body, chain); return;
       case 'BreakStatement': case 'ContinueStatement': case 'MetaProperty': return;
-      case 'MemberExpression': visit(node.object, chain); if (node.computed) visit(node.property, chain); return;
+      case 'MemberExpression': member(node, chain); return;
       case 'Property': case 'MethodDefinition': case 'PropertyDefinition': if (node.computed) visit(node.key, chain); visit(node.value, chain); return;
-      case 'AssignmentExpression': writes(node.left, chain); visit(node.right, chain); return;
-      case 'Identifier': if (!bound(chain, node.name)) out.push({ name: node.name, line: lineAt(node.start) }); return;
+      case 'AssignmentExpression':
+        if (node.operator === '=') recordAlias(node.left, node.right, chain);
+        writes(node.left, chain);
+        visit(node.right, chain);
+        return;
+      case 'UpdateExpression': writes(node.argument, chain); return;
+      case 'Identifier': reference(node, chain); return;
     }
     for (const k of Object.keys(node)) {
       if (k === 'type' || k === 'start' || k === 'end') continue;
@@ -337,8 +443,17 @@ export function freeNames(code) {
       else if (v && typeof v.type === 'string') visit(v, chain);
     }
   }
-  visit(parseAst(code), []);
-  return out;
+  visit(ast, []);
+  if (!globalNames) return out;
+  return out.flatMap(ref => {
+    if (!ref.receiver) return [ref];
+    if (!globalReceiver(ref.receiver, ref.chain)) return [];
+    if (ref.name) return [{ name: ref.name, line: ref.line, write: ref.write }];
+    const message = file + ': line ' + ref.line + ': computed global property cannot be resolved to its declaring script';
+    if (!onProblem) throw new Error(message);
+    onProblem(message);
+    return [];
+  });
 }
 
 /**
@@ -512,28 +627,19 @@ export function offersOf(code) {
   return m ? { names: m[1].split(/[\s,]+/).filter(Boolean), line: lineOf(code, m.index) } : null;
 }
 
-/** The lines of the action table (`ACTIONS ??= { … }`, web/app/actions.js) in a script, or null with none. */
-function actionTableLines(code) {
-  let lines = null;
-  walk(parseAst(code), (n) => {
-    if (n.type === 'AssignmentExpression' && n.left.type === 'Identifier' && n.left.name === 'ACTIONS' && n.right.type === 'ObjectExpression') lines = [lineOf(code, n.right.start), lineOf(code, n.right.end)];
-  });
-  return lines;
-}
-
 /**
- * Each top-level name of another script of its page that a script uses (HB-1625): once, at its first use, and not
- * the action table's, which the page's markup reaches through actionFor.
+ * Each top-level name of another script of its page that a script uses (HB-1625): once, at its first use.
  * @param {string} code
  * @param {string} file its name in web/app/
  * @param {Map<string, string>} owner each top-level name of the page's scripts, and the file that declares it
  * @returns {{ line: number, name: string, from: string }[]}
  */
-export function crossFileUses(code, file, owner) {
-  const table = actionTableLines(code), seen = new Set(), out = [];
-  for (const { name, line } of freeNames(code)) {
+export function crossFileUses(code, file, owner, { writesOnly = false, onProblem } = {}) {
+  const seen = new Set(), out = [];
+  for (const { name, line, write } of freeNames(code, undefined, { globalNames: owner, file, onProblem })) {
+    if (writesOnly && !write) continue;
     const from = owner.get(name);
-    if (!from || from === file || seen.has(name) || (table && line >= table[0] && line <= table[1])) continue;
+    if (!from || from === file || seen.has(name)) continue;
     seen.add(name);
     out.push({ line, name, from });
   }

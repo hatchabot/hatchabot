@@ -48,6 +48,17 @@ the uninstall (they run `hbt upgrade`, as every user does).
 is in no test's area; a Mac's launchd jobs are the one named exception
 (below, "Not automated").
 
+The candidate gate and the restore drill read the settings of the folder
+they run from: its `.env`, its database and the docker context written down
+beside it. So `run` runs the live install's own copy of each, from the
+install's folder, as its service runs there: `HATCHABOT_PROD_DIR` (in this
+shell or in `~/.config/hatchabot/env`), else `~/hatchabot-prod`, where
+`scripts/deploy-release.sh` puts each release. A folder without the script,
+or holding another release than the one the install answers, runs nothing:
+set `HATCHABOT_PROD_DIR` to the folder the install runs from. Run from this
+checkout, they asked the checkout's Docker and data, not the install's
+(HB-1759).
+
 A big file most releases touch (`src/api/routes.ts`, `src/cli.ts`,
 `src/store/store.ts`) is in an area as `{ path, near }`: a change there makes
 the test due only when a changed line, or the route or command it sits in,
@@ -58,6 +69,7 @@ on a machine that can; it does not hold the gate here.
 | Test | Proves | Needs | Time | AI turns |
 |---|---|---|---|---|
 | `privacy` | Nothing GitHub serves names this household's private values (agents, people, bots, machines, `.env` secrets): main's files and their names, every commit (authors, messages) and tag since the 2026-10-09 scrub, ref names, release notes, issues; no tag is from before 1.0 or off `main`; this checkout's pre-push runs the check. Anything it cannot read fails it (exit 3) ([privacy check](releasing.md#the-privacy-check)). Due on every release | This machine's install, `gh` signed in, and the pre-push hook (`node scripts/privacy-check.mjs --install-hook`) | 1–3 min | none |
+| `capabilities` | The production health probe reads the configured search, memory, plugins, chat routes and added commands on one existing agent. On OpenClaw 2026.9.8 it reports search activation as unobservable when the selected provider is installed and gateway health omits it. Other unknown required readings fail the run. | A running agent you own. The owner-only health preview derives its requirements from the same settings as the sweep, including peer commands. It prefers an agent with chat, skips ambiguous search choices, and reports any confirmed missing piece it encounters. Use `-- --agent <id>` to select one. | 1 min | none |
 | `runner-scenarios` | Moves and rebuilds between this machine and a runner, across OpenClaw versions; each machine's memory search; Install image ([runner-test-runs.md](runner-test-runs.md)) | A runner: `-- --runner "<name>"`, plus `--old-image <a pre-2026.8 image on it>` once it is current (without it phase A is a SKIP). `--old-image` points the runner's default image at the old one until A1 is done (back on Ctrl-C too): run it when nobody is creating or rebuilding agents there | 20–40 min | none |
 | `transfer` | Clone, a template shared with its memory and imported, and download → delete → restore: each copy runs web-only and still finds its notes by meaning | Room for 3 agents under the account's limit; Hatchabot 2.150.0+ | 10–15 min | none |
 | `apps` | An app installs into an agent (its tests run there), its scheduled command runs by itself, an update keeps its config, a release with failing tests is refused, rollback and stop work | Room for 1 agent | 10–15 min | none |

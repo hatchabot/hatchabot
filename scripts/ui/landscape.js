@@ -1,5 +1,6 @@
   const L = {
     phoneLandscapeConsoleInsets: async () => {
+      seenReply('a1');
       const root = document.documentElement, names = ['--safe-top', '--safe-bottom', '--safe-left', '--safe-right'];
       const before = names.map(name => root.style.getPropertyValue(name));
       try {

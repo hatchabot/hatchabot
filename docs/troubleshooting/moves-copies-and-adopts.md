@@ -6,6 +6,47 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Moves, copies and adopts
 
+### Completing a second factor sends a copy from a draft you already closed
+
+- **Check:** See whether the first Send request asked for a second factor and whether the same agent and recipient received another Send request after you opened a different draft.
+- **Cause:** The first request could retry after verification even after its draft had closed.
+- **Fix:** Cancel a pending verification for a draft you have closed. With the fix, closing or replacing the draft cancels its pending retry.
+- **Fixed in:** — (unreleased, HB-1672)
+- **Code:** `web/app/templates.js` — `openSendAgent`, `doSendAgent`, `endSendOpening`
+
+### An inbox import continues after the session that opened the name prompt ends
+
+- **Check:** Look for an import request sent when the name was confirmed after sign-out or a change of account. A shared copy with no setup fields goes straight from the name to the request.
+- **Cause:** Import checked the sharing session before asking for a name and after collecting setup fields. It could send a name answered under another session.
+- **Fix:** Cancel the old prompt and start Import from the intended account’s inbox. With the fix, leaving the sharing session discards the pending name.
+- **Fixed in:** — (unreleased, HB-1672)
+- **Code:** `web/app/templates.js` — `acceptShare`, `inboxSession`
+
+### A move says “This move reservation expired” while the destination is reading the copy
+
+- **Check:** The destination returned this message before it created an import operation. Check whether a restore reused a move id first reserved more than 90 days ago and another restore arrived during its file or image checks.
+- **Cause:** Each incoming restore could expire receipts for every account. Until an import recorded its operation, expiry could delete its receipt and the lease it needed to finish.
+- **Fix:** Keep the source copy and retry the move after upgrading the destination. Each account now expires only its own finished receipts. A delivery still reading its file keeps its lease.
+- **Fixed in:** — unreleased (HB-1831).
+- **Code:** `src/store/moveReceiptStore.ts` — `insertMoveReceipt`, `endInterruptedMoveLeases`. `src/orchestrator/transfer/migrate.ts` — `receiveMove`.
+
+### A refused restore still shows as running after the destination disk fills
+
+- **Check:** Look for a restore that ended with a database-full error on the destination before it created an import operation. The move still polls as running after space is available again.
+- **Cause:** SQLite rolled back the final write, including the release of the delivery's lease. Earlier versions waited for a destination restart to clear it.
+- **Fix:** Free space on the destination. Its ten-minute recovery pass retries the final write for each refused delivery. If another writer holds the database lock through one timeout, the remaining writes wait for the next pass. A restore still reading its copy can finish normally.
+- **Fixed in:** — unreleased (HB-1831).
+- **Code:** `src/store/moveReceiptStore.ts` — `finishMoveLease`, `maintainMoveReceipts`. `src/orchestrator/lifecycle/operationsResume.ts` — `retryHeldOperations`.
+
+### The source starts a second time after an interrupted move was undone
+
+- **Symptom:** Hatchabot restarted during a move and again while recording its rollback. The source ran its after-start work twice, or started again after its owner had stopped it.
+- **Check:** In the source agent’s Activity, find the move that was interrupted. Check the source’s setup log for a start between the two service restarts. Check the destination’s move receipt if the source still asks whether the copy arrived.
+- **Cause:** The rollback started the source it had stopped for export. When its final write was lost, the next pass repeated the start and its after-start work.
+- **Fix:** Upgrade. Recovery waits for the destination to close the move before automatically starting the source. A terminal failed receipt or your explicit decision can confirm rollback across restarts. If Docker cannot say whether a start took effect, Hatchabot checks again and hands the verified start to the normal after-start service. A later Stop stays in force. If Alerts still asks whether the move arrived, check the destination before choosing an answer.
+- **Fixed in:** — pending release (HB-1665).
+- **Code:** `src/orchestrator/transfer/migrate.ts` — `undoSource`, `resumeMigrate`.
+
 ### A full agent export silently loses its configured private-repository access
 - **Check:** the agent references a repository deploy key, but the referenced secret is missing or empty. A full export must refuse before stopping or copying the source.
 - **Cause:** the export treated an unavailable configured key as though no key were configured, producing an incomplete copy.
@@ -53,7 +94,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** an archive's memory turn runs before it takes the agent's lock, and only Rebuild knew to check for it. A move started in that window stopped the agent mid-turn, so the conversation was not saved and the archive was refused.
 - **Fix:** upgrade: a move is refused while the turn runs. On an older version, archive the agent again where it now is; tick the same box, so it saves what the cut-off turn did not.
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/api/agentChecks.ts` — `busyNow`; `src/api/data/transferRoutes.ts` — `'/v1/agents/:id/move-host'`, `'/v1/agents/:id/rehost'`
+- **Code:** `src/api/agentChecks.ts` — `refuseAgentWork`; `src/api/data/transferRoutes.ts` — `'/v1/agents/:id/move-host'`, `'/v1/agents/:id/rehost'`
 
 ### A master's Proposals list shows another master's proposals, and Dismiss or Merge says it is not found
 - **Check:** you opened one master's 📥 Proposals, then another's before the first list loaded; the list shows the first master's children's proposals under the second master's name.
@@ -67,7 +108,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the push checked that each child was RUNNING and not busy in memory; after a restart the in-memory busy flag is empty, while the operation on disk still protects the half-written files. Every other file-writing action also asks the operation on disk.
 - **Fix:** upgrade. A child under an unfinished operation is now refused in the operation's words and named in the push's result while the others are pushed; a master under one is refused up front. Let the operation finish (or choose on its page under Alerts), then push again. For a child already written into, restore its snapshot "before its setup values or definition changed" (one taken on v2.191.0 or older is listed as "manual snapshot", without "kept", before v2.193.0) once the operation is over.
 - **Fixed in:** `v2.166.0`
-- **Code:** `src/api/agentChecks.ts` — `busyNow`; `src/api/agents/definitionRoutes.ts` — `/v1/agents/:id/push-definition`; `src/orchestrator/coordination/operations.ts` — `operationRefusal`
+- **Code:** `src/api/agentChecks.ts` — `refuseAgentWork`; `src/api/agents/definitionRoutes.ts` — `/v1/agents/:id/push-definition`; `src/orchestrator/coordination/operations.ts` — `operationRefusal`
 
 ### After Push definition, a child has the master's old SOUL.md with its new AGENTS.md
 - **Check:** the master's files were saved while the push was reading them (two tabs, or the Definition editor while a push ran).
@@ -118,6 +159,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/orchestrator/transfer/template.ts` — `readCloneMemory`; `web/app/templates.js` — `cloneAgent`
 
+### An agent’s own download fails to import with “incompatible version (openclawVersion)”
+
+- **Symptom:** Hatchabot saves the agent’s copy, then restore rejects its OpenClaw version before creating the agent.
+- **Check:** look for `(openclawVersion)` in the error. Check the source image’s OpenClaw label in Settings → Advanced → Runtime images. Older importers had a 40-character limit.
+- **Cause:** a supported release label with a long prerelease name can exceed the old archive field limit.
+- **Fix:** upgrade the receiving Hatchabot and import the same download.
+- **Fixed in:** — (HB-1668, unreleased).
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `exportAgent`, `ManifestSchema`.
+
 ### A downloaded copy of an agent will not import: "That export is malformed … (agent.model)" or "(agent.persona)"
 - **Check:** for agent.model, the agent was held on its model when its AI source's default changed, and that model's name is over 64 characters; for agent.persona, the agent was made from a template whose setup answers fill its description past 8,000 characters.
 - **Cause:** a hold pins the model the agent runs as its own, and a copy read an agent's model only up to 64 characters. A template's description could be filled past the 8,000 characters a copy reads.
@@ -154,10 +204,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/transfer/migrate.ts` — `migrateSteps`
 
 ### A move to another Hatchabot said "the agent DID arrive and is running there", but nothing there uses its bot
-- **Check:** the other server has an agent with the same short name (slug) that answers on a different bot, and its own import of this agent failed afterwards.
-- **Cause:** when the import's answer was lost (a proxy timeout), a RUNNING agent with the same slug there was taken as proof of arrival, even while the move's own receipt said its import was still under way.
-- **Fix:** upgrade: while the receipt says the import is under way, the move waits for it (and is held, asked again every 10 minutes, if it does not settle). For an agent already affected: check the other server; if it is not there, choose "Runs here again" on this copy, then start it.
-- **Fixed in:** `v2.168.0`
+- **Check:** the other server has an agent with the same short name (slug) that answers on a different bot, and its own import of this agent failed afterwards. Check who owns that agent and whether the restore returned 429 at the destination's capacity limit.
+- **Cause:** when the import's answer was lost (a proxy timeout), a RUNNING agent with the same slug there was taken as proof of arrival, even while the move's own receipt said its import was still under way. A capacity refusal could also leave no receipt, and the list could include another owner's shared agent.
+- **Fix:** upgrade: while the receipt says the import is under way, the move waits for it (and is held, asked again every 10 minutes, if it does not settle). The destination now records admission refusals against the move id. The mover accepts a list entry only when its owner matches the account identified by the destination at preflight and its bot matches the one being moved. For an agent already affected: check the other server; if it is not there, choose "Runs here again" on this copy, then start it.
+- **Fixed in:** `v2.168.0` for an import still under way. Admission refusals and list ownership — unreleased.
 - **Code:** `src/orchestrator/transfer/migrate.ts` — `destinationHasAgent`, `moveState`
 
 ### After a restart, an agent you were importing is gone: "Import interrupted — import the file again"
@@ -174,12 +224,51 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.168.0`
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `resumeImport`, `rollbackImport`
 
+### Import says the Telegram bot is a spare in this machine's pool
+- **Check:** look for the bot's username under Settings → Messaging → Telegram. It may have entered the pool while the file was importing.
+- **Cause:** an import and an agent taking a spare would share the same Telegram identity. Earlier releases checked the pool before writing the channel secret and could miss a bot parked during that wait.
+- **Fix:** to use that bot for the import, remove it from the pool and import again. To keep it as a spare, leave it in the pool. If the import claims the channel first, Settings and the pool-stocking CLI refuse to park the live bot. If the import loses, it rolls back. When Activity shows “Cleanup is waiting”, keep the source stopped, restore access to the runtime and secret store, then choose **Try again** on that operation.
+- **Fixed in:** — unreleased (HB-1794).
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `checkImportPoolBot`, `importAgentInner`
+
+### A restore arrives just after a long-delayed move was reported as failed
+
+- **Check:** Compare the first restore attempt with the time the destination first reported failure. Was the original receipt already more than 90 days old when that reply arrived?
+- **Cause:** Closing the receipt kept its original date. The next restore could expire it immediately and start the agent there after the source had restarted.
+- **Fix:** If both copies are running, stop the source copy. Upgrade the destination. It now refuses deliveries under that move id for 90 days from the first confirmed failure. On upgrade, receipts already closed get a full window from the upgrade. If the receipt has expired, leave the source stopped and check the destination’s Activity for the import and any onward moves.
+- **Fixed in:** — unreleased (HB-1837).
+- **Code:** `src/store/moveReceiptStore.ts` — `moveState`, `insertMoveReceipt`.
+
 ### After a failed move to another Hatchabot, the agent runs on both servers (two copies answer the same bot)
-- **Check:** the source's move said "The transfer to … failed (it answered 504 …). Your agent is unchanged.", yet the other server shows the agent RUNNING; the source runs a version older than v2.158.1.
-- **Cause:** the source read the destination's empty agent list as "the import rolled back" — but the import makes its agent row only after looking at the image, so it was still on its way to RUNNING.
-- **Fix:** upgrade both servers; stop one copy now (keep the one on the server you moved to).
-- **Fixed in:** `v2.158.1`
-- **Code:** `src/orchestrator/transfer/migrate.ts` — `destinationHasAgent`, `receiveMove`, `moveState`
+- **Check:** the source's move said "The transfer to … failed (it answered 504 …). Your agent is unchanged.", yet the other server shows the agent RUNNING; the source runs a version older than v2.158.1. A second cause needs two Hatchabot processes on the destination's one data folder: the source runs v2.158.1 or newer, and the destination's log shows the move's restore request twice (a proxy resent it), the second import failing and undone. A third cause needs only one destination process: its log shows the restore request twice, the resent one's import making its agent first and being undone while the first request was still unpacking its file, then the first request's import landing. A fourth cause needs only one destination process too: its log shows the restore request twice or more, the first one's import undone (or the request refused) while a resent one was still unpacking or checking its file, then the resent one's import landing; the destination goes on answering `failed` for that move. Also check for a 201 and a worded 400 under the same move id. The mover may have received only the refusal, or the stored receipt may say `failed` while its import operation says it succeeded.
+- **Cause:** the source read the destination's empty agent list as "the import rolled back" — but the import makes its agent row only after looking at the image, so it was still on its way to RUNNING. The second cause: the resent request's import replaced the first request's on the move's receipt (its look found no import attached, the other process attached the first's, then its write replaced it), so when the resent import was undone the destination answered "failed" for a move whose first import landed (HB-1774). One Hatchabot process never does this: its look and its write run with nothing between. The third cause: the destination answered "failed" from the resent request's undone import while the request that reserved the move's id was still on its way, and that request's import then landed (HB-1775). The fourth: a resent request attached its import only while none was attached, so one that landed after another import was attached and undone was never followed, and the undone import answered `failed` for good; and only the request that reserved the move's id counted as still on its way (HB-1786). A 400 describes one restore. Older movers restarted immediately on that answer even if another delivery landed. A losing reserver could also overwrite a successful repeat’s stored outcome, exposed after its operation was pruned (HB-1798).
+- **Check for a late delivery or a restart:** compare the times of the failed receipt poll and any later restore under that id. Look for a second destination process, a restart while a repeat was unpacking, or an import whose clean-up is still held.
+- **Cause on earlier destinations:** each process counted only its own requests. A repeat could lose its link to the move at restart, and an id stayed open after the mover got a definitive failure. A callback more than 90 days old could also update a new reservation of its old id.
+- **Fix:** if both agents are running, stop the source copy and keep the destination copy. Upgrade both servers. The destination now records each request and its operation on disk. A pending request, live import or held clean-up keeps failure provisional across processes and restarts. For a move that really failed, a later restore gets HTTP 409 with “This move ID cannot accept this delivery. Keep your copy on the source server.” That refusal creates no agent. Keep the source copy and start a new move to try again. A linked import that can still land or owes cleanup keeps its reservation past day 90. A successful import starts a fresh 90-day window, including after recovery. During that window the mover can still see the arrival after the agent moves onward or the destination downgrades to a release that reads only the primary operation. A receipt poll closes a failed reservation. When the first delivery is still on its way, the source can ask the destination to close the move before admitting it.
+- **Fixed in:** `v2.158.1` for the empty-list case. Duplicate delivery, restart recovery, definitive failure and receipt reuse — unreleased (HB-1774, HB-1775, HB-1785, HB-1786, HB-1793, HB-1795–HB-1798).
+- **Code:** `src/orchestrator/transfer/migrate.ts` — `destinationHasAgent`, `receiveMove`, `moveState`; `src/store/moveReceiptStore.ts` — `insertMoveReceipt`, `linkMoveOperation`, `attachMoveOperation`, `setMoveOutcome`, `endInterruptedMoveLeases`
+
+### A timed-out or refused move stays stopped while the destination looks empty
+
+- **Check:** Open Alerts on the source agent. On the destination, check for the agent and for an import still in progress. A proxy or a paused server can deliver the file after the source has finished checking.
+- **Cause:** Earlier movers could restart after two empty searches, or after a refusal from a server without receipts. A delayed delivery could then start a second copy.
+- **Fix:** Upgrade both servers. The source asks the destination to cancel an unused move id for this account. A missing receipt whose history may have expired leaves the source stopped. An unfinished move with an older reusable id also stays stopped after a source restart if the destination can only confirm failure. Once the destination records that decision, late deliveries are refused and a previously running source can restart. While the destination is unreachable, choose **Ask again** when it comes back or let Hatchabot retry in ten minutes. Choosing **It is not on …** also requests cancellation. If the peer cannot confirm, leave the source stopped. If you find the agent on the destination or on a server it moved to, keep that copy and choose **It is running on …**. To block a queued delivery, disconnect the destination from the network, restart Hatchabot there and revoke the move token before reconnecting. Check Activity for unfinished imports and onward moves. Confirm in Alerts only after checking there is no other copy and delivery is blocked. An inconclusive retry keeps the confirmation available. If both copies already run, stop the source copy.
+- **Fixed in:** — unreleased (HB-1836).
+- **Code:** `src/orchestrator/transfer/migrate.ts` — `destinationHasAgent`, `resumeMigrate`. `src/store/moveReceiptStore.ts` — `moveState`, `insertMoveReceipt`.
+
+### A failed move keeps saying it is running after its restore was refused or rolled back
+- **Check:** the destination received a repeat restore with the move id and `?async=1`. The background runner rejected it before starting the import. The earlier import was undone and its agent row is gone. On a first restore, check for a rolled-back import with a database lock error and an empty operation id on the receipt.
+- **Cause:** the repeat held the move id while waiting for its import, and the runner's rejection skipped the callback that releases it. An attach that threw could also leave a first request recording its failure against an operation id the receipt never acquired.
+- **Fix:** upgrade the destination. A rejected background request releases its hold as soon as admission fails. A restore retries a busy database write before answering, with the outcome and lease release in one transaction. A first request whose attach failed records its rollback while the receipt still has no operation.
+- **Fixed in:** — (S7 reviews 41 and 43, unreleased)
+- **Code:** `src/api/data/transferRoutes.ts` — `registerTransferRoutes`; `src/orchestrator/transfer/migrate.ts` — `receiveMove`, `moveState`
+
+### Restoring a copy answers "Something went wrong on the server", and the log says `UNIQUE constraint failed: agents.owner_id, agents.slug`
+- **Check:** the log has `SQLITE_CONSTRAINT_UNIQUE`, "UNIQUE constraint failed: agents.owner_id, agents.slug", for a restore or an import, and the same file was restored a moment before (twice from the app, or a move's restore that a proxy resent); an agent of that id is there now, or the other import was undone.
+- **Cause:** an import checked the agent's id before it waited on its image and bot checks, and wrote its row only after them. Another import of the same file made its row meanwhile, or was undone and left its record holding the id, so the row was refused by the database rather than with words.
+- **Fix:** upgrade: the id is looked at again where the row is written, holding the database's write lock. A live agent of it is refused with "An agent with slug "…" already lives here." (400), and an undone one's record makes way, so that import goes on. On an older version, the agent that landed is the one; import again only if none did. For a move, upgrade the source too. Older movers asked after a generic 500 but restarted on a worded 400 even when another delivery landed. The upgraded mover checks what became of the move before restarting.
+- **Fixed in:** — (HB-1784, unreleased)
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `slugMakesWay`, `importAgent`
 
 ### Importing a downloaded copy says "This copy was saved by OpenClaw 2026.7…; this machine would run it on 2026.9…, which cannot read it"
 - **Check:** the copy's OpenClaw version is older than 2026.8 and this machine's image is 2026.8 or newer (the message names both).
@@ -291,7 +380,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the setup answers travelled in the request's address, and Node refuses a request whose address and headers together pass 16 KB. The page showed the empty answer as a bare "Import failed"; v2.166.0 only refused before sending, saying how many characters were over.
 - **Fix:** upgrade: the page sends the answers in the request body, ahead of the file (`application/vnd.hatchabot.import`), so every answer a template allows goes through. On an older version, shorten some answers and finish the rest in the agent's Overview after the import (Setup values). A script that still sends `?values=` keeps working within the address's limit.
 - **Fixed in:** `v2.170.0` (`v2.166.0` refused in words)
-- **Code:** `web/app/templates.js` — `IMPORT_WITH_VALUES`, `importAgentFile`; `src/api/httpPolicy.ts` — `IMPORT_WITH_VALUES`, `registerHttpPolicy` (the body parser); `src/api/routeContext.ts` — `IMPORT_HEAD_MAX_BYTES`, `takesAFile` (how much of a body the import route reads); `src/api/data/transferRoutes.ts` — `'/v1/agents/import'`; `scripts/ui/pages-chat-skills-console.js` — `importAnswersInBody`
+- **Code:** `web/app/templates.js` — `IMPORT_WITH_VALUES`, `importAgentFile`; `src/api/httpPolicy.ts` — `IMPORT_WITH_VALUES`, `registerHttpPolicy` (the body parser); `src/api/routeContext.ts` — `IMPORT_HEAD_MAX_BYTES`, `takesAFile` (how much of a body the import route reads); `src/api/data/transferRoutes.ts` — `'/v1/agents/import'`; `scripts/ui/machine-and-model-defaults.js` — `importAnswersInBody`
 
 ### An agent made from a template cannot be edited or snapshotted: "SOUL.md is over 256KB", though the template was small
 - **Check:** the template imported fine, but editing the agent's SOUL.md or AGENTS.md in the app says it is over 256KB, snapshots and Download copy refuse it, and the template file itself is a few KB. Its files use a setup field many times, and the answer given was long.
@@ -793,3 +882,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** If cleanup is waiting, resolve the reported storage problem and use **Try again** on the import operation. It works even if the machine chosen at Accept has since been removed. Accept the returned share once. For an interrupted import from an earlier release, check **Activity** for the resend instruction. If the delivery and copy are both missing, ask the sender to share it again. With claim tracking, restart returns the delivery after cleanup or resumes the saved setup. An empty bot pool still allows web-only setup.
 - **Fixed in:** — (HB-1712, pending release)
 - **Code:** `src/orchestrator/transfer/inbox.ts` — `createInbox`. `src/orchestrator/transfer/copies.ts` — `materializeImportEffects`. `src/orchestrator/transfer/transfer.ts` — `resumeImport`, `resumeShareImport`, `undoShareImport`. `src/store/inboxStore.ts` — `reopenShare`, `legacyImportOutcomes`.
+
+### After an upgrade, a shared agent accepted on an older release is in neither the inbox nor Activity, and nothing offers Try again
+
+- **Symptom:** on an older release a share was accepted onto a runner that was then removed; its import was held ("Putting it right after a restart failed: the machine it was being imported onto is not known here any more") and its draft deleted. After the upgrade the recipient finds no delivery in the inbox, no agent, no resend instruction in Activity and no operation with **Try again**.
+- **Check:** the recipient's operations list shows nothing for it (an operation shows only on an agent they still have); Hatchabot's log has `op.resume_failed` for the import with that text from before the upgrade.
+- **Cause:** the import's **Try again** shows only on its draft, which was deleted, and its Activity row comes from the outcome its rollback records, which a held import does not have yet.
+- **Fix:** upgrade. From this release Hatchabot's start, and its pass every ten minutes, run such an import again as **Try again** would: its restart rule needs no runner now, so the draft's credentials are removed and the import is undone. Activity then tells the recipient which copy it was, who sent it, and what to do: "Your accepted copy of Garden from <the sender's address> could not be set up after the machine it was going onto was removed, and was undone. Ask <the sender's address> to share it again." (with no address kept: "Ask the sender …"). The delivery does not come back to the inbox: an import from an older release cannot prove which acceptance to reopen, so the sender shares it again. If removing the credentials fails, it stays held and is tried again ten minutes later; Hatchabot's log says `op.resume_failed` when the reason changes, not at every try. A held import whose draft is still there (setting up, or archived) is left for the recipient's own **Try again** on that draft.
+- **Fixed in:** — (unreleased, HB-1714).
+- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `heldShareImportsOutOfSight`, `startResumeOperations`, `retryHeldOperations`, `resumeOne`. `src/orchestrator/transfer/transfer.ts` — `resumeShareImport`, `undoShareImport`, `heldShareWords`. `src/store/inboxStore.ts` — `legacyImportOutcomes`, `shareOrigin`.

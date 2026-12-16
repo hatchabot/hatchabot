@@ -3,7 +3,7 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { AgentCallStore } from '../../store/agentCallStore.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { refused, said, type Answer } from './answers.js';
 import { createPeers, type Peers, type PeersDeps, type PeersStore } from './peers.js';
 import { underWay } from '../../util/queues.js';
@@ -194,8 +194,19 @@ export function createConsults(deps: ConsultsDeps): Consults {
     // consults at once both passed the check before either was counted, and
     // the account ran more than its limit (HB-0885). Given back on every way out.
     const live = a2aOwnerLive.enter(caller.ownerId);
+    const mayReceive = () => {
+      const currentCaller = calls.agentForCallToken(bearer);
+      const peer = store.getAgent(target.id);
+      return currentCaller?.agentId === caller.agentId && currentCaller.ownerId === caller.ownerId
+        && peer?.ownerId === caller.ownerId && peer.state !== 'DELETED' && !peer.ops && calls.agentMayCall(caller.agentId, target.id);
+    };
     try {
-      return await consultHeld(bearer, caller, target, text, rate.commit);
+      const answer = await consultHeld(bearer, caller, target, text, rate.commit);
+      if (!mayReceive()) return refused(403, 'Not allowed to consult that agent.');
+      return answer;
+    } catch (err) {
+      if (!mayReceive()) return refused(403, 'Not allowed to consult that agent.');
+      throw err;
     } finally {
       rate.release();
       live();
@@ -223,7 +234,7 @@ export function createConsults(deps: ConsultsDeps): Consults {
       || current.hostId !== awake.hostId || current.runtimeRef !== targetRef || current.slug !== awake.slug;
     if (runtimeChanged(targetNow)) return refused(409, 'That agent changed while the consult was waiting — try again shortly.');
     target = targetNow;
-    if (isBusy(target.id)) return refused(409, 'That agent is busy (rebuilding or moving) — try again shortly.');
+    if (agentWorkRefusal(target.id)) return refused(409, 'That agent is busy (rebuilding or moving) — try again shortly.');
     const recovering = recoveryRefusal(target.id);
     if (recovering) return recovering;
     if (held(target.id)) {
@@ -251,7 +262,7 @@ export function createConsults(deps: ConsultsDeps): Consults {
         && targetReady.ownerId === callerReady.ownerId && calls.agentMayCall(caller.agentId, target.id);
       if (!dispatchAllowed) return refused(403, 'Not allowed to consult that agent.');
       if (runtimeChanged(targetReady)) return refused(409, 'That agent changed while the consult was waiting — try again shortly.');
-      if (isBusy(target.id)) return refused(409, 'That agent is busy (rebuilding or moving) — try again shortly.');
+      if (agentWorkRefusal(target.id)) return refused(409, 'That agent is busy (rebuilding or moving) — try again shortly.');
       const recoveringNow = recoveryRefusal(target.id);
       if (recoveringNow) return recoveringNow;
       const fromName = store.getAgent(caller.agentId)?.name ?? 'another agent';

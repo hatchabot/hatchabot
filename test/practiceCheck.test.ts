@@ -1,11 +1,11 @@
+import { copyCoreLiveHelpers, copyRuntimePins } from './helpers/runtimePinsFixture.js';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { PRACTICE_OPENCLAW } from '../src/orchestrator/skills/skillTrials.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { fixtureBin, readerHome, sandboxedScript, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 import { bounded } from './helpers/scriptRun.js';
 
 /**
@@ -20,17 +20,15 @@ import { bounded } from './helpers/scriptRun.js';
 const ROOT = resolve(__dirname, '..');
 const TSX = join(ROOT, 'node_modules', '.bin', 'tsx');
 const SLUG = 'gate-agent';
-const CONTAINER = `hatchabot-${SLUG}-1`;
+const CONTAINER = `hatchabot-${SLUG}-fixture-`;
 const P = PRACTICE_OPENCLAW;
 /** The practice run's two calls, as the stand-in keeps them: each one's event id and usage. */
 const RUN = [['e1', { input: 100, output: 40, cacheRead: 2000, cacheWrite: 300 }], ['e2', { input: 50, output: 10, cacheRead: 2100, cacheWrite: 0 }]] as const;
 const TOOLS = ['bash', 'sh', 'date', 'od', 'tr', 'sed', 'sort', 'grep', 'tail', 'head', 'seq', 'sleep', 'cat', 'dirname', 'mkdir', 'mktemp', 'paste', 'rm'];
-/** Where each of TOOLS is on this machine, looked up once for the file: one shell, not eighteen a sandbox (HB-1631). */
-const TOOL_PATHS = spawnSync('bash', ['-c', 'for t; do command -v "$t" || echo; done', '_', ...TOOLS], { encoding: 'utf8' }).stdout.split('\n');
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
-// One temp folder for tsx's compile cache across the file's runs.
-const shared = mkdtempSync(join(tmpdir(), 'hb-practice-check-tsx-'));
+// tsx opens a Unix socket here. Its path length is bounded even on deep checkouts.
+const shared = mkdtempSync('/tmp/hb-practice-tsx-');
 afterAll(() => rmSync(shared, { recursive: true, force: true }));
 /** A check's bound (`bounded`): inside a test's thirty seconds, so one that hangs fails there, named. */
 const CHECK_MS = 25_000;
@@ -53,17 +51,20 @@ type Keeps = 'state' | 'both' | 'own' | 'part' | 'part-new-id' | 'no-ids' | 'no-
  * the call from before has the id of the run's first. `many`: 100000 more calls from before, more than
  * the usage reader lists by id. `date`: the container's `date` knows no %N, and prints seconds alone.
  */
-function sandbox({ keeps = 'state', runs = '2026.10.1', harness = false, heartbeat = '"0m"', ends = 'ok', seen = 'ask', later, repeats = false, many = false, date }: { keeps?: Keeps; runs?: string; harness?: boolean; heartbeat?: string; ends?: 'ok' | 'timeout'; seen?: 'ask' | 'before' | 'none'; later?: 'copy' | 'other' | 'drop' | 'rename'; repeats?: boolean; many?: boolean; date?: 'seconds' } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'hb-practice-check-')); dirs.push(root);
-  const bin = join(root, 'bin'), home = join(root, 'home'), state = join(home, '.openclaw'), inside = join(root, 'container-tmp');
+function sandbox({ keeps = 'state', runs = '2026.10.1', label = runs, engine = 'none', harness = false, heartbeat = '"0m"', ends = 'ok', seen = 'ask', later, repeats = false, many = false, date }: { keeps?: Keeps; runs?: string; label?: string; engine?: string; harness?: boolean; heartbeat?: string; ends?: 'ok' | 'timeout'; seen?: 'ask' | 'before' | 'none'; later?: 'copy' | 'other' | 'drop' | 'rename'; repeats?: boolean; many?: boolean; date?: 'seconds' } = {}) {
+  const root = readerHome('hb-practice-check-'); dirs.push(root);
+  // The fixture's Node shims use require even when TMPDIR is inside this ESM checkout.
+  writeFileSync(join(root, 'package.json'), '{"type":"commonjs"}\n');
+  const bin = fixtureBin(root, dirs), home = join(root, 'home'), state = join(home, '.openclaw'), inside = join(root, 'container-tmp');
+  // The gate passes this absolute container path across both JS and shell source.
+  // Give it a private mount point with the same simple spelling in both languages.
+  const mount = mkdtempSync(join(shared, 'mount-')); dirs.push(mount);
+  const mountedState = join(mount, '.openclaw');
+  symlinkSync(state, mountedState);
   const agentDir = join(state, 'agents', SLUG, 'agent');
-  for (const d of [bin, home, inside, agentDir, join(state, 'agents', SLUG, 'sessions'), join(state, 'devices'), join(state, 'credentials')]) mkdirSync(d, { recursive: true });
+  for (const d of [home, inside, agentDir, join(state, 'agents', SLUG, 'sessions'), join(state, 'devices'), join(state, 'credentials')]) mkdirSync(d, { recursive: true });
   symlinkSync(process.execPath, join(bin, 'node'));
-  TOOLS.forEach((t, i) => {
-    const p = TOOL_PATHS[i]!.trim();
-    expect(p, t).not.toBe('');
-    symlinkSync(p, join(bin, t));
-  });
+  for (const tool of TOOLS) symlinkSync(systemTool(tool), join(bin, tool));
   // The agent's config, the files the gate looks for, and its own transcripts, with one call from before.
   writeFileSync(join(state, 'openclaw.json'), JSON.stringify({ agents: { defaults: { model: { primary: 'anthropic/fixture' }, models: harness ? { 'anthropic/fixture': { agentRuntime: { id: 'claude-cli' } } } : {} }, entries: { [SLUG]: {} } } }));
   writeFileSync(join(state, 'agents', SLUG, 'sessions', 'sessions.json'), JSON.stringify({ [`agent:${SLUG}:main`]: { updatedAt: 1 } }));
@@ -101,7 +102,7 @@ db.close();`);
 const fs=require('node:fs'),cp=require('node:child_process');
 const a=process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(a.map(x=>x.length>60?x.slice(0,60)+'…':x))+'\\n');
-const sub=s=>s.replaceAll('/home/node/.openclaw',${JSON.stringify(state)});
+const sub=s=>s.replaceAll('/home/node/.openclaw',${JSON.stringify(mountedState)});
 if(a[0]==='exec'){
   let i=1;const stdin=a[i]==='-i';if(stdin)i++;
   if(a[i]!==${JSON.stringify(CONTAINER)}){process.stderr.write('Error: No such container: '+a[i]+'\\n');process.exit(1);}
@@ -116,12 +117,12 @@ if(a[0]==='exec'){
   // When each usage read ended, and the deadline the practice was given.
   const payload=/'([A-Za-z0-9+\\/=]+)'\\s*\\}\\s*<\\/dev\\/null\\s*$/.exec(input);
   if(payload)fs.appendFileSync(${JSON.stringify(timing)},JSON.stringify({practiceExpiresAt:JSON.parse(Buffer.from(payload[1],'base64').toString()).expiresAt})+'\\n');
-  const r=cp.spawnSync(cmd[0],cmd.slice(1),{input:sub(input),env:{HOME:${JSON.stringify(home)},PATH:${JSON.stringify(bin)},TMPDIR:${JSON.stringify(inside)}},encoding:'utf8',maxBuffer:16*1024*1024});
+  const r=cp.spawnSync(cmd[0],cmd.slice(1),{cwd:${JSON.stringify(home)},input:sub(input),env:{HOME:${JSON.stringify(home)},PATH:${JSON.stringify(bin)},TMPDIR:${JSON.stringify(inside)}},encoding:'utf8',maxBuffer:16*1024*1024});
   if(reader)fs.appendFileSync(${JSON.stringify(timing)},JSON.stringify({readEnded:Date.now()})+'\\n');
   // Written whole before the exit: a write to a pipe left pending is cut off by it (a usage read is near 1 MB with many calls).
   fs.writeSync(1,r.stdout||'');fs.writeSync(2,r.stderr||'');process.exit(r.status??1);
 }
-if(a[0]==='image'&&a[1]==='inspect'){process.stdout.write(a.join(' ').includes('openclaw-version')?${JSON.stringify(runs)}+'\\n':'\\n');process.exit(0);}
+if(a[0]==='image'&&a[1]==='inspect'){process.stdout.write(a.join(' ').includes('openclaw-version')?(${JSON.stringify(label)}):a.join(' ').includes('embed-engine')?(${JSON.stringify(engine)}):'');process.exit(0);}
 if(a[0]==='ps'){process.stdout.write(${JSON.stringify(CONTAINER)}+'\\n');process.exit(0);}
 if(a[0]==='inspect'){process.stdout.write('hatchabot-runtime:'+${JSON.stringify(runs)}+'\\n');process.exit(0);}
 process.exit(1);
@@ -132,7 +133,7 @@ const fs=require('node:fs'),path=require('node:path');
 const argv=process.argv.slice(2),say=(x)=>{process.stdout.write(typeof x==='string'?x:JSON.stringify(x));process.exit(0);};
 const own=${JSON.stringify(agentDir)};
 if(argv[0]==='--version')say('OpenClaw '+${JSON.stringify(runs)}+'\\n');
-if(argv[0]==='config'&&argv[1]==='get')say({'memory.search.provider':'"local"','agents.defaults.heartbeat.every':${JSON.stringify(heartbeat)}}[argv[2]]||'');
+if(argv[0]==='config'&&argv[1]==='get')say({'memory.search.provider':'"openai-compatible"','agents.defaults.heartbeat.every':${JSON.stringify(heartbeat)}}[argv[2]]||'');
 if(argv[0]==='memory'&&argv[1]==='status')say('Embeddings: ready\\nSemantic vectors: ready\\n');
 if(argv[0]==='memory'&&argv[1]==='search')say({results:[{snippet:fs.readFileSync(path.join(own,'MEMORY.md'),'utf8')}]});
 if(argv[0]==='sessions')say({sessions:[{key:'agent:${SLUG}:main',updatedAt:1}]});
@@ -166,41 +167,49 @@ say({ok:true,status:'ok',final:'The seed library opens Saturday at 10. '+skill+'
   // curl, for the gate's console step: the console answers.
   writeFileSync(join(bin, 'curl'), '#!/bin/bash\nprintf 200\n', { mode: 0o755 });
   // hatchabot: the gate's CLI, for one agent that is made, answers and goes.
-  writeFileSync(join(bin, 'hatchabot'), `#!/bin/bash
-echo "$*" >> ${JSON.stringify(join(root, 'hatchabot.log'))}
+  const cli = join(bin, 'gate cli');
+  writeFileSync(cli, `#!/bin/bash
+echo "$*" >> ${shellWord(join(root, 'hatchabot.log'))}
 case "$1" in
-  create) printf '%s' "$2" > ${JSON.stringify(join(root, 'name'))}; echo "Agent $2 is RUNNING" ;;
-  list) printf '[{"name":"%s","slug":"${SLUG}","state":"RUNNING","busy":false}]\\n' "$(cat ${JSON.stringify(join(root, 'name'))})" ;;
+  embedder) echo 'embedding: an external server is used — http://search.example.invalid' ;;
+  create) echo 'created-id fixture-id'; printf '%s' "$2" > ${shellWord(join(root, 'name'))}; printf '"%s" is RUNNING.\\n' "$2" ;;
+  list) printf '[{"name":"%s","id":"fixture-id","slug":"${SLUG}","state":"RUNNING","busy":false}]\\n' "$(cat ${shellWord(join(root, 'name'))})" ;;
   image) echo "$2 already runs that image" ;;
-  ask) ${seen === 'ask' ? `node ${JSON.stringify(askLands)} 2>/dev/null; ` : ''}printf '%s\\n' "$3" | grep -o 'PING-[0-9a-f]*' ;;
-  console|delete) exit 0 ;;
+  ask) ${seen === 'ask' ? `node ${shellWord(askLands)} 2>/dev/null; ` : ''}printf '%s\\n' "$3" | grep -o 'PING-[0-9a-f]*' ;;
+  console) exit 0 ;;
+  delete) [ ! -f ${shellWord(join(root, 'refuse-delete'))} ] ;;
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });
-  const env = scriptEnv(home, bin, { TMPDIR: shared });
+  const env = scriptEnv(home, bin, { TMPDIR: shared, HATCHABOT_CLI: cli });
   const check = (release = runs, more: string[] = []) => {
     // A short settle, so each check is quick, unless the test names one; the gate's own is 8 s.
     const settle = more.includes('--settle-ms') ? [] : ['--settle-ms', '100'];
     const r = bounded('practice-check.ts', CHECK_MS, spawnSync(TSX, ['scripts/practice-check.ts', CONTAINER, SLUG, release, ...more, ...settle], { cwd: ROOT, env, encoding: 'utf8', timeout: CHECK_MS }));
     return { code: r.status, last: r.stdout.trim().split('\n').pop() ?? '', stderr: r.stderr };
   };
-  // noTsx: the gate run from a copy of the repo with no node_modules, its practice source beside it;
-  // crashes: that copy's tsx stops at once, as a check that throws does.
+  // The gate always runs from a copy of its own, with no .env and no database: run from the checkout,
+  // it read the checkout's real .env and the record of the database that names (HB-1734, S14 review 1
+  // #1). With tsx, the checkout's src, node_modules and package settings are linked in, for its
+  // practice check. noTsx: a copy with no node_modules, its release rules beside it; crashes: that
+  // copy's tsx stops at once, as a check that throws does.
   const gate = (o: { noTsx?: boolean; crashes?: boolean } = {}) => {
-    let from = ROOT;
-    if (o.noTsx || o.crashes) {
-      from = join(root, 'repo');
-      mkdirSync(join(from, 'scripts'), { recursive: true });
-      mkdirSync(join(from, 'src', 'orchestrator', 'skills'), { recursive: true });
-      for (const f of ['candidate-gate.sh', 'core-live-helpers.mjs', 'gateway-tool.cjs']) copyFileSync(join(ROOT, 'scripts', f), join(from, 'scripts', f));
-      copyFileSync(join(ROOT, 'src', 'orchestrator', 'skills', 'skillTrials.ts'), join(from, 'src', 'orchestrator', 'skills', 'skillTrials.ts'));
+    const from = join(root, 'repo');
+    mkdirSync(join(from, 'scripts'), { recursive: true });
+    for (const f of ['candidate-gate.sh', 'gateway-tool.cjs']) copyFileSync(join(ROOT, 'scripts', f), join(from, 'scripts', f));
+    copyRuntimePins(from, !o.noTsx && !o.crashes);
+    copyCoreLiveHelpers(from, !o.noTsx && !o.crashes);
+    if (!o.noTsx && !o.crashes) {
+      for (const f of ['practice-check.ts', 'relied-plugins.ts']) copyFileSync(join(ROOT, 'scripts', f), join(from, 'scripts', f));
+      for (const f of ['src', 'node_modules', 'package.json', 'tsconfig.json']) symlinkSync(join(ROOT, f), join(from, f));
+    } else {
       if (o.crashes) {
         // As Node ends on a throw: exit 1, as a verdict that does not hold, its version the last line (HB-1453).
         mkdirSync(join(from, 'node_modules', '.bin'), { recursive: true });
         writeFileSync(join(from, 'node_modules', '.bin', 'tsx'), '#!/bin/bash\ncat >&2 <<\'EOF\'\n/w/scripts/practice-check.ts:1\nconst made = up();\n             ^\n\nTypeError: a made-up crash\n    at made-up frame (practice-check.ts:1:1)\n\nNode.js v22.0.0\nEOF\nexit 1\n', { mode: 0o755 });
       }
     }
-    const r = bounded('candidate-gate.sh', GATE_MS, spawnSync('bash', [join(from, 'scripts', 'candidate-gate.sh'), `hatchabot-runtime:${runs}`], { cwd: root, env, encoding: 'utf8', timeout: GATE_MS }));
+    const r = bounded('candidate-gate.sh', GATE_MS, spawnSync('bash', [sandboxedScript(join(from, 'scripts', 'candidate-gate.sh')), `hatchabot-runtime:${runs}`], { cwd: root, env, encoding: 'utf8', timeout: GATE_MS }));
     return { code: r.status, out: r.stdout + r.stderr, from };
   };
   const calls = () => readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
@@ -211,7 +220,7 @@ esac
 const STEP = 'one practice turn: its transcript is where Practice reads it, and it is counted once';
 const held = (settled = '0.1 s') => `the run's 2 calls (4600 tokens) are in its own state folder, where Practice reads them, and none of them is in the agent's own usage (by their ids), which did not rise, then or in the ${settled} after the run ended: counted once`;
 const HELD = held();
-const move = (settled?: string) => `Practice may move to OpenClaw 2026.10.1: ${held(settled)}. A Hatchabot release may now move PRACTICE_OPENCLAW (src/orchestrator/skills/skillTrials.ts) from ${P} to 2026.10.1`;
+const move = (settled?: string) => `Practice may move to OpenClaw 2026.10.1: ${held(settled)}. A Hatchabot release may now move PRACTICE_OPENCLAW (src/openclaw/releaseLabel.mjs) from ${P} to 2026.10.1`;
 const MOVE = move();
 const TWICE = 'the agent\'s own transcripts hold 2 of the run\'s 2 calls too (by their ids), where the usage sampler counts them again: counted twice';
 
@@ -258,7 +267,7 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
   it('with calls that carry no ids, holds only by the totals with the heartbeat off, and says which it went by', () => {
     const quiet = sandbox({ keeps: 'no-ids' }).check();
     expect(quiet.code, quiet.stderr).toBe(0);
-    expect(quiet.last).toBe(`Practice may move to OpenClaw 2026.10.1: the run's 2 calls (4600 tokens) are in its own state folder, where Practice reads them, and the agent's own usage did not rise, then or in the 0.1 s after the run ended (by its totals: the run's calls carry no ids; the agent's heartbeat is off): counted once. A Hatchabot release may now move PRACTICE_OPENCLAW (src/orchestrator/skills/skillTrials.ts) from ${P} to 2026.10.1`);
+    expect(quiet.last).toBe(`Practice may move to OpenClaw 2026.10.1: the run's 2 calls (4600 tokens) are in its own state folder, where Practice reads them, and the agent's own usage did not rise, then or in the 0.1 s after the run ended (by its totals: the run's calls carry no ids; the agent's heartbeat is off): counted once. A Hatchabot release may now move PRACTICE_OPENCLAW (src/openclaw/releaseLabel.mjs) from ${P} to 2026.10.1`);
     const beating = sandbox({ keeps: 'no-ids', heartbeat: '"30m"' }).check();
     expect(beating).toMatchObject({ code: 3, last: `Practice stays on OpenClaw ${P}: could not check: the run's calls carry no ids, and the agent's heartbeat is not off, so another turn could have hidden a copy of the run. Run the gate again` });
     const copied = sandbox({ keeps: 'no-ids-both' }).check();
@@ -277,7 +286,7 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
   it('holds when one of the run\'s ids is also that of a call the agent had made before, which the reader counts once, and says so', () => {
     const r = sandbox({ repeats: true }).check();
     expect(r.code, r.stderr).toBe(0);
-    expect(r.last).toBe(`Practice may move to OpenClaw 2026.10.1: the run's 2 calls (4600 tokens) are in its own state folder, where Practice reads them, and none of them is in the agent's own usage (by their ids; 1 of them also the id of a call the agent had made before, which the reader counts once), which did not rise, then or in the 0.1 s after the run ended: counted once. A Hatchabot release may now move PRACTICE_OPENCLAW (src/orchestrator/skills/skillTrials.ts) from ${P} to 2026.10.1`);
+    expect(r.last).toBe(`Practice may move to OpenClaw 2026.10.1: the run's 2 calls (4600 tokens) are in its own state folder, where Practice reads them, and none of them is in the agent's own usage (by their ids; 1 of them also the id of a call the agent had made before, which the reader counts once), which did not rise, then or in the 0.1 s after the run ended: counted once. A Hatchabot release may now move PRACTICE_OPENCLAW (src/openclaw/releaseLabel.mjs) from ${P} to 2026.10.1`);
   });
 
   // HB-1453: past the ids the reader lists, a copy under the run's ids read as "another turn ran, or other ids".
@@ -357,12 +366,20 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
     expect(existsSync(join(s.root, 'docker.log'))).toBe(false);
   });
 
-  it('the gate runs the practice turn on its candidate and says at the end that Practice may move to it', () => {
-    const s = sandbox();
+  it('refuses a modern candidate missing its engine label before creating an agent', () => {
+    const s = sandbox({ engine: '' });
+    const { code, out } = s.gate();
+    expect(code).toBe(1);
+    expect(out).toContain('embed-engine label');
+    expect(existsSync(join(s.root, 'hatchabot.log'))).toBe(false);
+  });
+
+  it('the gate runs the practice turn on a prefixed candidate release and says at the end that Practice may move to it', () => {
+    const s = sandbox({ label: 'v2026.10.1' });
     const { code, out } = s.gate();
     expect(out).toMatch(new RegExp(`▸ ${STEP} … ok \\(\\d+s\\)`));
     expect(out).toContain(`✓ ${STEP}`);
-    expect(out).toContain(`Results (20 passed, 0 failed) for hatchabot-runtime:2026.10.1:`);
+    expect(out).toContain(`Results (21 passed, 0 failed) for hatchabot-runtime:2026.10.1:`);
     // HB-1601: the agent's plugins held to what Hatchabot relies on, and one search through its running gateway.
     expect(out).toContain('✓ every plugin Hatchabot relies on is on the agent: still bundled by this OpenClaw, or installed from the image');
     expect(out).toContain("✓ a web search through the agent's running gateway is answered by duckduckgo");
@@ -375,7 +392,17 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
     expect(s.calls()).toContainEqual(['exec', CONTAINER, 'date', '+%s%3N']);
     expect(out).toContain('✅ hatchabot-runtime:2026.10.1 passes the gate.');
     expect(code).toBe(0);
-    expect(readFileSync(join(s.root, 'hatchabot.log'), 'utf8')).toMatch(/^delete gate-\S+ --yes$/m);
+    expect(readFileSync(join(s.root, 'hatchabot.log'), 'utf8')).toMatch(/^delete fixture-id --yes$/m);
+  }, 150_000);
+
+  it('fails an otherwise passing gate when the final delete leaves the practice agent behind', () => {
+    const s = sandbox();
+    writeFileSync(join(s.root, 'refuse-delete'), '');
+    const { code, out } = s.gate();
+    expect(out).toContain('Results (21 passed, 0 failed)');
+    expect(code).toBe(1);
+    expect(out).toMatch(/Could not delete .+ \(fixture-id\)/);
+    expect(out).not.toContain('passes the gate.');
   }, 150_000);
 
   // The owner's choice (2026-11-24): the gate judges whether the image is ready for agents, and Practice
@@ -393,12 +420,12 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
   ])('the gate warns, and still passes its candidate, when the practice turn %s, and says Practice stays where it is', (_, opts, expected) => {
     const s = sandbox(opts as Parameters<typeof sandbox>[0]);
     const { code, out, from } = s.gate(opts as { noTsx?: boolean; crashes?: boolean });
-    const words = expected.replace('<repo>', from);
+    const words = expected.replace('<repo>', () => from);
     expect(out).toContain(`▸ ${STEP} … WARNING — ${words}\n`);
     expect(out).toContain(`⚠ ${STEP} — ${words}`);
     // A checkout that cannot run tsx cannot read the relied-on plugins either: a second warning, and the search still runs.
     const noList = (opts as { noTsx?: boolean; crashes?: boolean }).noTsx || (opts as { crashes?: boolean }).crashes;
-    expect(out).toContain(`Results (${noList ? '18 passed, 0 failed, 2 warned' : '19 passed, 0 failed, 1 warned'}) for hatchabot-runtime:2026.10.1:`);
+    expect(out).toContain(`Results (${noList ? '19 passed, 0 failed, 2 warned' : '20 passed, 0 failed, 1 warned'}) for hatchabot-runtime:2026.10.1:`);
     expect(out).toContain(`\n${words}\n`);
     expect(out).toContain('✅ hatchabot-runtime:2026.10.1 passes the gate.');
     expect(code).toBe(0);

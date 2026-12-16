@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { reconcileAgents, startReconcileLoop } from '../src/orchestrator/lifecycle/reconcile.js';
+import { reconcileAgents, startReconcileLoop, type ReconcileOptions } from '../src/orchestrator/lifecycle/reconcile.js';
 import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import type { AgentState } from '../src/domain/types.js';
@@ -12,7 +12,7 @@ import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
 /** `absent`: its container is gone, its volume kept; `gone`: both, as on a Docker that has none of this machine's agents (HB-1733). */
-async function setup(dbState: AgentState, runtimePhase: 'running' | 'stopped' | 'absent' | 'gone') {
+async function setup(dbState: AgentState, runtimePhase: 'running' | 'stopped' | 'absent' | 'gone', opts: ReconcileOptions = { markedRunning: () => {} }) {
   const store = new Store(new Database(':memory:'));
   store.insertHost({
     id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box',
@@ -39,7 +39,7 @@ async function setup(dbState: AgentState, runtimePhase: 'running' | 'stopped' | 
   if (dbState === 'REBUILDING') store.setAgentState('a1', 'REBUILDING');
 
   const providers = new Map<string, RuntimeProvider>([['mock', provider]]);
-  await reconcileAgents(store, providers, () => {});
+  await reconcileAgents(store, providers, () => {}, opts);
   return store.getAgent('a1')!;
 }
 
@@ -100,6 +100,20 @@ describe('boot reconcile', () => {
   });
 });
 
+describe('an agent it marks running has what follows a start (HB-1756)', () => {
+  it.each([['STOPPED'], ['PROVISIONING'], ['REBUILDING']] as const)('one recorded %s whose container runs is marked running and handed on, once', async (was) => {
+    const markedRunning = vi.fn();
+    expect((await setup(was, 'running', { markedRunning })).state).toBe('RUNNING');
+    expect(markedRunning.mock.calls).toEqual([['a1']]);
+  });
+
+  it.each([['RUNNING', 'running'], ['RUNNING', 'stopped'], ['STOPPED', 'stopped'], ['RUNNING', 'absent']] as const)('one recorded %s whose container is %s is not: it was not started here', async (was, phase) => {
+    const markedRunning = vi.fn();
+    await setup(was, phase, { markedRunning });
+    expect(markedRunning).not.toHaveBeenCalled();
+  });
+});
+
 describe('unhealthy detection', () => {
   it('logs an unhealthy running agent instead of silently leaving it green', async () => {
     const store = new Store(new Database(':memory:'));
@@ -124,7 +138,7 @@ describe('unhealthy detection', () => {
     store.setAgentState('a1', 'RUNNING');
 
     const events: string[] = [];
-    await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), (e) => events.push(e));
+    await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), (e) => events.push(e), { markedRunning: () => {} });
     expect(events).toContain('reconcile.unhealthy');
     // state is left alone — a wedged gateway may recover on its own
     expect(store.getAgent('a1')!.state).toBe('RUNNING');
@@ -140,7 +154,7 @@ describe('unhealthy detection', () => {
       await provider.start(runtimeRef);
       store.setAgentRuntimeRef('a1', runtimeRef);
       if (was === 'REBUILDING') { store.setAgentState('a1', 'RUNNING'); store.setAgentState('a1', 'REBUILDING'); }
-      await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {});
+      await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {}, { markedRunning: () => {} });
       expect(store.getAgent('a1')!.state).toBe('FAILED');
       expect(store.getAgent('a1')!.stateReason).toMatch(/interrupted — tap Retry/);
     }
@@ -168,7 +182,7 @@ describe('boot reconcile: parked agents', () => {
 
   it('leaves a parked agent (pendingAction, no runtime) in PROVISIONING', async () => {
     const { store, provider } = parkedWorld(false, true);
-    await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {});
+    await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {}, { markedRunning: () => {} });
     expect(store.getAgent('a1')!.state).toBe('PROVISIONING');
   });
 
@@ -180,13 +194,13 @@ describe('boot reconcile: parked agents', () => {
       env: {},
     });
     store.setAgentRuntimeRef('a1', runtimeRef);
-    await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {});
+    await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {}, { markedRunning: () => {} });
     expect(store.getAgent('a1')!.state).toBe('PROVISIONING');
   });
 
   it('fails an unparked PROVISIONING agent with no runtime', async () => {
     const { store, provider } = parkedWorld(false, false);
-    await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {});
+    await reconcileAgents(store, new Map([['mock', provider as RuntimeProvider]]), () => {}, { markedRunning: () => {} });
     const a = store.getAgent('a1')!;
     expect(a.state).toBe('FAILED');
     expect(a.stateReason).toMatch(/interrupted/i);
@@ -242,7 +256,7 @@ describe('a sweep judges the row as it is NOW, not as it was listed', () => {
       } },
     }) as RuntimeProvider;
 
-    await reconcileAgents(store, new Map([['mock', slowProvider]]), () => {});
+    await reconcileAgents(store, new Map([['mock', slowProvider]]), () => {}, { markedRunning: () => {} });
     const after = store.getAgent('new')!;
     expect(after.state).toBe('RUNNING'); // was FAILED: "Setup was interrupted"
     expect(after.stateReason ?? '').not.toMatch(/interrupted/i);
@@ -251,7 +265,7 @@ describe('a sweep judges the row as it is NOW, not as it was listed', () => {
   it('still fails an agent that genuinely never got a runtime', async () => {
     // The guard must not blunt the check it protects.
     const { store, provider } = await fleet();
-    await reconcileAgents(store, new Map([['mock', provider]]), () => {});
+    await reconcileAgents(store, new Map([['mock', provider]]), () => {}, { markedRunning: () => {} });
     expect(store.getAgent('new')!.state).toBe('FAILED');
     expect(store.getAgent('new')!.stateReason).toMatch(/interrupted/i);
   });
@@ -275,14 +289,14 @@ describe('agents on a runner are checked too (2026-10-06)', () => {
 
   it('by name alone a runner had no provider, so its agent was never looked at', async () => {
     const { store } = await runnerWorld('stopped');
-    await reconcileAgents(store, new Map(), () => {});
+    await reconcileAgents(store, new Map(), () => {}, { markedRunning: () => {} });
     expect(store.getAgent('b1')!.state).toBe('RUNNING');
   });
 
   it('through the per-host resolver, a stopped container on the runner is marked stopped', async () => {
     const { store, provider } = await runnerWorld('stopped');
     const asked: string[] = [];
-    await reconcileAgents(store, (host) => { asked.push(host.id); return host.id === 'r1' ? provider : undefined; }, () => {});
+    await reconcileAgents(store, (host) => { asked.push(host.id); return host.id === 'r1' ? provider : undefined; }, () => {}, { markedRunning: () => {} });
     expect(asked).toEqual(['r1']);
     expect(store.getAgent('b1')!.state).toBe('STOPPED');
   });
@@ -290,7 +304,7 @@ describe('agents on a runner are checked too (2026-10-06)', () => {
   it('a runner that does not answer leaves its agent exactly as it was', async () => {
     const { store, provider } = await runnerWorld('unknown');
     const events: string[] = [];
-    await reconcileAgents(store, () => provider, (e) => events.push(e));
+    await reconcileAgents(store, () => provider, (e) => events.push(e), { markedRunning: () => {} });
     expect(store.getAgent('b1')!.state).toBe('RUNNING');
     expect(events).toContain('reconcile.host_unreachable');
   });
@@ -317,12 +331,12 @@ describe('a status from the host an agent left is not judged (#13)', () => {
       return realStatus(ref);
     };
     const events: string[] = [];
-    const sweep = reconcileAgents(w.store, (host) => (host.id === 'h2' ? target : w.provider), (e) => { events.push(e); });
+    const sweep = reconcileAgents(w.store, (host) => (host.id === 'h2' ? target : w.provider), (e) => { events.push(e); }, { markedRunning: () => {} });
     await statusEntered;
 
     const channel = { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false } } as any;
     const moved = await moveAgentToHost(
-      { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel, source: w.provider, target, sleep: async () => {} },
+      { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel, source: w.provider, target, sleep: async () => {} },
       id, 'h2',
     );
     expect(moved.hostId).toBe('h2');
@@ -359,7 +373,7 @@ describe('the loop (HB-1622)', () => {
     const boot = new Promise<void>((r) => { bootDone = r; });
     // Only the loop's interval is the test's to move on.
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const timer = startReconcileLoop(store, new Map<string, RuntimeProvider>([['mock', provider]]), () => {}, 20, boot);
+    const timer = startReconcileLoop(store, new Map<string, RuntimeProvider>([['mock', provider]]), () => {}, 20, boot, undefined, { markedRunning: () => {} });
     const ticks = async (n: number, until: () => boolean = () => false) => {
       for (let i = 0; i < n && !until(); i++) { await vi.advanceTimersByTimeAsync(20); await new Promise((r) => setImmediate(r)); }
     };

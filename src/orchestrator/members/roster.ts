@@ -428,7 +428,10 @@ export function createRoster(deps: RosterDeps): Roster {
     // knew it, and a second unlink had nothing to find (review 2026-10-23).
     const failed: string[] = [], volumeGone: string[] = [], busy: string[] = [];
     let n = 0;
-    for (const id of store.members.agentsWithIdentity(me, 'discord')) {
+    // These are the agents the caller's own Discord identity was bound to
+    // when they asked. A rename after a handover belongs to the new account.
+    const bound = store.members.agentsWithIdentity(me, 'discord').map(id => ({ id, name: store.getAgent(id)?.name ?? id }));
+    for (const { id, name } of bound) {
       // Each agent's scrub and its binding's removal under its lifecycle
       // lock, read once the lock is held, as a member's removal is
       // (`remove`): a move that exported the volume while the scrub
@@ -459,11 +462,11 @@ export function createRoster(deps: RosterDeps): Roster {
       } catch (err) {
         if (!(err instanceof AgentBusyError)) throw err;
         // Mid-move or mid-rebuild: kept for a retry, as a failed scrub is.
-        busy.push(store.getAgent(id)?.name ?? id);
+        busy.push(name);
         continue;
       }
-      if (outcome === 'failed') failed.push(store.getAgent(id)?.name ?? id);
-      if (outcome === 'volume-gone') volumeGone.push(store.getAgent(id)?.name ?? id);
+      if (outcome === 'failed') failed.push(name);
+      if (outcome === 'volume-gone') volumeGone.push(name);
     }
     return { agents: n, failed, volumeGone, busy };
   };

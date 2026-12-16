@@ -183,21 +183,18 @@ export async function writeEnvVar(
   value: string,
   replaceable: (current: string) => boolean,
   comment?: string,
-): Promise<{ ok: boolean; replaced?: boolean; error?: string; code?: string }> {
-  return withEnvFileLock(envPath, () => writeEnvVarNow(envPath, key, value, replaceable, comment));
+): Promise<SettingsSave> {
+  return editSettings(envPath, () => ({ ok: false, error: `No .env at ${envPath}` }), (body) => setLine(body, key, value, replaceable, comment));
 }
 
-async function writeEnvVarNow(
-  envPath: string,
+/** The settings file with `key` set to `value` (writeEnvVar's rules), or why not. */
+function setLine(
+  body: string,
   key: string,
   value: string,
   replaceable: (current: string) => boolean,
   comment?: string,
-): Promise<{ ok: boolean; replaced?: boolean; error?: string; code?: string }> {
-  const { readFile, stat } = await import('node:fs/promises');
-  let body: string;
-  try { body = await readFile(envPath, 'utf8'); }
-  catch { return { ok: false, error: `No .env at ${envPath}` }; }
+): { text: string; result: SettingsSave } | SettingsSave {
   const refusal = settingsEditError(body, [key]);
   if (refusal) return refusal;
   const line = `${key}=${value}`;
@@ -227,9 +224,44 @@ async function writeEnvVarNow(
     lines.push(line);
     lines.push('');
   }
-  const mode = await stat(envPath).then((st) => st.mode & 0o777).catch(() => 0o600);
-  await replaceEnvFile(envPath, lines.join('\n'), mode);
-  return { ok: true, replaced };
+  return { text: lines.join('\n'), result: { ok: true, replaced } };
+}
+
+/** What a save of the settings file answers: `code` an errno name, ENOTSUP for a file this cannot edit safely. */
+export interface SettingsSave { ok: boolean; replaced?: boolean; error?: string; code?: string }
+
+/** A save that finds the file changed under it starts again from what is there, this many times at most. */
+const EDIT_TRIES = 3;
+
+/**
+ * One change to the settings file at `envPath`: read it, `edit` the text, and
+ * put the result in its place through a copy, keeping the file's mode, so a
+ * crash cannot leave half a file. The env-file lock orders this process's
+ * writers; a change by hand or by another process takes no lock, so the file
+ * is looked at again before the copy goes over it (replaceEnvFile's
+ * `unchanged`), and a file changed since it was read is read again and
+ * edited again from what is there: the save put back the file as it had read
+ * it, and a line changed by hand meanwhile was lost (HB-1758, as the start's
+ * tidy since HB-1753). After EDIT_TRIES the file is left as it is.
+ */
+function editSettings(
+  envPath: string,
+  unread: (err: unknown) => SettingsSave,
+  edit: (body: string) => { text: string; result: SettingsSave } | SettingsSave,
+): Promise<SettingsSave> {
+  return withEnvFileLock(envPath, async () => {
+    const { readFile, stat } = await import('node:fs/promises');
+    for (let tries = 1; ; tries++) {
+      let body: string;
+      try { body = await readFile(envPath, 'utf8'); }
+      catch (err) { return unread(err); }
+      const made = edit(body);
+      if (!('text' in made)) return made;
+      const mode = await stat(envPath).then((st) => st.mode & 0o777).catch(() => 0o600);
+      if (await replaceEnvFile(envPath, made.text, mode, body)) return made.result;
+      if (tries >= EDIT_TRIES) return { ok: false, code: 'EAGAIN', error: 'The settings file kept changing while this was being saved: left as it is. Try again.' };
+    }
+  });
 }
 
 /** HATCHABOT_PUBLIC_URL: replaces a placeholder or a loopback address, never
@@ -624,18 +656,11 @@ function settingsEditError(body: string, keys: string[]) {
 }
 
 /** Take a setting out of force in .env: its live lines become comments (the file's next tidy lists it with its default). */
-export function unsetEnvVar(envPath: string, ...keys: string[]): Promise<{ ok: boolean; error?: string; code?: string }> {
-  return withEnvFileLock(envPath, async () => {
-    const { readFile, stat } = await import('node:fs/promises');
-    let body: string;
-    try { body = await readFile(envPath, 'utf8'); }
-    catch (err) { return { ok: false, error: 'Could not read the settings', code: switchErrorCode(err) }; }
+export function unsetEnvVar(envPath: string, ...keys: string[]): Promise<SettingsSave> {
+  const re = new RegExp(`^\\s*(?:export\\s+)?(?:${keys.join('|')})\\s*=`);
+  return editSettings(envPath, (err) => ({ ok: false, error: 'Could not read the settings', code: switchErrorCode(err) }), (body) => {
     const refusal = settingsEditError(body, keys);
     if (refusal) return refusal;
-    const re = new RegExp(`^\\s*(?:export\\s+)?(?:${keys.join('|')})\\s*=`);
-    const lines = body.split('\n').map((l) => (re.test(l) ? `# ${l.trim()}` : l));
-    const mode = await stat(envPath).then((st) => st.mode & 0o777).catch(() => 0o600);
-    await replaceEnvFile(envPath, lines.join('\n'), mode);
-    return { ok: true };
+    return { text: body.split('\n').map((l) => (re.test(l) ? `# ${l.trim()}` : l)).join('\n'), result: { ok: true } };
   });
 }

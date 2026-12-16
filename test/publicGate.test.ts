@@ -6,6 +6,7 @@ import { SESSION_COOKIE_NAME } from '../src/api/signIn/sessionCookie.js';
 import { parseFunnelStatus, targetsPort } from '../src/ops/tailnet.js';
 import { evaluateSafeguards, failingSafeguards } from '../src/api/safeguards.js';
 import { connect } from 'node:net';
+import { acceptConsoleEcho, openConsoleEcho } from './helpers/consoleEcho.js';
 import { until } from './helpers/until.js';
 
 let h: PublicApp | undefined;
@@ -313,31 +314,20 @@ describe('open sockets do not outlive public access', () => {
   let ends: import('node:net').Socket[] = [];
   const echo = (app: import('fastify').FastifyInstance) => {
     ends = [];
-    app.server.on('upgrade', (_req, socket: import('node:net').Socket) => {
+    app.server.on('upgrade', (req, socket: import('node:net').Socket, head) => {
       ends.push(socket);
-      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
-      socket.on('data', (d: Buffer) => socket.write(d)); socket.on('error', () => {});
+      acceptConsoleEcho(req, socket, head);
     });
   };
-  const open = async (port: number) => {
-    const s = connect(port, '127.0.0.1');
-    const state = { got: '', closed: false };
-    s.on('data', (d) => { state.got += d.toString(); }); s.on('error', () => {}); s.on('close', () => { state.closed = true; });
-    await new Promise((r) => s.once('connect', r));
-    s.write('GET /v1/agents/a1/ui/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
-    // Each wait is for what it waits for, not a fixed time (HB-1631).
-    await until('the console socket to be answered, or closed', () => state.got.includes('\r\n\r\n') || state.closed);
-    return { s, state };
-  };
+  const open = (port: number) => openConsoleEcho(port, '/v1/agents/a1/ui/', { host: 'x' });
 
   it('a console socket is dropped the moment a safeguard goes off', async () => {
     h = await publicApp({ extra: echo });
     await h.addAccount('owner', { owner: true });
     await h.sessions.publicAccess.evaluate();
-    const { s, state } = await open(h.port);
-    expect(state.got).toContain('101');
-    s.write('ping');
-    await until('the console socket to echo ping', () => state.got.includes('ping'));
+    const { alive, state } = await open(h.port);
+    expect(state.upgraded).toBe(true);
+    expect(await alive()).toBe(true);
     h.sessions.publicAccess.setProbes({ autoUpgrade: async () => ({ ok: false, why: 'the timer was removed' }) });
     await h.sessions.publicAccess.evaluate();
     // Dropped by the evaluation itself, not later: its end is destroyed when evaluate() answers.
@@ -350,7 +340,7 @@ describe('open sockets do not outlive public access', () => {
     await h.addAccount('owner', { owner: true });
     await h.sessions.publicAccess.evaluate();
     const { state } = await open(h.port);
-    expect(state.got).toContain('101');
+    expect(state.upgraded).toBe(true);
     const done = await Promise.race([h.sessions.publicAccess.stopListener().then(() => 'stopped'), sleep(3000).then(() => 'hung')]);
     expect(done).toBe('stopped');
     // Nothing answers on its port. Asked at once: the listener held the port until now, and once it is

@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+cd "@CHECKOUT@" && exec node_modules/.bin/tsx src/cli.ts "$@"

@@ -101,7 +101,7 @@ describe('a change only a new container picks up, while an operation is not over
     const there = new Promise<void>((r) => { reached = r; });
     const provision = target.provision.bind(target);
     target.provision = async (spec) => { reached(); await held; return provision(spec); };
-    const move = moveAgentToHost({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2').catch(() => {});
+    const move = moveAgentToHost({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2').catch(() => {});
     await there;
     expect(w.store.getAgent(id)!.state).toBe('STOPPED'); // the move's stop, not its owner's
     const r = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: as(), payload: { browser: true } });
@@ -141,7 +141,7 @@ describe('a change only a new container picks up, while an operation is not over
     const id = await seedRunningAgent(w, { name: 'Test Agent' });
     const provision = target.provision.bind(target);
     target.provision = (spec) => { w.store.setRebuildOnStart(id, new Date().toISOString()); return provision(spec); };
-    await moveAgentToHost({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2').catch(() => {});
+    await moveAgentToHost({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, id, 'h2').catch(() => {});
     expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h1', state: 'RUNNING' });
     expect(w.store.getAgent(id)!.rebuildOnStart).toBeTruthy();
   });
@@ -245,4 +245,16 @@ describe('POST /v1/operations/:id/recover', () => {
     });
     expect(w.store.listEvents([id], 50).filter((e) => e.event === 'op.step')).toHaveLength(10);
   });
+});
+
+it('reads an interrupted future operation named constructor with a step through the owner API', async () => {
+  const w = await makeWorld();
+  try {
+    const id = await seedRunningAgent(w);
+    w.db!.prepare("INSERT INTO operations (id, agent_id, kind, params, requested_at, updated_at, boot_id, status, step) VALUES ('future', ?, 'constructor', '{}','then','then','old','running','future-step')").run(id);
+    await w.routes!.resumeOperations();
+    const res = await w.f.inject({ url: '/v1/operations/future', headers: as() });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ status: 'failed', kindLabel: 'constructor', step: 'future-step' });
+  } finally { await w.f.close(); }
 });

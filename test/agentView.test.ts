@@ -1,8 +1,15 @@
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { answerCommand } from './helpers/answerCommand.js';
+import { sessionsReadShell } from '../src/orchestrator/conversation/unread.js';
+import { webChatStoreKey } from '../src/orchestrator/conversation/webChat.js';
+import { sourceDatabase } from './helpers/sourceDatabase.js';
+import { gate } from './support/patchWorld.js';
+import { MACHINE_OWNER_ONLY } from '../src/api/routeContext.js';
 import Database from 'better-sqlite3';
 import { SCHEMA_STEPS } from '../src/store/schemaVersion.js';
 import { Store } from '../src/store/store.js';
 import type { Agent } from '../src/domain/types.js';
+import { PendingClassDetachError } from '../src/orchestrator/coordination/classDetach.js';
 import { AgentBusyError } from '../src/orchestrator/coordination/busy.js';
 import * as backup from '../src/orchestrator/backups/backupFiles.js';
 import { box } from './helpers/routesBox.js';
@@ -41,6 +48,55 @@ async function fixture(agentOwner = 'keeper', withSetup = true) {
   };
   return { ...b, read, gateway };
 }
+
+it('masks a pre-upgrade event in diagnostics, Activity and the setup log', async () => {
+  const b = await fixture();
+  const identity = ['owner-' + 'c'.repeat(24), 'hatchabot.invalid'].join('@');
+  const output = 'failed for ' + identity;
+  b.store['db'].prepare('INSERT INTO agent_events (agent_id, at, event, detail) VALUES (?, ?, ?, ?)')
+    .run('garden', new Date().toISOString(), 'rebuild.failed', JSON.stringify({ output, reason: output }));
+  const facts = await b.read('/v1/diagnostics', 'keeper');
+  expect(JSON.parse(facts.failures[0].detail)).toEqual({ output: 'failed for <redacted>', reason: 'failed for <redacted>' });
+  for (const url of ['/v1/events', '/v1/events?agentId=garden']) {
+    const response = await b.f.inject({ url, headers: { 'x-hatchabot-owner': 'keeper' } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toContainEqual(expect.objectContaining({ event: 'rebuild.failed',
+      detail: { output: 'failed for <redacted>', reason: 'failed for <redacted>' } }));
+  }
+  const timeline = await b.read('/v1/agents/garden/events', 'keeper');
+  expect(timeline.events[0].note).toBe('failed for <redacted>');
+});
+
+it('keeps a stored 900-character event excerpt safe in Activity and diagnostics across upgrades', async () => {
+  const b = await fixture();
+  const localPart = 'guest-' + 'a'.repeat(24);
+  const identity = [localPart, 'hatchabot.invalid'].join('@');
+  const prefix = 'log '.repeat(220).slice(0, 900 - '{"output":"'.length - (localPart + '@hatch').length);
+  const detail = { output: prefix + identity + ' next line'.repeat(150) };
+  const original = JSON.stringify(detail);
+  const excerpt = original.slice(0, 900);
+  expect(original.length).toBeGreaterThan(2000);
+  expect(excerpt.endsWith(localPart + '@hatch')).toBe(true);
+  const db = b.store['db'];
+  db.prepare('INSERT INTO agent_events (agent_id, at, event, detail) VALUES (?, ?, ?, ?)')
+    .run('garden', new Date().toISOString(), 'rebuild.failed', JSON.stringify({ truncated: true, detail: excerpt }));
+  b.store.recordEvent('garden', 'provision.failed', detail);
+  const stored = db.prepare("SELECT detail FROM agent_events WHERE event = 'provision.failed'").get() as { detail: string };
+  expect(JSON.parse(stored.detail)).toEqual({ truncated: true, detail: original.replace(identity, '<redacted>').slice(0, 900) });
+
+  for (const url of ['/v1/diagnostics', '/v1/events', '/v1/events?agentId=garden']) {
+    const response = await b.f.inject({ url, headers: { 'x-hatchabot-owner': 'keeper' } });
+    expect(response.statusCode).toBe(200);
+    const rows = response.json().failures ?? response.json();
+    for (const event of ['rebuild.failed', 'provision.failed']) {
+      const row = rows.find((r: { event: string }) => r.event === event);
+      const saved = typeof row.detail === 'string' ? JSON.parse(row.detail) : row.detail;
+      expect(saved.truncated).toBe(true);
+      expect(saved.detail).toContain(prefix);
+      expect(saved.detail).not.toContain(localPart);
+    }
+  }
+});
 
 const memberSources = [
   { id: 'legacy:notes', kind: 'folder', access: 'ro', mountName: 'notes', legacy: true },
@@ -319,6 +375,163 @@ it('projects the record before sending the creation acknowledgement', async () =
   expect(res.body).not.toMatch(futureAgentField);
 });
 
+it('shows the class name only while the class and agent belong to the same owner', async () => {
+  const b = await fixture('o');
+  b.store.upsertAgentClass({ id: 'c', ownerId: 'o', name: 'Fixture class' });
+  b.store.setAgentClassIf('garden', null, 'c');
+  for (const url of ['/v1/agents/garden', '/v1/agents']) expect((await b.read(url, 'o')).className).toBe('Fixture class');
+  b.agent('slow');
+  const pause = gate(), info = b.provider.info.bind(b.provider);
+  vi.spyOn(b.provider, 'info').mockImplementation(async ref => {
+    if (ref === 'docker://slow') { pause.reach(); await pause.held; }
+    return info(ref);
+  });
+  const list = Promise.resolve(b.f.inject({ url: '/v1/agents', headers: { 'x-hatchabot-owner': 'o' } }));
+  await pause.reached;
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    b.store.rawDb().prepare('UPDATE agent_classes SET owner_id = ? WHERE id = ?').run('keeper', 'c');
+  } finally { pause.open(); }
+  const tiles = await list;
+  expect(tiles.statusCode).toBe(200);
+  for (const row of [tiles.json().find((a: Agent) => a.id === 'garden'), await b.read('/v1/agents/garden', 'o')]) {
+    expect(row).toMatchObject({ ...common, role: 'owner', classId: 'c', sharedPaths: ['/fixture/owner/notes'] });
+    expect(row).not.toHaveProperty('className');
+  }
+});
+
+it('checks the audience of a delayed runtime diagnostic', async () => {
+  const b = await fixture('o');
+  const read = (viewer: string) => b.f.inject({ url: '/v1/agents/garden/logs', headers: { 'x-hatchabot-owner': viewer } });
+  const owner = ['owner-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@');
+  const guest = ['guest-' + 'b'.repeat(24), 'hatchabot.invalid'].join('@');
+  const diagnostic = `old connection: ${owner}\nnew connection: ${guest} (previous: ${owner})`;
+  const logs = vi.spyOn(b.provider, 'logs').mockImplementation(async () => {
+    await Promise.resolve();
+    b.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('keeper', 'garden');
+    return diagnostic;
+  });
+  try {
+    const former = await read('o');
+    expect(former.statusCode).toBe(404);
+    expect(former.json()).toEqual({ error: 'Not found' });
+    expect((await read('keeper')).json()).toEqual({ text: 'old connection: <redacted>\nnew connection: <redacted> (previous: <redacted>)' });
+  } finally { logs.mockRestore(); }
+});
+
+it.each(['/v1/agents', '/v1/agents?all=1'])('projects the current roles after a second machine answers on %s', async url => {
+  const b = await fixture('o');
+  b.store.insertHost({ id: 'runner', ownerId: 'o', kind: 'cloud', provider: 'mock', name: 'Runner', settings: {}, createdAt: 'now' });
+  b.agent('slow', { hostId: 'runner' });
+  b.agent('manager', { ops: true });
+  b.agent('leaving');
+  b.store.insertMembership({ id: 'continuing', agentId: 'garden', userId: 'o', role: 'user', status: 'active', webChat: true });
+  b.store.setBudget('machine', 'o', 20, 'warn', new Date().toISOString());
+  const get = () => b.f.inject({ url, headers: { 'x-hatchabot-owner': 'o' } });
+  const now = Date.now();
+  const { runtimeRef } = await provisionRunning(b.provider, { agentId: 'garden', slug: 'garden',
+    workspace: { files: {}, configPatch: { agentId: 'garden', authMode: 'api-key' } }, env: {} });
+  b.store.setAgentRuntimeRef('garden', runtimeRef);
+  answerCommand(b.provider, 'sh ' + sessionsReadShell('garden'), JSON.stringify({
+    'agent:main:main': { updatedAt: now, lastChannel: 'webchat' },
+    [webChatStoreKey('garden', 'o')]: { updatedAt: now - 6000, lastChannel: 'webchat' },
+  }));
+  b.store.setAgentSeen('o', 'garden', now - 5000);
+  const initial = await get();
+  expect(initial.statusCode).toBe(200);
+  expect(initial.json().find((r: Agent) => r.id === 'garden').unread).toBe(true);
+  expect(initial.json().find((r: Agent) => r.id === 'manager')).toHaveProperty('machineBudget');
+  const info = b.provider.info.bind(b.provider);
+  const pause = gate();
+  vi.spyOn(b.provider, 'info').mockImplementation(async ref => {
+    if (ref === 'docker://slow') { pause.reach(); await pause.held; }
+    return info(ref);
+  });
+  const pending = Promise.resolve(get());
+  await Promise.race([pause.reached, pending.then(r => { throw Error(r.body); })]);
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    b.store.rawDb().prepare("UPDATE agents SET owner_id = ? WHERE id IN ('garden', 'leaving')").run('next');
+    b.store.rawDb().prepare('UPDATE hosts SET owner_id = ? WHERE id = ?').run('next', 'h1');
+  } finally { pause.open(); }
+  const result = await pending;
+  if (url.includes('all=1')) {
+    expect([result.statusCode, result.json()]).toEqual([403, { error: MACHINE_OWNER_ONLY }]);
+  } else {
+    expect(result.statusCode).toBe(200);
+    const rows = result.json();
+    expect(rows.map((r: Agent) => r.id).sort()).toEqual(['garden', 'manager', 'slow']);
+    const guest = rows.find((r: Agent) => r.id === 'garden');
+    expect(guest).toMatchObject({ role: 'user', ownerId: 'next', webChat: true, unread: false, envVars: [] });
+    expect(guest).not.toHaveProperty('sharedPaths');
+    expect(rows.find((r: Agent) => r.id === 'manager')).not.toHaveProperty('machineBudget');
+    expect(rows).toEqual((await get()).json());
+  }
+});
+
+it.each(['/v1/agents', '/v1/recent'])('keeps visibility and the fields in %s in one SQLite snapshot', async url => {
+  const db = sourceDatabase({ sharedServingLock: true }), writer = db.open(), b = await box(db.store);
+  onTestFinished(() => b.f.close());
+  b.agent('garden', { state: 'STOPPED' });
+  const savePreview = (store: Store, text: string) => store.setAgentRecent('garden', { lastActiveAt: Date.now(), sessions: {
+    'agent:main:main': { at: Date.now(), role: 'assistant', text },
+  } });
+  savePreview(b.store, 'Before handover');
+  const adopt = () => writer.adoption.exclusive(() => writer.transact(() => {
+    writer.adoptLocalOwnerData('next', 'o');
+    savePreview(writer, 'After handover');
+    writer.insertChannel({ id: 'new', agentId: 'garden', kind: 'telegram', accountId: 'newbot', secretRef: 'fixture/new', deepLink: 'https://example.invalid/new', createdAt: 'now' });
+  }));
+  const visible = b.store.listVisibleAgents.bind(b.store);
+  vi.spyOn(b.store, 'listVisibleAgents').mockImplementationOnce(visible).mockImplementationOnce(viewer => {
+    const rows = visible(viewer);
+    // Upgrade the admitted reader, then try to write on a sibling connection between the two reads.
+    try { adopt(); } catch (err) { if ((err as { code?: string }).code !== 'SQLITE_BUSY') throw err; }
+    return rows;
+  });
+  const get = async (viewer: string) => {
+    const r = await b.f.inject({ url, headers: { 'x-hatchabot-owner': viewer } });
+    expect(r.statusCode, r.body).toBe(200);
+    return url.endsWith('recent') ? r.json().items : r.json();
+  };
+  const before = await get('o');
+  expect(before).toHaveLength(1);
+  if (url.endsWith('recent')) expect(before[0].line).toBe('Before handover');
+  else {
+    expect(before[0].role).toBe('owner');
+    expect(before[0]).not.toHaveProperty('botUsername');
+  }
+  expect(b.store.listVisibleAgents).toHaveBeenCalledTimes(2);
+  if (writer.getAgent('garden')?.ownerId === 'o') await adopt();
+  expect(await get('o')).toEqual([]);
+  expect((await get('next'))[0]).toMatchObject(url.endsWith('recent') ? { line: 'After handover' } : { botUsername: 'newbot' });
+});
+
+it.each(['completion', 'failure'])('uses the owner at backup restore %s', async kind => {
+  const b = await fixture('o');
+  b.store.updateOperation('move', { status: 'succeeded' });
+  const date = '2026-09-26';
+  const result = { date, running: true, undone: ['A former member stays removed.'] };
+  const diagnostic = 'Could not put back the safety copy in /fixture/restore.';
+  const restore = vi.spyOn(backup, 'restoreAgentFromBackup');
+  try {
+    for (const owner of ['keeper', 'o']) {
+      restore.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        b.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(owner, 'garden');
+        if (kind === 'failure') throw new backup.RestoreError(diagnostic);
+        return result;
+      });
+      const response = await b.f.inject({ method: 'POST', url: '/v1/backups/restore?wait=1',
+        headers: { 'x-hatchabot-owner': 'o' }, payload: { agentId: 'garden', date } });
+      expect(response.statusCode).toBe(kind === 'failure' ? 400 : 200);
+      expect(response.json()).toEqual(kind === 'failure'
+        ? { error: owner === 'o' ? diagnostic : 'The restore failed. Ask the agent’s owner for details.' }
+        : owner === 'o' ? result : { date, running: true });
+    }
+  } finally { restore.mockRestore(); }
+});
+
 it.each(['keeper', 'o'])('scopes backup restore replies when the agent belongs to %s', async agentOwner => {
   const b = await fixture(agentOwner);
   markAgentRows(b.store);
@@ -346,10 +559,12 @@ it.each(['keeper', 'o'])('scopes backup restore replies when the agent belongs t
     const failed = await post(true);
     expect(failed.statusCode).toBe(400);
     expect(failed.json()).toEqual({ error: mine ? 'Failed to read /fixture/owner/archive' : 'The restore failed. Ask the agent’s owner for details.' });
-    restore.mockRejectedValue(new AgentBusyError('private reason for the reservation'));
-    const busy = await post();
-    expect(busy.statusCode).toBe(409);
-    expect(busy.json()).toEqual({ error: mine ? 'private reason for the reservation' : 'Another operation is already running on this agent.' });
+    for (const reason of [new AgentBusyError('private reason for the reservation'), new PendingClassDetachError()]) {
+      restore.mockRejectedValue(reason);
+      const busy = await post();
+      expect(busy.statusCode).toBe(409);
+      expect(busy.json()).toEqual({ error: mine ? reason.userMessage : 'Another operation is already running on this agent.' });
+    }
     const confirm = 'This set was made under an earlier key. Confirm to continue.';
     restore.mockRejectedValue(new backup.RestoreError(confirm, 'other_key'));
     expect((await post()).json()).toEqual({ code: 'other_key', error: confirm });
@@ -400,9 +615,9 @@ it('preserves the row and list fields used by each viewer when the optional feat
     hostUnreachable queuedForRebuild openclawVersion latestOpenclawVersion updateAvailable
     rebuiltAt startedAt restarts lastExitCode selfRestarts memoryCapEffective memoryPeakBytes
     memoryCapHits memoryKills swapAllowanceEffective swapInEffect swapBytes rebuild`);
-  const ownerList = values(`hostName className peersPending imageTrial imageIsDefault progress modelWarm
+  const ownerList = values(`hostName peersPending imageTrial imageIsDefault progress modelWarm
     budget budgetPaused budgetSwitch budgetCheaper handoverCutOff machineBudget machineStep spendStep
-    spike accessAlert stuck searchTrouble diskOver telegramSkipped contextReset botDisplayName
+    spike accessAlert stuck searchTrouble capabilityAlerts diskOver telegramSkipped contextReset botDisplayName
     botPooled botNamePending botNamedAt swapAllowanceDefault swapWithheld swapFix`);
   const row = { ...b.store.getAgent('garden')!, ...sharedRow, ...ownerRow, model: 'next model' };
   const extra = { ...sharedList, ...ownerList, webChat: true };

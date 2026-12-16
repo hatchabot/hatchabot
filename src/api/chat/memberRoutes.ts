@@ -1,3 +1,4 @@
+import { ownerReplyFor } from '../ownerReplies.js';
 import type { SessionAccess } from '../apiDeps.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -98,7 +99,7 @@ function refuse(reply: FastifyReply, r: MemberRefusal): FastifyReply {
  * turn is src/api/chat/webChat.ts.
  */
 export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, sessions: SessionAccess): void {
-  const { deps, store, trace, ownedAgent, ownsLocalHost, busyNow, linkUrlFor, localAccountsOn } = ctx;
+  const { deps, store, trace, ownedAgent, ownsLocalHost, refuseAgentWork, linkUrlFor, localAccountsOn } = ctx;
   const { invites, roster } = ctx.members;
 
   // ---- invites & join (§12.3) --------------------------------------------
@@ -176,6 +177,7 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
   app.post<{ Params: { id: string; code: string } }>('/v1/agents/:id/invites/:code/knock-window', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
+    ownerReplyFor(req, agent.id);
     const held = await invites.holdKnockWindow(agent, req.params.code);
     if ('refused' in held) return refuse(reply, held);
     return held;
@@ -229,8 +231,9 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
     async (req, reply) => {
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       try {
+        ownerReplyFor(req, agent.id);
         return await roster.remove(agent, req.params.userId);
       } catch (err) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
@@ -342,7 +345,7 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
       const currentInvite = checkInvite(store, body.code);
       if (currentInvite.valid) {
         const joiningAgent = store.getAgent(currentInvite.agentId)!;
-        if (busyNow(joiningAgent, reply)) return reply;
+        if (refuseAgentWork(joiningAgent, reply, { audience: 'invitee' })) return reply;
         letAdmissionGo = markBusy(joiningAgent.id, 'member-join');
         admissionTurn = joiningAgent.id;
       }
@@ -378,7 +381,7 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
       // removal under way scrubs the member first, and a window opened during
       // its scrub let them in on another app after the scrub had read its list
       // (HB-1522 review).
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       // A handle typed is used or refused, never dropped: dropped, the door
       // opened to anyone (HB-1439 review). Empty or none: no handle, as before.
       const typed = ReopenBody.safeParse(req.body ?? {});
@@ -393,10 +396,11 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
   app.post<{ Params: { id: string } }>('/v1/agents/:id/members/known', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     if (agent.ops) return reply.code(400).send({ error: OPS_ALONE });
     const parsed = AddKnown.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
+    ownerReplyFor(req, agent.id);
     const added = await roster.addKnown(agent as Agent & { runtimeRef: string }, parsed.data.userId, () => ownedAgent(req, agent.id));
     if ('refused' in added) return refuse(reply, added);
     return added;

@@ -9,6 +9,7 @@ import type { MockProvider } from '../../src/providers/mockProvider.js';
 import type { SecretStore } from '../../src/secrets/secretStore.js';
 import { totp, base32Decode } from '../../src/api/signIn/totp.js';
 import type { PublicProbes } from '../../src/api/publicAccess.js';
+import { fetchClosingConnection } from './viaServe.js';
 import { freePort, portTaken } from './ports.js';
 import { testWorld, type RegisterDeps } from './testWorld.js';
 
@@ -109,7 +110,7 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
   let routes: RoutesHandle | undefined;
   const auth = await registerInstallSignIn(app, {
     password: mode === 'password' ? 'shared-pw' : undefined, secret, mode, store, verifier: opts.verifier as never,
-    cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t),
+    cliToken: (t) => store.resolveCliToken(t),
   });
   const { sessions } = auth;
   if (opts.fullRoutes) {
@@ -182,7 +183,7 @@ export async function publicApp(opts: PublicAppOptions = {}): Promise<PublicApp>
       ...(init.headers ?? {}),
     };
     for (const [k, v] of Object.entries(headers)) if (v === '') delete headers[k];
-    const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+    const res = await fetchClosingConnection(`http://127.0.0.1:${port}${path}`, {
       method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'), headers,
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined, redirect: 'manual',
     });

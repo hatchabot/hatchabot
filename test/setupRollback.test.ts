@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
@@ -8,6 +9,7 @@ import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { testWorld } from './helpers/testWorld.js';
 import './support/world.js'; // Keep the fixture's fast runtime-readiness polling.
+import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { Store } from '../src/store/store.js';
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
 
@@ -19,8 +21,8 @@ import { isBusy } from '../src/orchestrator/coordination/busy.js';
 
 const OWNER = 'owner-a';
 
-function world(providerOpts: ConstructorParameters<typeof MockProvider>[0] = {}) {
-  const { db, store, secrets, provider, f, register } = testWorld({ provider: new MockProvider(providerOpts) });
+function world(providerOpts: ConstructorParameters<typeof MockProvider>[0] = {}, database?: Database.Database) {
+  const { db, store, secrets, provider, f, register } = testWorld({ provider: new MockProvider(providerOpts), db: database });
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' } as never);
   void secrets.put('ai/p1', 'not-a-real-key');
@@ -55,6 +57,155 @@ describe('a failed setup says nothing to the people on the agent (HB-0412)', () 
     expect(w.store.getChannelForAgent('a1')).toBeUndefined();
   });
 
+  it('a direct park during manual setup preserves the manual credential and wins the channel claim', async () => {
+    let setupChecking = false;
+    const poolReads: boolean[] = [];
+    const db = new Database(':memory:', { verbose(sql) {
+      if (setupChecking && /SELECT leased_to, secret_ref, left_to_copy FROM telegram_pool/i.test(String(sql))) poolReads.push(db.inTransaction);
+    } });
+    onTestFinished(() => { db.close(); });
+    const w = world({}, db);
+    await w.manual.submitToken('a1', 'manual credential', 'GardenBot');
+    const provision = w.manual.provision.bind(w.manual);
+    let manualAfterPark: string | undefined;
+    vi.spyOn(w.manual, 'provision').mockImplementation(async req => {
+      const found = await provision(req);
+      await w.pool.addToPool('GardenBot', 'parked credential', OWNER);
+      manualAfterPark = w.secrets.map.get(found.secretRef);
+      setupChecking = true;
+      return found;
+    });
+    const release = vi.spyOn(w.channel, 'release');
+    const result = await runProvisionSteps(w.deps as never, 'a1');
+    setupChecking = false;
+    expect(manualAfterPark).toBe('manual credential');
+    expect(await w.manual.heldBot('a1', 'manual credential')).toBe('GardenBot');
+    expect([...w.secrets.map.values()]).not.toContain('manual credential');
+    expect(poolReads).toEqual([true]);
+    expect(result.agent.state).toBe('FAILED');
+    expect(result.agent.stateReason).toMatch(/pool/i);
+    expect(w.store.getChannelForAgent('a1')).toBeUndefined();
+    expect(release).not.toHaveBeenCalled();
+    expect(w.pool.availableCount(OWNER)).toBe(1);
+    expect(await w.secrets.get(w.pool.list()[0]!.secretRef)).toBe('parked credential');
+  });
+
+  it('a refused lower-case manual setup keeps the SQLite pool key and the original paste for Retry', async () => {
+    const w = world();
+    const db = w.store.rawDb();
+    const secrets = new LocalSecretStore(db, Buffer.alloc(32, 5));
+    const pool = new TelegramPoolProvisioner(db, secrets);
+    const manual = new TelegramManualProvisioner(secrets);
+    const channel = new CompositeTelegramProvisioner(pool, manual);
+    await manual.submitToken('a1', 'setup credential', 'gardenbot');
+    const provision = manual.provision.bind(manual);
+    vi.spyOn(manual, 'provision').mockImplementation(async req => {
+      const made = await provision(req);
+      await pool.addToPool('gardenbot', 'pool credential');
+      // This is the restart boundary before setup can run any rollback.
+      const next = new TelegramManualProvisioner(secrets);
+      next.loadHeld(['a1']);
+      expect(await next.heldBot('a1', 'setup credential')).toBe('gardenbot');
+      return made;
+    });
+    const result = await runProvisionSteps({ ...w.deps, secrets, channel } as never, 'a1');
+    expect(result.agent.stateReason).toMatch(/pool/i);
+    expect(pool.list()[0]!.secretRef).toBe('telegram/bot/gardenbot');
+    expect(await secrets.get(pool.list()[0]!.secretRef)).toBe('pool credential');
+    const next = new TelegramManualProvisioner(secrets);
+    next.loadHeld(['a1']);
+    expect(await next.heldBot('a1', 'setup credential')).toBe('gardenbot');
+    expect(w.store.listSecretRefs('telegram/bot/%')).toEqual(['telegram/bot/gardenbot']);
+  });
+
+  it.each(['stage', 'retry'])('keeps backend values out of events and logs on a refused %s write', async failure => {
+    const w = world({ failOn: 'start' });
+    const paste = 'fixture private paste';
+    await w.manual.submitToken('a1', paste, 'gardenbot');
+    let refused = false;
+    w.secrets.before = call => {
+      if (call.op === 'put' && call.ref.startsWith(failure === 'stage' ? 'telegram/bot/' : 'telegram/pending/')) {
+        refused = true;
+        throw new Error('rejected value ' + call.value);
+      }
+    };
+    const log = vi.fn((event, detail) => w.store.recordEvent('a1', event, detail));
+    const result = await runProvisionSteps({ ...w.deps, log } as never, 'a1');
+    expect(refused).toBe(true);
+    expect(result.agent.state).toBe('FAILED');
+    const events = w.store.listEvents(['a1']);
+    expect(events.some(e => e.event === (failure === 'stage' ? 'provision.failed' : 'rollback.failed'))).toBe(true);
+    const recorded = JSON.stringify([events, log.mock.calls, result.agent.stateReason]);
+    expect(recorded).toContain(failure === 'stage' ? 'CHAT_WRITE_FAILED' : 'PENDING_WRITE_FAILED');
+    expect(recorded).not.toContain(paste);
+  });
+
+  it.each(['read', 'decode'])('records a fixed code for a credential %s failure during setup', async failure => {
+    const w = world();
+    const marker = 'private-material';
+    await w.manual.submitToken('a1', marker, 'gardenbot');
+    if (failure === 'read') {
+      w.secrets.before = call => { if (call.op === 'get' && call.ref.startsWith('telegram/bot/')) throw new Error(marker); };
+    } else {
+      vi.spyOn(w.provider, 'currentImageInfo').mockResolvedValue({ channels: ['slack'] } as never);
+      await w.secrets.put('channel/a1/slack', marker);
+      w.store.insertChannel({ id: 'slack', agentId: 'a1', kind: 'slack', accountId: 'garden', secretRef: 'channel/a1/slack', createdAt: 'now', deepLink: 'x' });
+    }
+    const log = vi.fn((event, detail) => w.store.recordEvent('a1', event, detail));
+    const result = await runProvisionSteps({ ...w.deps, log } as never, 'a1');
+    expect(result.agent.state).toBe('FAILED');
+    const output = JSON.stringify([w.store.listEvents(['a1']), log.mock.calls, result.agent.stateReason]);
+    expect(output).toContain(failure === 'read' ? 'CHAT_READ_FAILED' : 'CHAT_DECODE_FAILED');
+    expect(output).not.toContain(marker);
+  });
+
+  it('consumes only the submission setup claimed when a later paste arrives before commit', async () => {
+    const w = world();
+    const db = w.store.rawDb();
+    const secrets = new LocalSecretStore(db, Buffer.alloc(32, 5));
+    await secrets.put('ai/p1', 'fictional key');
+    const manual = new TelegramManualProvisioner(secrets);
+    const channel = new CompositeTelegramProvisioner(new TelegramPoolProvisioner(db, secrets), manual);
+    await manual.submitToken('a1', 'first paste', 'gardenbot');
+    let snapshot: Buffer | undefined;
+    const consume = manual.consumeSubmission.bind(manual);
+    vi.spyOn(manual, 'consumeSubmission').mockImplementationOnce(async (...args) => {
+      await manual.submitToken('a1', 'new paste', 'pantrybot');
+      snapshot = db.serialize(); // committed channel, newer paste, original setup still running
+      return consume(...args);
+    });
+    expect((await runProvisionSteps({ ...w.deps, secrets, channel } as never, 'a1')).agent.state).toBe('RUNNING');
+    const reopened = new Database(snapshot!);
+    try {
+      const store = new Store(reopened);
+      const local = new LocalSecretStore(reopened, Buffer.alloc(32, 5));
+      const next = new TelegramManualProvisioner(local);
+      next.loadHeld(['a1']);
+      const resumed = await runProvisionSteps({ ...w.deps, store, secrets: local,
+        channel: new CompositeTelegramProvisioner(new TelegramPoolProvisioner(reopened, local), next),
+      } as never, 'a1');
+      expect(resumed.agent.state).toBe('RUNNING');
+      expect(await local.get(store.getChannelForAgent('a1')!.secretRef)).toBe('first paste');
+      expect(await next.heldBot('a1', 'new paste')).toBe('pantrybot');
+      expect(JSON.parse(await local.get(TelegramManualProvisioner.pendingRef('a1'))).token).toBe('new paste');
+    } finally { reopened.close(); }
+  });
+
+  it('clears only the accepted value on disk when another submission is already durable', async () => {
+    const w = world();
+    const newer = new TelegramManualProvisioner(w.secrets);
+    await w.manual.submitToken('a1', 'first', 'gardenbot');
+    const clear = w.secrets.deleteIfValue.bind(w.secrets);
+    vi.spyOn(w.secrets, 'deleteIfValue').mockImplementationOnce(async (ref, expected) => {
+      await newer.submitToken('a1', 'second', 'pantrybot');
+      return clear(ref, expected);
+    });
+    expect((await runProvisionSteps(w.deps as never, 'a1')).agent.state).toBe('RUNNING');
+    const next = new TelegramManualProvisioner(w.secrets);
+    next.loadHeld(['a1']);
+    expect(await next.heldBot('a1', 'second')).toBe('pantrybot');
+  });
+
   it('an ordinary delete still says goodbye', async () => {
     const w = world();
     await w.pool.addToPool('sparebot', 'not-a-real-token');
@@ -71,7 +222,7 @@ describe('waiting for a bot token after a failed setup (HB-0414)', () => {
     // Parked on the token prompt with no container, its record still naming the old one.
     w.store.setAgentRuntimeRef('a1', 'mock://a1');
     w.store.setAgentPendingAction('a1', { type: 'bot_token', instructions: 'Make a bot' });
-    await reconcileAgents(w.store, new Map([['mock', w.provider]]) as never, () => false);
+    await reconcileAgents(w.store, new Map([['mock', w.provider]]) as never, () => false, { markedRunning: () => {} });
     const a = w.store.getAgent('a1')!;
     expect(a.state).toBe('PROVISIONING');
     expect(a.pendingAction?.type).toBe('bot_token');
@@ -80,7 +231,7 @@ describe('waiting for a bot token after a failed setup (HB-0414)', () => {
   it('with nothing it is waiting for, a missing runtime is still FAILED', async () => {
     const w = world();
     w.store.setAgentRuntimeRef('a1', 'mock://a1');
-    await reconcileAgents(w.store, new Map([['mock', w.provider]]) as never, () => false);
+    await reconcileAgents(w.store, new Map([['mock', w.provider]]) as never, () => false, { markedRunning: () => {} });
     expect(w.store.getAgent('a1')!.state).toBe('FAILED');
   });
 
@@ -97,7 +248,7 @@ describe('waiting for a bot token after a failed setup (HB-0414)', () => {
     expect(retried.setupRequired).toBeUndefined();
     expect(retried.agent.state).toBe('RUNNING');
     expect(w.store.getChannelForAgent('a1')?.accountId).toBe('pastedbot');
-    expect(await w.secrets.get('telegram/bot/pastedbot')).toBe('123456:not-a-real-token');
+    expect(await w.secrets.get(w.store.getChannelForAgent('a1')!.secretRef)).toBe('123456:not-a-real-token');
   });
 
   it('any other release of a pasted bot still drops our copy of its token', async () => {

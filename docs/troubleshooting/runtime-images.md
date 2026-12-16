@@ -88,7 +88,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the list and the delete checked different things. The list read only this account's classes and the pins of live agents on this machine, and no containers; the delete also counted the rest, and Docker's refusal named nobody.
 - **Fix:** upgrade: "Used by" then lists everything that holds the image and how to clear it, and a refused delete says the same. Until then, clear what the Check finds: restore an archived agent and rebuild it on another image, or delete it. A container with no agent goes with `docker rm <name>`. Docker removes a tag freely when another tag shares its image, so a container only holds the image's last tag.
 - **Fixed in:** `v2.172.0`
-- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `imageBlockers`; `src/providers/localDockerProvider.ts` — `imagesInUse`; `web/app/images.js` — `renderRuntimeList`
+- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `imageBlockers`; `src/providers/dockerImages.ts` — `imagesInUse`; `web/app/images.js` — `renderRuntimeList`
 
 ### A derived image was refused with "The heredoc <<EOF is never closed" for a line that only prints `<<EOF` in quotes
 - **Check:** the refused lines have `<<` inside quotes on a line that starts an instruction, for example `RUN echo "use <<EOF to start"`.
@@ -239,6 +239,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-0986).
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `importAgentInner`; `src/orchestrator/machines/imageRecipe.ts` — `standInAmong`
 
+### A move or archive import reports an older destination image
+- **Symptom:** Hatchabot refuses the move or import and says the destination image may be too old to read the agent's data. The destination default may already be current.
+- **Check:** compare the source agent's running OpenClaw release with the selected image on the destination under Settings → Advanced → Runtime images. For a pinned agent inspect its pin, or the base named for a rebuild. To read the release directly, run `docker image inspect <image> --format '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}'` on the machine that holds it.
+- **Cause:** the destination needs an image compatible with the release that last wrote the agent's volume. Older Hatchabot releases could also report an incorrect version mismatch.
+- **Fix:** upgrade both Hatchabot servers for a move, or upgrade the receiver for an import. Verify the selected image runs a compatible OpenClaw release. Update the pin or rebuild it on a compatible base if needed, then retry. If a missing pin is refused, retry with `--drop-pin` after verifying the destination default, or download a copy and import it there as the destination machine's owner.
+- **Fixed in:** — (HB-1800, S12 branch, unreleased).
+- **Code:** `src/openclaw/compatibility.ts` — `moveCrossesDown`; `src/openclaw/releaseLabel.mjs` — `versionBehind`
+
 ### Importing a copy asks about an image that "already has the name …" here
 - **Symptom:** importing a downloaded copy asks which image to use, with "a different image here already has the name <tag>" or "an image here already has the name <tag>, and nothing here says it is this one".
 - **Check:** on this machine's Images tab, a derived image of that name has other lines or another base. Or an image of that name exists with no record of what it is (`docker images` lists it; the Images tab has no derived image of that name).
@@ -301,7 +309,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the repository was read by cutting the name at its last `:`, which left the digest's `@sha256` in it.
 - **Fix:** before upgrading, pin with the full tag (`hatchabot image pin <agent> hatchabot-runtime:2026.9.8`), or set HATCHABOT_IMAGE to a tag. After upgrading nothing is needed.
 - **Fixed in:** `v2.191.0` (HB-1182).
-- **Code:** `src/domain/imageRepository.ts` — `imageRepository`; `src/orchestrator/machines/runtimeImages.ts` — `baseBuildRepo`, `createRuntimeImages`; `src/providers/localDockerProvider.ts` — `listImageTags`; `src/orchestrator/transfer/transfer.ts` — `settleImage`
+- **Code:** `src/domain/imageRepository.ts` — `imageRepository`; `src/orchestrator/machines/runtimeImages.ts` — `baseBuildRepo`, `createRuntimeImages`; `src/providers/dockerImages.ts` — `listImageTags`; `src/orchestrator/transfer/transfer.ts` — `settleImage`
 
 ### hatchabot image try names an image upgrade-image never built
 - **Symptom:** after `hatchabot upgrade-image --candidate`, `hatchabot image try <agent> <version>` names an image that does not exist, or the printed `docker tag hatchabot-runtime:<version> …` names the wrong image (`-lite` was built, say).
@@ -310,6 +318,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** before upgrading, run it as `HATCHABOT_IMAGE=<the .env's value> hatchabot upgrade-image …`. After upgrading it reads .env.
 - **Fixed in:** `v2.191.0` (HB-1182).
 - **Code:** `src/cli.ts` — `'upgrade-image'`; `src/orchestrator/machines/runtimeImages.ts` — `baseBuildRepo`, `baseBuildTag`
+
+### Setup or upgrade replaced a newer runtime image
+- **Symptom:** after setup or upgrade, Settings → Advanced → Runtime images shows an older default. Agents that ran the previously promoted release may fail on their next rebuild.
+- **Check:** compare the OpenClaw release on the agent's running image with the default and the previously promoted tag in Runtime images.
+- **Cause:** older setup and upgrade scripts could misorder the installed and bundled OpenClaw releases.
+- **Fix:** before rebuilding agents, promote the previously working runtime tag again. If that image is missing, build its release as a candidate and verify it before promoting it. Upgrade Hatchabot to a release containing this fix.
+- **Fixed in:** — (S12 branch, unreleased).
+- **Code:** `scripts/setup-host.sh`, `scripts/upgrade.sh`; `src/openclaw/releaseLabel.mjs` — `versionBehind`
 
 ### After an upgrade, new agents still run an old hand-built runtime image
 - **Symptom:** after upgrading, new agents still run on an old or hand-built runtime image.
@@ -341,7 +357,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** model copies made their container without a name or label, so nothing swept one a failed removal left; and the cleanup could remove the container from under a copy that ran past 5 minutes, which then fell back to a download.
 - **Fix:** `docker rm` them by hand. After upgrading, a left-behind one is swept.
 - **Fixed in:** `v2.191.0` (HB-1027).
-- **Code:** `src/providers/localDockerProvider.ts` — `copyFromImage`, `sweepOneShots`, `COPYING`
+- **Code:** `src/providers/dockerImages.ts` — `copyFromImage`; `src/providers/localDockerProvider.ts` — `sweepOneShots`, `COPYING`
 
 ### Nothing works with a runtime image in a registry with a port
 - **Symptom:** with `HATCHABOT_IMAGE` such as `registry.example:5000/runtime:latest`, every create fails and the detail says "bad image ref"; pinning an image or a class's image is refused, and the manager stays unpinned.
@@ -439,6 +455,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.193.0` (HB-1255).
 - **Code:** `src/orchestrator/machines/runtimeImages.ts` — `createRuntimeImages`, `startBaseBuild`, `cutOffWords`, `movedBeforeCutOff`, `madeDefault`; `src/orchestrator/coordination/operations.ts` — `beginOperation`
 
+### An interrupted base image build has no result after a database write failure
+
+- **Symptom:** The service restarted during a base image build. The build remains interrupted after the machine can write its database again.
+- **Check:** Look for the interrupted Base image build in this machine’s Activity and a database write error around the service restart. Compare the candidate and default image IDs in Runtime images.
+- **Cause:** When SQLite refused the image service’s claim on the interrupted build, later operation recovery skipped the tag comparison.
+- **Fix:** Restore database writes and upgrade. Startup or the ten-minute retry pass asks the image service to compare the tags and record how the build ended. The same pass retries a refused result write without restarting Hatchabot. If a newer build is running, further build requests wait for it to finish.
+- **Fixed in:** — pending release (HB-1665).
+- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `resumeBaseBuild`. `src/orchestrator/lifecycle/operationsResume.ts` — `retryHeldOperations`.
+
 ### A base image build stays "already running" after it has ended
 - **Symptom:** a new base image build in the app (`POST /v1/runtime/build`, or the Hatchabot agent's candidate build) refuses with "A base image build is already running." long after the build's script has exited (no `build-runtime-image.sh` in `ps`), and the log has stopped growing. Only a restart ended it.
 - **Check:** `ps -ef | grep build-runtime-image` shows nothing; the disk that holds Hatchabot's data hangs or is very slow (`df -h` and `dmesg` show I/O errors or a stuck network mount).
@@ -485,7 +510,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** with no version given, the build uses the Dockerfile's OpenClaw (2026.8 or later, which has no engine to bake), but whether it needs the shared service was judged as for an OpenClaw that bakes one.
 - **Fix:** start the shared memory search service (Settings → Hosts), then rebuild the agents. After upgrading, the build is refused until the service is on.
 - **Fixed in:** `v2.193.0` (HB-1185).
-- **Code:** `src/api/machine/imageRoutes.ts` — `registerImageRoutes`; `src/orchestrator/machines/buildFailure.ts` — `needsSharedEmbedder`
+- **Code:** `src/api/machine/imageRoutes.ts` — `registerImageRoutes`; `src/openclaw/compatibility.ts` — `needsSharedEmbedder`
 
 ### Importing a copy of this machine's own derived image asks about "a different image" after its base was deleted
 - **Symptom:** importing a copy exported from this machine asks which image to use, with `a different image here already has the name hatchabot-runtime:derived-<name>`, and offers only the default image, though the derived image here is the one the copy was made with.
@@ -541,7 +566,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** an image stood in for a recipe's base by its layers or by its build-inputs label alone, and an image built `FROM` the base that adds no files has both.
 - **Fix:** after upgrading, a stand-in must also run as the base does, and a base taken by its name must run as the agent's did. The refusal names the fix for each side, as it cannot tell which was built by hand. When the machine's image is the hand-made one: build that OpenClaw there from Settings → Advanced → Runtime images (or Install image; with settings set by hand, `scripts/build-runtime-image.sh` with them), or take the hand-made image out of the runtime repository (`docker tag` it into another repository, then `docker rmi` its name there), then move or import again. When the agent's image (or a derived image's base) is the hand-made one: build one the same way on that machine, make it a derived image on the machine it came from so its lines travel, or run the agent on that machine's default image. A file exported before `v2.193.0`, or from an older Hatchabot, does not say how its base runs and is matched as before.
 - **Fixed in:** `v2.193.0` (HB-1330).
-- **Code:** `src/orchestrator/machines/buildInputs.ts` — `standsFor`, `pickStandIn`; `src/orchestrator/machines/imageRecipe.ts` — `recipeFor`, `wanted`, `runsOtherwise`; `src/providers/provider.ts` — `runConfigId`, `configIdKnown`; `src/providers/localDockerProvider.ts` — `listImageTags`
+- **Code:** `src/orchestrator/machines/buildInputs.ts` — `standsFor`, `pickStandIn`; `src/orchestrator/machines/imageRecipe.ts` — `recipeFor`, `wanted`, `runsOtherwise`; `src/providers/provider.ts` — `runConfigId`, `configIdKnown`; `src/providers/dockerImages.ts` — `listImageTags`
 
 ### A member's import asks about the image of another household's default
 - **Symptom:** someone who is not the machine's owner imports an agent exported from another household's Hatchabot, and is asked about its image (`only this machine's owner can pin an agent to a particular image`, or that only the owner can build it) instead of the import running on this machine's default image.
@@ -560,10 +585,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/machines/runtimeImages.ts` — `derivedBase`; `src/api/machine/imageRoutes.ts` — `'/v1/images'`
 
 ### `hatchabot upgrade-image` refuses to build: the service is older than the CLI, or did not make it the default
-- **Symptom:** `hatchabot upgrade-image` stops with `error: Hatchabot's service is older than this CLI: restart it onto this release (./scripts/restart.sh in its install folder), then build.`, or `error: Hatchabot could not say whether <tag> may be built (…). Try again once it answers.`, or the service's own refusal of the question (`error: That image tag is not valid.`); or, after the build, `error: Then Hatchabot did not make it the fleet default: …` (or `did not move <repository>:latest to it: …`) followed by `It stays a candidate: <tag>, with <repository>:latest untouched.` Before `v2.193.0` it said `⚠ Could not ask Hatchabot whether <tag> may be built (…)` and built anyway, and moved `:latest` itself.
-- **Check:** the first (before the build, or after it, from a service of `v2.191.0` or `v2.192.0`, which answers a once-built check as the one before a build): an upgrade is under way, or the service has not restarted since the release changed (`systemctl --user status hatchabot` on Linux shows it started before the upgrade); the second: the service answers with an error (its log); the third: the reason says the image has no memory search engine of its own while the shared service is off, or names agents on OpenClaw 2026.8 or newer that it would strand.
-- **Cause:** the build is checked by the service; a service older than the CLI has no check to answer with (or, once built, the wrong one), and an answer that failed was taken as none. A default build was checked only before it started (it can take an hour), and not for what the app's own build is checked for as it ends, while the script moved `:latest`.
-- **Fix:** let the upgrade finish, or restart the service onto this release (`./scripts/restart.sh` in the install folder), and build again; or try again once it answers. Refused once built: the image is kept as a candidate. Do what the reason says (turn the shared memory service on under Settings → Hosts, or pin the agents it names to their current image), then Promote it under Settings → Advanced → Runtime images, which asks the same again; with `HATCHABOT_IMAGE` pinning the default, where Promote is off, run `hatchabot upgrade-image --version <version>` again, which asks the same again as it ends (`docker tag` skips every check). Only a service that does not answer at all is warned of and built for, as before.
+- **Symptom:** `hatchabot upgrade-image` reports that the service is older than the CLI, cannot confirm the build, or has kept the built image as a candidate. The last message names the candidate tag.
+- **Check:** on Linux, use `systemctl --user status hatchabot` to check when the service restarted. Read the CLI's reason and the service log. Open Settings → Advanced → Runtime images to verify the candidate and default tags. Check Settings → Hosts for shared memory search.
+- **Cause:** the CLI and running service may be on different releases. The selected image may need shared memory search or may be too old for one of the agents named in the refusal.
+- **Fix:** finish the upgrade and restart the service with `./scripts/restart.sh` from the install folder. Retry once the service answers. For a retained candidate, turn on shared memory search or pin the affected agents to their current compatible image as the message directs. Then use Promote under Settings → Advanced → Runtime images. If the fleet default is pinned, rerun `hatchabot upgrade-image --version <version>`.
 - **Fixed in:** `v2.193.0` (HB-1450).
 - **Code:** `src/cli.ts` — the `upgrade-image` case; `src/api/machine/imageRoutes.ts` — `'/v1/runtime/build/check'`; `src/orchestrator/machines/runtimeImages.ts` — `defaultRefusal`, `madeDefault`
 
@@ -622,3 +647,39 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** nothing is lost: the build makes the same image, it only takes longer. After upgrading, images an import builds are stamped as their record names them; one an earlier import built may still be built once at its next move.
 - **Fixed in:** `v2.193.0` (HB-1516).
 - **Code:** `src/orchestrator/machines/imageRecipe.ts` — `buildRecipeOn`, `ensureImageOn`; `src/orchestrator/transfer/transfer.ts` — `buildPinned`
+
+### The candidate build and the finished image report different memory engines
+
+- **Symptom:** the build reports a baked engine, but the finished image shows “shared memory search only.” An agent using the image may have no memory search.
+- **Check:** compare the build result with the engine label on that candidate. Run `docker image inspect --format '{{index .Config.Labels "org.hatchabot.embed-engine"}}' <candidate-tag>`. A value of `none` means the agent needs shared memory search.
+- **Cause:** the build reported a different engine from the one the image contained.
+- **Fix:** upgrade Hatchabot and rebuild the candidate. For an engine-free image, enable shared memory search in Settings → Hosts or configure the external embedder. Rerun the candidate gate before promotion.
+- **Fixed in:** — (HB-1799, unreleased).
+- **Code:** `src/api/machine/imageRoutes.ts` — `registerImageRoutes`. `src/openclaw/releaseLabel.mjs` — `buildRelease`, `needsSharedEmbedder`.
+
+### The candidate gate reports a missing memory search provider on a numbered 2026.8 build
+
+- **Symptom:** a candidate such as `2026.8.0-1` fails the memory provider check.
+- **Check:** read the gate’s “memory keys under” line. A numbered 2026.8 build uses `memory.search`; the affected gate reports `agents.defaults.memorySearch`.
+- **Cause:** the gate counted a numbered build as older than the base release when choosing the memory layout.
+- **Fix:** rerun the gate with the updated Hatchabot scripts. They read the same configuration path as the seed.
+- **Fixed in:** — (HB-1801, unreleased).
+- **Code:** `scripts/candidate-gate.sh` — `MEMKEY`. `src/openclaw/releaseLabel.mjs` — `memoryKeyPrefix`.
+
+### The candidate gate stops with “node: command not found” on a bundle install
+
+- **Symptom:** the gate stops while reading the candidate image’s labels.
+- **Check:** from the bundle’s Hatchabot folder, run `./.node/bin/node --version`. If it prints a version, the bundle has its private Node.
+- **Cause:** an older gate looked for Node only on the shell’s search path.
+- **Fix:** upgrade Hatchabot and rerun the gate from the installed bundle.
+- **Fixed in:** — (HB-1801, unreleased).
+- **Code:** `scripts/candidate-gate.sh`, `scripts/build-bundle.sh`.
+
+### A custom published-image lookup throws when a runner lacks a version tag
+
+- **Symptom:** ensuring the base image throws while a supplied published-image function reads the provider's image.
+- **Check:** use a version tag absent from the runner. The same lookup is skipped when the tag already exists.
+- **Cause:** the initial provider split called the supplied function without its provider receiver.
+- **Fix:** use the adapter that binds the lookup to the provider that owns the runner.
+- **Fixed in:** — (HB-1666 pilot, unreleased).
+- **Code:** `src/providers/localDockerProvider.ts` — `LocalDockerProvider`; `src/providers/dockerImages.ts` — `ensureBaseImage`; `test/dockerCapabilityArgv.test.ts`

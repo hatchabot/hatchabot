@@ -2,10 +2,11 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: agentClasses, loadClasses, renderClassList, renderClassPicker */
+/* offers: agentClasses, loadClasses, readAgentClasses, renderClassList */
 
 // ---- agent classes (model/source tiers) -----------------------------------
 let agentClasses = [];
+async function readAgentClasses() { agentClasses = (await api('/v1/agent-classes')).classes || []; }
 function classMemoryOptions(selected) {
   const max = capBytes(myAccount.memoryCapMax || '8g') || Infinity;
   const choices = [...new Set([...MEMORY_CAP_CHOICES.filter(c => capBytes(c) <= max), ...(selected ? [selected] : [])])].sort((x, y) => capBytes(x) - capBytes(y));
@@ -44,7 +45,7 @@ async function loadClasses() {
   $('classImage').hidden = !myAccount.hostOwner;
   $('classErr').textContent = '';
   try {
-    agentClasses = (await api('/v1/agent-classes')).classes || [];
+    await readAgentClasses();
     renderClassList();
   } catch (e) { $('classList').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
@@ -90,8 +91,9 @@ async function updateClass(id, field, value) {
     agentClasses = agentClasses.map(c => c.id === id ? r.class : c);
     const bits = [];
     if (r.applied) bits.push(`applied to ${r.applied}`);
-    if (r.needRebuild) bits.push(`${r.needRebuild} need a rebuild (source or image change)`);
-    if ((r.skipped || []).length) bits.push(`${r.skipped.length} skipped`);
+    if (r.needRebuild) bits.push(`${r.needRebuild} need a rebuild`);
+    if ((r.skipped || []).length) bits.push(`${r.skipped.length} skipped (${r.skipped.join('; ')})`);
+    bits.push(...(r.imageChecks || []));
     // Its runtime refused the model: still on the old one until a retry or a Rebuild (audit #068).
     const stale = r.modelPending || [];
     if (stale.length) bits.push(`${stale.length} still on the old model (${stale.join('; ')})`);
@@ -116,30 +118,40 @@ async function deleteClass(id, name) {
 }
 
 async function renderClassPicker(cur) {
+  const session = sheetSession;
+  if (!session || session.id !== cur.id) return;
   const sel = $('editClass');
   sel.innerHTML = '<option value="">— none —</option>';
-  try { agentClasses = (await api('/v1/agent-classes')).classes || []; } catch { /* keep last */ }
-  if (!$('editClass') || (typeof v2AgentId !== 'undefined' && v2AgentId && v2AgentId !== cur?.id)) return;
+  try { agentClasses = (await session.request('/v1/agent-classes')).classes || []; } catch { /* keep last */ }
+  if (session.lifetime.signal.aborted) return;
   sel.innerHTML = html`<option value="">— none —</option>${(agentClasses || []).map(c =>
     html`<option value="${c.id}"${c.id === cur?.classId ? html` selected` : ''}>${c.name}${c.model ? ' · ' + c.model : ''}</option>`)}`;
 }
 /** Set (or clear) an agent's class from its Overview. */
 async function assignClass() {
   const sel = $('editClass');
-  // Another agent's sheet opened while this one saved: its model menu stays its own,
-  // and what is said names the agent it was for (HB-0590). The sheet's agent, or the
-  // one the classic dialog's forms are filled for.
-  const f = typeof v2AgentId !== 'undefined' && v2AgentId ? forAgent(v2AgentId) : sheetSave(), id = f.id;
+  // A class save can finish after the user opens another pane or another agent.
+  const f = sheetSave(), id = f.id, opening = latest.now('agentSheet');
+  const current = () => opening.ok() && $('v2AgentDlg').open && f.mine();
   const classId = sel.value || null;
   await withBusy(sel, async () => {
     try {
-      const r = await api(`/v1/agents/${id}/class`, { method: 'POST', body: { classId } });
-      const said = !classId ? 'Class cleared.' : r.rebuild ? 'Class set — it changes the AI source or image, so Rebuild to apply.'
+      const r = await api(`/v1/agents/${id}/class`, { method: 'POST', body: { classId }, retrySignal: f.signal });
+      const said = !classId ? 'Class cleared.' : r.rebuild ? `Class set. ${r.rebuildReason || 'Rebuild to apply it.'}`
         : r.modelPending ? `Class set. ⚠ ${r.modelPending}` : 'Class set — model applied.';
-      const more = r.memoryPending || r.modelPending;
-      f.say(r.memoryPending ? `${said} ${r.memoryPending}` : said, more ? 12000 : 7000);
+      const more = r.memoryPending || r.modelPending || r.imageCheck;
+      if (current()) f.say([said, r.imageCheck, r.memoryPending].filter(Boolean).join(' '), more ? 12000 : 7000);
       await refresh(false);
-      f.draw(() => renderModelPickerForAgent(agents.find(x => x.id === id))); // the menu is the edit sections', filled for editAgentId
-    } catch (e) { f.say(e.message, 9000); } // pressed on its Overview: said there, not under the edit forms
-  });
+    } catch (e) { if (current()) f.say(e.message, 9000); }
+  }, { current });
 }
+
+registerPageHooks('classes', {
+  sheetDrawn(a) {
+    if ($('editClass')) void renderClassPicker(a);
+  },
+});
+
+registerActions({
+  addClass, assignClass, deleteClass, quickClass, updateClass,
+});

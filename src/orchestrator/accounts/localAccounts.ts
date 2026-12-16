@@ -1,3 +1,4 @@
+import type { OwnerAdoption } from '../../domain/localOwner.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { LocalAccount } from '../../domain/types.js';
 import type { AccountStore } from '../../store/accountStore.js';
@@ -23,7 +24,7 @@ export interface LocalAccounts {
    * check before their hashing, and both became host owners (#7). Its id and
    * the rows it adopted; undefined when an account was there by then.
    */
-  createFirst(a: { username: string; displayName?: string; pwHash: string; pwSalt: string }, recovery: { hash: string; salt: string }): { id: string; adopted: number } | undefined;
+  createFirst(a: { username: string; displayName?: string; pwHash: string; pwSalt: string }, recovery: { hash: string; salt: string }): Promise<{ id: string } & OwnerAdoption | undefined>;
   /**
    * An account the host owner adds: with the password given (scripted
    * setups), or none, and a claim code good 48 hours for its person to
@@ -83,7 +84,7 @@ type LocalAccountsStore = Pick<AccountStore,
 
 export function createLocalAccounts(deps: {
   store: LocalAccountsStore;
-  support: Pick<Store, 'transact' | 'adoptLocalOwnerData' | 'listCliTokens' | 'revokeCliToken'>;
+  support: Pick<Store, 'adoption' | 'transact' | 'adoptLocalOwnerData' | 'listCliTokens' | 'revokeCliToken'>;
   warn: (detail: object, msg: string) => void;
 }): LocalAccounts {
   const { store, support } = deps;
@@ -105,9 +106,9 @@ export function createLocalAccounts(deps: {
   };
   const newCode = (): string => randomBytes(16).toString('base64url');
   return {
-    createFirst: (a, recovery) => {
+    createFirst: async (a, recovery) => {
       const id = `acct-${randomUUID()}`;
-      const adopted = support.transact((): number | undefined => {
+      return support.adoption.exclusive(() => support.transact(() => {
         if (store.countLocalAccounts() > 0) return undefined;
         store.insertLocalAccount({
           id,
@@ -121,12 +122,11 @@ export function createLocalAccounts(deps: {
         });
         // An install that ran in password mode has rows under the local owner;
         // account #1 adopts them, exactly as the first identity sign-in does.
-        const rows = support.adoptLocalOwnerData(id);
+        const adoption = support.adoptLocalOwnerData(id);
         store.recordAccount(id, a.username.includes('@') ? a.username : undefined);
         store.setLocalAccountRecovery(id, recovery.hash, recovery.salt);
-        return rows;
-      });
-      return adopted === undefined ? undefined : { id, adopted };
+        return { id, ...adoption };
+      }));
     },
     add: (a) => {
       const id = `acct-${randomUUID()}`;

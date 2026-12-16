@@ -38,12 +38,12 @@ async function install(mode: Mode, opts: { localAccounts?: boolean } = {}) {
   const adopt = firstAccountAdoption(store, log, Date.now, mode === 'identity' ? { identityOwner: () => store.identityInstallOwner(OWNER_EMAIL) } : {});
   const signIn = await registerInstallSignIn(app, {
     store, secret: Buffer.alloc(32, 7), mode,
-    cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t),
+    cliToken: (t) => store.resolveCliToken(t),
     // A made-up Google: the token is the person's name.
     verifier: { verify: async (t: string) => ({ sub: t, email: `${t}@example.com`, emailVerified: true, expMs: Date.now() + 600_000 }) } as unknown as IdentityVerifier,
     onAuthenticated: (p) => {
       if (p.ownerId !== 'dev-owner') store.recordAccount(p.ownerId, p.email);
-      adopt(p);
+      return adopt(p);
     },
   });
   await register({
@@ -166,6 +166,7 @@ describe('the facts that answer is made of are read in one place', () => {
   const FACTS = /\.hostOwner\b|host_owner|localHostOwnerId\(|owner_id FROM hosts WHERE kind = 'local'|kind === 'local'\)\?\.ownerId/;
   const MAY_READ: Record<string, string> = {
     'src/store/machineOwner.ts': 'the answer',
+    'src/store/adoptOwnerColumns.ts': 'the adoption catalogue names the flag to leave it in place',
     'src/store/accountStore.ts': 'maps and persists the host-owner flag on local account rows',
     'src/store/store.ts': 'the rows themselves, and the hand-over that makes an owner (installOwner, adoptLocalOwnerData, mayTakeOverInstall)',
     'src/orchestrator/accounts/familyAccounts.ts': 'knows the account its own switch made and never finished, by what that switch wrote',
@@ -190,6 +191,12 @@ describe('the facts that answer is made of are read in one place', () => {
   // it asks Store.isMachineOwner, Store.machineOwners or Store.ownsHost instead.
   it('no other file of src/ reads the flag or the row\'s owner', () => {
     expect(having(FACTS)).toEqual(Object.keys(MAY_READ).sort());
+  });
+  it('the adoption catalogue only names the host-owner flag in the row that leaves it in place', () => {
+    const catalogue = readFileSync('src/store/adoptOwnerColumns.ts', 'utf8');
+    const mentions = catalogue.split('\n').filter(line => FACTS.test(line));
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0]).toMatch(/table: 'local_accounts', column: 'host_owner', how: 'stays'/);
   });
   it('no other file of src/ holds a machine row\'s owner against a caller', () => {
     expect(having(ROW)).toEqual(Object.keys(MAY_COMPARE).sort());

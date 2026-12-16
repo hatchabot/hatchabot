@@ -64,6 +64,7 @@ export const ROLLBACK_MARK_SUFFIX = '.rolled-back';
  */
 export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'; why: string }> = {
   'model-apply': { fate: 'drop', why: 'served, it writes a model to the agent\'s runtime' },
+  'class-limits': { fate: 'keep', why: 'account cleanup detached a surviving agent; its container needs the limits that apply to it now' },
   'class-detach': { fate: 'drop', why: 'served, it takes the agent out of its class and changes its limits' },
   'budget-pause': { fate: 'drop', why: 'served, it records a budget pause for the agent and takes over a start owed on it, so a Stop by hand since becomes a pause' },
   'model-waits-image': { fate: 'keep', why: 'a guard: served, it only keeps a model off the runtime until the rebuild with an image that can run it, which clears it, as the next class written does' },
@@ -76,8 +77,11 @@ export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'
   'knock-door': { fate: 'drop', why: 'served, it writes the agent\'s door open on its runtime: after a rollback it is left to the next build, which writes the door from the setting' },
   'bot-handover': { fate: 'keep', why: 'a note that a running agent was stopped to hand its bot on: served, it only says so on the agent when a restart cut that off, and its next start or rebuild clears it' },
   'ops-tools-restart': { fate: 'drop', why: 'served, it starts the manager: an older release may have accepted a deliberate Stop without knowing this hold' },
+  'ops-tools-listed': { fate: 'drop', why: 'served, it restarts a manager an older release started meanwhile, whose asks it never wrote down; dropped, the next start takes the manager to have its tools and writes its start down, as for one from before the record (HB-1721)' },
   'docker-elsewhere': { fate: 'keep', why: 'a guard: served, it only refuses what would make an empty volume under the agent\'s name on a Docker that has none of this machine\'s agents, and it goes once the agent\'s volume is there' },
   'setup-purged': { fate: 'drop', why: 'served late, it hides a volume an older release\'s Retry made from the hold, the doctor and the nightly backup; dropped, the agent\'s state decides again, and a false hold "Rebuild here, empty" gets past is the worst (HB-1733 review 2)' },
+  'capability-alerts': { fate: 'keep', why: 'the last confirmed missing features stay on the agent until a later read clears them' },
+  'judged-image': { fate: 'keep', why: 'a guard: served, it only has a rebuild judge the image it would land on again against the agent\'s model, and refuse one that cannot run it; the rebuild that makes its container clears it, as the next source switch does' },
   'owner-start': { fate: 'drop', why: 'served, it ends the agent\'s budget pause as its owner\'s Start: an older release may have paused it again since, or its owner stopped it' },
 };
 /** The kinds a rollback lets go of (HOLDS_AFTER_ROLLBACK). */

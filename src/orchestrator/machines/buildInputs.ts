@@ -15,7 +15,8 @@
  * files, as Install image's copy or the same published image are.
  */
 import { createHash } from 'node:crypto';
-import type { ImageTagInfo } from '../../providers/provider.js';
+import { buildRelease, recordedRelease, isPublishedRelease, moveMemoryPort, moveRelease } from '../../openclaw/compatibility.js';
+import type { ImageTagInfo, RuntimeProvider } from '../../providers/provider.js';
 import { APT_PACKAGE_NAME, DERIVED_TAG_PREFIX } from './derivedImage.js';
 
 export const BUILD_INPUTS_LABEL = 'org.hatchabot.build-inputs';
@@ -47,16 +48,27 @@ export interface BuildInputs {
 
 /** The label's fields, in their order. */
 const KEYS = ['openclaw', 'engine', 'packages', 'node', 'channels', 'channel-plugins', 'plugins', 'plugin-install', 'embed-plugin', 'claude-code', 'by-hand', 'release'] as const;
-const VERSION = /^\d{4}\.\d{1,3}\.\d{1,3}(-[0-9A-Za-z.]{1,32})?$/;
 const PIN = /^[0-9][0-9A-Za-z.+-]{0,63}$/;
 const NODE_REF = /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
 const PLUGIN = /^[a-z][a-z0-9-]{0,31}=(?:@[a-z0-9][a-z0-9._-]{0,63}\/)?[a-z0-9][a-z0-9._-]{0,127}$/;
 const RELEASE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.]{1,32})?$/;
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
-/** A tag that is an OpenClaw version and nothing else: the release's own name for that version. */
-export const VERSION_TAG = /^\d{4}\.\d+\.\d+(-\d+)?$/;
 
 export type ParsedInputs = { ok: true; inputs: BuildInputs } | { ok: false; problem: string };
+
+function readV1Fields(label: string): { values: Record<string, string> } | { problem: string } {
+  if (label.length > 2000 || /[|\r\n]/.test(label)) return { problem: 'their form' };
+  const [v, ...parts] = label.split(';');
+  if (v !== 'v1') return { problem: /^v\d{1,3}$/.test(v ?? '') ? 'newer version' : 'their form' };
+  if (parts.length !== KEYS.length) return { problem: 'their fields' };
+  const f: Record<string, string> = {};
+  for (const [i, p] of parts.entries()) {
+    const eq = p.indexOf('=');
+    if (eq < 0 || p.slice(0, eq) !== KEYS[i]) return { problem: 'their fields' };
+    f[KEYS[i]!] = p.slice(eq + 1);
+  }
+  return { values: f };
+}
 
 /**
  * The label read, held to its grammar field by field: a recipe's comes from a
@@ -64,26 +76,18 @@ export type ParsedInputs = { ok: true; inputs: BuildInputs } | { ok: false; prob
  */
 export function parseBuildInputs(label: string): ParsedInputs {
   const bad = (what: string): ParsedInputs => ({ ok: false, problem: `its base's build inputs are not valid (${what})` });
-  if (label.length > 2000 || /[|\r\n]/.test(label)) return bad('their form');
-  const [v, ...parts] = label.split(';');
-  if (v !== 'v1') {
-    return /^v\d{1,3}$/.test(v ?? '')
-      ? { ok: false, problem: 'its base was described by a newer Hatchabot: upgrade this one, or import it on the default image' }
-      : bad('their form');
+  const fields = readV1Fields(label);
+  if ('problem' in fields) {
+    if (fields.problem === 'newer version') return { ok: false, problem: 'its base was described by a newer Hatchabot: upgrade this one, or import it on the default image' };
+    return bad(fields.problem);
   }
-  if (parts.length !== KEYS.length) return bad('their fields');
-  const f: Record<string, string> = {};
-  for (const [i, p] of parts.entries()) {
-    const eq = p.indexOf('=');
-    if (eq < 0 || p.slice(0, eq) !== KEYS[i]) return bad('their fields');
-    f[KEYS[i]!] = p.slice(eq + 1);
-  }
+  const f = fields.values;
   const list = (s: string, sep: string) => (s ? s.split(sep) : []);
   const packages = list(f.packages!.trim(), ' ').filter(Boolean);
   const channels = list(f.channels!, ',');
   const plugins = list(f.plugins!, ',');
   const byHand = list(f['by-hand']!, ',');
-  if (!VERSION.test(f.openclaw!)) return bad('openclaw');
+  if (recordedRelease(f.openclaw) !== f.openclaw) return bad('openclaw');
   if (f.engine !== 'baked' && f.engine !== 'none') return bad('engine');
   if (/ {2}|\t/.test(f.packages!) || packages.length > 32 || packages.some((p) => p.length > 64 || !APT_PACKAGE_NAME.test(p))) return bad('packages');
   if (f.node!.length > 255 || !NODE_REF.test(f.node!)) return bad('node');
@@ -132,6 +136,27 @@ export function effectiveInputs(t: Pick<ImageTagInfo, 'buildInputs' | 'extraPack
   const p = parseBuildInputs(t.buildInputs);
   if (!p.ok) return undefined;
   return { ...p.inputs, packages: union(p.inputs.packages, t.extraPackages ?? []) };
+}
+
+/** A selected image can have a channel label such as nightly while its build records the release. */
+export function imageVersionForMove(image: Pick<ImageTagInfo, 'openclawVersion' | 'buildInputs'>): string | undefined {
+  const known = moveRelease(image.openclawVersion);
+  if (known || !image.buildInputs) return known ?? image.openclawVersion;
+  const fields = readV1Fields(image.buildInputs);
+  return ('values' in fields && recordedRelease(fields.values.openclaw)) || image.openclawVersion;
+}
+
+/** A tag can move after a container starts. Inspect the image ID Docker recorded for it. */
+export async function runningVersionForMove(provider: RuntimeProvider, runtimeRef?: string): Promise<string | undefined> {
+  if (!runtimeRef) return undefined;
+  const info = await provider.info(runtimeRef).catch(() => undefined);
+  if (!info) return undefined;
+  const label = imageVersionForMove(info);
+  if (moveRelease(label) || !info.imageId) return label;
+  const image = await provider.currentImageInfo(info.imageId).catch(() => undefined);
+  const fromImage = image && imageVersionForMove(image);
+  if (moveMemoryPort(fromImage) !== undefined) return fromImage;
+  return label ?? fromImage;
 }
 
 /** The packages an image has beyond the standard list, as far as its labels say. */
@@ -271,7 +296,7 @@ export function settingsBuild(openclaw: string, dockerfile: string | undefined):
   const arg = (name: string) => dockerfile && new RegExp(`^ARG ${name}=(\\S*)`, 'm').exec(dockerfile)?.[1];
   const channels = arg('CHANNEL_PLUGINS'), node = arg('NODE_IMAGE');
   if (typeof channels !== 'string') return undefined;
-  return { channels: channels ? channels.split(',') : [], ...(node && arg('OPENCLAW_VERSION') === openclaw ? { node } : {}) };
+  return { channels: channels ? channels.split(',') : [], ...(node && buildRelease(arg('OPENCLAW_VERSION')) === openclaw ? { node } : {}) };
 }
 
 /** The image to build for a base built from `w`, in words: its OpenClaw, its engine, its packages (buildAdvice). */
@@ -417,7 +442,7 @@ export function pickStandIn(
   o: { repo: string; prefer?: string; followsDefault?: boolean },
 ): { image: ImageTagInfo } | { why: string; near?: ImageTagInfo; otherwise?: ImageTagInfo } {
   const latest = `${o.repo}:latest`;
-  const rank = (t: ImageTagInfo) => [t.tag === o.prefer ? 0 : 1, o.followsDefault && t.tag === latest ? 0 : 1, VERSION_TAG.test(t.tag.slice(o.repo.length + 1)) ? 0 : 1];
+  const rank = (t: ImageTagInfo) => [t.tag === o.prefer ? 0 : 1, o.followsDefault && t.tag === latest ? 0 : 1, isPublishedRelease(t.tag.slice(o.repo.length + 1)) ? 0 : 1];
   const order = tags
     .filter((t) => t.tag.startsWith(`${o.repo}:`) && !isDerived(t))
     .map((t) => ({ t, r: rank(t) }))

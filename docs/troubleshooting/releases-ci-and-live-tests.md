@@ -6,6 +6,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Releases, CI and live tests
 
+### The page/server UI gate refuses the container engine or its loopback
+
+- **Check:** The pilot reports that it requires a local Unix socket or must share the fixture loopback network namespace. Check the selected Docker context with `docker context inspect --format '{{.Endpoints.docker.Host}}'` and check whether `DOCKER_HOST` overrides it.
+- **Cause:** The test server listens on the runner’s loopback. A remote daemon or a separate network namespace gives Chromium a different loopback.
+- **Fix:** Run the gate on Linux with a local Docker socket and host networking that shares the runner’s namespace, or use local Podman with `CONTAINER_CLI=podman`.
+- **Fixed in:** — pending release (HB-1697).
+- **Code:** `scripts/ui-chrome-pipe.mjs` — `openChrome`, `listenerInode`.
+
+### The secrets job says a generated test fixture was not reported
+
+- **Check:** the failing step names `scripts/gitleaks-regression.sh` and prints `✗ not reported` for one of its three generated assignments. Check which base commit CI used for the regression script in the same job's log.
+- **Cause:** the old generator sampled characters with replacement. Enough repeats could put a fixture below the scanner's entropy threshold.
+- **Fix:** the corrected generator takes effect on a run whose selected base commit contains the fix. It shuffles sixteen distinct letters and pairs them with eight digits used twice each. Rerunning the same workflow event is a workaround. It keeps the same base and draws fresh values, so the old generator can fail again. If the updated script fails, check the scanner version and configuration.
+- **Fixed in:** — pending release (HB-1828).
+- **Code:** `scripts/gitleaks-regression.sh` — `rnd`, `WANT_FOUND`; `test/gitleaksConfig.test.ts`.
+
 ### Typecheck reports TS7006 in the live-test register assertion
 - **Check:** the errors name the filter and map callbacks in the parallel-test assertion.
 - **Cause:** the assertion used the untyped JavaScript register rather than its typed view.
@@ -74,14 +90,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** Chrome advanced the test's virtual deadline before real Blob/gzip I/O completed. Cleanup did not join the later import, which opened its form during the next scenario.
 - **Fix:** The overlap test now awaits the actual import or an observable form replacement, preserves its overlap assertions, and drains both pending operations before continuing.
 - **Fixed in:** `v2.186.0` (HB-0737).
-- **Code:** `scripts/ui/pages-chat-skills-console.js` `importKeepsOpenSetup` `importAnswersInBody`
+- **Code:** `scripts/ui/second-factor-and-import.js` `importKeepsOpenSetup`, `scripts/ui/machine-and-model-defaults.js` `importAnswersInBody`
 
 ### CI times out waiting for the second-factor dialog during file or media tests
 - **Check:** The UI job fails in rawFetchSecondFactor waiting for the dialog to open, although the same test passes locally. Delaying a cloned response-body read reproduces the timeout before the upload prompt opens.
 - **Cause:** The test's virtual-clock deadline could expire before native response/file I/O or a media event completed. Merely closing the dialog also left a pending prompt alive.
 - **Fix:** The tests await observable dialog/media changes and operation completion, preserve retry and cancellation assertions, and cancel pending prompts while settling tracked operations during cleanup.
 - **Fixed in:** `v2.186.0` (HB-0738).
-- **Code:** `scripts/ui/pages-chat-skills-console.js` `rawFetchSecondFactor`; `scripts/ui/agent-files.js` `mediaAtThePublicAddressAsksWhenItFails`
+- **Code:** `scripts/ui/second-factor-and-import.js` `rawFetchSecondFactor`; `scripts/ui/agent-files.js` `mediaAtThePublicAddressAsksWhenItFails`
 
 ### CI times out while checking every knowledge-pack entry
 - **Check:** The knowledge-pack test exceeds its five-second limit in the troubleshooting-entry check, without reporting a missing path, symbol or release. A focused run passes but spends time repeatedly reading the same large source files.
@@ -150,3 +166,36 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** use the updated fixture, which waits at a bounded startup barrier until every worker has recorded its start. The exact concurrency and isolation assertions remain in place.
 - **Fixed in:** `v2.196.0` (HB-1590).
 - **Code:** `test/publicAccessMutants.test.ts` — `execute`
+
+### The `candidate-gate` or `restore-drill` live test stops at once with "… has no scripts/candidate-gate.sh" or "… holds vX, but the live install answers vY"
+- **Symptom:** `node scripts/live.mjs run candidate-gate` (or `restore-drill`) exits 2 before it runs anything and records no row: "the live install's folder (…) has no scripts/candidate-gate.sh, so it is not the folder the live install runs from. Set HATCHABOT_PROD_DIR=<that folder> in ~/.config/hatchabot/env (or this shell), then run it again.", or "… holds vX, but the live install answers vY …". Before the fix, the two ran the dev checkout's scripts, which read the checkout's `.env` and database (or none), so a pass could be a pass of another install or of no install at all.
+- **Check:** `ls "${HATCHABOT_PROD_DIR:-$HOME/hatchabot-prod}/scripts/candidate-gate.sh"` and `node -p "require('${HATCHABOT_PROD_DIR:-$HOME/hatchabot-prod}/package.json').version"`; the live install's own version is what `/v1/diagnostics` answers (`live.mjs` reads `HATCHABOT_URL` from `~/.config/hatchabot/env`).
+- **Cause:** the gate and the drill check the install itself (its runtime image, its backups, its database and the Docker it recorded), so since HB-1759 they run from the install's folder: `HATCHABOT_PROD_DIR` from this shell or `~/.config/hatchabot/env`, else `~/hatchabot-prod`, as `scripts/deploy-release.sh` uses. A folder without the script, or holding another version than the install answers (a deploy not finished, the wrong folder), would test something else, so it is refused. The other live tests still run from the checkout.
+- **Fix:** set `HATCHABOT_PROD_DIR=<the folder the live install runs from>` in `~/.config/hatchabot/env`, or finish the deploy (`hbt deploy vX.Y.Z`) so the folder holds the version the install answers, then run the test again.
+- **Fixed in:** — (HB-1759, pending release)
+- **Code:** `scripts/live.mjs` — `installFolder`, `installFolderProblem`, `fromInstall`; `test/liveTests.test.ts`
+
+### The candidate gate or autonomous regression cannot run the CLI or clean up its test agent
+
+- **Check:** Look at the path in `HATCHABOT_CLI`. If it contains a space, run `"$HATCHABOT_CLI" --help` in the same shell. On an affected checkout the gate tries to run only the part before the space, or exits without printing its cleanup confirmation.
+- **Cause:** The gate split the configured executable path into words when invoking the CLI, including during cleanup.
+- **Fix:** Set `HATCHABOT_CLI` to one executable. For a command that needs arguments, point it at a wrapper that passes `"$@"` to the CLI. The corrected scripts also accept a path containing spaces.
+- **Fixed in:** — (unreleased)
+- **Code:** `scripts/candidate-gate.sh`, `scripts/regress-autonomous.sh` — `cleanup`
+
+### A candidate gate reports a missing image and deletes another gate’s agent
+
+- **Check:** Look for a cleanup confirmation after the image inspection failed, before the log reached “create a web-only agent”.
+- **Cause:** Two runs in the same second chose the same name. An early exit attempted deletion by that name before creation. Looking up the name after creation could also select a replacement if the first agent had been renamed.
+- **Fix:** Use the corrected gate. It reads the ID directly from the CLI’s create response before waiting for readiness. It uses that ID through cleanup. If the final delete fails, the gate exits 1 and prints the ID of the agent left behind. Use that ID to retry the delete.
+- **Fixed in:** — (HB-1803, unreleased)
+- **Code:** `scripts/candidate-gate.sh` — `cleanup`
+
+### A Docker client change leaves the browser live test off the due list
+
+- **Symptom:** a release changes how browser commands reach Docker, but the browser scenario is missing from the due list.
+- **Check:** compare the release with the browser scenario’s last passing tag. A change confined to `src/providers/dockerClient.ts` should make the scenario due.
+- **Cause:** the provider split moved process execution out of the file the browser scenario watched.
+- **Fix:** use the updated register and run the browser scenario before promotion.
+- **Fixed in:** — (HB-1666 pilot, unreleased).
+- **Code:** `scripts/live.mjs` — `dueFor`, `LIVE_TESTS`; `test/liveTests.test.ts`

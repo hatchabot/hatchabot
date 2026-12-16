@@ -106,7 +106,7 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
     ['two owners\' windows', 'owner-two'],
     ['one owner\'s windows on two new agents', 'owner-one'],
   ] as const)('%s that name nobody, the same person knocking at both bots: one binds them, the other takes its approval back', async (_how, secondOwner) => {
-    const SENDER = '5550007001';
+    const SENDER = '57001';
     const first = twoConnections();
     // The second agent's claim runs on a connection of its own.
     const second = new Store(new Database(first.path));
@@ -178,7 +178,7 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
   });
 
   it('the seat\'s own person links the same knock while the approval is in flight: bound, and greeted as the owner', async () => {
-    const SENDER = '5550007003';
+    const SENDER = '57003';
     const { store, other } = twoConnections();
     const provider = new MockProvider();
     const runtimeRef = await ownersAgent(store, provider);
@@ -208,7 +208,7 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
   });
 
   it('the write that binds fails after the approval: the claim fails, and the approval is taken back', async () => {
-    const SENDER = '5550007004';
+    const SENDER = '57004';
     const { store } = twoConnections();
     const provider = new MockProvider();
     const runtimeRef = await ownersAgent(store, provider);
@@ -224,7 +224,7 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
   });
 
   it('an approval that fails while another connection holds the writer lock: the round decides on a read, and a later round binds (HB-1708 review 2)', async () => {
-    const SENDER = '5550007007';
+    const SENDER = '57007';
     const { store, other } = twoConnections();
     const provider = new MockProvider();
     const runtimeRef = await ownersAgent(store, provider);
@@ -267,7 +267,7 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
   });
 
   it.each(['rewritten', 'deleted'] as const)('the seat\'s window %s by another connection after the approval: nothing bound, and the approval taken back', async (how) => {
-    const SENDER = '5550007005';
+    const SENDER = '57005';
     const { store, other } = twoConnections();
     const provider = new MockProvider();
     const runtimeRef = await ownersAgent(store, provider);
@@ -307,7 +307,7 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
 
 describe('"That\'s me": the link is refused under the writer lock when the id became another account\'s (HB-1708)', () => {
   it('another account links the same Telegram just before the link\'s transaction: refused, nothing linked, the approval taken back', async () => {
-    const KNOCKER = '5550007002';
+    const KNOCKER = '57002';
     const { store, other } = twoConnections();
     const provider = new MockProvider();
     const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
@@ -338,7 +338,7 @@ describe('"That\'s me": the link is refused under the writer lock when the id be
 });
 
 describe('"That\'s me": what the link decides on, and a link that fails, take the approval back (HB-1708 review)', () => {
-  const KNOCKER = '5550007006';
+  const KNOCKER = '57006';
   async function linking() {
     const { store, other } = twoConnections();
     const provider = new MockProvider();
@@ -376,7 +376,7 @@ describe('"That\'s me": what the link decides on, and a link that fails, take th
 });
 
 describe('letting someone in: a write of who they are that fails takes the approval back (HB-1708 review 2)', () => {
-  const GUEST = '5550007008';
+  const GUEST = '57008';
   it.each(['a new member', 'the invitee a named invite waits for'] as const)('%s: the write fails after the approval, nothing is kept, and the approval is taken back', async (who) => {
     const { store, other } = twoConnections();
     const provider = new MockProvider();

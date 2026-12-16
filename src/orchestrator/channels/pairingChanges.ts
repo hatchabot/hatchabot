@@ -2,8 +2,8 @@ import type { Agent } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { normalizeHandle, type Store } from '../../store/store.js';
-import { isBusy, markBusy } from '../coordination/busy.js';
-import { operationRefusal } from '../coordination/operations.js';
+import { markBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { isKnockWindow } from '../members/claim.js';
 import { admitMember, AdmitError, PRESS_WAIT_MS } from '../members/members.js';
 import type { ChangeAnswer } from './botChanges.js';
@@ -69,22 +69,15 @@ interface Pairing {
   knockChanges: Map<string, { was: boolean }>;
 }
 
-/**
- * A long operation on disk refuses with its own line, its id beside it;
- * then the agent held by another change, or being archived (the routes'
- * busyNow, in the same words).
- */
-function busyNow({ deps }: Pairing, agent: Agent): ChangeAnswer | undefined {
-  const onDisk = operationRefusal(deps.store, agent.id);
-  if (onDisk) return answer(409, { error: onDisk, operation: deps.store.activeOperationFor(agent.id)?.id });
-  if (!isBusy(agent.id) && !deps.isArchiving(agent.id)) return undefined;
-  return refuse(409, 'Another operation is already running on this agent.');
+function refuseAgentWork({ deps }: Pairing, agent: Agent): ChangeAnswer | undefined {
+  const block = agentWorkRefusal(agent.id, { store: deps.store, requesterId: agent.ownerId, isArchiving: deps.isArchiving });
+  return block && answer(409, { error: block.message, ...(block.operation && { operation: block.operation }) });
 }
 
 async function approve(p: Pairing, agent: Agent & { runtimeRef: string }, ask: ApproveAsk | { refusal: string }, ownedNow: () => Agent | undefined): Promise<ChangeAnswer> {
   const { store, providerFor, trace } = p.deps;
   const { kindForCode, forgetKnocks, restDoor } = p.knocks;
-  const busy = busyNow(p, agent);
+  const busy = refuseAgentWork(p, agent);
   if (busy) return busy;
   if (agent.state !== 'RUNNING') return refuse(409, 'Start the agent before approving a request.');
   if ('refusal' in ask) return refuse(400, ask.refusal);
@@ -193,7 +186,7 @@ async function setAllowKnocks(p: Pairing, agent: Agent, on: boolean): Promise<Ch
     // the door from it), and says so on its timeline: put back, the setting
     // changed with no word to anyone (HB-1156 review). Kept in the store
     // meanwhile: a restart during the wait lost it (HB-1264).
-    if (on && !was && isBusy(agent.id)) openDoorWhenFree(agent.id);
+    if (on && !was && agentWorkRefusal(agent.id)) openDoorWhenFree(agent.id);
     // Live, not at the next rebuild: "anyone can knock" that only takes
     // effect in a minute or two is a setting people press twice.
     // Each of a press's writes waits for the agent's turn at its chat apps

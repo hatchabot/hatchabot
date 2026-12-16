@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import Database from 'better-sqlite3';
 import { OWNER_COLUMNS, Store } from '../src/store/store.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
@@ -26,15 +29,56 @@ function fullSchema(): { db: Database.Database; store: Store } {
 }
 
 describe('the first account takes over everything password mode owned (HB-0545)', () => {
+  it('commits personal token revocation and fleet ownership together', () => {
+    const { db, store } = fullSchema();
+    try {
+      makeAgent(store, 'garden', LOCAL_OWNER);
+      const old = store.createCliToken(LOCAL_OWNER, 'shared terminal');
+      const peer = store.createCliToken(LOCAL_OWNER, 'peer', 90, 'rehost');
+      const agent = store.createAgentCallToken('garden', LOCAL_OWNER);
+      const other = store.createCliToken('another-account', 'terminal');
+      const next = 'account-test';
+      // The outer transaction fails after both the transfer and the deletion.
+      expect(() => store.transact(() => {
+        store.adoptLocalOwnerData(next);
+        expect(store.getAgent('garden')?.ownerId).toBe(next);
+        expect(store.ownerForCliToken(old.token)).toBeUndefined();
+        throw new Error('fixture rollback');
+      })).toThrow('fixture rollback');
+      expect(store.ownerForCliToken(old.token)).toBe(LOCAL_OWNER);
+      expect(store.getAgent('garden')?.ownerId).toBe(LOCAL_OWNER);
+      // Fail the store's own transaction at its final pin update, with no outer transaction.
+      store.pinFirstAccount(next);
+      db.exec(`CREATE TEMP TRIGGER refuse_done BEFORE UPDATE OF done_at ON first_account
+        BEGIN SELECT RAISE(ABORT, 'fixture pin failure'); END`);
+      expect(() => store.adoptLocalOwnerData(next, LOCAL_OWNER, { pinned: true })).toThrow('fixture pin failure');
+      expect(store.ownerForCliToken(old.token)).toBe(LOCAL_OWNER);
+      expect(store.getAgent('garden')?.ownerId).toBe(LOCAL_OWNER);
+      db.exec('DROP TRIGGER refuse_done');
+      db.exec(`CREATE TEMP TRIGGER refuse_revoke BEFORE DELETE ON cli_tokens
+        BEGIN SELECT RAISE(ABORT, 'fixture revocation failure'); END`);
+      expect(() => store.adoptLocalOwnerData(next, LOCAL_OWNER, { pinned: true })).toThrow('fixture revocation failure');
+      expect(store.getAgent('garden')?.ownerId).toBe(LOCAL_OWNER);
+      expect(store.ownerForCliToken(old.token)).toBe(LOCAL_OWNER);
+      db.exec('DROP TRIGGER refuse_revoke');
+      store.adoptLocalOwnerData(next, LOCAL_OWNER, { pinned: true });
+      expect(store.ownerForCliToken(old.token)).toBeUndefined();
+      expect(store.getAgent('garden')?.ownerId).toBe(next);
+      expect(store.ownerForCliToken(peer.token)).toBe(next);
+      expect(store.agentForCallToken(agent)).toEqual({ agentId: 'garden', ownerId: next });
+      expect(store.ownerForCliToken(other.token)).toBe('another-account');
+    } finally { db.close(); }
+  });
+
   it('adopted management proposals can be confirmed or cancelled only by their new owner (HB-0685)', () => {
     const { db, store } = fullSchema();
     try {
       const now = 1_000;
       const pending = new PendingStore({ now: () => now, backing: {
         get: (id) => store.getMgmtProposal<PendingConfirm>(id),
-        put: (rec) => store.putMgmtProposal(rec),
-        resolve: (id, status) => store.resolveMgmtProposal(id, status, now),
-        sweep: (at) => store.sweepMgmtProposals(at),
+        put: (rec) => store.mgmtCards.putMgmtProposal(rec),
+        resolve: (id, status) => store.mgmtCards.resolveMgmtProposal(id, status, now),
+        sweep: (at) => store.mgmtCards.sweepMgmtProposals(at),
       } });
       const cards = ['confirm', 'cancel'].map(() => pending.create({
         ownerId: 'dev-owner', chatId: 0, fromUserId: 0,
@@ -61,6 +105,35 @@ describe('the first account takes over everything password mode owned (HB-0545)'
     expect(ownerShaped.filter((c) => !listed.has(c)), 'add these to OWNER_COLUMNS in src/store/store.ts').toEqual([]);
     expect([...listed].filter((c) => !inSchema.includes(c)), 'gone from the schema').toEqual([]);
     for (const c of OWNER_COLUMNS) if (c.how === 'stays') expect(c.why, `${c.table}.${c.column}`).toBeTruthy();
+  });
+
+  it('decides every credential-shaped schema column on a table included in adoption', () => {
+    const { db } = fullSchema();
+    try {
+      // These are measurements, configuration labels, or the time a credential changed.
+      const metadata = new Set(['connections.client_secret_at', 'agents.applied_search_key',
+        'posture_snapshots.risk_keys', 'usage_snapshots.total_tokens', 'usage_snapshots.used_tokens',
+        'usage_alerts.tokens', 'token_incidents.key', 'owner_prefs.key']);
+      // A name alone cannot identify a profile, a grant in a preference or a connection in JSON.
+      const references = ['hosts.settings', 'owner_prefs.value', 'agents.browser_logins',
+        'agents.allow_knocks', 'agents.group_access', 'agents.shared_paths', 'memberships.role', 'invites.role', 'ai_profiles.shared',
+        'memberships.web_chat', 'invites.web_chat', 'memberships.status'];
+      for (const table of new Set(OWNER_COLUMNS.filter(c => c.how !== 'stays').map(c => c.table))) {
+        const decisions = Object.assign({}, ...OWNER_COLUMNS.filter(c => c.table === table).map(c => c.credentials));
+        const columns = db.pragma(`table_info(${table})`) as { name: string }[];
+        const expected = columns.map(c => c.name).filter(name => {
+          const field = `${table}.${name}`;
+          return references.includes(field) || (!metadata.has(field) &&
+            /token|secret|code|hash|passw|credential|(?:^|_)keys?(?:_|$)|salt|(?:channel|telegram)_user_id/i.test(name));
+        });
+        expect(Object.keys(decisions).sort(), table).toEqual(expected.sort());
+        if (table === 'cli_tokens') {
+          expect(decisions.token_hash.ends?.trim()).toBeTruthy();
+          expect(decisions.token_hash.moves?.trim()).toBeTruthy();
+        }
+        for (const name of expected) expect(decisions[name].ends?.trim() || decisions[name].moves?.trim(), `${table}.${name}`).toBeTruthy();
+      }
+    } finally { db.close(); }
   });
 
   it('every moved row about one agent names its agent column, and every named column is in the schema', () => {
@@ -91,7 +164,7 @@ describe('the first account takes over everything password mode owned (HB-0545)'
     // A row the new account already has, one per person: the owner's own from before wins.
     db.prepare(`INSERT INTO owner_prefs (owner_id, key, value, updated_at) VALUES ('account-test', 'ownBotsOnly', '0', 'now')`).run();
 
-    expect(store.adoptLocalOwnerData('account-test')).toBeGreaterThan(0);
+    expect(store.adoptLocalOwnerData('account-test').adopted).toBeGreaterThan(0);
     expect(store.getAgent('agent-test')!.ownerId).toBe('account-test');
     expect(store.ownerPrefs('account-test').ownBotsOnly).toBe(true);
     expect(store.listSpendAlerts().map((a) => a.ownerId)).toEqual(['account-test']);
@@ -271,7 +344,7 @@ describe('an agent that stays behind keeps its own rows; a finished hand-over ta
     store.adoptLocalOwnerData('acct-owner', 'dev-owner', { pinned: true });
     expect(store.pinFirstAccount('acct-other')).toEqual({ ownerId: 'acct-owner', done: true });
     makeAgent(store, 'later', 'dev-owner'); // a leftover dev-owner CLI token made it
-    expect(store.adoptLocalOwnerData('acct-owner', 'dev-owner', { pinned: true })).toBe(0);
+    expect(store.adoptLocalOwnerData('acct-owner', 'dev-owner', { pinned: true }).adopted).toBe(0);
     expect(store.getAgent('later')!.ownerId).toBe('dev-owner');
   });
 
@@ -281,7 +354,7 @@ describe('an agent that stays behind keeps its own rows; a finished hand-over ta
     makeAgent(store, 'later', 'dev-owner');
     expect(store.pinFirstAccount('acct-new')).toBeUndefined();
     expect(db.prepare(`SELECT COUNT(*) AS n FROM first_account`).get()).toEqual({ n: 0 });
-    expect(store.adoptLocalOwnerData('acct-new', 'dev-owner', { pinned: true })).toBe(0);
+    expect(store.adoptLocalOwnerData('acct-new', 'dev-owner', { pinned: true }).adopted).toBe(0);
     expect(store.getAgent('later')!.ownerId).toBe('dev-owner');
   });
 
@@ -376,7 +449,7 @@ describe('owner adoption carries the newer owner-keyed tables (audit 2026-09-11)
     store.setAgentClassIf('a1', store.getAgent('a1')?.classId ?? null, 'c1');
     store.setOperatorProfile(LOCAL_OWNER, 'I am Chris');
     store.upsertPostureSnapshot(LOCAL_OWNER, '2026-09-10', ['x']);
-    expect(store.adoptLocalOwnerData('user-real')).toBeGreaterThan(0);
+    expect(store.adoptLocalOwnerData('user-real').adopted).toBeGreaterThan(0);
     expect(store.listAgentClasses('user-real').map((c) => c.name)).toEqual(['Heavy']);
     expect(store.getOperatorProfile('user-real')).toBe('I am Chris'); // would otherwise reset every agent to "Not set"
     expect(store.getOperatorProfile(LOCAL_OWNER)).toBe('');
@@ -384,20 +457,62 @@ describe('owner adoption carries the newer owner-keyed tables (audit 2026-09-11)
   });
 });
 
-describe('switching to family accounts keeps the owner\'s links (night review)', () => {
-  it('Slack/Discord identities, parked bots, pending cards and the Telegram link move to the new account', async () => {
-    const Database = (await import('better-sqlite3')).default;
-    const { Store } = await import('../src/store/store.js');
-    const store = new Store(new Database(':memory:'));
-    const db = (store as any).db;
+describe('switching to family accounts separates personal links from fleet credentials', () => {
+  it('keeps both chat seats and their own identities when the adopter already has a seat', () => {
+    const { db, store } = fullSchema();
+    try {
+      makeAgent(store, 'garden', LOCAL_OWNER);
+      for (const [userId, id] of [[LOCAL_OWNER, '111'], ['acct-new', '222']] as const) {
+        store.insertMembership({ id, agentId: 'garden', userId, role: 'user', status: 'active', channelUserId: id });
+        expect(store.bindMemberIdentity('garden', userId, 'discord', id)).toBe(true);
+      }
+      expect(store.bindMemberIdentity('garden', LOCAL_OWNER, 'slack', 'old-chat')).toBe(true);
+      store.adoptLocalOwnerData('acct-new');
+      expect(store.identityOfUserAnywhere(LOCAL_OWNER, 'slack')).toBe('old-chat');
+      expect(store.identityOfUserAnywhere('acct-new', 'slack')).toBeUndefined();
+      expect(store.listAllowedChannelUserIds('garden').sort()).toEqual(['111', '222']);
+      expect(store.listAllowedChannelUserIds('garden', 'discord').sort()).toEqual(['111', '222']);
+      expect(store.knownChannelUserId('acct-new')).toBe('222');
+      expect(store.identityOfUserAnywhere('acct-new', 'discord')).toBe('222');
+      expect(store.adoptionRecovery.pending('acct-new', 'telegram', '222')).toBe(false);
+      expect(store.adoptionRecovery.pending('acct-new', 'discord', '222')).toBe(false);
+    } finally { db.close(); }
+  });
+
+  it('the fleet keeps its chat approvals, with recovery held for the new owner after restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'adoption-recovery-'));
+    const path = join(dir, 'fixture.sqlite');
+    let db = new Database(path);
+    onTestFinished(() => { if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }); });
+    const store = new Store(db);
     db.prepare(`INSERT INTO member_identities (agent_id, user_id, kind, channel_user_id, bound_at) VALUES ('a1','dev-owner','discord','${DISCORD_ID}','now')`).run();
     db.prepare(`INSERT INTO discord_bots (application_id, secret_ref, owner_id, added_at) VALUES ('app1','ref1','dev-owner','now')`).run();
     db.prepare(`INSERT INTO mgmt_proposals (id, owner_id, record, status, created_at_ms, expires_at_ms) VALUES ('p1','dev-owner','{}','pending',1,2)`).run();
     db.prepare(`INSERT INTO accounts (owner_id, email, last_seen, telegram_user_id) VALUES ('dev-owner', NULL, 'now', '555')`).run();
+    makeAgent(store, 'a1', LOCAL_OWNER);
+    store.insertMembership({ id: 'seat', agentId: 'a1', userId: LOCAL_OWNER, role: 'owner', status: 'active', channelUserId: '555' });
+    expect(store.bindMemberIdentity('a1', LOCAL_OWNER, 'slack', 'fixture-slack')).toBe(true);
+    store.openPairingWindow('a1', '2099', LOCAL_OWNER);
+    store.openPairingWindow('a1', '2099');
+    store.openPairingWindow('a1', '2099', 'guest');
+    expect(store.pairingWindows('a1').map(w => w.openedFor)).toEqual(expect.arrayContaining([undefined, LOCAL_OWNER, 'guest']));
     store.adoptLocalOwnerData('acct-new');
-    expect(db.prepare(`SELECT user_id FROM member_identities`).get().user_id).toBe('acct-new');
-    expect(db.prepare(`SELECT owner_id FROM discord_bots`).get().owner_id).toBe('acct-new');
-    expect(db.prepare(`SELECT owner_id FROM mgmt_proposals`).get().owner_id).toBe('acct-new');
-    expect(store.telegramBoundOutside('555', 'acct-new')).toBe(false);
+    db.close();
+    db = new Database(path);
+    const reopened = new Store(db);
+    expect(reopened.knownChannelUserId('acct-new')).toBe('555');
+    expect(reopened.adoptionRecovery.pending('acct-new', 'telegram', '555')).toBe(true);
+    expect(reopened.adoptionRecovery.pending('acct-new', 'discord', DISCORD_ID)).toBe(true);
+    expect(reopened.listAllowedChannelUserIds('a1', 'slack')).toContain('fixture-slack');
+    expect(reopened.identityOfUserAnywhere('acct-new', 'slack')).toBe('fixture-slack');
+    expect(reopened.listAllowedChannelUserIds('a1', 'discord')).toContain(DISCORD_ID);
+    expect(reopened.listAllowedChannelUserIds('a1')).toContain('555');
+    reopened.setAccountTelegram('acct-new', '555');
+    expect(reopened.adoptionRecovery.pending('acct-new', 'telegram', '555')).toBe(false);
+    expect(reopened.pairingWindows('a1').map(w => w.openedFor)).toEqual(['guest']);
+    expect(reopened.identityOfUserAnywhere('acct-new', 'discord')).toBe(DISCORD_ID);
+    expect(db.prepare(`SELECT owner_id FROM discord_bots`).get()).toMatchObject({ owner_id: 'acct-new' });
+    expect(db.prepare(`SELECT owner_id FROM mgmt_proposals`).get()).toMatchObject({ owner_id: 'acct-new' });
+    expect(reopened.telegramBoundOutside('555', 'acct-new')).toBe(false);
   });
 });

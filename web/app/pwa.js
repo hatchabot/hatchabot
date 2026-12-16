@@ -127,3 +127,8 @@ for (const dlg of document.querySelectorAll('dialog')) {
     if (!inPanel && dlg.dispatchEvent(new Event('cancel', { cancelable: true }))) dlg.close();
   });
 }
+
+registerActions({
+  installApp, installHere,
+});
+$('v2AvatarBtn').disabled = false; // every account menu item now has its action

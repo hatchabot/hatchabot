@@ -52,7 +52,7 @@ describe('a malformed session signature is "not signed in", never a 500', () => 
     // Nobody signs in here: the cookie below is made by hand.
     const verifier = { verify: async () => { throw new Error('not used'); } };
     const f = Fastify();
-    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliToken: () => undefined });
     f.get('/v1/whoami', async (req) => principalOf(req));
     const payload = Buffer.from(`g-sample-1:${Date.now() + 60_000}:e0`).toString('base64url');
     const res = await whoami(f, cookie(`${payload}.${WIDE}`));

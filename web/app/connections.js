@@ -2,8 +2,8 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: act, agentNotices, botOf, editAgentId, editLoaded, loadConnections, loadEditFile, loadPeers, loadSnapshots,
-   peerCandidates, peersCurrent, peersLoadedFor, prepareEdit, renderConnections, renderModelPickerForAgent,
+/* offers: pickPeer, reconcileAiPicker, onEditProfileChange, onRepoPublic, act, agentNotices, botOf, loadConnections, loadEditFile,
+   prepareEdit, renderEnvList,
    rebuildEmptyHere, sourceAsSaved, TEMPLATE_WHY, templateUnfilled, tokenForm */
 
 // ---- an agent's notices -----------------------------------------------------
@@ -44,15 +44,11 @@ const templateUnfilled = (a) => !!a.persona && /\{\{\s*[a-z][a-z0-9_]*\s*\}\}/.t
 const TEMPLATE_WHY = 'template setup values not filled in';
 /** The notice's button: its Personality tab, scrolled to the Setup values once they have loaded. */
 function goSetupValues(id, name) {
-  void openEdit(id, name, 'def');
-  let n = 0;
-  const t = setInterval(() => {
-    const row = $('setupValuesRow');
-    const shown = row && !row.hidden && row.offsetParent !== null;
-    if (!shown && ++n < 20) return;
-    clearInterval(t);
-    if (shown) { row.scrollIntoView({ block: 'center' }); row.querySelector('input, select, textarea')?.focus(); }
-  }, 150);
+  openEdit(id, name, 'def');
+  const row = sheetSession?.field('setupValuesRow');
+  if (!row || row.hidden) return;
+  row.scrollIntoView({ block: 'center' });
+  row.querySelector('input, select, textarea')?.focus();
 }
 /**
  * Everything on an agent that tells you something or waits on you — rebuild
@@ -72,21 +68,22 @@ function agentNotices(a, opts = {}) {
       ${opts.setupValues && templateUnfilled(a) ? html`<div class="pair">⚙ <span class="grow">Template not configured — fill its Setup values to complete the description.</span>
         <button type="button" ${onAction('click', 'goSetupValues', [`${a.id ?? ''}`, `${a.name ?? ''}`])}>Fill its Setup values</button></div>` : ''}
       ${a.contextReset ? html`<div class="pair" style="align-items:flex-start">🧠 <span class="grow"><b>Its chat started fresh ${ago(a.contextReset.resetAt)}</b> — ${a.contextReset.lostMessages} earlier message${a.contextReset.lostMessages === 1 ? '' : 's'} are no longer in its context. Its saved memory is untouched; <b>Recover context</b> has it read the old conversation and keep what matters.</span>
-        <button class="primary" ${onAction('click', 'recoverContext', [`${a.id}`, `${a.name ?? ''}`])}>📥 Recover context</button>
-        <button ${onAction('click', 'dismissContextReset', [`${a.id}`])} title="Stop offering this">Dismiss</button></div>` : ''}
+        <button class="primary" ${onAction('click', 'recoverContext', [`${a.id}`, `${a.name ?? ''}`, `${a.contextReset.resetAt ?? ''}`])}>📥 Recover context</button>
+        <button ${onAction('click', 'dismissContextReset', [`${a.id}`, `${a.contextReset.resetAt ?? ''}`])} title="Stop offering this">Dismiss</button></div>` : ''}
       ${a.updateAvailable && !isRechecking(a) ? html`<div class="pair">⬆ <span class="grow">${updateBlurb(a)}</span>
-        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Update</button></div>` : ''}
+        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }])}>Update</button></div>` : ''}
       ${rebuildOtherReasons(a).length && !isRechecking(a) ? html`<div class="pair">${a.rebuild.level === 'required' ? '⚠' : '🛠'} <span class="grow">Needs a rebuild: ${rebuildOtherReasons(a).join('; ')}. ${a.rebuild.level === 'required' && rebuildPolicyNow !== 'manual' ? 'This machine does it on its own once the agent is idle — or now:' : 'Memory is kept.'}</span>
-        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Rebuild</button></div>` : ''}
+        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }])}>Rebuild</button></div>` : ''}
       ${a.migratedTo ? html`<div class="pair">📦 <span class="grow">Moved to <b>${a.migratedTo}</b>. This copy is a leftover — starting it would make two agents fight over the same Telegram bot.</span>
         <button ${onAction('click', 'runsHere', [`${a.id}`, `${a.name ?? ''}`])}>Runs here again</button></div>` : ''}
       ${a.peersPending && !isRechecking(a) ? html`<div class="pair">🔗 <span class="grow">Peer changes apply on the next rebuild — that's what installs its consult tool.</span>
-        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Rebuild</button></div>` : ''}
+        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }])}>Rebuild</button></div>` : ''}
       ${a.pendingModel && a.pendingModel !== a.model && !isRechecking(a) ? html`<div class="pair">🔄 <span class="grow">Will switch to <b>${a.pendingModel}</b> on the next rebuild — still running ${a.model ?? ''}.</span>
-        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`])}>Rebuild</button></div>` : ''}
+        <button class="primary" ${onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }])}>Rebuild</button></div>` : ''}
       ${a.rebuildOnStart && a.state === 'STOPPED' ? html`<div class="pair" id="rebuildOnStartNote-${a.id}">🕓 <span class="grow">A change is waiting: it comes up with it the next time it ${a.hibernatedAt ? 'wakes' : 'is started'} (a rebuild, memory kept).</span></div>` : ''}
       ${(a.state === 'FAILED' || a.state === 'STOPPED') && a.stateReason && !opts.skipFailure ? (opts.texts ? html`<div class="reason" ${opts.texts.slot(a.stateReason)}></div>` : html`<div class="reason">${a.stateReason}</div>`) : ''}
-      ${a.dockerHold && !a.dockerHold.emptyHere && v2Mine(a) ? html`<div class="pair" id="dockerHold-${a.id}">🐳 <span class="grow">${a.dockerHold.alone ? "Its volume is not on Hatchabot's Docker, so a Retry here would start it empty. Held until its volume is there. If it is on another Docker that has the other agents' volumes too, set DOCKER_CONTEXT in .env to that context, then restart Hatchabot. If only its volume is there, copy it here with Hatchabot stopped and its container on the other Docker stopped, as Hatchabot's troubleshooting entry for this hold says (docs/troubleshooting/docker-disk-and-memory.md). Otherwise rebuild it here, empty, then restore its newest backup:" : "Held until Hatchabot's Docker has its volume: set DOCKER_CONTEXT in .env to the context that has it, then restart Hatchabot. Only if its data is gone on purpose:"}</span>
+      ${a.dockerHold && !a.dockerHold.emptyHere && v2Mine(a) && a.dockerHold.copying?.length ? html`<div class="pair" id="dockerHold-${a.id}">🐳 <span class="grow">${dockerCopyWords(a.dockerHold)}</span></div>` : ''}
+      ${a.dockerHold && !a.dockerHold.emptyHere && v2Mine(a) && !a.dockerHold.copying?.length ? html`<div class="pair" id="dockerHold-${a.id}">🐳 <span class="grow">${a.dockerHold.alone ? "Its volume is not on Hatchabot's Docker, so a Retry here would start it empty. Held until its volume is there. If it is on another Docker that has the other agents' volumes too, set DOCKER_CONTEXT in .env to that context, then restart Hatchabot. If only its volume is there, copy it here with Hatchabot stopped and its container on the other Docker stopped, as Hatchabot's troubleshooting entry for this hold says (docs/troubleshooting/docker-disk-and-memory.md). Otherwise rebuild it here, empty, then restore its newest backup:" : "Held until Hatchabot's Docker has its volume: set DOCKER_CONTEXT in .env to the context that has it, then restart Hatchabot. Only if its data is gone on purpose:"}</span>
         <button ${onAction('click', 'rebuildEmptyHere', [`${a.id}`, `${a.name ?? ''}`])} title="Set it up again on this Docker with a new, empty volume">Rebuild here, empty…</button></div>` : ''}
       ${botNameNote(a)}
       ${attentionFingerprint(a) && v2Mine(a) ? (attentionCleared(a)
@@ -124,10 +121,13 @@ function agentNotices(a, opts = {}) {
 }
 
 /** The pool is empty and there is no spare token: finish the agent without a bot. */
-async function skipTelegram(id, name) {
-  if (!await askConfirm(`Finish "${name}" without Telegram?\n\nYou talk to it here in Hatchabot; a bot can be attached later from its Telegram tab.`)) return;
-  try { await api(`/v1/agents/${id}/channel-token`, { method: 'POST', body: { webOnly: true } }); toast(`${name} is finishing without Telegram`); await refresh(false); }
-  catch (e) { toast(e.message, 12000); }
+async function skipTelegram(id, name, button) {
+  const signal = button && sheetSession?.root.contains(button) ? sheetSession.lifetime.signal : undefined;
+  if (!await askConfirm(`Finish "${name}" without Telegram?\n\nYou talk to it here in Hatchabot; a bot can be attached later from its Telegram tab.`, { signal }) || signal?.aborted) return;
+  try {
+    await api(`/v1/agents/${id}/channel-token`, { method: 'POST', body: { webOnly: true }, signal });
+    if (!signal?.aborted) { toast(`${name} is finishing without Telegram`); await refresh(false); }
+  } catch (e) { if (!signal?.aborted) toast(e.message, 12000); }
 }
 function tokenForm(a) {
   return html`
@@ -135,28 +135,48 @@ function tokenForm(a) {
     <pre>${a.pendingAction.instructions}</pre>
     <div class="row">
       <input type="text" class="grow" id="tok-${a.id}" placeholder="123456789:AA...">
-      <button class="primary" ${onAction('click', 'submitToken', [`${a.id}`])}>Connect</button>
+      <button class="primary" ${onAction('click', 'submitToken', [`${a.id}`, { $: 'el' }])}>Connect</button>
     </div>
     <div class="err" id="tokerr-${a.id}"></div>
-    <div class="sub" style="margin-top:6px">No bot to give it? <button ${onAction('click', 'skipTelegram', [`${a.id}`, `${a.name ?? ''}`])}>Continue without Telegram</button> — it becomes a web-only agent you talk to here (a bot can be attached later).</div>
+    <div class="sub" style="margin-top:6px">No bot to give it? <button ${onAction('click', 'skipTelegram', [`${a.id}`, `${a.name ?? ''}`, { $: 'el' }])}>Continue without Telegram</button> — it becomes a web-only agent you talk to here (a bot can be attached later).</div>
   </div>`;
 }
 
-async function submitToken(id) {
-  const err = $(`tokerr-${id}`);
+async function submitToken(id, button) {
+  const form = button?.closest('.token-form');
+  const err = form ? form.querySelector('.err') : $(`tokerr-${id}`);
+  const signal = sheetSession?.root.contains(err) ? sheetSession.lifetime.signal : undefined;
   try {
-    const token = $(`tok-${id}`).value.trim();
+    const token = (form ? form.querySelector('input') : $(`tok-${id}`)).value.trim();
     // No answer from Telegram, or none at all, is sent again as adopt sends it.
-    const { username } = await handOverBot(id, { token }, (m) => { if (err) err.textContent = m; });
+    const { username } = await handOverBot(id, { token }, (m) => { if (!signal?.aborted && err) err.textContent = m; }, signal);
+    if (signal?.aborted) return;
     if (err) err.textContent = '';
     toast(`${username ? `@${username}` : 'The bot'} connected — booting…`);
     await refresh(false);
-  } catch (e) { if (err) err.textContent = e.message; }
+  } catch (e) { if (!signal?.aborted && err) err.textContent = e.message; }
 }
 
 async function act(id, action) {
   try { await api(`/v1/agents/${id}/${action}`, { method: 'POST', body: {} }); await refresh(false); }
   catch (e) { toast(e.message); }
+}
+
+/**
+ * The 🐳 notice of a held agent whose volume is on Hatchabot's Docker now,
+ * while containers that are not Hatchabot's can still write into it (a copy
+ * by hand, HB-1743): those containers, named, and the Docker they are on,
+ * as its reason names them (src/orchestrator/coordination/dockerHold.ts
+ * copyingWords). Its hold's own words said to set DOCKER_CONTEXT or copy
+ * its volume, which its owner has just done, and offered "Rebuild here,
+ * empty", which would set it up on the volume being copied (HB-1759).
+ */
+function dockerCopyWords(hold) {
+  const names = hold.copying.map((n) => String(n).slice(0, 120)), one = names.length === 1, which = names.join(', ');
+  const at = hold.copyingContext ? ` --context ${hold.copyingContext}` : '';
+  const host = hold.copyingContext ? '' : ", with the DOCKER_HOST Hatchabot's .env sets, if it sets one";
+  return `Its volume is on Hatchabot's Docker now, but ${one ? `a container that is not Hatchabot's (${which}) can` : `containers that are not Hatchabot's (${which}) can`} still write into it, so a copy into it may not have finished. `
+    + `Held until ${one ? 'that container has' : 'they have'} stopped. If ${one ? 'it is' : 'they are'} no copy, stop ${one ? 'it' : 'them'}: docker${at} stop ${names.join(' ')}${host}.`;
 }
 
 /**
@@ -185,7 +205,7 @@ const botOf = (a) => (a.deepLink ?? '').replace('https://t.me/', '');
 
 // ---- workspace file editing + logs ----------------------------------------
 
-let editAgentId = null, logsAgentId = null;
+let logsAgentId = null;
 
 /**
  * Which agent and file the editor's text really is. Save stays off until the
@@ -194,7 +214,6 @@ let editAgentId = null, logsAgentId = null;
  * file, and a slow answer for the agent opened before could land in the next
  * one's editor and be saved into it (night review, 2026-09-27).
  */
-let editLoaded = null;
 // Each read a turn (latest): SOUL.md, then MEMORY.md, then SOUL.md again matched the
 // first read's agent and file once more, and its late answer replaced what was
 // typed since — and Save wrote that older text (audit #048).
@@ -205,34 +224,45 @@ let editLoaded = null;
  * the other file over it without a word (HB-0936).
  */
 async function pickEditFile() {
-  const sel = $('editFile'), box = $('editContent');
-  const shown = v2SheetNotes.get(sel), drawn = v2SheetNotes.get(box);
-  if (shown !== undefined && shown !== sel.value && drawn !== undefined && box.value !== drawn
-      && !await askConfirm(`Your changes to ${shown} are not saved. Open ${sel.value} and lose them?`, { yes: 'Discard changes', danger: true })) {
+  const session = sheetSession, sel = $('editFile'), box = $('editContent');
+  const next = sel.value, drawn = session.baselines.get(box);
+  const carried = session.restoring && Object.hasOwn(session.restoring, 'editContent');
+  const shown = carried ? session.restoringFile : session.baselines.get(sel);
+  if (shown && shown !== next && (carried || (drawn !== undefined && box.value !== drawn))) {
+    // Keep its read current even if it finishes while the question is open.
     sel.value = shown;
-    return;
+    if (!await session.confirm(`Your changes to ${shown} are not saved. Open ${next} and lose them?`, { yes: 'Discard changes', danger: true })) return;
+    sel.value = next;
   }
-  return loadEditFile();
+  if (!session.lifetime.signal.aborted) {
+    if (session.restoringFile !== next && session.restoring) delete session.restoring.editContent;
+    return loadEditFile();
+  }
 }
 async function loadEditFile() {
+  const session = sheetSession;
   // For the agent the forms are filled for, the latest read, and of the file still chosen: no other fills the editor.
   const file = $('editFile').value;
   let turn;
   const r = sheetRead(() => turn.ok() && $('editFile').value === file);
   if (!r.id) return;
   turn = latest('editFile');
-  editLoaded = null;
+  if (editReverting.has(r.id)) editReverting.set(r.id, restored => reloadAfterRestore(session, restored));
+  session.editLoaded = null;
   sheetFill(['editContent'], () => { // each value put in here is the page's, not typed
     $('editErr').textContent = '';
     $('editSaveBtn').disabled = true;
     $('editContent').value = 'Loading…';
   });
   try {
-    const got = await api(`/v1/agents/${r.id}/files/${file}`);
+    const got = await r.request(`/v1/agents/${r.id}/files/${file}`);
     r.fill(['editFile', 'editContent'], () => { // the file chosen, as it is on the agent: nothing unsaved
       $('editContent').value = got.content;
-      if (editReverting.has(r.id)) { $('editErr').textContent = EDIT_REVERTING; return; }
-      editLoaded = { agentId: r.id, file };
+      if (editReverting.has(r.id)) {
+        $('editErr').textContent = EDIT_REVERTING;
+        return;
+      }
+      session.editLoaded = { agentId: r.id, file };
       sheetButton('editSaveBtn', r.id); // on, unless its own Save is still out (HB-1484)
     });
   } catch (e) {
@@ -246,24 +276,25 @@ async function loadEditFile() {
 }
 
 async function saveEditFile() {
+  const session = sheetSession;
   const file = $('editFile').value, f = sheetSave('editContent');
-  if (!editLoaded || editLoaded.agentId !== f.id || editLoaded.file !== file) {
+  if (!session.editLoaded || session.editLoaded.agentId !== f.id || session.editLoaded.file !== file) {
     $('editErr').textContent = 'This file has not loaded, so there is nothing to save.';
     return;
   }
   // The editor this save is for: closed, and another agent or file opened in
   // it while it saved, its answer is said in a toast and leaves the new one
   // (with whatever is typed there) as it is (review, 2026-10-22).
-  const loaded = editLoaded; // loaded for the agent the forms are filled for (above)
+  const loaded = session.editLoaded; // loaded for the agent the forms are filled for (above)
   f.hold('editSaveBtn');
   try {
-    await api(`/v1/agents/${f.id}/files/${file}`, {
+    await f.request(`/v1/agents/${f.id}/files/${file}`, {
       method: 'PUT', body: { content: $('editContent').value },
     });
     f.say(`${file} saved`);
-    if (editLoaded === loaded) { f.saved(); $('editDlg').close(); }
+    if (session.editLoaded === loaded) f.saved();
   } catch (e) {
-    if (editLoaded === loaded) f.fail(e);
+    if (session.editLoaded === loaded) f.fail(e);
     else f.say(`${file} was not saved: ${e.message}`, 8000);
   }
   finally { f.done(); } // on again while a file of its agent's is loaded (SHEET_BUTTONS)
@@ -308,19 +339,6 @@ async function loadLogs() {
   } catch (e) { if (gen.ok()) $('logsText').textContent = e.message; }
 }
 
-// The sections of editDlg, which the agent sheet borrows.
-const EDIT_TABS = {
-  def: 'paneDef', snap: 'paneEditSnap', ai: 'paneEditAi', data: 'paneEditData',
-  conn: 'paneEditConn', peers: 'paneEditPeers', tg: 'paneEditTg', env: 'paneEditEnv',
-};
-function showEditTab(name) {
-  for (const [key, pane] of Object.entries(EDIT_TABS)) $(pane).hidden = key !== name;
-  // Lazy: listing connections is a container exec — only pay for it when the
-  // tab is actually opened, not on every Settings open.
-  if (name === 'conn' && editAgentId) void renderConnections();
-  if (name === 'peers' && editAgentId) void loadPeers();
-}
-
 /**
  * Sharing → Other agents it can ask (HB-1582): one add row (a pick of the person's other agents, a tick for
  * acting on what this agent asks, one for asking it back, and Apply) and the list of the agents it can ask, each
@@ -328,7 +346,6 @@ function showEditTab(name) {
  * drawn again from its answer. The list read, as everything here, is a sharing read (sheetRead of the list's
  * element): Apply and × act only on a list that is the one read for the agent whose forms these are.
  */
-let peersLoadedFor = null, peersCurrent = null, peerCandidates = []; // Apply and × are armed only after the current list loaded
 /** The add row's ticks in words, with both agents' names once one is picked. */
 function peerTickWords(id, c) {
   const me = v2Find(id)?.name || 'this agent', it = c ? c.name : 'The agent picked';
@@ -343,7 +360,7 @@ function peerTickWords(id, c) {
  */
 function drawPeers(id, candidates) {
   candidates = [...candidates].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }) || a.id.localeCompare(b.id));
-  peerCandidates = candidates;
+  sheetSession.peerCandidates = candidates;
   const me = v2Find(id)?.name || 'this agent';
   const state = (c) => (c.asleep ? ' (asleep, wakes when asked)' : c.stopped ? ' (stopped: answers once started)'
     : c.failed ? ' (failed: answers once it runs again)' : '');
@@ -370,30 +387,31 @@ function peerButtons(id) {
   for (const x of $('agentPeerList').querySelectorAll('.peer-x, .peer-edit')) x.disabled = off;
 }
 async function loadPeers() {
+  const session = sheetSession;
   const el = $('agentPeerList'), r = sheetRead(el);
   sheetFill(['paneEditPeers'], () => {
     el.innerHTML = 'Loading…'; $('peerPick').innerHTML = '<option value="">Loading…</option>';
     $('peerActs').checked = false; $('peerAsksBack').checked = false;
   });
-  peersLoadedFor = null; peersCurrent = null; peerCandidates = []; sheetButton('peerApplyBtn', r.id);
+  session.peersLoadedFor = null; session.peersCurrent = null; session.peerCandidates = []; sheetButton('peerApplyBtn', r.id);
   try {
-    const { candidates } = await api(`/v1/agents/${r.id}/peers`);
-    r.fill(['paneEditPeers'], () => { peersLoadedFor = r.id; peersCurrent = r.mine; drawPeers(r.id, candidates ?? []); });
+    const { candidates } = await r.request(`/v1/agents/${r.id}/peers`);
+    r.fill(['paneEditPeers'], () => { session.peersLoadedFor = r.id; session.peersCurrent = r.mine; drawPeers(r.id, candidates ?? []); });
   } catch (e) {
     r.fill(['paneEditPeers'], () => { el.innerHTML = html`${e.message}`; $('peerPick').innerHTML = '<option value="">Could not read your agents</option>'; });
   }
 }
 /** A pick in the add row: its ticks as its link is (both off for an agent not in the list), in words with both names. */
 function editPeer(peerId) {
-  if (peersLoadedFor !== editAgentId || !peersCurrent?.() || $('peerApplyBtn').disabled) return;
-  if (!peerCandidates.some(c => c.id === peerId && c.granted)) return;
+  if (sheetSession.peersLoadedFor !== sheetSession?.id || !sheetSession.peersCurrent?.() || $('peerApplyBtn').disabled) return;
+  if (!sheetSession.peerCandidates.some(c => c.id === peerId && c.granted)) return;
   $('peerPick').value = peerId;
   pickPeer();
   $('peerPick').scrollIntoView({ block: 'nearest' });
   $('peerActs').focus();
 }
 function pickPeer() {
-  const id = editAgentId, c = peersLoadedFor === id ? peerCandidates.find(x => x.id === $('peerPick').value) : undefined;
+  const id = sheetSession.id, c = sheetSession.peersLoadedFor === id ? sheetSession.peerCandidates.find(x => x.id === $('peerPick').value) : undefined;
   // As filled, not an edit: the link as it is. Ticked "can ask this agent too" when it already can, in the list or not.
   sheetFill(['peerActs', 'peerAsksBack'], () => { $('peerActs').checked = !!c?.allowActions; $('peerAsksBack').checked = !!c?.asksBack; });
   peerTickWords(id, c);
@@ -405,32 +423,34 @@ function pickPeer() {
  * (peerRebuilds), as on its own sheet (HB-1486); nothing once the page is another person's or signed out.
  */
 async function savePeers() {
+  const session = sheetSession;
   const f = sheetSave(); // the agent saved is the one rebuilt (audit #047); its answer draws the section again
   // Never from an unloaded or failed list: its ticks would not be the link as it is.
-  if (peersLoadedFor !== f.id || !peersCurrent?.()) { toast('Peer list not loaded yet — reopen the tab.'); return; }
+  if (session.peersLoadedFor !== f.id || !session.peersCurrent?.()) { toast('Peer list not loaded yet — reopen the tab.'); return; }
   if ($('peerApplyBtn').disabled) return; // or a change to its list still out (peerSend)
-  const peer = peerCandidates.find(c => c.id === $('peerPick').value);
+  const peer = session.peerCandidates.find(c => c.id === $('peerPick').value);
   if (!peer) { f.say('Pick one of your agents first.'); return; }
   const page = sharingPage(), me = v2Find(f.id)?.name || 'this agent';
   const allowActions = $('peerActs').checked, asksBack = !$('peerAsksBackRow').hidden && $('peerAsksBack').checked;
-  if (allowActions && !await askConfirm(
+  if (allowActions && !await f.confirm(
     `"${me}" will be allowed to ask "${peer.name}" to ACT — send mail, change files, run its tools — not just answer ` +
     `questions.\n\nOnly do this for agents you drive on purpose. Anything that can steer "${me}" (an injected email, a ` +
     `message from someone in its chat) can then reach into "${peer.name}".\n\nContinue?`)) return;
   // Its asking back taken away takes the acting its own sheet gave it: said first (HB-1582 review).
-  if (!asksBack && peer.asksBack && peer.asksBackActs && !await askConfirm(
+  if (!asksBack && peer.asksBack && peer.asksBackActs && !await f.confirm(
     `"${peer.name}" will no longer ask "${me}", nor have it act on what it asks (set on ${peer.name}'s own sheet).\n\nContinue?`)) return;
   await peerSend(f, page, peer.id, { method: 'PUT', body: { allowActions, asksBack } },
     `Saved: ${peer.name} ${allowActions ? `acts on what ${me} asks` : `answers ${me}'s questions`}${asksBack ? `, and can ask ${me} too` : ', one way'}.`);
 }
 /** ×: the link with that agent taken away, both ways, after a confirm saying what stops; then as Apply. */
 async function removePeer(peerId, name) {
+  const session = sheetSession;
   const f = sheetSave();
-  if (peersLoadedFor !== f.id || !peersCurrent?.()) { toast('Peer list not loaded yet — reopen the tab.'); return; }
+  if (session.peersLoadedFor !== f.id || !session.peersCurrent?.()) { toast('Peer list not loaded yet — reopen the tab.'); return; }
   if ($('peerApplyBtn').disabled) return; // a change to its list still out: its ×s are off with Apply (peerSend)
-  const c = peerCandidates.find(x => x.id === peerId), page = sharingPage(), me = v2Find(f.id)?.name || 'this agent';
+  const c = session.peerCandidates.find(x => x.id === peerId), page = sharingPage(), me = v2Find(f.id)?.name || 'this agent';
   const stops = [`${me} stops asking ${name}${c?.allowActions ? ', and having it act' : ''}`].concat(c?.asksBack ? [`${name} stops asking ${me}${c.asksBackActs ? ', and having it act' : ''}`] : []);
-  if (!await askConfirm(`Remove the link between "${me}" and "${name}"?\n\n${stops.join('; ')}.`, { yes: 'Remove', danger: true })) return;
+  if (!await f.confirm(`Remove the link between "${me}" and "${name}"?\n\n${stops.join('; ')}.`, { yes: 'Remove', danger: true })) return;
   await peerSend(f, page, peerId, { method: 'DELETE' }, `Removed: ${stops.join('; ')}.`);
 }
 /**
@@ -442,7 +462,7 @@ async function peerSend(f, page, peerId, req, saved) {
   f.redraws('peers');
   f.hold('peerApplyBtn'); peerButtons(f.id);
   try {
-    const r = await api(`/v1/agents/${f.id}/peers/${encodeURIComponent(peerId)}`, req);
+    const r = await f.request(`/v1/agents/${f.id}/peers/${encodeURIComponent(peerId)}`, req);
     if (!page()) return;
     f.fill(['paneEditPeers'], () => drawPeers(f.id, r.candidates ?? []));
     await peerRebuilds(f, page, r, saved);
@@ -476,7 +496,7 @@ async function peerRebuilds(f, page, r, saved) {
   if (!due.length) { f.say([saved, later, r.note].filter(Boolean).join(' '), note || later ? 12000 : undefined); return; }
   const names = due.map(a => a.name), list = and(names.map(n => `"${n}"`));
   const take = due.length > 1 ? 'both take' : 'it takes';
-  if (!await askConfirm(`${saved}\n\nRebuild ${list} now so ${take} the change? The list of agents an agent can ask, and its call-agent tool, are put in at a rebuild (memory kept, briefly offline). Without one a new link can't be used yet; one taken away is refused already.${later ? `\n\n${later}` : ''}${r.note ? `\n\n${r.note}` : ''}`)) {
+  if (!await f.confirm(`${saved}\n\nRebuild ${list} now so ${take} the change? The list of agents an agent can ask, and its call-agent tool, are put in at a rebuild (memory kept, briefly offline). Without one a new link can't be used yet; one taken away is refused already.${later ? `\n\n${later}` : ''}${r.note ? `\n\n${r.note}` : ''}`)) {
     f.say(`${saved} Rebuild ${and(names)} for it to take effect.${later ? ` ${later}` : ''}${note}`, 9000);
     return;
   }
@@ -484,7 +504,7 @@ async function peerRebuilds(f, page, r, saved) {
   for (const a of due) {
     if (!page()) return; // the page another person's meanwhile: nothing more sent
     try {
-      const b = await api(`/v1/agents/${a.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
+      const b = await f.request(`/v1/agents/${a.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
       (b?.atNextStart ? asleep : now).push(a.name);
     } catch (e) {
       // Busy: a change on another agent's sheet may have started its rebuild just now (rare: a quick switch of sheets).
@@ -499,7 +519,6 @@ async function peerRebuilds(f, page, r, saved) {
     asleep.length ? `${and(asleep)} ${asleep.length > 1 ? 'are' : 'is'} not running, so ${asleep.length > 1 ? 'they stay' : 'it stays'} that way and ${asleep.length > 1 ? 'take' : 'takes'} the change at ${asleep.length > 1 ? 'their' : 'its'} next start.` : '',
     ...refused, later]
     .filter(Boolean).join(' '), refused.length ? 15000 : 9000);
-  f.draw(() => $('editDlg').close());
 }
 
 async function renderConnections() {
@@ -517,7 +536,7 @@ async function renderConnections() {
     $('connAttachPick').innerHTML = '<option value="">Loading your accounts…</option>';
     $('connAttachBtn').disabled = true;
   });
-  api('/v1/connections').then(({ connections }) => picker.fill(['connAttachPick'], () => {
+  picker.request('/v1/connections').then(({ connections }) => picker.fill(['connAttachPick'], () => {
     const open = connections.filter(c => !c.attachedTo.some(a => a.id === picker.id));
     $('connAttachPick').innerHTML = open.length ? html`${open.map(c => html`<option value="${c.id}">${DEMO ? 'account' : c.email}</option>`)}` : '<option value="">— no account left to attach —</option>';
     sheetButton('connAttachBtn', picker.id); // on with an account to attach, unless its own Attach is out (HB-1484)
@@ -525,7 +544,7 @@ async function renderConnections() {
     $('connAttachPick').innerHTML = '<option value="">— could not read your accounts; reopen to try again —</option>';
   }));
   try {
-    const { accounts } = await api(`/v1/agents/${r.id}/connections`);
+    const { accounts } = await r.request(`/v1/agents/${r.id}/connections`);
     r.draw(() => {
       el.innerHTML = accounts.length ? html`${accounts.map((a, i) => html`<div class="pair"><span class="grow"><b class="pii">${a.email}</b>
             <span class="sub">${a.auth}${a.client && a.client !== 'default' ? ` · client: ${a.client}` : ''}</span>
@@ -546,7 +565,7 @@ async function testAgentGmail(btn, email, i) {
   let said;
   await withBusy(btn, async () => {
     try {
-      const r = await api(`/v1/agents/${f.id}/connections/${encodeURIComponent(email)}/test`, { method: 'POST' });
+      const r = await f.request(`/v1/agents/${f.id}/connections/${encodeURIComponent(email)}/test`, { method: 'POST' });
       said = `${r.ok ? '✓' : '⚠'} ${r.detail}`;
     } catch (e) { said = `⚠ ${e.message}`; }
   });
@@ -560,7 +579,7 @@ async function attachConnection() {
   if (!id) { toast('Pick a connection to attach.'); return; }
   const f = sheetSave().hold('connAttachBtn'); // its success draws the picker and the box again: renderConnections notes them
   try {
-    const r = await api(`/v1/agents/${f.id}/connections/attach`, {
+    const r = await f.request(`/v1/agents/${f.id}/connections/attach`, {
       method: 'POST', body: { connectionId: id, gmailNoSend: $('connNoSend').checked },
     });
     f.say((r.live ? 'Attached — the agent can use it now.'
@@ -731,12 +750,14 @@ async function removeOAuthClient() {
 }
 
 async function startGoogleConnect() {
+  const request = openingRequest($('aiDlg'));
   const services = [...$('connServices').querySelectorAll('input:checked')].map(i => i.dataset.svc);
   try {
-    const { url } = await api('/v1/connections/google/start', { method: 'POST', body: { services } });
+    const { url } = await api('/v1/connections/google/start', { requestSession: request, method: 'POST', body: { services } });
+    if (!request.ok()) return;
     window.open(url, '_blank', 'noopener');
     toast('Finish the consent in the new tab, then press ⟳ here.', 10000);
-  } catch (e) { toast(e.message, 10000); }
+  } catch (e) { if (request.ok()) toast(e.message, 10000); }
 }
 
 async function removeConnection(id, email) {
@@ -757,14 +778,14 @@ async function removeConnection(id, email) {
 
 async function disconnectAccount(email) {
   const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
-  if (!await askConfirm(`Disconnect ${email} from this agent?\n\nThe agent loses access immediately. The account itself stays connected to the server (⚙ Settings → Connections) for other agents.`, { yes: 'Disconnect', danger: true })) return;
+  if (!await f.confirm(`Disconnect ${email} from this agent?\n\nThe agent loses access immediately. The account itself stays connected to the server (⚙ Settings → Connections) for other agents.`, { yes: 'Disconnect', danger: true })) return;
   try {
     // The server tells the two apart: a platform-attached account is DETACHED
     // (removing only the container copy re-imported it on the next rebuild),
     // anything else is an agent-made connection and is removed from gog. The
     // page used to decide from /v1/connections, and when that read failed it
     // sent a platform account down the raw remove.
-    const r = await api(`/v1/agents/${f.id}/connections/${encodeURIComponent(email)}`, { method: 'DELETE' });
+    const r = await f.request(`/v1/agents/${f.id}/connections/${encodeURIComponent(email)}`, { method: 'DELETE' });
     f.say(r.detached && r.removed === false
       ? `${email} detached. It could not be taken off the agent just now; that is retried at its next start.`
       : `${email} disconnected.`, r.removed === false ? 10000 : undefined);
@@ -773,61 +794,52 @@ async function disconnectAccount(email) {
 }
 
 // ---- the agent sheet's edit sections: snapshots, its model and source, data, environment values ----
-/** An agent's settings are one sheet; its tabs hold the editDlg sections. */
+/** An agent's settings are one sheet; each tab mounts its own sections. */
 function openEdit(id, name, tab = 'def') {
   return openV2Agent(id, V2_TAB_FOR_EDIT[tab] ?? 'personality');
 }
 
-/**
- * Fill the edit sections for this agent (the agent sheet borrows them from editDlg): from here on
- * they are its (editAgentId, the view state's agent: forAgent), and what they hold is as filled.
- */
-function prepareEdit(id, name, tab = 'def') {
-  sheetFill(V2_SHEET_FORMS, () => { // filled for this agent: nothing typed yet
-    // A value typed for the agent shown before and not added (an environment variable, a folder,
-    // a repo, and the choices beside them) is not this one's: back as drawn, or Add gave it to
-    // this agent (HB-0591).
-    if (id !== editAgentId) {
-      for (const f of ['envName', 'envValue', 'pathNew', 'repoUrl']) if ($(f)) $(f).value = '';
-      for (const f of ['pathAccess', 'repoAccess']) if ($(f)) $(f).value = 'ro';
-      if ($('repoPublic')) { $('repoPublic').checked = false; onRepoPublic(); }
-      // A setup field being declared, as drawn: its key, label, type, target, default and options.
-      for (const f of ['paramKey', 'paramLabel', 'paramDefault', 'paramOptions', 'paramRequired', 'paramType', 'paramTarget']) {
-        const el = $(f); if (!el) continue;
-        if (el.type === 'checkbox') el.checked = el.defaultChecked; else el.value = v2CtlDrawn(el);
+/** Fill and read just the controls mounted for this opening. */
+function prepareEdit(id, name, tab) {
+  const cur = v2Find(id);
+  sheetFill(V2_SHEET_FORMS, () => {
+    if (tab === 'personality') {
+      $('editName').value = name;
+      $('editDesc').value = cur?.persona ?? '';
+      sheetSession.editLoaded = null;
+      sheetSession.editParams = (cur?.parameters ?? []).map(p => ({ ...p }));
+      sheetSession.editParamsSaved = JSON.stringify(sheetSession.editParams);
+      sheetSession.editParamsFills++;
+      renderSetupValues(cur);
+      onParamTypeChange();
+      renderParamList();
+      void loadEditFile();
+      void loadSnapshots();
+    } else if (tab === 'ai') {
+      reconcileAiPicker(cur);
+      $('editCheckpoint').checked = true;
+    } else if (tab === 'knowledge') {
+      onRepoPublic();
+      renderDataList(cur?.dataSources);
+      void renderConnections();
+    } else if (tab === 'sharing') {
+      if ($('tgMembersBlock')) void renderEditMembers();
+      void loadPeers();
+    } else if (tab === 'messaging' && $('tgBotWho')) {
+      renderBotWho(cur);
+    } else if (tab === 'advanced') {
+      if ($('editImage')) void populateImagePicker(cur.image ?? '');
+      if ($('editEmbedMode')) {
+        $('editEmbedMode').value = cur.embedMode || 'baked';
+        $('embedModeStatus').textContent = embedModeText(cur);
       }
-      if ($('paramType')) onParamTypeChange();
+      if ($('editMemoryCap')) fillMemoryCapRow(cur);
+      if ($('paneEditEnv')) {
+        sheetSession.envSignature = JSON.stringify(cur.envVars ?? []);
+        renderEnvList(cur.envVars);
+      }
     }
-    editAgentId = id;
-    $('editAgent').textContent = name;
-    $('editName').value = name;
-    $('editDesc').value = agents.find(x => x.id === id)?.persona ?? '';
-    $('gitKeyOut').style.display = 'none';
-    showEditTab(tab);
-    const cur = agents.find(x => x.id === id);
-    $('editProfile').innerHTML = html`${profiles.map(p =>
-      html`<option value="${p.id}"${p.id === cur?.aiProfileId ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`)}`;
-    renderModelPickerForAgent(cur);
-    void populateImagePicker(cur?.image ?? '');
-    if ($('editEmbedMode')) { $('editEmbedMode').value = cur?.embedMode || 'baked'; $('embedModeStatus').textContent = cur ? embedModeText(cur) : ''; }
-    editParams = (cur?.parameters ?? []).map(p => ({ ...p }));
-    editParamsSaved = JSON.stringify(editParams); editParamsFills++;
-    renderSetupValues(cur);
-    renderBotWho(cur);
-    void renderEditMembers();
-    renderParamList();
-    $('setupFieldsRow').open = false; // definitions drawer starts closed; values are the everyday surface
-    $('editCheckpoint').checked = true; // shared control — reset to safe default so a prior card's uncheck doesn't silently drop this agent's conversation on switch
-    $('editBotToken').value = '';
-    $('botTokenBtn').textContent = 'Show';
-    renderDataList(cur?.dataSources);
-    renderEnvList(cur?.envVars);
-    // Its buttons are its own: off for its own press still out, or its lock, not another agent's
-    // (HB-1484). Its saved source is selected again, so its model waits on no Use this: a source
-    // picked and left unapplied in the sheet before kept the model button off here (audit #050).
     for (const button of Object.keys(SHEET_BUTTONS)) sheetButton(button, id);
-    $('editErr').textContent = '';
-    $('snapList').innerHTML = '';
   });
 }
 
@@ -835,7 +847,7 @@ async function loadSnapshots() {
   const el = $('snapList');
   const r = sheetRead('snapshots'); // a slower answer for the agent opened before, or an older read, must not land here
   try {
-    const snaps = await api(`/v1/agents/${r.id}/snapshots`);
+    const snaps = await r.request(`/v1/agents/${r.id}/snapshots`);
     r.draw(() => {
       el.innerHTML = snaps.length ? html`${snaps.map(s => html`
           <div class="pair">
@@ -853,9 +865,9 @@ async function takeSnapshot() {
   // Taken and held at the press, through its question (the page's own dialog, HB-1626): given back however it ends.
   const f = sheetSave().hold('snapBtn');
   try {
-    const label = await askText('Name this snapshot (optional):', { value: '' });
+    const label = await f.prompt('Name this snapshot (optional):', { value: '' });
     if (label === null) return;
-    await api(`/v1/agents/${f.id}/snapshots`, { method: 'POST', body: { label } });
+    await f.request(`/v1/agents/${f.id}/snapshots`, { method: 'POST', body: { label } });
     f.say('Snapshot saved');
     await f.draw(loadSnapshots);
   } catch (e) { f.fail(e); }
@@ -864,9 +876,9 @@ async function takeSnapshot() {
 
 async function deleteSnapshot(snapId, label) {
   const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
-  if (!await askConfirm(`Delete snapshot "${label}"? This restore point is gone for good — the agent's live files are untouched.`, { yes: 'Delete', danger: true })) return;
+  if (!await f.confirm(`Delete snapshot "${label}"? This restore point is gone for good — the agent's live files are untouched.`, { yes: 'Delete', danger: true })) return;
   try {
-    await api(`/v1/agents/${f.id}/snapshots/${snapId}`, { method: 'DELETE' });
+    await f.request(`/v1/agents/${f.id}/snapshots/${snapId}`, { method: 'DELETE' });
     f.say('Snapshot deleted');
     await f.draw(loadSnapshots);
   } catch (e) { f.fail(e); }
@@ -875,25 +887,62 @@ async function deleteSnapshot(snapId, label) {
 // Agents whose revert is still running: their editor reads but cannot save
 // (picking another file read it with Save on, and a Save then put back the
 // text the revert was replacing — regression audit, 2026-10-22).
-const editReverting = new Set();
+const editReverting = new Map();
 const EDIT_REVERTING = 'Reverting… the editor reloads when it is done.';
+function reloadAfterRestore(session, restored) {
+  if (!session.active) return;
+  // The snapshot replaces all three core files, removing any absent from it.
+  if (!restored) return loadEditFile();
+  if (session.restoring) delete session.restoring.editContent;
+  return Promise.all([loadEditFile(), loadSnapshots()]);
+}
 async function revertSnapshot(snapId, label) {
+  const session = sheetSession;
   const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
-  if (!await askConfirm(`Revert to "${label}"? The agent's SOUL, AGENTS and MEMORY files go back to that point. Its current files are snapshotted first, so this is undoable. Applies to new conversations (send /new in its chat).`)) return;
+  if (!await f.confirm(`Revert to "${label}"? The agent's SOUL, AGENTS and MEMORY files go back to that point. Its current files are snapshotted first, so this is undoable. Applies to new conversations (send /new in its chat).`)) return;
+  if (!f.mine() || editReverting.has(f.id)) return;
+  const page = sharingPage();
+  editReverting.set(f.id, restored => reloadAfterRestore(session, restored));
+  f.draw(() => { session.editLoaded = null; $('editSaveBtn').disabled = true; $('editErr').textContent = EDIT_REVERTING; });
+  const complete = (restored = true) => {
+    const parked = session.drafts.personality;
+    if (restored && parked) delete parked.fields.editContent;
+    const reload = editReverting.get(f.id);
+    editReverting.delete(f.id);
+    return reload?.(restored);
+  };
   try {
-    const res = await api(`/v1/agents/${f.id}/snapshots/${snapId}/restore`, { method: 'POST', body: {} });
-    // Since v2.156.0 a 202 with its operation: followed, its end said in a toast.
-    // The 202 comes before a file is written, so the editor is read again when
-    // it ends — read now, it showed the old text and a Save put it back (audit, 2026-10-20).
-    if (res?.operation?.id) {
-      editReverting.add(f.id);
-      f.draw(() => { editLoaded = null; $('editSaveBtn').disabled = true; $('editErr').textContent = EDIT_REVERTING; });
-      v2FollowOp(res.operation, async () => { editReverting.delete(f.id); await f.draw(async () => { await loadEditFile(); await loadSnapshots(); }); });
-      return;
-    }
+    // Once dispatched the server can restore files even after the initiating pane leaves.
+    const res = await api(`/v1/agents/${f.id}/snapshots/${snapId}/restore`, { method: 'POST', body: {}, retrySignal: f.signal });
+    if (res?.operation?.id) { v2FollowOp(res.operation, complete); return; }
     f.say(`Reverted ${res.restored.join(', ')}`);
-    await f.draw(async () => { await loadEditFile(); await loadSnapshots(); });
-  } catch (e) { f.fail(e); }
+  } catch (e) {
+    if (e.status >= 400 && e.status < 500 && e.status !== 408) { await complete(false); f.fail(e); return; }
+    // A lost response or gateway error can follow a committed restore. Read its
+    // current operation before allowing another save. Retry a failed status read.
+    await poll(async () => {
+      if (!page()) { editReverting.delete(f.id); return true; }
+      let agent;
+      try { agent = await api(`/v1/agents/${f.id}`); }
+      catch (readError) {
+        if (readError.status !== 403 && readError.status !== 404) return false;
+        editReverting.delete(f.id);
+        return true;
+      }
+      if (!page()) { editReverting.delete(f.id); return true; }
+      if (agent?.id !== f.id) return false;
+      if (agent.operation?.kind === 'restore-snapshot' && agent.operation.id && v2OpGoing(agent)) {
+        v2FollowOp(agent.operation, complete);
+      } else {
+        if (agent.busy && !agent.operation) return false;
+        await complete();
+        f.fail(e);
+      }
+      return true;
+    }, { every: 2000 }).ended;
+    return;
+  }
+  await complete();
 }
 
 /**
@@ -940,6 +989,24 @@ function renderModelPicker(menu, def, override) {
 
 // The agent's own view (its saved profile + pin) vs a view of a source the
 // user just selected in the dropdown but hasn't applied yet.
+function reconcileAiPicker(agent) {
+  const profile = $('editProfile'), model = $('editModel');
+  const sourceDraft = v2KeepsChoice('editProfile', agent.aiProfileId) ? profile.value : null;
+  const chosenSource = sourceDraft !== null && [...profile.options].find(o => o.value === sourceDraft);
+  const modelDraft = v2KeepsChoice('editModel', agent.modelOverride || '') ? model.value : null;
+  sheetFill(['editProfile'], () => {
+    profile.innerHTML = html`${profiles.map(p => html`<option value="${p.id}"${p.id === agent.aiProfileId ? ' selected' : ''}>${sourceOptionLabel(p)}</option>`)}`;
+  });
+  if (sourceDraft !== null) {
+    if (chosenSource && ![...profile.options].some(o => o.value === sourceDraft)) profile.add(chosenSource);
+    profile.value = sourceDraft;
+  }
+  onEditProfileChange();
+  if (modelDraft !== null) {
+    if (![...model.options].some(o => o.value === modelDraft)) model.add(new Option(modelDraft + ' — no longer offered', modelDraft));
+    model.value = modelDraft;
+  }
+}
 function renderModelPickerForAgent(agent) {
   renderModelPicker(agent?.profileModels, agent?.profileDefaultModel, agent?.modelOverride);
 }
@@ -966,9 +1033,9 @@ function sourceAsSaved(id) {
 // CURRENT source), so the model button's lock keeps it off, with a hint, until
 // then (SHEET_BUTTONS: worked out from the menu and the agent, HB-1484).
 function onEditProfileChange() {
-  if (sourceAsSaved(editAgentId)) renderModelPickerForAgent(agents.find(x => x.id === editAgentId));
+  if (sourceAsSaved(sheetSession?.id)) renderModelPickerForAgent(agents.find(x => x.id === sheetSession?.id));
   else renderModelPickerForProfile(profiles.find(p => p.id === $('editProfile').value));
-  sheetButton('modelBtn', editAgentId);
+  sheetButton('modelBtn', sheetSession?.id);
 }
 
 async function switchModel() {
@@ -979,14 +1046,14 @@ async function switchModel() {
   try {
     // Live change: OpenClaw reads the model per turn, so a running agent picks
     // it up on the next message — no rebuild, no restart, no downtime.
-    const r = await api(`/v1/agents/${f.id}/model`, { method: 'POST', body: { model } });
+    const r = await f.request(`/v1/agents/${f.id}/model`, { method: 'POST', body: { model } });
     f.saved();
     // failed: its runtime refused it, so it still answers on the old model (as Bulk actions say too, HB-0595).
     f.say((r.failed ? `Saved ${r.model}, but its runtime refused it: it answers on the old model until you try again or Rebuild.`
       : r.live
       ? `Now running ${r.model} — effective on the next message, no rebuild.`
       : r.staged ? `Set to ${r.model} — written to the stopped agent; applies when it next starts.`
-      : r.rebuild ? `Saved — this agent also has an AI-source switch waiting, so both apply on its next Rebuild.`
+      : r.rebuild ? `Saved. ${r.rebuildReason || 'The model applies on its next rebuild.'}`
       : `Set to ${r.model} — applies on its next rebuild.`), 8000);
     // 'pending': its class is still applying a change; whether it leaves is decided once that is done.
     if (r.classDetached === 'pending') f.say('Its class is applying a change: once that is done, it leaves the class if the class pins a different model.', 6000);
@@ -1007,8 +1074,8 @@ async function switchProfile() {
   // Held at the press, through its question (the page's own dialog, HB-1626): given back however it ends.
   f.hold('profileBtn');
   try {
-    if (!await askConfirm(`Use "${chosen?.name}" (${chosen?.model}) for this agent?\n\nApplies on the next Rebuild — its memory is kept.${localClashWarning(chosen, f.id)}`)) return;
-    const saved = await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { aiProfileId: id } });
+    if (!await f.confirm(`Use "${chosen?.name}" (${chosen?.model}) for this agent?\n\nApplies on the next Rebuild — its memory is kept.${localClashWarning(chosen, f.id)}`)) return;
+    const saved = await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { aiProfileId: id } });
     f.saved();
     // The agent as saved, in the page's own record now: the poll below can fail, and the model
     // button's lock and menu (sourceAsSaved) waited on it, "Apply the source change first" over
@@ -1017,14 +1084,13 @@ async function switchProfile() {
     if (a && saved?.aiProfileId) for (const k of ['aiProfileId', 'profileModels', 'profileDefaultModel', 'modelOverride']) a[k] = saved[k];
     else if (a) a.aiProfileId = id;
     const name = a?.name || 'this agent';
-    if (await askConfirm(`Saved. Rebuild "${name}" now to start using it?\n\nThe agent restarts (memory kept) and is briefly offline; one that is not running stays that way and uses it from its next start. Tip: send /new in its chat afterwards — a fresh conversation suits a new model.`)) {
-      const r = await api(`/v1/agents/${f.id}/rebuild`, {
+    if (await f.confirm(`Saved. ${saved?.imageCheck ? saved.imageCheck + ' ' : ''}Rebuild "${name}" now to start using it?\n\nThe agent restarts (memory kept) and is briefly offline; one that is not running stays that way and uses it from its next start. Tip: send /new in its chat afterwards — a fresh conversation suits a new model.`)) {
+      const r = await f.request(`/v1/agents/${f.id}/rebuild`, {
         method: 'POST', body: { checkpoint, stoppedWaits: true },
       });
       f.say(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it starts on the new AI source next time.'
         : checkpoint ? 'Saving conversation to memory, then rebuilding…'
         : 'Rebuilding with the new AI source');
-      f.draw(() => $('editDlg').close());
     } else {
       f.say('Saved — Rebuild to apply it');
     }
@@ -1042,7 +1108,7 @@ async function switchProfile() {
 // The unified data list: legacy read-only folders + richer data sources, each
 // with a kind icon and an access badge, so it's obvious what the agent can see.
 function renderDataList(sources) {
-  editData = sources ?? [];
+  sheetSession.editData = sources ?? [];
   const badge = d => d.access === 'rw'
     ? html`<span style="color:var(--accent);font-weight:600">writable</span>`
     : html`<span style="color:var(--dim)">read-only</span>`;
@@ -1069,8 +1135,8 @@ function renderDataList(sources) {
         <button class="danger" ${onAction('click', 'removeDataSource', [`${d.id ?? ''}`])}>×</button></div>`;
   // Folders and repos are different things with different rules; listing them
   // together made one section that answered neither question (2026-09-20).
-  const folders = editData.filter(d => d.kind !== 'git');
-  const repos = editData.filter(d => d.kind === 'git');
+  const folders = sheetSession.editData.filter(d => d.kind !== 'git');
+  const repos = sheetSession.editData.filter(d => d.kind === 'git');
   $('dataList').innerHTML = folders.length ? html`${folders.map(line)}`
     : '<div class="sub">No folders — it sees only its own workspace.</div>';
   if ($('repoList')) $('repoList').innerHTML = repos.length ? html`${repos.map(line)}` : '<div class="sub">None yet.</div>';
@@ -1092,7 +1158,7 @@ async function addGitSource() {
   const access = isPublic ? 'ro' : $('repoAccess').value;
   const f = sheetSave('repoAccess').hold('repoAddBtn').redraws('data');
   try {
-    const updated = await api(`/v1/agents/${f.id}/data-sources`, { method: 'POST', body: { kind: 'git', access, repoUrl, public: isPublic } });
+    const updated = await f.request(`/v1/agents/${f.id}/data-sources`, { method: 'POST', body: { kind: 'git', access, repoUrl, public: isPublic } });
     f.draw(() => {
       sheetFill(['repoUrl'], () => { $('repoUrl').value = ''; }); f.saved(); // the box is empty again, and that is as filled; the access stays as chosen
       renderDataList(updated.dataSources);
@@ -1109,7 +1175,7 @@ async function addGitSource() {
   finally { f.done(); }
 }
 
-function showDeployKey(id) { showDeployKeyForSource(editData.find(d => d.id === id)); }
+function showDeployKey(id) { showDeployKeyForSource(sheetSession.editData.find(d => d.id === id)); }
 
 function showDeployKeyForSource(src) {
   if (!src || !src.pubKey) return;
@@ -1140,7 +1206,7 @@ async function checkDataSource(id, btn) {
   let r, said, color;
   await withBusy(btn, async () => {
     try {
-      r = await api(`/v1/agents/${f.id}/data-sources/${encodeURIComponent(id)}/check`, { method: 'POST', body: {} });
+      r = await f.request(`/v1/agents/${f.id}/data-sources/${encodeURIComponent(id)}/check`, { method: 'POST', body: {} });
       said = `${r.ok ? '✅' : '⚠️'} ${r.message}`; color = r.ok ? '' : 'var(--warn)';
     } catch (e) { said = `⚠️ ${e.message}`; color = 'var(--bad)'; }
   });
@@ -1157,9 +1223,9 @@ async function addDataSource() {
   // Taken and held at the press, through its question (the page's own dialog, HB-1626): given back however it ends.
   const f = sheetSave('pathAccess').hold('pathAddBtn');
   try {
-    if (access === 'rw' && !await askConfirm(`Give the agent WRITE access to ${p}?\n\nIt can change or delete files there, and anyone who can message it can trigger that. Only do this for data you're comfortable it editing.`)) return;
+    if (access === 'rw' && !await f.confirm(`Give the agent WRITE access to ${p}?\n\nIt can change or delete files there, and anyone who can message it can trigger that. Only do this for data you're comfortable it editing.`)) return;
     f.redraws('data');
-    const updated = await api(`/v1/agents/${f.id}/data-sources`, { method: 'POST', body: { kind: 'folder', access, path: p } });
+    const updated = await f.request(`/v1/agents/${f.id}/data-sources`, { method: 'POST', body: { kind: 'folder', access, path: p } });
     f.draw(() => {
       sheetFill(['pathNew'], () => { $('pathNew').value = ''; }); f.saved(); // the box is empty again, and that is as filled; the access stays as chosen
       renderDataList(updated.dataSources);
@@ -1171,17 +1237,18 @@ async function addDataSource() {
 }
 
 async function setDataAccess(id, access) {
-  const src = editData.find(d => d.id === id);
+  const session = sheetSession;
+  const src = session.editData.find(d => d.id === id);
   if (!src) return;
   const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
   // Be straight about what each kind's flag actually controls.
   if (src.kind === 'git' && access === 'rw' &&
-      !await askConfirm(`Mark "${src.mountName}" writable?\n\nThis tells the agent it may change and commit in that checkout. Whether a PUSH is accepted is set by the deploy key's permission on the repo host — grant the key write access there too.`)) return;
+      !await f.confirm(`Mark "${src.mountName}" writable?\n\nThis tells the agent it may change and commit in that checkout. Whether a PUSH is accepted is set by the deploy key's permission on the repo host — grant the key write access there too.`)) return;
   if (src.kind === 'folder' && access === 'rw' &&
-      !await askConfirm(`Let this agent WRITE to ${src.hostPath}?\n\nIt runs without permission prompts and is reachable by everyone in it, so one bad instruction could change or delete files here.`)) return;
+      !await f.confirm(`Let this agent WRITE to ${src.hostPath}?\n\nIt runs without permission prompts and is reachable by everyone in it, so one bad instruction could change or delete files here.`)) return;
   f.redraws('data');
   try {
-    const updated = await api(`/v1/agents/${f.id}/data-sources/${id}`, { method: 'PATCH', body: { access } });
+    const updated = await f.request(`/v1/agents/${f.id}/data-sources/${id}`, { method: 'PATCH', body: { access } });
     f.draw(() => renderDataList(updated.dataSources));
     f.say(`${src.mountName} is now ${access === 'rw' ? 'writable' : 'read-only'} — Rebuild to apply it.`, 9000);
     await refresh(false);
@@ -1190,27 +1257,25 @@ async function setDataAccess(id, access) {
 }
 
 async function removeDataSource(id) {
-  const src = editData.find(d => d.id === id);
+  const session = sheetSession;
+  const src = session.editData.find(d => d.id === id);
   if (!src) return;
   // A repo goes from the agent completely (HB-0002): its clone too, so say what that loses.
   const repoNote = src.kind === 'git'
     ? ` Its copy in the agent (~/.openclaw/${src.mountName}) is deleted, with any changes not pushed${src.repoUrl && !/^https?:/.test(src.repoUrl) ? ', and so is its deploy key' : ''}.`
     : '';
   const f = sheetSave();
-  // A legacy folder's removal sends the whole list left, worked out from the list drawn: with another change to it still
-  // out, that list is not yet the agent's, and a second quick × sent back the folder the first removed (HB-1485). api()
-  // has no time limit: a change whose request never ends keeps this refused until the page is loaded again.
+  // A second press within the same opening still waits for the displayed list to settle (HB-1485).
   if (src.legacy && f.busy('data')) { f.say('Wait for the last change to its folders to be saved, then press × again.', 9000); return; }
-  if (!await askConfirm(`Remove ${src.kind === 'folder' ? 'the folder' : 'the repo'} “${src.mountName}” from this agent?${repoNote}`, { yes: 'Remove', danger: true })) return;
+  if (!await f.confirm(`Remove ${src.kind === 'folder' ? 'the folder' : 'the repo'} “${src.mountName}” from this agent?${repoNote}`, { yes: 'Remove', danger: true })) return;
   f.redraws('data');
   try {
     let updated;
     if (src.legacy) {
-      // Legacy folders still live on sharedPaths — drop this one from that list.
-      const paths = editData.filter(d => d.legacy && d.id !== id).map(d => d.hostPath);
-      updated = await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { sharedPaths: paths } });
+      // The transaction removes only this path, even when the list shown is stale.
+      updated = await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { removeSharedPath: src.hostPath } });
     } else {
-      updated = await api(`/v1/agents/${f.id}/data-sources/${id}`, { method: 'DELETE' });
+      updated = await f.request(`/v1/agents/${f.id}/data-sources/${id}`, { method: 'DELETE' });
     }
     f.draw(() => renderDataList(updated.dataSources));
     // Hatchabot deletes its copies of a deploy key, but the repo's host still
@@ -1226,7 +1291,6 @@ async function removeDataSource(id) {
 }
 
 function renderEnvList(vars) {
-  $('agentSearchTestOut').textContent = ''; // what it said was about the agent shown before
   const list = vars ?? [];
   $('envList').innerHTML = list.length ? html`${list.map(v => html`<div class="pair"><span class="grow">🔑 <code>${v.name}</code>
         <span class="sub">value hidden</span></span>
@@ -1240,9 +1304,14 @@ async function addEnvVar() {
   $('editErr').textContent = '';
   const f = sheetSave().hold('envAddBtn').redraws('env'); // its list is drawn only in its own forms, as the Data tab's (HB-0584)
   try {
-    const updated = await api(`/v1/agents/${f.id}/env`, { method: 'POST', body: { name, value } });
+    const updated = await f.request(`/v1/agents/${f.id}/env`, { method: 'POST', body: { name, value } });
     // Emptied by the Add, as filled: a draft kept from before (and noted then) does not count as an edit.
-    f.fill(['envName', 'envValue'], () => { $('envName').value = ''; $('envValue').value = ''; renderEnvList(updated.envVars); });
+    f.draw(() => {
+      if ($('envName').value.trim() === name && $('envValue').value === value) {
+        f.fill(['envName', 'envValue'], () => { $('envName').value = ''; $('envValue').value = ''; });
+      }
+      renderEnvList(updated.envVars);
+    });
     f.say(`${name} added — Rebuild to apply it.`, 9000);
     await refresh(false);
   } catch (e) { f.fail(e); }
@@ -1251,14 +1320,23 @@ async function addEnvVar() {
 
 async function removeEnvVar(id, name) {
   const f = sheetSave(); // at the press: its question is answered later (the page's own dialog, HB-1626)
-  if (!await askConfirm(`Remove ${name}? The agent loses this variable on its next rebuild.`, { yes: 'Remove', danger: true })) return;
+  if (!await f.confirm(`Remove ${name}? The agent loses this variable on its next rebuild.`, { yes: 'Remove', danger: true })) return;
   f.draw(() => { $('editErr').textContent = ''; });
   f.redraws('env'); // removed from the agent pressed for: its list only is drawn again
   try {
-    const updated = await api(`/v1/agents/${f.id}/env/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const updated = await f.request(`/v1/agents/${f.id}/env/${encodeURIComponent(id)}`, { method: 'DELETE' });
     f.draw(() => renderEnvList(updated.envVars));
     f.say(`${name} removed — Rebuild to apply it.`, 9000);
     await refresh(false);
   } catch (e) { f.fail(e); }
   finally { f.done(); }
 }
+
+registerActions({
+  act, addDataSource, addEnvVar, addGitSource, attachConnection, checkDataSource, deleteSnapshot,
+  disconnectAccount, dismissConnEnding, editPeer, goSetupValues, loadConnections, loadLogs, loadSetupLog,
+  onEditProfileChange, onRepoPublic, openEdit, openLogs, openSetupLog, pickEditFile, pickPeer,
+  rebuildEmptyHere, removeConnection, removeDataSource, removeEnvVar, removeOAuthClient, removePeer,
+  revertSnapshot, saveEditFile, saveOAuthClient, savePeers, setDataAccess, showDeployKey, skipTelegram,
+  startGoogleConnect, submitToken, switchModel, switchProfile, takeSnapshot, testAgentGmail,
+});

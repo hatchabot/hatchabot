@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { SLACK_BOT_TOKEN, SLACK_APP_TOKEN, DISCORD_BOT_TOKEN } from './support/fixtures.js';
+import { describe, expect, it, vi } from 'vitest';
 import { testWorld } from './helpers/testWorld.js';
 import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { ConnectorError, type ChannelConnector } from '../src/channels/connector.js';
 import { discordConnector } from '../src/channels/discord.js';
+
+vi.mock(import('../src/channels/credentialPatterns.js'), async () => ({
+  credentialPatterns: (await import('./support/fixtures.js')).fixtureCredentialPatterns,
+}));
 
 /**
  * A pasted token is checked with the platform, so the routes that take one
@@ -42,7 +47,7 @@ describe('token checks share the login throttle', () => {
       store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
       store.insertAgent({ id: 'ag', ownerId: OWNER, name: 'A', slug: 'ag', state: 'STOPPED', aiProfileId: 'p1', hostId: 'h1', runtimeRef: 'mock://ag', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
       expect((await f.inject({ method: 'POST', url: '/v1/agents/ag/channels/discord', headers: H, payload: { token: 'ok-good' } })).statusCode).toBe(429);
-      expect((await f.inject({ method: 'POST', url: '/v1/pool', headers: H, payload: { token: '123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi' } })).statusCode).toBe(429);
+      expect((await f.inject({ method: 'POST', url: '/v1/pool', headers: H, payload: { token: '42:made-up' } })).statusCode).toBe(429);
     } finally { if (prev === undefined) delete process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; else process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = prev; }
   });
 
@@ -101,8 +106,7 @@ describe('token checks share the login throttle', () => {
         channel: { kind: 'telegram', pool: { owns: () => false } } as never,
         connectors: { discord: discordConnector(reach as never) },
       });
-      // Made up, in the shape the connector checks first.
-      const token = 'TESTtestTESTtestTESTtest.test00.not-a-real-token-not-a-real';
+      const token = DISCORD_BOT_TOKEN;
       const park = () => f.inject({ method: 'POST', url: '/v1/discord-bots', headers: H, payload: { token } });
       for (let i = 0; i < 4; i++) {
         const r = await park();
@@ -140,8 +144,7 @@ describe('token checks share the login throttle', () => {
         channel: { kind: 'telegram', pool: { owns: () => false } } as never,
         connectors: { slack: slackConnector(reach as never) },
       });
-      // Made up, in the shapes the connector checks first.
-      const park = () => f.inject({ method: 'POST', url: '/v1/slack-apps', headers: H, payload: { botToken: 'xoxb-test-not-a-real-token-0000', appToken: 'xapp-1-A0APPID123-test-not-a-real-token' } });
+      const park = () => f.inject({ method: 'POST', url: '/v1/slack-apps', headers: H, payload: { botToken: SLACK_BOT_TOKEN, appToken: SLACK_APP_TOKEN } });
       for (const state of ['limit', 'down'] as const) {
         answer = state;
         for (let i = 0; i < 3; i++) {

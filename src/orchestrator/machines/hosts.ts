@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { hostname as osHostname } from 'node:os';
 import { envSettings } from '../../config/envCatalog.js';
-import { DEFAULT_PREFIX } from '../../domain/dockerNames.js';
 import { withoutTrailingSlashes } from '../../domain/trailingSlashes.js';
 import type { Host } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { pingRunner } from '../../providers/resolveProvider.js';
 import { tcpTlsProblem } from '../../providers/runnerEndpoint.js';
 import type { Store } from '../../store/store.js';
-import { isBusy, whileBusy } from '../coordination/busy.js';
+import { whileBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { settleStartsOwedOn } from '../coordination/operations.js';
 import { ensureRunnerKey, ensureSshConfigBlock, parseSshEndpoint } from './runnerSetup.js';
 
@@ -215,7 +215,7 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
     let stopped = 0;
     const skipped: string[] = [];
     for (const listed of agents) {
-      if (isBusy(listed.id)) { skipped.push(listed.name); continue; }
+      if (agentWorkRefusal(listed.id)) { skipped.push(listed.name); continue; }
       try {
         // Hold the busy flag for the stop so an export/migrate can't start
         // between the check and the stop and get its container killed mid-tar.
@@ -344,8 +344,8 @@ export function createHosts(deps: HostsDeps, installs?: { underWay(hostId: strin
       deps.forgetEmbedder(host.id);
       deps.forgetProviders(host.id);
       store.deleteHost(host.id);
-      // Empty names Hatchabot's own, as it always has here (a runner's provider takes it as written).
-      const prefix = envSettings.prefix.read() || DEFAULT_PREFIX;
+      // Empty names Hatchabot's own, as everywhere (the catalogue's rule, HB-1731).
+      const prefix = envSettings.prefix.read();
       // Nothing there was removed, rightly if the two rows are one machine. Told
       // apart only by a daemon's ID, though, and cloned machines share one (POST
       // /v1/hosts): a clone keeps what ran on it, so that is said. The same address

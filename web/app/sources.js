@@ -2,9 +2,8 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: aiKindChanged, aiRowsDrawn, applyModelState, byModelName, keptLimitsList, leftClassKeptLimits,
-   loadSourceUsage, migrateState, modelKeyOf, moveSourceState, notRecoveredNote, renderAiList, sourceOptionLabel,
-   sourceUsageOf */
+/* offers: aiKindChanged, byModelName, forgetSourceRows, keptLimitsList, leftClassKeptLimits, loadSourceUsage,
+   modelKeyOf, notRecoveredNote, renderAiList, sourceOptionLabel, sourceUsageOf */
 
 /** Text: what kind of credential a source holds. */
 const vendorChip = p => p.vendor === 'local' ? 'local · no credential'
@@ -153,6 +152,7 @@ function sourceUsagePanel(p) {
  * the default in force: picking a default takes it off the list on the page, which is
  * not a change to the list.
  */
+function forgetSourceRows() { aiRowsDrawn = {}; }
 let aiRowsDrawn = {};
 const aiExtrasOf = (csv, dflt) => csv.split(',').map(s => s.trim()).filter(m => m && m !== dflt);
 function aiRowEdits() {
@@ -240,7 +240,8 @@ function renderAiList() {
   profiles.filter(p => p.mine !== false).forEach(p => {
     renderExtras(p.id);
     const model = $(`aiModel-${p.id}`), models = $(`aiModels-${p.id}`), edit = edits[p.id];
-    aiRowsDrawn[p.id] = { model: model.value, models: models.value };
+    // `list`: the server's whole list as drawn, which the row's edit is made on (Apply and Save send it, HB-1713, HB-1763).
+    aiRowsDrawn[p.id] = { model: model.value, models: models.value, list: [...(p.models ?? [])] };
     if (!edit) return;
     if (edit.model !== undefined) {
       if (model.tagName === 'SELECT' && ![...model.options].some(o => o.value === edit.model)) model.add(new Option(edit.model, edit.model));
@@ -354,19 +355,11 @@ function aiRowSay(id, msg) {
 async function setMgmtLlmSource(id, on) {
   try {
     await api(`/v1/ai-profiles/${id}`, { method: 'PATCH', body: { mgmtLlm: on } });
-    profiles = await api('/v1/ai-profiles');
+    if (!await readProfiles()) return;
     renderAiList();
     toast(on ? 'Background helper calls (like picking icons) now use this source.' : 'Cleared — helper calls fall back to the automatic pick.');
   } catch (e) { toast(e.message); renderAiList(); }
 }
-
-/** Reveal a source's stored credential so it can be added on another machine.
- *  Owner-only server-side, and the server logs every reveal. */
-// A revealed credential lingers in the DOM until something re-renders the list;
-// clear it when the dialog closes so it doesn't sit there for the next opener.
-$('aiDlg')?.addEventListener('close', () => {
-  document.querySelectorAll('#aiList code[id^="cred-"]').forEach(el => { el.textContent = ''; el.style.display = 'none'; });
-});
 
 /**
  * Show, then Copy — the same two presses as a bot token, so revealing a secret
@@ -375,20 +368,28 @@ $('aiDlg')?.addEventListener('close', () => {
  */
 async function revealSourceCredential(id, btn) {
   const out = $('cred-' + id);
+  const request = openingRequest($('aiDlg'), out);
   if (out.style.display !== 'none' && out.textContent) {
-    toast(await copyText(out.textContent)
+    const copied = await request.copy(out.textContent);
+    if (request.ok()) toast(copied
       ? 'Copied — add it on the other machine as a ' + (btn.dataset.kind === 'setup-token' ? 'setup-token' : 'API key') + ' source.'
       : 'Select it and copy by hand.');
     return;
   }
-  await withBusy(btn, async () => {
+  await request.busy(btn, async () => {
     try {
-      const r = await api(`/v1/ai-profiles/${id}/credential`);
+      const r = await api(`/v1/ai-profiles/${id}/credential`, { requestSession: request, identifyOwner: true });
+      if (!request.ok() || !out.isConnected) return;
+      request.secret(out, () => {
+        out.textContent = '';
+        out.style.display = 'none';
+        btn.textContent = 'Show';
+      });
       out.textContent = r.credential;
       out.style.display = '';
       btn.dataset.kind = r.kind;
       btn.textContent = 'Copy';
-    } catch (e) { toast(e.message, 9000); }
+    } catch (e) { if (request.ok()) toast(e.message, 9000); }
   });
 }
 
@@ -404,7 +405,7 @@ const aiMoveBtns = (p, i) => p.mine === false ? '' : html`<span class="ord">
 async function moveAiProfile(id, dir) {
   try {
     await api(`/v1/ai-profiles/${id}/move`, { method: 'POST', body: { dir } });
-    profiles = await api('/v1/ai-profiles');
+    if (!await readProfiles()) return;
     renderAiList();
   } catch (e) { toast(e.message); }
 }
@@ -417,7 +418,7 @@ async function setDefaultSource(id, on, isShared) {
   )) { renderAiList(); return; }
   try {
     await api(`/v1/ai-profiles/${id}`, { method: 'PATCH', body: { defaultSource: on } });
-    profiles = await api('/v1/ai-profiles');
+    if (!await readProfiles()) return;
     renderAiList();
     toast(on ? 'New agents now preselect this source.' : 'Default cleared — new agents preselect nothing special.');
   } catch (e) { toast(e.message); renderAiList(); }
@@ -481,15 +482,23 @@ async function syncModels(id, name) {
   }
   const next = [...new Set([p.model, ...kept, ...adds])].filter(Boolean);
   try {
-    await api(`/v1/ai-profiles/${id}`, { method: 'PATCH', body: { models: next } });
+    // With the list it was worked out from, as Save's is: a model another window added or took
+    // off since the page read it stays so (HB-1763 review 1). Before, it wrote its list back whole.
+    await api(`/v1/ai-profiles/${id}`, { method: 'PATCH', body: { models: next, modelsWas: p.models ?? [] } });
     const bits = [];
     if (adds.length) bits.push(`added ${adds.join(', ')}`);
     if (drops.length) bits.push(`dropped ${drops.join(', ')}`);
     if (fullNote) bits.push(fullNote);
     toast(`${name}: ${bits.join(' · ')}${r.source === 'curated' ? ' (from the curated list — no live agent to ask yet)' : ''}`, 8000);
-    try { profiles = await api('/v1/ai-profiles'); } catch { /* keep last-known */ }
+    if (!await readProfiles().catch(() => undefined)) return;
     renderAiList();
-  } catch (e) { toast(e.message); }
+  } catch (e) {
+    // Refused as a conflict (409: merged with what another window added since, the list would hold
+    // more than a source does): the server's list read again and drawn, so the next Sync works from
+    // it, as Save's does (HB-1763 review 2). Before, each press sent the same stale list again.
+    if (e.status === 409) { try { await refresh(true); renderAiList(); } catch { /* the list as it was */ } }
+    toast(e.message);
+  }
 }
 
 async function saveAiProfile(id) {
@@ -503,15 +512,27 @@ async function saveAiProfile(id) {
   // every follower. Menu-only edits, local sources, and unused sources save flat.
   const onProfile = (agents ?? []).filter(a => a.aiProfileId === id && (a.role === undefined || a.role === 'owner'));
   if (p && model !== p.model && p.vendor !== 'local' && onProfile.length) {
-    openApplyModel(id, model, extra, onProfile, p.name);
+    openApplyModel(id, model, extra, onProfile, p.name, aiRowsDrawn[id]?.list ?? p.models ?? []);
     return;
   }
+  // The list the edit was made on goes with it, as the Apply dialog's does: a model another window
+  // added to the list or took off it since stays so (HB-1763). Before, Save wrote its list back whole.
+  // So does the default as the row was drawn: unchanged here while another window applied another,
+  // the server keeps that one and its followers on it (HB-1776). Before, Save put the drawn one back.
+  const drawn = aiRowsDrawn[id];
+  const was = drawn?.list;
   try {
-    await api(`/v1/ai-profiles/${id}`, { method: 'PATCH', body: { model, models: [model, ...extra] } });
+    await api(`/v1/ai-profiles/${id}`, { method: 'PATCH', body: { model, models: [model, ...extra], ...(was ? { modelsWas: was } : {}), ...(drawn?.model ? { modelWas: drawn.model } : {}) } });
     toast(p?.vendor === 'local' && onProfile.length ? 'Saved — Rebuild agents to apply' : 'Saved');
     delete aiRowsDrawn[id]; // saved: no longer an edit, so the redraw shows what the server holds
     await refresh(true); renderAiList();
-  } catch (e) { aiRowSay(id, e.message); }
+  } catch (e) {
+    // Refused as a conflict (409: merged with what another window added since, the list would hold
+    // more than a source does): redrawn on the server's list as it is, the edit kept on it, so the
+    // models to take off are in sight, and Save again sends that list (HB-1763 review 1).
+    if (e.status === 409) { try { await refresh(true); renderAiList(); } catch { /* the row as it was */ } }
+    aiRowSay(id, e.message);
+  }
 }
 
 async function addAiProfile() {
@@ -547,8 +568,14 @@ async function addAiProfile() {
 }
 
 let applyModelState = null;
-function openApplyModel(profileId, model, extras, onProfile, sourceName) {
-  applyModelState = { profileId, model, extras };
+/**
+ * `was`: the source's list the edit was made on. Sent with the dialog, so a
+ * model another window adds to or takes off the list while it is open stays
+ * so; before, the list as the server read it when the dialog was sent was
+ * the baseline, and the older dialog wrote over that edit (HB-1713).
+ */
+function openApplyModel(profileId, model, extras, onProfile, sourceName, was) {
+  applyModelState = { profileId, model, extras, was };
   $('applyModelName').textContent = model;
   $('applyModelSource').textContent = sourceName || 'this source';
   $('applyModelErr').textContent = '';
@@ -583,14 +610,14 @@ function refreshApplyCount() {
 async function applyModelToSelected() {
   if (!applyModelState) { toast('Reopen this dialog and try again.'); return; }
   const apply = [...document.querySelectorAll('.applyModelCb')].filter(cb => cb.checked).map(cb => cb.dataset.id);
-  const { profileId, model, extras } = applyModelState;
+  const { profileId, model, extras, was } = applyModelState;
   await withBusy($('applyModelBtn'), async () => {
     try {
       // Live: the model applies to running agents on the next message — no
       // rebuild. Stopped/archived switched agents follow the new default when
       // they next start.
       const r = await api(`/v1/ai-profiles/${profileId}/apply-default-model`, {
-        method: 'POST', body: { model, models: [model, ...extras], apply },
+        method: 'POST', body: { model, models: [model, ...extras], ...(was ? { modelsWas: was } : {}), apply },
       });
       const bits = [];
       if (r.live) bits.push(`${r.live} switched live`);
@@ -603,25 +630,23 @@ async function applyModelToSelected() {
       // A class that set another model comes off, as the bulk source switch says (faApply).
       if (r.classDetached) bits.push(`${r.classDetached} detached from a class`);
       if (r.classDetachPending) bits.push(`${r.classDetachPending} may leave a class once the class change under way is done`);
-      // Not switched, each for its own reason (HB-1342): ticked, but its runtime is too old for the
-      // model on a Claude plan (HB-0232); its model changed while this applied; or it joined the
-      // source while this applied, too late to be checked. Kept on its own model, all of them.
-      const notSw = r.notSwitched || [];
-      const why = (w) => notSw.filter(x => (x.why === 'changed' || x.why === 'late' ? x.why : 'runtime') === w);
-      const names = (xs) => xs.map(x => x.name).join(', ');
-      const tooOld = why('runtime'), changed = why('changed'), late = why('late');
-      if (tooOld.length) bits.push(`not switched: ${names(tooOld)} (${tooOld.length > 1 ? 'their runtimes are' : 'its runtime is'} too old for ${model} on a Claude plan — give ${tooOld.length > 1 ? 'them' : 'it'} a newer runtime image first)`);
-      if (changed.length) bits.push(`not switched: ${names(changed)} (${changed.length > 1 ? 'their models were' : 'its model was'} changed while this applied, and that choice stands)`);
-      if (late.length) bits.push(`not switched: ${names(late)} (moved onto this source while this applied, too late to be checked: kept on what ${late.length > 1 ? 'they run' : 'it runs'})`);
+      for (const agent of r.notSwitched || []) bits.push(`not switched: ${agent.name} (${agent.reason})`);
       // Other accounts' agents that follow this shared source, held: a count, never names (HB-0245);
-      // too old for the new default, or on it only since the last round of checks, never checked (HB-1342).
-      const oHeld = r.othersHeld || 0, oLate = Math.min(r.othersUnchecked || 0, oHeld), oOld = oHeld - oLate;
-      const oWhy = !oLate ? `${oHeld > 1 ? 'their runtimes are' : 'its runtime is'} too old for ${model} on a Claude plan`
-        : !oOld ? `${oHeld > 1 ? 'they' : 'it'} moved onto this source while this applied, too late to be checked`
-        : `${oOld} with a runtime too old for ${model} on a Claude plan, ${oLate} moved onto this source while this applied, too late to be checked`;
+      // too old for the new default, on it only since the last round of checks, never checked (HB-1342),
+      // or their runtime changed while it was checked (HB-1763).
+      const oHeld = r.othersHeld || 0, oLate = Math.min(r.othersUnchecked || 0, oHeld);
+      const oRe = Math.min(r.othersRechecked || 0, oHeld - oLate), oOld = oHeld - oLate - oRe;
+      const pl = oHeld > 1;
+      // Each kind: its count, its words among others, and its words when it is the only kind.
+      const oKinds = [
+        [oOld, `with a runtime too old for ${model} on a Claude plan`, `${pl ? 'their runtimes are' : 'its runtime is'} too old for ${model} on a Claude plan`],
+        [oLate, 'moved onto this source while this applied, too late to be checked', `${pl ? 'they' : 'it'} moved onto this source while this applied, too late to be checked`],
+        [oRe, `whose runtime changed while ${model} was being checked`, `${pl ? 'their runtimes' : 'its runtime'} changed while ${model} was being checked`],
+      ].filter(([n]) => n > 0);
+      const oWhy = oKinds.length === 1 ? oKinds[0][2] : oKinds.map(([n, among]) => `${n} ${among}`).join(', ');
       const others = oHeld ? ` ${oHeld} agent${oHeld > 1 ? 's' : ''} of other accounts that follow this source ${oHeld > 1 ? 'were' : 'was'} kept on ${oHeld > 1 ? 'their' : 'its'} model: ${oWhy}.` : '';
       const kept = keptLimitsList(r);
-      toast((apply.length
+      toast((apply.length || r.notSwitched?.length
         ? `Default is now ${model}${bits.length ? ' — ' + bits.join(', ') : ''}.`
         : `Default is now ${model} for new agents. Existing agents keep their models.`) + others + (kept.length ? ' ' + kept.join(' ') : ''), others || kept.length ? 12000 : 7000);
       $('applyModelDlg').close();
@@ -729,6 +754,7 @@ async function moveAgentsApply(rebuild) {
     if (r.atNextStart) bits.push(`${r.atNextStart} not running, so ${r.atNextStart === 1 ? 'it takes' : 'they take'} it at the next start`);
     if (r.notRecovered) bits.push(notRecoveredNote(r.notRecovered));
     if (!r.rebuilding && !r.atNextStart && r.switched) bits.push('rebuild to apply');
+    for (const check of r.imageChecks || []) bits.push(`${check.name}: ${check.reason}`);
     bits.push(...keptLimitsList(r));
     const skipped = r.skipped ?? [];
     if (!skipped.length) {
@@ -810,8 +836,25 @@ async function runMigrate() {
       const r = await api(`/v1/ai-profiles/${migrateState.id}/migrate-agents`, { method: 'POST', body: {
         toProfileId: to, rebuild: true, checkpoint: $('migrateCheckpoint').checked, recoverAfter: $('migrateRecover').checked } });
       $('migrateDlg').close();
-      toast(`Moved ${r.switched} of ${r.agents} agent${r.agents === 1 ? '' : 's'} (${r.otherAccounts} other account${r.otherAccounts === 1 ? '' : 's'}) — rebuilding ${r.rebuilding}${r.atNextStart ? `; ${r.atNextStart} not running take it at their next start` : ''}${r.notRecovered > (r.notRecoveredOthers || 0) ? `; ${notRecoveredNote(r.notRecovered - (r.notRecoveredOthers || 0))}` : ''}${r.notRecoveredOthers ? `; ${notRecoveredOthersNote(r.notRecoveredOthers)}` : ''}. Delete "${migrateState.name}" once they're done.${(r.skipped || []).length ? ' Skipped: ' + r.skipped.map(s => s.name).join(', ') : ''}${keptLimitsList(r).map(k => ' ' + k).join('')}`, 12000);
+      const reports = [...(r.skipped || []), ...(r.imageChecks || [])].map(s => `${s.name}: ${s.reason}`);
+      toast(`Moved ${r.switched} of ${r.agents} agent${r.agents === 1 ? '' : 's'} (${r.otherAccounts} other account${r.otherAccounts === 1 ? '' : 's'}) — rebuilding ${r.rebuilding}${r.atNextStart ? `; ${r.atNextStart} not running take it at their next start` : ''}${r.notRecovered > (r.notRecoveredOthers || 0) ? `; ${notRecoveredNote(r.notRecovered - (r.notRecoveredOthers || 0))}` : ''}${r.notRecoveredOthers ? `; ${notRecoveredOthersNote(r.notRecoveredOthers)}` : ''}. Delete "${migrateState.name}" once they're done.${reports.length ? ' ' + reports.join('; ') : ''}${keptLimitsList(r).map(k => ' ' + k).join('')}`, 12000);
       await refresh(true); renderAiList();
     } catch (e) { $('migrateErr').textContent = e.message; }
   });
 }
+
+registerPageHooks('sources', {
+  fleetMetaRefresh() { void loadSourceUsage(); },
+  accountFormsCleared() {
+    forgetSourceRows();
+    moveSourceState = null; applyModelState = null; migrateState = null;
+  },
+});
+
+registerActions({
+  addAiProfile, aiKindChanged, aiModelSelectChanged, applyModelToSelected, delAiProfile, moveAgentsApply,
+  moveAgentsToSource, moveAiProfile, openMigrate, refreshApplyCount, refreshMoveCount, renderExtras,
+  revealSourceCredential, runMigrate, saveAiProfile, selectMoveBySource, setDefaultSource,
+  setMgmtLlmSource, shareAiProfile, sourceSpendToggle, syncModels, toggleApplyAll, toggleMoveAll,
+  toggleReveal,
+});

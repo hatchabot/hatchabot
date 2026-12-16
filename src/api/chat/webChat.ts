@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { envSettings } from '../../config/envCatalog.js';
 import type { Agent } from '../../domain/types.js';
@@ -49,7 +49,7 @@ export const webChatBusy = (inFlight: Set<string>, agentId: string): boolean =>
  * The web chat turns in flight, `${agentId} ${userId}`: one per person at a
  * time (the routes refuse a second send while the first answers), and an
  * agent anyone is mid-turn with is kept awake (`busy`: the busy answer's
- * `webChatTurn`, src/orchestrator/lifecycle/agentBusy.ts). Built once by
+ * `webChatTurn`, src/orchestrator/coordination/agentWork.ts). Built once by
  * registerRoutes, which held the Set itself until HB-1619; the routes take
  * `inFlight`.
  */
@@ -71,7 +71,7 @@ export function registerWebChatRoutes(app: FastifyInstance, deps: WebChatDeps): 
   const bucketOf = (key: string): string => `webchat:${key}`;
 
   /** The agent, when this caller may web-chat with it; else the refusal already sent. */
-  const allowed = (id: string, userId: string, reply: any): Agent | undefined => {
+  const allowed = (id: string, userId: string, reply: FastifyReply): Agent | undefined => {
     const agent = store.getAgent(id);
     // A stranger learns nothing about the agent: the same 404 as a wrong id.
     // Removed: said plainly (they knew the agent); nobody else learns it exists.
@@ -88,6 +88,14 @@ export function registerWebChatRoutes(app: FastifyInstance, deps: WebChatDeps): 
       return undefined;
     }
     return agent;
+  };
+
+  const canFinish = (before: Agent, userId: string, reply: FastifyReply): boolean => {
+    const current = allowed(before.id, userId, reply);
+    if (!current) return false;
+    if (current.ownerId === before.ownerId) return true;
+    reply.code(404).send({ error: 'Not found' });
+    return false;
   };
 
   const nameOf = (agent: Agent, userId: string): string =>
@@ -120,7 +128,7 @@ export function registerWebChatRoutes(app: FastifyInstance, deps: WebChatDeps): 
     const agent = asleep ? await deps.ensureAwake(found, 'a web chat message').catch(() => found) : found;
     // The wake takes seconds: web chat taken away (or the person removed)
     // meanwhile is judged now, before the turn is sent (review, 2026-10-22).
-    if (asleep && !allowed(found.id, me, reply)) return reply;
+    if (asleep && !canFinish(found, me, reply)) return reply;
     if (deps.isBusy(agent.id)) return reply.code(409).send({ error: 'It is busy (being rebuilt or moved) — try again shortly.' });
     if (agent.state !== 'RUNNING' || !agent.runtimeRef) {
       return reply.code(409).send({ error: 'It is not running right now. Ask its owner to start it.' });
@@ -136,6 +144,7 @@ export function registerWebChatRoutes(app: FastifyInstance, deps: WebChatDeps): 
       const rights: WebChatRights = agent.ownerId === me ? 'owner' : 'member';
       const res = await runWebChatTurn(deps.providerFor(agent.hostId), agent, { userId: me, displayName: nameOf(agent, me), text, messageId, rights }, deps.timeoutMs);
       deps.afterTurn?.(agent.id);
+      if (!canFinish(agent, me, reply)) return reply;
       switch (res.kind) {
         case 'reply':
           return { reply: res.text.slice(0, 50_000) || '(no reply)' };
@@ -175,7 +184,8 @@ export function registerWebChatRoutes(app: FastifyInstance, deps: WebChatDeps): 
       return { messages: [], note: 'Its conversation cannot be read right now.' };
     }
     try {
-      return await webChatHistory(deps.providerFor(agent.hostId), agent, me, 100, pending);
+      const history = await webChatHistory(deps.providerFor(agent.hostId), agent, me, 100, pending);
+      return canFinish(agent, me, reply) ? history : reply;
     } catch (err) {
       app.log.warn({ agent: agent.id, err: String((err as Error).message ?? err) }, 'web chat history read failed');
       return reply.code(502).send({ error: "Couldn't read your conversation just now — try again." });

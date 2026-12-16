@@ -1,9 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import childProcess, { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
 
 // scripts/restart.sh's health probe asks the listener as the service is
@@ -21,7 +20,7 @@ const HANGS = 'case " $* " in *" --max-time "*) exit 28 ;; esac\nexec /bin/sleep
 
 /** Restart a fake install whose service answers only at `serving`, and FAKE_ALSO_SERVING if given (with the file `page` beside the install, when there is one); returns the URLs curl was asked for. */
 function restart(env: string, serving: string, os = 'Linux', hangs = false, extra: Record<string, string> = {}, data = false, depsRc = 0, folder = '', setup?: (repo: string, home: string) => void, node = true) {
-  const root = mkdtempSync(join(tmpdir(), 'hb-restart-')); dirs.push(root);
+  const root = readerHome('hb-restart-'); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(home);
   const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true });
   writeFileSync(join(repo, 'scripts', 'restart.sh'), readFileSync('scripts/restart.sh'), { mode: 0o755 });
@@ -41,7 +40,7 @@ function restart(env: string, serving: string, os = 'Linux', hangs = false, extr
   writeFileSync(join(bin, 'uname'), `#!/usr/bin/env bash\necho ${os}\n`, { mode: 0o755 });
   // The last argument is the URL; only the listener's real address answers.
   const page = join(root, 'page');
-  writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\nurl="\${@: -1}"\necho "$* " >> ${JSON.stringify(asked)}\n${hangs ? HANGS : ''}[ "$url" = ${JSON.stringify(serving)} ] || [ "$url" = "\${FAKE_ALSO_SERVING:-}" ] || exit 1\n[ ! -f ${JSON.stringify(page)} ] || cat ${JSON.stringify(page)}\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\nurl="\${@: -1}"\necho "$* " >> ${shellWord(asked)}\n${hangs ? HANGS : ''}[ "$url" = ${shellWord(serving)} ] || [ "$url" = "\${FAKE_ALSO_SERVING:-}" ] || exit 1\n[ ! -f ${shellWord(page)} ] || cat ${shellWord(page)}\n`, { mode: 0o755 });
   // Each of its probes' waits (`sleep 1`) moves the script's own clock (SECONDS) on by the whole minute it waits
   // for an answer: one that does not answer is given up on at its second probe, as it would be a minute on, not
   // after sixty probes run back to back, several process starts each: 17 s at load 330 on CI,
@@ -149,7 +148,7 @@ describe('scripts/restart.sh asked only whether it serves (HATCHABOT_RESTART_PRO
   const PAGE = (v: string) => `<!doctype html><meta name="hatchabot-version" content="${v}"><!-- HATCHABOT_VERSION="${v}" -->\n`;
 
   it('restarts nothing, writes nothing in a record, and asks once: 0 serving, 1 not', () => {
-    const d = mkdtempSync(join(tmpdir(), 'hb-record-')); dirs.push(d);
+    const d = readerHome('hb-record-'); dirs.push(d);
     const rec = join(d, 'upgrade.from'), kept = 'from v1.0.0\nto v1.1.0\nsays-started\nrestarted\nback\ntries 1\n';
     writeFileSync(rec, kept);
     // ensure-deps fails: a restart would stop there, before asking anything.
@@ -213,7 +212,7 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
   // An upgrade.sh from v2.192.0 on names its record and writes its own note
   // (review of HB-0840): restart.sh tells the record once the service manager
   // has restarted the service, and writes no note of its own.
-  const record = () => { const d = mkdtempSync(join(tmpdir(), 'hb-record-')); dirs.push(d); const f = join(d, 'upgrade.from'); writeFileSync(f, 'from v1.0.0\nto v1.1.0\nsays-started\nrestarted\n'); return f; };
+  const record = () => { const d = readerHome('hb-record-'); dirs.push(d); const f = join(d, 'upgrade.from'); writeFileSync(f, 'from v1.0.0\nto v1.1.0\nsays-started\nrestarted\n'); return f; };
   const tail = (f: string) => readFileSync(f, 'utf8').split('\n').filter(Boolean).slice(3);
 
   it('onto the new release: `started` in the record once the service manager restarted it, and no note of its own, answering or not', () => {
@@ -270,7 +269,7 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
         const g = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' });
         expect(g.status, g.stderr).toBe(0);
       }
-      const sum = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', repo], { encoding: 'utf8' }).stdout.trim();
+      const sum = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', repo], { encoding: 'utf8', env }).stdout.trim();
       const locks = join(home, '.local', 'state', 'hatchabot'); mkdirSync(locks, { recursive: true });
       writeFileSync(join(locks, `upgrade-${sum}.from`), `from ${to === 'v2.191.0' ? 'v2.192.0' : 'v2.191.0'}\nto ${to}\npins-recorded\nrestarted\n`);
     };
@@ -289,7 +288,7 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
       g('init', '-q'); g('add', '-A'); g('commit', '-qm', 'v2.171.0'); g('tag', 'v2.171.0');
       writeFileSync(join(repo, 'VERSION'), 'v2.192.0\n'); g('add', '-A'); g('commit', '-qm', 'v2.192.0'); g('tag', 'v2.192.0');
       g('checkout', '-q', at);
-      const sum = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', repo], { encoding: 'utf8' }).stdout.trim();
+      const sum = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', repo], { encoding: 'utf8', env }).stdout.trim();
       const locks = join(home, '.local', 'state', 'hatchabot'); mkdirSync(locks, { recursive: true });
       writeFileSync(join(locks, `upgrade-${sum}.from`), `from ${from === 'sha' ? g('rev-parse', '--short', 'v2.171.0') : from}\nrestarted\n`);
     };
@@ -302,9 +301,9 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
 
   it('a .env it cannot read (no node, or one that fails) is said: the note goes beside the default database, and where it may not be (review of HB-0840)', () => {
     // mark_rolled_back as restart.sh reads it: scripts/service-env.sh's, the one copy (HB-1634).
-    const fns = `. ${JSON.stringify(join(process.cwd(), 'scripts', 'service-env.sh'))}`;
+    const fns = `. ${shellWord(join(process.cwd(), 'scripts', 'service-env.sh'))}`;
     const mark = (node: 'none' | 'fails' | 'works', env: string | undefined) => {
-      const root = mkdtempSync(join(tmpdir(), 'hb-unread-')); dirs.push(root);
+      const root = readerHome('hb-unread-'); dirs.push(root);
       const dir = join(root, 'install'); mkdirSync(join(dir, 'data'), { recursive: true }); mkdirSync(join(dir, 'elsewhere'));
       if (env !== undefined) writeFileSync(join(dir, '.env'), env);
       const bin = join(root, 'bin'); mkdirSync(bin);
@@ -337,7 +336,7 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
   });
 
   it('never makes a record that is not there', () => {
-    const gone = join(mkdtempSync(join(tmpdir(), 'hb-record-')), 'upgrade.from');
+    const gone = join(readerHome('hb-record-'), 'upgrade.from');
     dirs.push(dirname(gone));
     const r = restart('PORT=8080\n', 'http://localhost:8080/healthz', 'Linux', false, { ...UNDER_UPGRADE, HATCHABOT_RESTART_RECORD: gone }, true);
     expect(r.status, r.out).toBe(0);
@@ -357,15 +356,15 @@ describe('scripts/restart.sh while the start is busy with its database (<databas
    * clock instead of waiting (clockedSleep).
    */
   function busy(o: { pids: number[]; beforeBoot?: boolean; changes?: MarkerChange[]; up?: number; env?: string; db?: string; files?: string[]; extra?: Record<string, string> }) {
-    const root = mkdtempSync(join(tmpdir(), 'hb-restart-busy-')); dirs.push(root);
+    const root = readerHome('hb-restart-busy-'); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home);
     const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
     writeFileSync(join(repo, 'scripts', 'restart.sh'), readFileSync('scripts/restart.sh'), { mode: 0o755 });
     writeFileSync(join(repo, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
     writeFileSync(join(repo, 'scripts', 'ensure-deps.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
-    writeFileSync(join(repo, '.env'), (o.env ?? '').replaceAll('<root>', root) + 'PORT=9137\n');
+    writeFileSync(join(repo, '.env'), (o.env ?? '').replaceAll('<root>', () => root) + 'PORT=9137\n');
     for (const f of o.files ?? []) writeFileSync(join(repo, f), 'made-up');
-    const named = (o.db ?? 'data/hatchabot.sqlite').replaceAll('<root>', root);
+    const named = (o.db ?? 'data/hatchabot.sqlite').replaceAll('<root>', () => root);
     const db = named.startsWith('/') ? named : join(repo, named);
     mkdirSync(dirname(db), { recursive: true });
     for (const pid of o.pids) writeMarker(db, pid, o.beforeBoot);
@@ -414,6 +413,30 @@ describe('scripts/restart.sh while the start is busy with its database (<databas
     expect(r.out).toContain(DONE);
     expect(r.probes).toBe(150);
   }, SLOW);
+
+  it('launches the PID probe in its private home with only the fixture environment', () => {
+    const parent = readerHome('hb-pid-fixture-'); dirs.push(parent);
+    vi.stubEnv('TMPDIR', parent);
+    const start = vi.spyOn(childProcess, 'spawnSync').mockReturnValueOnce({
+      pid: 42, status: 0, signal: null, output: [], stdout: '', stderr: '',
+    });
+    try {
+      expect(gonePid()).toBe(42);
+      const options = start.mock.calls[0]?.[2];
+      const home = String(options?.cwd);
+      expect(dirname(home)).toBe(parent);
+      expect(options?.env).toStrictEqual(scriptEnv(home, '', { TMPDIR: home, NODE_V8_COVERAGE: '' }));
+    } finally { start.mockRestore(); vi.unstubAllEnvs(); }
+  });
+
+  it('the ended PID probe keeps the runner’s coverage directory untouched', () => {
+    const coverage = readerHome('hb-parent-coverage-'); dirs.push(coverage);
+    vi.stubEnv('NODE_V8_COVERAGE', coverage);
+    try {
+      expect(gonePid()).toBeGreaterThan(0);
+      expect(readdirSync(coverage)).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
+  });
 
   it('a marker whose process is gone, or one written before the machine started (its pid another process\'s since), is passed over: the usual 60', () => {
     for (const w of [{ pids: [gonePid()] }, { pids: [LIVE_PID], beforeBoot: true }]) {

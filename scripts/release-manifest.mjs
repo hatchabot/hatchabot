@@ -23,6 +23,7 @@
  * or does not match it. `check` compares a directory with a manifest (missing,
  * extra, size or sha256 different). Exit 0 ok, 1 refused, 2 usage.
  */
+import { buildRelease } from '../src/openclaw/releaseLabel.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -79,7 +80,9 @@ export const MAX_BYTES = 65536;
 export function openclawFromDockerfile(text) {
   const v = /^ARG OPENCLAW_VERSION=(\S+)\s*$/m.exec(String(text))?.[1];
   if (!v) throw new Error('the Dockerfile has no ARG OPENCLAW_VERSION default');
-  return v;
+  const release = buildRelease(v);
+  if (!release) throw new Error('the Dockerfile must name a complete OpenClaw release');
+  return release;
 }
 
 /** The manifest, from its parts; throws when the result is not valid. */

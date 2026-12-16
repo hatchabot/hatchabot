@@ -436,3 +436,11 @@ A purge that lost Docker part-way after removing every volume it listed says to 
 - **Fix:** upgrade. The release's build failure then counts against it: the timer waits longer each time and sets it aside after 8 tries in a row, until the channel's next release.
 - **Fixed in:** `v2.178.0`
 - **Code:** `scripts/upgrade-helpers.sh` — `said_kind`, `said_path`, `disk_words`, `own_place`
+
+### An upgrade truncates a denied path or retries a release that writes to an external read-only mount
+
+- **Check:** Compare the summary with Bash's earlier “line …: …: Permission denied” message. Check for a space in the path, a leading “cd:” in the summary, or a “Read-only file system” message followed by exit 5 for a path outside the install, caches, state and temp folders.
+- **Cause:** The upgrade helper treated whitespace as the start of the filename when reading the Bash diagnostic. A truncated external path looked relative to the install. A later parser included the Bash builtin name.
+- **Fix:** Use the full path in the earlier message to check permissions for the user running the upgrade. On a disk with ample space the corrected helper uses the full path. A read-only write inside the install gives exit 5 and the timer retries without counting it. A write to an external mount such as `/srv/shared files/output` gives exit 3 and counts against the release.
+- **Fixed in:** — (unreleased)
+- **Code:** `scripts/upgrade-helpers.sh` — `said_path`

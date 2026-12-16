@@ -32,3 +32,11 @@ it('an unknown reader verdict leaves cleanup incomplete', async () => {
   writeFileSync(settings, '');
   await expect(verifyPublicSettingsOff(settings, 'linux', silent)).rejects.toMatchObject({ code: 'EIO' });
 });
+
+it('the reader has the time it is given, not its own four seconds: the stop gives it what it has left (HB-1750)', async () => {
+  // A reader that would say "clear" after two seconds, given fifty milliseconds.
+  const slow = join(dir, 'slow-reader');
+  writeFileSync(slow, `#!${process.execPath}\nsetTimeout(() => console.log('clear'), 2000);\n`, { mode: 0o700 });
+  writeFileSync(settings, '');
+  await expect(verifyPublicSettingsOff(settings, 'linux', slow, 50)).rejects.toMatchObject({ killed: true });
+});

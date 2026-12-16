@@ -21,15 +21,13 @@ const CANNOT_REJECT: Record<string, string> = {
   'inflight.run': 'a coalescer run, handled where it is kept',
   // Their own bodies catch what can fail.
   'this.#reapOneShot': 'catches the docker call', 'this.#settleOneShot': 'catches every docker call, and its callback only notes the volume and resolves',
-  browsersNow: 'ends in .catch', syncDocsHeld: 'ends in .catch', runUsageSample: 'ends in .catch',
+  browsersNow: 'ends in .catch', syncDocsHeld: 'ends in .catch',
   // The app install and the timer passes are exercised below with a store that throws.
   runPendingApp: 'try/catch around each run',
   explainFailedCheckpoint: 'catches the send',
   'recentTracker.note': 'note() catches everything', 'opsPush.waiting': 'catches its sends; the rest only reads',
   'opsNotifier.notify': 'its chain ends in .catch',
   'worker.terminate': 'resolves once the worker has gone',
-  // void (async () => {...})() whose whole body is inside a try/catch.
-  'an async function in src/orchestrator/memory/compaction.ts': 'the summarise run: try/catch, and failed() catches its own',
   // Not a promise that matters: a Fastify reply is returned for chaining.
   reply: 'not a rejecting promise',
 };

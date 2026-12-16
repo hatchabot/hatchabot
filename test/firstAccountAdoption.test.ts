@@ -50,6 +50,7 @@ describe('the first account\'s adoption is tried again after a failure (HB-0548)
     const { store, adopt } = setup();
     let calls = 0;
     const counted = firstAccountAdoption({
+      adoption: store.adoption,
       adoptLocalOwnerData: (id, local, opts) => { calls++; return store.adoptLocalOwnerData(id, local, opts); },
       pinFirstAccount: (id) => store.pinFirstAccount(id),
       localOwnerHasData: () => store.localOwnerHasData(),
@@ -92,6 +93,7 @@ describe('the first account\'s adoption is tried again after a failure (HB-0548)
     let pinFails = true;
     let clock = 0;
     const adopt = firstAccountAdoption({
+      adoption: store.adoption,
       adoptLocalOwnerData: (id, local, opts) => store.adoptLocalOwnerData(id, local, opts),
       pinFirstAccount: (id) => { if (pinFails) throw new Error('made-up locked database'); return store.pinFirstAccount(id); },
       localOwnerHasData: () => store.localOwnerHasData(),
@@ -109,6 +111,7 @@ describe('the first account\'s adoption is tried again after a failure (HB-0548)
   it('what an account made while the store could not save its pin does not stop it, across a restart too', () => {
     const { store, log } = setup();
     const adopt = firstAccountAdoption({
+      adoption: store.adoption,
       adoptLocalOwnerData: (id, local, opts) => store.adoptLocalOwnerData(id, local, opts),
       pinFirstAccount: () => { throw new Error('made-up locked database'); },
       localOwnerHasData: () => store.localOwnerHasData(),
@@ -220,6 +223,7 @@ describe('the first account\'s adoption is tried again after a failure (HB-0548)
     const { store, logged, fail, heal } = setup();
     let clock = 0;
     const adopt = firstAccountAdoption({
+      adoption: store.adoption,
       adoptLocalOwnerData: (id, local, opts) => store.adoptLocalOwnerData(id, local, opts),
       pinFirstAccount: (id) => store.pinFirstAccount(id),
       localOwnerHasData: () => store.localOwnerHasData(),
@@ -265,6 +269,7 @@ describe('the first account\'s adoption is tried again after a failure (HB-0548)
     const { store } = setup();
     let busy = 0;
     const adopt = firstAccountAdoption({
+      adoption: store.adoption,
       adoptLocalOwnerData: (id, local, opts) => store.adoptLocalOwnerData(id, local, opts),
       pinFirstAccount: (id) => store.pinFirstAccount(id),
       localOwnerHasData: () => { if (store.getAgent('agent-test')!.ownerId !== 'dev-owner' && busy++ === 0) throw new Error('SQLITE_BUSY: made up'); return store.localOwnerHasData(); },
@@ -283,6 +288,7 @@ describe('the first account\'s adoption is tried again after a failure (HB-0548)
     store.insertLocalAccount({ id: 'acct-member', username: 'member', pwHash: 'h', pwSalt: 's', hostOwner: false, disabled: false, createdAt: 'now' });
     const calls: string[] = [];
     const adopt = firstAccountAdoption({
+      adoption: store.adoption,
       adoptLocalOwnerData: (id, local, opts) => { calls.push('adopt'); return store.adoptLocalOwnerData(id, local, opts); },
       pinFirstAccount: (id) => { calls.push('pin'); return store.pinFirstAccount(id); },
       localOwnerHasData: () => { calls.push('hasData'); return store.localOwnerHasData(); },

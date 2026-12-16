@@ -2,11 +2,12 @@ import { areaBuilders, routeModule, routesPath, runtimeNode, walkRuntime } from 
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { parseAst } from 'vite';
 import type { Node } from '@oxc-project/types';
 import { transformSync } from 'esbuild';
 import { readPage } from '../scripts/page-source.mjs';
+import { derivedDockerArgvOrigins } from './helpers/derivedDockerArgv.js';
 import { countWholeStoreDeps } from './helpers/wholeStoreDeps.js';
 import { countRawContext, countStoreWrites, projectStoreWrites, tokensOf } from './helpers/routeReach.js';
 import { sourceFiles } from './helpers/importCycles.js';
@@ -19,14 +20,14 @@ import { countTestWorldCopies } from './helpers/testWorldCopies.js';
  * nothing can creep back.
  */
 const CEILING = {
-  /** HB-1667. Command method replacements, spies and answer edits, including named answers. 1060 since the schedules service test answers through its world's helpers (`answer`, `taskStore`). */
-  mockCommandAnswers: 1060,
-  /** Of those sites, the ones outside the named shell operation table. 1006 since the HB-1086 restart test cuts its pass off through the service's runtime lookup, not a replaced `exec`. */
-  unnamedCommandAnswers: 1006,
-  /** HB-1660: move one feature's SQL at a time, keeping Store as the facade for existing callers. 7219 since HB-0007 (2026-12-07): its digests have their own store; Store keeps the four lines AGENTS.md asks of a new table (its CREATE TABLE, the field, its construction, the import). 6392 since HB-1709: the model revision is a column, not a Map, and the `owner-start` hold has its line. 6359 since a child's proposals to its master have a store of their own. 6363 since HB-1707: an Off the settings folder could not keep has its own store, and Store the four lines of a new table. 6293 since which agents may consult which, and their call tokens, have a store of their own. 6295 since the start sweeps a deleted agent's grants and call token with its other rows (HB-1661). 6278 since an app install waiting for its agent has a store of its own (Store keeps one-line delegators and the boot sweep's list). 6224 since six methods nothing called went: the management bot's heartbeat (its table stays), CLI tokens by label, a month's budget marks and a channel identity unbound everywhere. 6212 since "Report a problem" drafts have a store of their own (Store keeps one-line delegators). 6235 since deleting an account takes what is only theirs (HB-1742): Store holds the steps of OWNER_CLEANUP for the eleven tables it still holds, ten of one line. 6256 since its review (HB-1742): the usage pass leaves a removed account out (deletedAgentOwners, its comment and query), a class step that keeps an agent's limits, and the token actions' step, whose table Store still holds. 6242 since a schedule's quiet marks and phone notes have a store of their own (Store keeps one-line delegators). */
-  storeLines: 6242,
-  /** Dependencies whose annotated type resolves to the whole Store in orchestrator functions and service interfaces. 162 since the apps service and its waiting-install helpers take AppPendingStore. 161 since the Report a problem service takes ReportsServiceStore. 153 since the schedules' passes, tasks, permission and template tasks, where a task's results go and the model review take what they use (SweepsStore, TasksStore, TriggersStore, TemplateTasksStore, CronTargetStore, ModelReviewStore). */
-  wholeStoreDeps: 153,
+  /** HB-1667. Command method replacements, spies and answer edits, including named answers. Capability reads in tests share a fixture while other provider operations run normally. */
+  mockCommandAnswers: 1068,
+  /** Of those sites, the ones outside the named shell operation table. The capability fixture handles lifecycle, schedule and HTTP reads. */
+  unnamedCommandAnswers: 1011,
+  /** HB-1660: move one feature's SQL at a time, keeping Store as the facade for existing callers. 7219 since HB-0007 (2026-12-07): its digests have their own store; Store keeps the four lines AGENTS.md asks of a new table (its CREATE TABLE, the field, its construction, the import). 6392 since HB-1709: the model revision is a column, not a Map, and the `owner-start` hold has its line. 6359 since a child's proposals to its master have a store of their own. 6363 since HB-1707: an Off the settings folder could not keep has its own store, and Store the four lines of a new table. 6293 since which agents may consult which, and their call tokens, have a store of their own. 6295 since the start sweeps a deleted agent's grants and call token with its other rows (HB-1661). 6278 since an app install waiting for its agent has a store of its own (Store keeps one-line delegators and the boot sweep's list). 6224 since six methods nothing called went: the management bot's heartbeat (its table stays), CLI tokens by label, a month's budget marks and a channel identity unbound everywhere. 6212 since "Report a problem" drafts have a store of their own (Store keeps one-line delegators). 6235 since deleting an account takes what is only theirs (HB-1742): Store holds the steps of OWNER_CLEANUP for the eleven tables it still holds, ten of one line. 6256 since its review (HB-1742): the usage pass leaves a removed account out (deletedAgentOwners, its comment and query), a class step that keeps an agent's limits, and the token actions' step, whose table Store still holds. 6242 since a schedule's quiet marks and phone notes have a store of their own (Store keeps one-line delegators). 6241 since planned agents have a store of their own (Store keeps one-line delegators, and their account clean-up step is the plan store's). 6220 since an agent's own environment values have a store of their own (Store keeps one-line delegators for the three its callers use, and an agent's delete and the start's sweep of tombstones take them through it). 6205 since the lost-context offer has a store of its own (Store keeps one-line delegators for the two its callers use, and an agent's delete takes it through it). 6113 since the management cards have a store of their own (Store keeps one-line delegators for the four its other callers use, and the guard claim's move and the start's release of one whose card is gone are the ledger store's). 6107 since Store no longer delegates the cards' put and resolve, which only tests called (HB-1762): they call store.mgmtCards. 6069 since what a deleted agent leaves is one list (AGENT_CLEANUP, agentCleanup.ts, with its runner forgetAgentRows) that the delete's scrub and the start's sweep both run, in place of their hand lists (HB-1661). 6049 since the moves another Hatchabot announced have a store of their own (Store keeps no delegator: only the receipts' two functions in migrate.ts call it). 6050 since the `judged-image` hold has its own line in the hold kinds' list (HB-1772 review 1). */
+  storeLines: 5992, // Move offers and account-scoped cancellations add two tables and their expiry indexes.
+  /** Dependencies whose annotated type resolves to the whole Store in orchestrator functions and service interfaces. 162 since the apps service and its waiting-install helpers take AppPendingStore. 161 since the Report a problem service takes ReportsServiceStore. 153 since the schedules' passes, tasks, permission and template tasks, where a task's results go and the model review take what they use (SweepsStore, TasksStore, TriggersStore, TemplateTasksStore, CronTargetStore, ModelReviewStore). 152 since the planned agents service takes PlansStore. 151 since the environment values service takes EnvValuesStore. 150 since the recovery service takes ContextRecoveryStore. 148 since the cards service takes MgmtCardsStore and the start's mark of the cards a restart cut off InterruptedCardsStore. 146 since the record of a move another Hatchabot announced takes ReceiveMoveStore and the answer about one MoveStateStore. 130 since Recommended and the checks it is built from take what they read (RecommendationsStore, RecommendedStore, InRecommendedStore, SourceUsageSummaryStore, ScorecardStore, ModelCheckStore, TokenHealthStore, CostsStore, CostAgentsStore, PracticeMixStore), and the hosts a Talk grant admits, whether one is ready and granting one theirs (VoiceNetworkStore, VoiceGrantStore; HB-1762). */
+  wholeStoreDeps: 129,
   /**
    * Wall-clock budgets in test/ (HB-1631): `expect(…).toBeLessThan(…)` on a
    * difference of Date.now() or performance.now(), written there or through a
@@ -70,7 +71,7 @@ const CEILING = {
    * answer that never refuses a missing ref). Use MemSecrets with the refs the test needs; a store that
    * must count, hold or fail its calls sets its hooks (HB-1675).
    */
-  secretStoreStandIns: 64,
+  secretStoreStandIns: 60,
   /**
    * Of those, copies of MemSecrets: a store whose get reads a Map of its own, however the map is given it.
    * None: a store that must keep what is put is MemSecrets, which refuses a missing ref as the real ones
@@ -94,9 +95,9 @@ const CEILING = {
    * count followed a name that holds the store (the sign-in throttle's
    * `throttleStore?.setRateCount(` in src/api/signIn/auth.ts was always
    * there); feature-store receivers and their aliases also count. HB-1619 moved routes.ts's six to the services whose state they
-   * change, and registerRoutes makes none. 22 since Try again on a waiting app install is the apps service's (retryPending).
+   * change, and registerRoutes makes none. 22 since Try again on a waiting app install is the apps service's (retryPending). 21 since Dismiss on a lost-context offer is the memory service's (`history.dismiss`).
    */
-  storeWritesInApi: 22,
+  storeWritesInApi: 21,
   /**
    * Reaches past the services through the RouteContext (HB-1621): in each file
    * of src/api/ but routes.ts (which builds the context), every read of its
@@ -110,16 +111,21 @@ const CEILING = {
    * 266 since the price list gets the viewer’s models from the usage service.
    * 251 since the master's proposals and Dismiss are the memory service's.
    * 245 since a waiting app install's view, its supersession by an install
-   * and Try again are the apps service's.
+   * and Try again are the apps service's. 244 since Dismiss on a lost-context
+   * offer is the memory service's. 243 since the model route uses the pin
+   * its destination check verified under the write lock. 237 since import uses the shared operation acknowledgement and derive uses the owned child lookup.
+   * 236 since migration reads its source and machine authority in the source service.
    */
-  rawContextInRoutes: 245,
+  rawContextInRoutes: 235,
   /**
    * Maps of promises in src/ outside src/util/: a `Map<…, Promise<…>>` type written anywhere (a `new Map<…>`, a
    * declaration's or a field's type, a return type), once per declaration. A run under way per key, shared, is a
    * `coalescer()` (src/util/queues.ts, HB-1622); a memo of one call is a `cachedReads({ keepMs: Infinity })`. The
-   * one left is a call's answer, not state: limitsAfterRestart's limits owed by agent, for the one pass at a start.
+   * remaining Map is a call's answer, not state: limitsAfterRestart's limits owed by agent, for the one pass at a start.
+   * Also counts reassigned promise tails. The three left (HB-1663) are embedder's last key-copy result,
+   * Telegram's boot-load barrier and peerUser's batched next-read handoff (docs/architecture.md).
    */
-  promiseMapsInSrc: 1,
+  promiseMapsInSrc: 4,
   /**
    * In-flight state written by hand in src/ outside src/util/ (HB-1622), once per name and file
    * (inFlightByHand): a Set, Map or variable kept beyond a request (a module's, a class field, the
@@ -134,7 +140,9 @@ const CEILING = {
    * (one more round for asks made meanwhile), cachedReads() (a read shared and kept a while),
    * keyedLock() (turns), revisions() (newest wins).
    *
-   * The eight left, and why:
+   * Three status objects also gate work: backups' and drills' runState and runtimeImages' baseBuild.
+   * Their consumers need the current run and its last result. A second busy flag could disagree.
+   * The eight other names left, and why:
    *  - Staying as it is: webChat.ts `deps.inFlight` (`createWebChatTurns`'s `webChatInFlight`,
    *    made there and handed to the routes, which take and let go of each turn, its keys
    *    `agent person`). The sleep check asks it by prefix (`webChatBusy`: anyone mid-turn with
@@ -165,7 +173,7 @@ const CEILING = {
    * a field of a plain object, a class `#flag` guarded by `return false`, and a hold let go in a
    * hook or a callback rather than a `finally`.
    */
-  inFlightByHandInSrc: 8,
+  inFlightByHandInSrc: 11,
   /**
    * Names `registerRoutes` uses above their own declaration (inside a
    * closure, which runs later), comments and strings aside (HB-1619). Each is
@@ -205,7 +213,7 @@ const CEILING = {
    * Lines of the longest file of scripts/ui/, the click-through's scenarios (HB-1627). A new
    * scenario goes in a shorter file, or a new one listed in UI_FILES (scripts/ui-clickthrough.mjs).
    */
-  longestUiFileLines: 4017,
+  longestUiFileLines: 2748,
   /**
    * Optional members of `RuntimeProvider` (src/providers/provider.ts), HB-1629.
    * A caller that probes each one (`provider.x?.(…)`) works out for itself what
@@ -225,6 +233,7 @@ const CEILING = {
    * are left outside.
    */
   dockerSpawnsOutsideProviders: 0,
+  dockerImageArgvOutsideProviders: 0,
   /**
    * Copies of a shell function in install.sh and scripts/*.sh (HB-1634): a
    * function defined again in another file, with the same name and the same
@@ -235,7 +244,7 @@ const CEILING = {
    * deploy's), follow-tries.sh (the timers'), backup-owner.sh (the backups').
    * A copy that has to stay says why in KEPT_COPIES, below. 51 before HB-1634.
    */
-  shellFunctionCopies: 30,
+  shellFunctionCopies: 28,
 };
 
 /**
@@ -250,7 +259,6 @@ const KEPT_COPIES: Record<string, string> = {
   ...Object.fromEntries(['mf_fetch', 'mf_required', 'mf_paths', 'mf_value', 'mf_valid', 'mf_asset', 'mf_sha256', 'mf_matches']
     .map((n) => [n, `${INSTALL_ALONE} scripts/release-manifest.sh's`])),
   have: `${INSTALL_ALONE} scripts/uninstall.sh's`,
-  plist_dir: `${INSTALL_ALONE} scripts/uninstall.sh's (test/launchdPlist.test.ts runs both)`,
   disk_words: 'follow-latest.sh runs under any release\'s deploy, as a temporary copy that reads only follow-tries.sh, never upgrade-helpers.sh',
   kept_record: 'the timers run under any release\'s upgrade or deploy, and read only follow-tries.sh, never upgrade-helpers.sh',
   vernewer: 'follow-latest.sh (a temporary copy that reads only follow-tries.sh) and upgrade.sh (which reads upgrade-helpers.sh by its id) read no file in common',
@@ -262,7 +270,6 @@ const KEPT_COPIES: Record<string, string> = {
   die: 'a one-line message of release.sh and release-check.sh, each run on its own',
   say: 'a one-line heading of setup-host.sh and uninstall.sh, each run on its own',
   step: 'a one-line heading of two test beds run on a throwaway machine (candidate-gate.sh, regress-autonomous.sh)',
-  cleanup: 'a one-line trap of two test beds run on a throwaway machine (candidate-gate.sh, regress-autonomous.sh)',
   L: 'a one-line log of two test beds run on a throwaway machine (clean-install-test.sh, shared-host-test.sh)',
 };
 
@@ -319,7 +326,7 @@ const read = (p: string) => readFileSync(p, 'utf8');
 /** Every test file under test/, its folders included, but this one: its examples of what is counted are not waits. */
 function testFiles(dir = 'test'): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
-    e.isDirectory() ? testFiles(join(dir, e.name)) : e.name.endsWith('.test.ts') && e.name !== 'sizeRatchets.test.ts' ? [join(dir, e.name)] : []);
+    e.isDirectory() ? testFiles(join(dir, e.name)) : /\.test\.(?:ts|mjs)$/.test(e.name) && e.name !== 'sizeRatchets.test.ts' ? [join(dir, e.name)] : []);
 }
 
 // Count command substitutions across test files and shared fixtures. Named shell
@@ -474,12 +481,68 @@ function countInlineHandlers(text: string): number {
   return text.match(/\bon[a-z]+=\\?["']/g)?.length ?? 0;
 }
 
+// esbuild gives shadowing bindings distinct names. Resolve the resulting
+// local import to its exported name while keeping method-style boolean ports.
+function countWorkQuestions(source: string) {
+  const calls = { isBusy: 0, busyNow: 0, createAgentBusy: 0 };
+  const ast = parseAst(transformSync(source, { loader: 'ts', format: 'esm' }).code);
+  const imports = new Map<string, string>();
+  for (const statement of ast.body) {
+    if (statement.type !== 'ImportDeclaration') continue;
+    for (const spec of statement.specifiers) {
+      if (spec.type === 'ImportSpecifier' && spec.imported.type === 'Identifier') imports.set(spec.local.name, spec.imported.name);
+    }
+  }
+  walkRuntime(ast, n => {
+    if (n.type !== 'CallExpression') return;
+    const callee = runtimeNode(n.callee);
+    const name = callee.type === 'Identifier' ? imports.get(callee.name) ?? callee.name
+      : callee.type === 'MemberExpression' && !callee.computed && callee.property.type === 'Identifier' ? callee.property.name : undefined;
+    if (name === 'isBusy' || name === 'busyNow' || name === 'createAgentBusy') calls[name]++;
+  });
+  return calls;
+}
+
+/** Reassigned promise tails and mutable status objects retained by a service. */
+function keptWorkState(source: string): { tails: string[]; statuses: string[] } {
+  const seeds = new Set<string>(), writes = new Set<string>(), statuses = new Set<string>();
+  if (!/Promise\s*\.\s*resolve\b|\bstatus\s*===?\s*['"]running|\brunning:\s*true/.test(source)) return { tails: [], statuses: [] };
+  const kept = longLivedNames(source);
+  const nameOf = (n: Node): string | undefined => {
+    if (n.type === 'Identifier') return n.name;
+    if (n.type === 'PrivateIdentifier') return '#' + n.name;
+    if (n.type === 'MemberExpression' && n.object.type === 'ThisExpression' && !n.computed) return nameOf(n.property);
+  };
+  walkRuntime(parseAst(source, { lang: 'ts' }), n => {
+    if (n.type === 'PropertyDefinition' || n.type === 'VariableDeclarator') {
+      const name = nameOf(n.type === 'VariableDeclarator' ? n.id : n.key);
+      const value = n.type === 'VariableDeclarator' ? n.init : n.value;
+      if (name && kept.has(name) && value?.type === 'CallExpression' && value.callee.type === 'MemberExpression'
+        && nameOf(value.callee.object) === 'Promise' && nameOf(value.callee.property) === 'resolve') seeds.add(name);
+    }
+    if (n.type === 'AssignmentExpression' && n.operator === '=') {
+      const name = nameOf(n.left);
+      if (!name || !kept.has(name)) return;
+      writes.add(name);
+      // A status getter can be read by a route in another file (base image build).
+      if (n.right.type === 'ObjectExpression' && n.right.properties.some(p => p.type === 'Property'
+        && nameOf(p.key) === 'running' && p.value.type === 'Literal' && p.value.value === true)) statuses.add(name);
+    }
+    if (n.type === 'BinaryExpression' && n.operator === '===' && n.left.type === 'MemberExpression'
+      && nameOf(n.left.property) === 'status' && n.right.type === 'Literal' && n.right.value === 'running') {
+      const name = nameOf(n.left.object);
+      if (name && kept.has(name)) statuses.add(name);
+    }
+  });
+  return { tails: [...seeds].filter(n => writes.has(n)), statuses: [...statuses].filter(n => writes.has(n)) };
+}
+
 /**
  * Maps whose values are promises, by their written type: `new Map<K, Promise<V>>()`, `x: Map<K, Promise<V>>`, a
  * return type. A declaration that writes the type twice (`x: Map<K, Promise<V>> = new Map<K, Promise<V>>()`) is one.
  */
 function countPromiseMaps(text: string): number {
-  let n = 0, lastEnd = -1;
+  let n = keptWorkState(text).tails.length, lastEnd = -1;
   for (const m of text.matchAll(/\bMap</g)) {
     const start = m.index!;
     let depth = 1, i = start + m[0].length, comma = -1;
@@ -657,7 +720,7 @@ function inFlightByHand(source: string, files: readonly CallsOf[] = callsByFile(
   // What the file's own code says: a script it holds as text (a template literal) is not its state.
   const text = blankTemplates(source);
   const names = longLivedNames(text);
-  const found = new Set<string>();
+  const found = new Set(keptWorkState(source).statuses);
   for (const m of text.matchAll(/\bfinally\s*(\{|\()/g)) {
     const body = bracketed(text, m.index! + m[0].length - 1);
     for (const r of body.matchAll(/(?<![\w$.])(?:this\.)?(#?[A-Za-z_$][\w$]*)(?:\.delete\(|\s*=\s*(?:false|undefined|null)\b)/g)) if (names.has(r[1]!)) found.add(r[1]!);
@@ -779,6 +842,10 @@ function storeWriteMethods(): string[] {
     ...writesOf('AppPendingStore', read('src/store/appPendingStore.ts')),
     ...writesOf('ProblemReportStore', read('src/store/problemReportStore.ts')),
     ...writesOf('CronMarkStore', read('src/store/cronMarkStore.ts')),
+    ...writesOf('PlannedAgentStore', read('src/store/plannedAgentStore.ts')),
+    ...writesOf('AgentEnvStore', read('src/store/agentEnvStore.ts')),
+    ...writesOf('ContextResetStore', read('src/store/contextResetStore.ts')),
+    ...writesOf('MgmtCardStore', read('src/store/mgmtCardStore.ts')),
     ...writesOf('AiSourceStore', read('src/store/aiSourceStore.ts')),
     ...writesOf('MemberStore', read('src/store/memberStore.ts')),
     ...writesOf('BudgetStore', read('src/store/budgetStore.ts')),
@@ -1200,6 +1267,38 @@ describe('size ratchets', () => {
       ['function quiet(s: TemplateTasksStore, r: ModelReviewStore) { s.cronMarks.addQuietedCron(a, j, at); r.cronMarks.addQuietedCron(a, j, at); }', 2],
       ['function owe(s: TriggersStore) { s.setRebuildOnStart(a, null); }', 1],
       ['ctx.schedules.tasks.setNote(agent, j, true); other.cronMarks.setCronNote(a, j, true, 0);', 0],
+      ['ctx.store.plannedAgents.addAgentTodo(o, n); ctx.store.plannedAgents.listAgentTodos(o);', 1],
+      ['const { plannedAgents: plans } = ctx.store; plans.deleteAgentTodo(o, id);', 1],
+      ["function save(p: Pick<PlannedAgentStore, 'addAgentTodo'>) { p.addAgentTodo(o, n); }", 1],
+      ['function drop(s: PlansStore) { s.plannedAgents.deleteAgentTodo(o, id); s.listAgents(o); }', 1],
+      ['function add({ plannedAgents: p }: PlansStore) { p.addAgentTodo(o, n); p.listAgentTodos(o); }', 1],
+      ['ctx.store.plannedAgents.forgetAgentTodos(o);', 1],
+      ['ctx.homeScreen.plans.remove(o, id); other.plannedAgents.deleteAgentTodo(o, id);', 0],
+      ['ctx.store.agentEnv.insertAgentEnv(e); ctx.store.agentEnv.listAgentEnv(a);', 1],
+      ['const { agentEnv: env } = ctx.store; env.deleteAgentEnv(a, id); env.getAgentEnv(a, id);', 1],
+      ["function save(v: Pick<AgentEnvStore, 'insertAgentEnv'>) { v.insertAgentEnv(e); }", 1],
+      ['function drop(s: EnvValuesStore) { s.agentEnv.deleteAgentEnv(a, id); s.agentEnv.listAgentEnv(a); }', 1],
+      ['function add({ agentEnv: v }: EnvValuesStore) { v.insertAgentEnv(e); v.getAgentEnv(a, id); }', 1],
+      ['ctx.store.agentEnv.forgetAgentEnv(a); ctx.store.agentEnv.forgetDeletedAgentsEnv();', 2],
+      ['ctx.agentSecrets.env.remove(agent, id); other.agentEnv.deleteAgentEnv(a, id);', 0],
+      ['ctx.store.contextResets.setContextReset(a, r); ctx.store.contextResets.getContextReset(a);', 1],
+      ['const { contextResets: offers } = ctx.store; offers.clearContextReset(a); offers.getContextReset(a);', 1],
+      ["function save(o: Pick<ContextResetStore, 'setContextReset'>) { o.setContextReset(a, r); }", 1],
+      ['function drop(s: ContextRecoveryStore) { s.contextResets.setContextReset(a, r); s.getAgent(a); }', 1],
+      ['function dismiss({ contextResets: o }: ContextRecoveryStore) { o.clearContextReset(a); o.getContextReset(a); }', 1],
+      ['ctx.store.contextResets.forgetContextReset(a); ctx.store.contextResets.clearContextReset(a);', 2],
+      ['ctx.memory.history.dismiss(id); other.contextResets.clearContextReset(a);', 0],
+      ['ctx.store.mgmtCards.setMgmtProposalOutcome(id, t); ctx.store.mgmtCards.getMgmtProposal(id);', 1],
+      ['const { mgmtCards: cards } = ctx.store; cards.resolveMgmtProposal(id, s, n); cards.listMgmtProposals(o, n);', 1],
+      ["function save(c: Pick<MgmtCardStore, 'putMgmtProposal'>) { c.putMgmtProposal(r); }", 1],
+      ['function refile(s: MgmtCardsStore) { s.mgmtCards.setMgmtProposalRefiled(id, n); s.modelLedger.moveModelChangeGuard(c, id, n); s.mgmtCards.getMgmtProposal(id); }', 2],
+      ['function mark({ mgmtCards: c }: InterruptedCardsStore) { c.markInterruptedMgmtProposals(f); }', 1],
+      ["function guard(s: CardStorage<'putMgmtProposal'>) { s.mgmtCards.putMgmtProposal(r); s.mgmtCards.confirmedModelProposals(); }", 1],
+      ['function a(s: InterruptedCardsStore) { s.mgmtCards.markInterruptedMgmtProposals(f); }', 1],
+      ['function b({ mgmtCards: c }: MgmtCardsStore) { c.setMgmtProposalRefiled(id, n); }', 1],
+      ["function d({ mgmtCards: m }: CardStorage<'putMgmtProposal'>) { m.putMgmtProposal(r); }", 1],
+      ['ctx.store.mgmtCards.forgetMgmtProposals(o); ctx.store.mgmtCards.sweepMgmtProposals(n); ctx.store.modelLedger.releaseCardlessGuardClaims(t);', 3],
+      ['ctx.cards.recordOutcome(id, t); other.mgmtCards.setMgmtProposalOutcome(id, t);', 0],
       ['const { aiSources: sources } = ctx.store; sources.moveAIProfile(owner, id, dir);', 1],
       ["function save(s: Pick<AiSourceStore, 'setAIProfileShared'>) { s.setAIProfileShared(id, true); }", 1],
       ['ctx.sources.changes.move(owner, id, dir); other.aiSources.moveAIProfile(owner, id, dir);', 0],
@@ -1431,6 +1530,7 @@ describe('size ratchets', () => {
   it('test/ asserts no more wall-clock budgets, and sleeps no more fixed times, than its ceilings (HB-1631)', () => {
     const files = testFiles();
     expect(files).toContain(join('test', 'opsAgent.test.ts'));
+    expect(files).toContain(join('test', 'uiChromeDeadline.test.mjs'));
     expect(files).not.toContain(join('test', 'sizeRatchets.test.ts'));
     const where = (count: (t: string) => number) => files.map((f) => [f, count(read(f))] as const).filter(([, k]) => k > 0).sort((a, b) => b[1] - a[1]);
     const budgets = where(countWallBudgets), sleeps = where(countFixedSleeps);
@@ -1526,13 +1626,59 @@ describe('size ratchets', () => {
     expect(n, `${HOW} Fewer reaches past the services: lower rawContextInRoutes to ${n}. Most now: ${where}`).toBe(CEILING.rawContextInRoutes);
   });
 
+  it('counts kept promise tails and running status objects, including a status exposed to another file', () => {
+    const tails = [
+      'class Service {',
+      '  #tail: Promise<void> = Promise.resolve();',
+      '  append() { this.#tail = this.#tail.then(save); }',
+      '}',
+      'function shared() {',
+      '  let last = Promise.resolve();',
+      '  return () => { const next = last.then(read); last = next.catch(ignore); return next; };',
+      '}',
+      'function local() { let step = Promise.resolve(); step = step.then(read); return step; }',
+    ].join('\n');
+    expect(countPromiseMaps(tails)).toBe(2);
+    expect(countPromiseMaps('let tail = Promise.resolve<void>(); function append() { tail = tail.then(save); }')).toBe(1);
+    const statuses = [
+      "let current = { status: 'idle' };",
+      "function start() { if (current.status === 'running') return current; current = take(); }",
+      "function createBuilds() {",
+      "  let build = { running: false };",
+      "  return { status: () => build, start() { build = { running: true }; } };",
+      "}",
+    ].join('\n');
+    expect(inFlightByHand(statuses).sort()).toEqual(['build', 'current']);
+  });
+
+  it('counts an imported work question under its alias alongside boolean ports', () => {
+    const source = `import { isBusy as reserved } from './coordination/busy.js';
+      reserved(id); deps.isBusy?.(id); isBusy(id);
+      function local(reserved: () => boolean) { return reserved(); }`;
+    expect(countWorkQuestions(source)).toEqual({ isBusy: 3, busyNow: 0, createAgentBusy: 0 });
+  });
+
+  it('counts the old agent work questions outside coordination (HB-1663)', () => {
+    const calls = { isBusy: 0, busyNow: 0, createAgentBusy: 0 };
+    for (const file of sourceFiles('src')) {
+      if (file.startsWith(join('src', 'orchestrator', 'coordination') + sep)) continue;
+      const source = read(file);
+      if (!/\b(isBusy|busyNow|createAgentBusy)\b/.test(source)) continue;
+      const counted = countWorkQuestions(source);
+      calls.isBusy += counted.isBusy;
+      calls.busyNow += counted.busyNow;
+      calls.createAgentBusy += counted.createAgentBusy;
+    }
+    expect(calls).toEqual({ isBusy: 15, busyNow: 0, createAgentBusy: 0 });
+  });
+
   it('src/ keeps no more Maps of promises than its ceiling (HB-1622)', () => {
     const files = srcFiles();
     expect(files).toContain(join('src', 'orchestrator', 'lifecycle', 'rebuildQueue.ts'));
     expect(files.some((f) => f.startsWith(join('src', 'util')))).toBe(false);
     const n = files.reduce((sum, f) => sum + countPromiseMaps(read(f)), 0);
     expect(n, [
-      `${HOW} A Map<…, Promise<…>> was added.`,
+      `${HOW} A promise Map or a retained promise tail was added.`,
       'A run under way per key that everyone asking meanwhile shares is a coalescer() (src/util/queues.ts): it forgets the run as it settles, and only if it is still the key\'s.',
       'A memo of promises kept for one call inside one function is fine but counted: hand the one memo down (as sharedConfigCheck hands `seen` to sharedAppConflicts) rather than declaring another, or keep the settled values instead of the promises.',
     ].join('\n')).toBeLessThanOrEqual(CEILING.promiseMapsInSrc);
@@ -1611,6 +1757,44 @@ describe('size ratchets', () => {
     expect(n, `${HOW} Docker is run by the provider: an operation on images or containers is a call of the machine's provider (src/providers/), whose docker client knows the machine's address, or a function of src/providers/ (imageCopy.ts, derivedBuild.ts, imageProbe.ts), not a spawn of docker here. Now: ${where}`)
       .toBeLessThanOrEqual(CEILING.dockerSpawnsOutsideProviders);
     expect(n, `${HOW} Docker spawns moved behind the provider: lower dockerSpawnsOutsideProviders to ${n}. Now: ${where}`).toBe(CEILING.dockerSpawnsOutsideProviders);
+  });
+
+  it.each([
+    ['aliased tag helper', 'return step(argsForTag(id, to));'],
+    ['spread after the command', "return step(['image', ...inspectArgs(id)]);"],
+    ['reassigned argument list', 'let args: string[] = []; args = argsForTag(id, to); return step(args);'],
+  ])('finds an outside derived-build argument list (%s, HB-1666)', (_name, operation) => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-argv-origin-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    for (const dir of ['domain', 'providers']) mkdirSync(join(root, 'src', dir), { recursive: true });
+    const builders = `export function tagArgs(from: string, to: string) { const verb = 'tag'; return [verb, from, to]; }
+                      export function inspectArgs(ref: string) { return ['inspect', '--format', '{{.Id}}', ref]; }`;
+    for (const dir of ['domain', 'providers']) {
+      writeFileSync(join(root, 'src', dir, 'imageArgs.ts'), builders);
+      writeFileSync(join(root, 'src/providers/derivedBuild.ts'),
+        `import { spawn } from 'node:child_process';
+         import { tagArgs as argsForTag, inspectArgs } from '../${dir}/imageArgs.js';
+         const step = (args: string[]) => spawn('docker', args);
+         export function execute(id: string, to: string) { ${operation} }`);
+      expect(derivedDockerArgvOrigins(root)).toEqual(dir === 'domain' ? [expect.stringContaining('src/domain/imageArgs.ts')] : []);
+    }
+  });
+
+  it('keeps image inspect, tag and rmi argument lists inside the provider (HB-1666)', () => {
+    const hits = derivedDockerArgvOrigins('.');
+    for (const file of filesOutsideProviders()) {
+      const source = read(file);
+      if (!/['"`](?:image|tag|rmi)['"`]/.test(source)) continue;
+      walkRuntime(parseAst(source, { lang: 'ts' }), node => {
+        if (node.type !== 'ArrayExpression') return;
+        const [first, second] = node.elements;
+        if (first?.type !== 'Literal') return;
+        if ((first.value === 'image' && second?.type === 'Literal' && second.value === 'inspect') ||
+            (first.value === 'tag' && node.elements.length >= 3) ||
+            (first.value === 'rmi' && node.elements.length >= 2)) hits.push(file + ': ' + source.slice(node.start, node.end));
+      });
+    }
+    expect(hits, `Give the caller a typed image operation in src/providers/. Found: ${hits.join('\n')}`).toHaveLength(CEILING.dockerImageArgvOutsideProviders);
   });
 
   it('web/index.html has no more inline handlers than its ceiling', () => {

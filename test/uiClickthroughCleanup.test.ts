@@ -31,6 +31,10 @@ function world(mode: 'report' | 'fail' | 'hang') {
   // stderr (its own, inherited) open, and so the test's wait for it, the 120 s through: longer than the
   // test is given, so a harness that waited for it never ends in time, however fast the machine.
   writeFileSync(cli, `#!/usr/bin/env bash
+if [ "$1" = context ]; then echo unix:///fixture/engine; exit; fi
+[ "$1" = --host ] && [ "$2" = unix:///fixture/engine ] || exit 98
+shift 2
+[ "$1" = rm ] && exit 0
 trap 'kill $! 2>/dev/null; : > ${JSON.stringify(join(mark, 'stopped'))}; exit 143' TERM INT
 : > ${JSON.stringify(join(mark, 'started'))}
 case ${JSON.stringify(mode)} in
@@ -57,7 +61,7 @@ describe('the click-through harness removes its work folder however it ends (HB-
     expect(ran.left()).toEqual([]);
     const failed = world('fail');
     expect((await failed.ended).code, failed.out()).toBe(1);
-    expect(failed.out()).toContain('the page never reported');
+    expect(failed.out()).toContain('desktop Chrome client exited (1)');
     expect(failed.left()).toEqual([]);
   });
 

@@ -1,3 +1,4 @@
+import { ownerReplyFor } from '../ownerReplies.js';
 import type { PublicAccessApi } from '../publicAccess.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -57,7 +58,7 @@ const CreateAgent = z.object({
  * `ctx.agentEdits`).
  */
 export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext, api: Pick<PublicAccessApi, 'stepUpRefusal'> | undefined): void {
-  const { store, trace, ownedAgent, visibleAgent, ownsLocalHost, movedAway, busyNow, heldOnDocker, publicAgent, capProblem, capRowMade, holdOnce, kickProvision, kickRebuild, oweRebuild, recordLedger } = ctx;
+  const { store, trace, ownedAgent, visibleAgent, ownsLocalHost, movedAway, refuseAgentWork, heldOnDocker, publicAgent, capProblem, capRowMade, holdOnce, kickProvision, kickRebuild, oweRebuild, recordLedger } = ctx;
   const { startStopped, stopRunning, hibernate, wake, sleepView, allowEmptyHere } = ctx.lifecycle.power;
   const { records } = ctx.lifecycle;
 
@@ -92,7 +93,8 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     // conversations stay behind the per-agent ownership checks as always.
     const all = req.query.all === '1';
     if (all && !ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
-    return ctx.lifecycle.list.view(ownerIdOf(req), { all, machineOwner: () => ownsLocalHost(req) });
+    const tiles = await ctx.lifecycle.list.view(ownerIdOf(req), { all, machineOwner: () => ownsLocalHost(req) });
+    return tiles ?? reply.code(403).send({ error: MACHINE_OWNER_ONLY });
   });
 
   app.get<{ Params: { id: string } }>('/v1/agents/:id', async (req, reply) => {
@@ -119,13 +121,14 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     if (movedAway(agent, reply)) return reply;
     // A second tap while the first is still saving its conversation.
     if (records.isArchiving(agent.id)) return reply.code(409).send({ error: 'It is already being archived.' });
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     if (!canTransition(agent.state, 'ARCHIVED')) {
       return reply.code(409).send({ error: `Cannot archive while ${agent.state.toLowerCase()}.` });
     }
     const checkpoint = req.body?.checkpoint === true && agent.state === 'RUNNING' && !!agent.runtimeRef;
     // The marker, the waits and the archive (agentRecords.ts archive). Its
     // answer is made before the marker goes.
+    ownerReplyFor(req, agent.id);
     const archived = await records.archive(agent, { checkpoint, requestedBy: ownerIdOf(req) }, ({ checkpointWarning, botReturn }) =>
       // Done: the marker (cleared below) is not part of the answer. Where its
       // bot went, as it happened (HB-0476): null when it had none to give back.
@@ -143,17 +146,19 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     if (movedAway(agent, reply)) return reply;
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     if (agent.state !== 'ARCHIVED') {
       return reply.code(409).send({ error: 'That agent is not archived.' });
     }
     if (heldOnDocker(agent, reply)) return reply;
     if (!holdOnce(req, `restore:${agent.id}`)) return reply.code(409).send({ error: 'It is already being brought back.' });
     // Its parked bots, PROVISIONING, then setup (agentRecords.ts restore).
+    ownerReplyFor(req, agent.id);
     const restored = await records.restore(agent, () => publicAgent(store.getAgent(agent.id)!, ownerIdOf(req)));
+    if (!restored.ok) return reply.code(restored.status).send({ error: restored.error });
     // Counted by its own row again, not beside the request's place (HB-1121).
     capRowMade(req);
-    return reply.code(202).send(restored);
+    return reply.code(202).send(restored.value);
   });
 
   type DeleteRoute = { Params: { id: string }; Querystring: { recycleBot?: string } };
@@ -176,8 +181,9 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     // A migrate/adopt/import mid-flight: refuse rather than wait — those run
     // for minutes, and purging the volume under an in-progress export is loss.
     // An adopt held on a torn copy is not one: its files go with the volume.
-    if (busyNow(agent, reply, { deleting: true })) return reply;
+    if (refuseAgentWork(agent, reply, { deleting: true })) return reply;
     // The waits, the teardown and the tombstone (agentRecords.ts remove).
+    ownerReplyFor(req, agent.id);
     const gone = await records.remove(agent, { recycleBot: req.query.recycleBot }, (tombstone) => publicAgent(tombstone, ownerIdOf(req)));
     return gone.ok ? gone.value : reply.code(gone.status).send({ error: gone.error });
   };
@@ -251,6 +257,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
   app.post<{ Params: { id: string } }>('/v1/operations/:id/recover', async (req, reply) => {
     const op = ownedOperation(req, req.params.id);
     if (!op) return reply.code(404).send({ error: 'Not found' });
+    ownerReplyFor(req, op.agentId!);
     const action = RecoverBody.safeParse(req.body);
     if (!action.success) return reply.code(400).send({ error: 'Say which choice: { "action": "…" } (one of the operation\'s recovery actions).' });
     trace(op.agentId!)('op.recover', { op: op.id, action: action.data.action });
@@ -271,7 +278,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
       const agent = ownedAgent(req, req.params.id);
       if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
       if (movedAway(agent, reply)) return reply;
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
         return reply.code(409).send({ error: `Cannot rebuild while ${agent.state}` });
       }
@@ -306,10 +313,12 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     if (movedAway(agent, reply)) return reply;
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     // A Retry while this machine's Docker has none of its agents would make an empty volume under its name (HB-1733).
     if (heldOnDocker(agent, reply)) return reply;
-    kickProvision(agent.id);
+    if (agent.state === 'FAILED' && agent.runtimeRef && agent.rebuildOnStart) {
+      if (!kickRebuild(agent.id)) return reply.code(409).send({ error: 'Another operation is already running on this agent.' });
+    } else kickProvision(agent.id);
     return reply.code(202).send(publicAgent(store.getAgent(agent.id)!, ownerIdOf(req)));
   });
 
@@ -324,20 +333,22 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     if (movedAway(agent, reply)) return reply;
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     if (!RebuildEmptyBody.safeParse(req.body).success) {
       return reply.code(400).send({ error: 'Say yes in the body ({ "confirm": true }): its next setup or rebuild makes a new, empty volume here, and what was in its volume is not brought back.' });
     }
     if (!allowEmptyHere(agent.id)) return reply.code(409).send({ error: 'It is not held: Hatchabot\'s Docker has its volume, or it was never held. Use Retry or Rebuild.' });
     const kicked = agent.state === 'RUNNING' || agent.state === 'STOPPED' ? kickRebuild(agent.id)
       : agent.state === 'FAILED' || agent.state === 'PROVISIONING' ? (kickProvision(agent.id), true) : false;
-    return reply.code(202).send({ ...publicAgent(ownedAgent(req, agent.id) ?? agent, ownerIdOf(req)), rebuilding: kicked });
+    const now = ownedAgent(req, agent.id);
+    if (!now) return reply.code(404).send({ error: 'Not found' });
+    return reply.code(202).send({ ...publicAgent(now, ownerIdOf(req)), rebuilding: kicked });
   });
 
   app.post<{ Params: { id: string } }>('/v1/agents/:id/stop', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     // Guard the transition here so a mid-rebuild stop is a 409, not a 500.
     if (agent.state !== 'RUNNING') {
       return reply.code(409).send({ error: `Cannot stop while ${agent.state}` });
@@ -346,6 +357,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     // made while the lock is held, and the starts a restart left owed on it
     // are settled there too (HB-0980): stopped on purpose, they are not to undo it.
     try {
+      ownerReplyFor(req, agent.id);
       const stopped = await stopRunning(agent.id, (now: Agent) => publicAgent(now, ownerIdOf(req)));
       if (!stopped.ok) return reply.code(409).send({ error: stopped.error });
       return stopped.value;
@@ -358,8 +370,9 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
   app.post<{ Params: { id: string } }>('/v1/agents/:id/start', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
+    ownerReplyFor(req, agent.id);
     if (movedAway(agent, reply)) return reply;
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply, { ownerRequired: true })) return reply;
     if (agent.state !== 'STOPPED') {
       return reply.code(409).send({ error: `Cannot start while ${agent.state}` });
     }
@@ -374,7 +387,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
     if (movedAway(agent, reply)) return reply;
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     if (agent.state !== 'RUNNING') return reply.code(409).send({ error: `Cannot put it to sleep while ${agent.state}` });
     if (agent.ops) return reply.code(409).send({ error: 'The management agent stays up: it carries your notifications.' });
     // By hand, the idle rule does not apply — the owner knows. The chat-app and
@@ -385,6 +398,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     // (hibernateAgent): read here first, a task added meanwhile was put to
     // sleep with it (audit #055).
     try {
+      ownerReplyFor(req, agent.id);
       return publicAgent(await hibernate(agent, 'by hand'), ownerIdOf(req));
     } catch (err) {
       if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
@@ -399,10 +413,11 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
     if (movedAway(agent, reply)) return reply;
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     if (!agent.hibernatedAt) return reply.code(409).send({ error: 'It is not asleep.' });
     // A "Rebuild here, empty" not made yet is refused too: wakeAgent wakes no held agent (HB-1733 review 2).
     if (heldOnDocker(agent, reply, 'wake')) return reply;
+    ownerReplyFor(req, agent.id);
     return publicAgent(await wake(agent, 'by hand'), ownerIdOf(req));
   });
   /** What the idle rule would do with this agent now — for the app's "Asleep" explanations. */
@@ -424,6 +439,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
     async (req, reply) => {
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
+      ownerReplyFor(req, agent.id);
       const ledgerBefore = snapshotModels(store, [agent.id]);
       const parsed = AgentEditBody.safeParse(req.body ?? {});
       if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });

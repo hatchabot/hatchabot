@@ -1,7 +1,9 @@
+import { AdoptionBusyError } from '../util/adoptionBarrier.js';
 import type { AppShutdown } from '../util/appShutdown.js';
 import http from 'node:http';
 import net from 'node:net';
 import { underWay } from '../util/queues.js';
+import { waitWithBackoff, type BackoffWait } from '../util/backoffWait.js';
 
 /**
  * The management agent's only way out of its jail (docs/ops-agent-design.md).
@@ -104,6 +106,8 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
     // Streamable HTTP without a server-initiated stream: POST only.
     if (req.method !== 'POST') return send(405, { error: 'POST only' });
 
+    let closed = req.destroyed;
+    req.once('close', () => { closed = true; });
     const handle = async () => {
       // Only a management agent's own doorman may use the door: anything else
       // on this machine is turned away before its key is looked at
@@ -116,6 +120,8 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
       }
 
       const body = await new Promise<Buffer | undefined>((resolve) => {
+        if (closed || req.destroyed) { resolve(undefined); return; }
+        req.once('close', () => resolve(undefined));
         const chunks: Buffer[] = [];
         let size = 0;
         req.on('data', (c: Buffer) => {
@@ -150,7 +156,8 @@ export function createOpsServer(handlers: OpsHandlers): http.Server {
         return send(500, { error: 'Internal error' });
       }
     };
-    void (handlers.shutdown ? handlers.shutdown.run(handle) : handle()).catch((err) => { // an answer that cannot be written (headers sent, then a body that will not serialize): not the process's end (HB-0374)
+    void (handlers.shutdown ? handlers.shutdown.request(handle) : handle()).catch((err) => { // an answer that cannot be written (headers sent, then a body that will not serialize): not the process's end (HB-0374)
+      if (err instanceof AdoptionBusyError) return send(503);
       log('ops.mcp_error', { error: String((err as Error)?.message ?? err).slice(0, 300) });
       res.destroy();
     });
@@ -271,9 +278,10 @@ export interface OpsListener {
    * where the door listens and how many waits it took (more than none: Docker
    * may have started a manager that asked for its tools while the door was
    * closed, and the boot restarts them), or undefined once Hatchabot stopped
-   * first; rejects when the door could not listen. `wait`: other times (tests).
+   * first; rejects when the door could not listen. `waiting` lets boot recovery
+   * proceed during the wait. Tests can shorten the backoff.
    */
-  openWhenReadable(machine: OpsDoorMachine | undefined, wait?: { firstMs?: number; maxMs?: number }): Promise<{ host: string; port: number; waits: number } | undefined>;
+  openWhenReadable(machine: OpsDoorMachine | undefined, wait?: Pick<BackoffWait, 'firstMs' | 'maxMs' | 'waiting'>): Promise<{ host: string; port: number; waits: number } | undefined>;
   /**
    * Where the door ended up listening ('' until it is open). `127.0.0.1`
    * means no Docker address could be bound — Docker Desktop — and a doorman
@@ -281,6 +289,8 @@ export interface OpsListener {
    * source address. See `loopbackDoorman`.
    */
   boundHost(): string;
+  /** When this listener actually bound, including an open by a manager build during boot backoff. */
+  openedAt(): string | undefined;
   /** `loopbackDoorman` for this door: where it is bound now. */
   loopbackDoorman(ip: string, env?: NodeJS.ProcessEnv): boolean;
 }
@@ -302,8 +312,9 @@ export const OPS_DOOR_UNOPENED = 'Hatchabot could not open the management agent�
  * could not be asked. Nothing was settled: the next open reads again. Making
  * or building a manager is refused with the door's message, and the read's
  * own words for a person after it when it has some ("Docker did not answer.
- * Try again once it is running.", "Docker is not available on this host.");
- * the boot waits and opens again (`openWhenReadable`).
+ * Try again once it is running.", or, for a docker client the service cannot
+ * run, `clientUnrunWords` in localDockerProvider.ts, HB-1721); the boot
+ * waits and opens again (`openWhenReadable`).
  */
 export class OpsDoorUnread extends Error {
   readonly userMessage: string;
@@ -357,6 +368,7 @@ export const NO_OPS_DOOR: OpsDoor = Object.freeze({
 export function createOpsListener(handlers: OpsHandlers): OpsListener {
   let started: Promise<{ host: string; port: number }> | undefined;
   let boundHost = '';
+  let openedAt: string | undefined;
   const open = async (machine: OpsDoorMachine | undefined): Promise<{ host: string; port: number }> => {
     if (handlers.shutdown?.stopping) throw new Error('Hatchabot is stopping');
     if (started) return started;
@@ -403,6 +415,7 @@ export function createOpsListener(handlers: OpsHandlers): OpsListener {
         await closed;
         started = undefined;
         boundHost = '';
+        openedAt = undefined;
       };
       if (handlers.shutdown?.stopping) {
         await close();
@@ -410,6 +423,7 @@ export function createOpsListener(handlers: OpsHandlers): OpsListener {
       }
       handlers.shutdown?.onStop('ops listener', close);
       boundHost = host;
+      openedAt = new Date().toISOString();
       // With port 0 the kernel picked one: report what it actually bound.
       const bound = raw.address();
       const actualPort = typeof bound === 'object' && bound ? bound.port : port;
@@ -420,26 +434,28 @@ export function createOpsListener(handlers: OpsHandlers): OpsListener {
     started = (owner ? owner.run(listen) : listen()).catch((err) => { started = undefined; throw err; });
     return started;
   };
-  const openWhenReadable = async (machine: OpsDoorMachine | undefined, wait: { firstMs?: number; maxMs?: number } = {}) => {
+  // The backoff and the end at a stop are the shared wait's (HB-1725).
+  const openWhenReadable = async (machine: OpsDoorMachine | undefined, wait: Pick<BackoffWait, 'firstMs' | 'maxMs' | 'waiting'> = {}) => {
     const owner = handlers.shutdown;
     const log = handlers.log ?? (() => {});
-    const firstMs = wait.firstMs ?? 1000, maxMs = wait.maxMs ?? 10_000;
-    let waits = 0;
-    while (!owner?.stopping) {
+    let at: { host: string; port: number } | undefined;
+    let unread: OpsDoorUnread | undefined;
+    const { waits } = await waitWithBackoff(owner, async () => {
       try {
-        const at = await open(machine);
-        if (waits) log('ops.door_wait_ended', { opened: true, host: at.host, waits });
-        return { ...at, waits };
+        at = await open(machine);
+        return true;
       } catch (err) {
-        if (owner?.stopping) break;
+        if (owner?.stopping) return false;
         // Only a gateway that could not be read is waited out: a door that
         // could not listen says so to the boot, as before.
         if (!(err instanceof OpsDoorUnread)) throw err;
-        if (!waits) log('ops.door_waiting', { error: err.message });
-        const ms = Math.min(maxMs, firstMs * 2 ** Math.min(waits, 30));
-        waits++;
-        await (owner ? owner.sleep(ms) : new Promise<void>((resolve) => { setTimeout(resolve, ms).unref(); }));
+        unread = err;
+        return false;
       }
+    }, { ...wait, waiting: () => { log('ops.door_waiting', { error: unread?.message }); wait.waiting?.(); } });
+    if (at) {
+      if (waits) log('ops.door_wait_ended', { opened: true, host: at.host, waits });
+      return { ...at, waits };
     }
     if (waits) log('ops.door_wait_ended', { opened: false, waits });
     return undefined;
@@ -449,6 +465,7 @@ export function createOpsListener(handlers: OpsHandlers): OpsListener {
     open,
     openWhenReadable,
     boundHost: () => boundHost,
+    openedAt: () => openedAt,
     loopbackDoorman: (ip: string, env?: NodeJS.ProcessEnv) => loopbackDoorman(ip, boundHost, env),
   });
 }

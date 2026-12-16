@@ -2,24 +2,24 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: bp, bpClose, bpOpen, chanAllowKnocks, chanRichMessages, skillsOpening, v2LoadBrowser, v2LoadChans,
-   v2LoadSkills, v2LoadVoice, v2SetBrowser, v2SetKeepLogins, v2SkillsClose, v2SkillsForget, v2SkillsOwner,
-   v2SkillsSyncAvailability, v2VoiceForget */
+/* offers: chatDetachConsequences, skillsOpening, v2LoadBrowser, v2SkillsClose, v2SkillsOwner,
+   v2SkillsSyncAvailability */
 
 // ---- Slack and Discord (docs/channels-slack-discord-design.md) ------------------------
 let chanFor = null, chanKind = null, chanWatch = null, chanFields = null;
 
-async function v2LoadChans(id) {
+async function v2LoadChans(id, session = sheetSession) {
+  if (!session?.active || session.id !== id) return;
   const box = $('v2Chans'); if (!box || box.dataset.agent !== id) return;
   const kinds = (box.dataset.kinds || 'discord,slack').split(',');
   let r;
-  try { r = await api(`/v1/agents/${id}/channels`); }
-  catch (e) { box.innerHTML = html`<div class="sub">${e.message}</div>`; return; }
+  try { r = await session.request(`/v1/agents/${id}/channels`); }
+  catch (e) { if (session.lifetime.signal.aborted) return; box.innerHTML = html`<div class="sub">${e.message}</div>`; return; }
   // Never trust the shape: an older server, a proxy error page or a partial
   // answer must not throw inside the sheet and blank the tab.
   if (!r || !Array.isArray(r.channels)) r = { channels: [], imageSupports: [] };
   if (!Array.isArray(r.imageSupports)) r.imageSupports = [];
-  if (!$('v2Chans') || $('v2Chans').dataset.agent !== id) return; // the sheet moved on meanwhile
+  if (!box.isConnected) return; // the sheet moved on meanwhile
   const a = v2Find(id); if (!a) return;
   const canChange = a.state === 'RUNNING' || a.state === 'STOPPED';
   const agentName = a.name || '';
@@ -110,7 +110,7 @@ async function v2LoadChans(id) {
           ${a.ops ? '' : html`<button class="primary" ${onAction('click', 'approve', [`${id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}>Let them in</button>`}</div>`)}
         <span class="sub" style="flex-basis:100%">${a.ops ? 'Your Hatchabot agent is yours alone: only you can link to it.' : html`Members, invites and people you already know are under <b>Sharing</b>; removing a member takes them off every app.`}</span>
       </div>
-      <div class="v2chan-rooms">
+      <div class="v2chan-rooms phone-flow">
         <label for="chanRoomMode-${kind}" style="margin:0">Group chats</label>
         <select id="chanRoomMode-${kind}" style="width:auto" ${onAction('change', 'chanRoomModeChanged', [`${kind}`, { $: 'value' }])}>
           ${modeOptions.map(([v, t]) => html`<option value="${v}"${rooms.mode === v ? ' selected' : ''}>${t}</option>`)}
@@ -141,24 +141,27 @@ async function v2LoadChans(id) {
   // Discord is offered to everyone; Slack waits for preview (untried against a real app) — an attached one always shows.
   const shown = kinds;
   box.innerHTML = html`${shown.map(card)}`;
+  restorePaneFields(session);
 }
 
 /** Move an agent onto a spare bot of the same app, telling everyone on the old one first. */
 async function chanSwap(id, kind) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const a = v2Find(id); const label = V2_CHAN_LABEL[kind];
-  if (!await askConfirm(`Move "${a?.name ?? 'this agent'}" to a different ${label} bot?\n\n`
+  if (!await session.confirm(`Move "${a?.name ?? 'this agent'}" to a different ${label} bot?\n\n`
     + `• It keeps its memory, files, settings and members — nobody has to pair again.\n`
     + `• Everyone must open the NEW bot and say hi; ${label} will not move the old chat.\n`
     + `• The old ${kind === 'slack' ? 'app' : 'bot'} ${kind === 'telegram' ? 'goes back to the pool' : 'is parked under Settings → Messaging'}, and its chat stops answering.\n\n`
     + (a && a.state !== 'RUNNING' ? chanApplyNote(id) : `The agent rebuilds afterwards — about a minute; anything it is doing stops.`))) return;
   try {
     const r = kind === 'telegram'
-      ? await api(`/v1/agents/${id}/channel/swap`, { method: 'POST', body: {} })
-      : await api(`/v1/agents/${id}/channels/${kind}/swap`, { method: 'POST', body: {} });
+      ? await session.request(`/v1/agents/${id}/channel/swap`, { method: 'POST', body: {} })
+      : await session.request(`/v1/agents/${id}/channels/${kind}/swap`, { method: 'POST', body: {} });
     toast(`Moved to ${kind === 'telegram' ? `@${r.to}` : `“${r.channel?.botName || 'the spare bot'}”`}${r.told ? ` — told ${r.told} ${r.told === 1 ? 'person' : 'people'} on the old bot` : ''}. ${r.atNextStart ? 'It stays down; this applies when it next starts.' : 'Rebuilding…'}`, 10000);
     await refresh(true);
-    void v2LoadChans(id);
-  } catch (e) { toast(e.message, 9000); }
+    void v2LoadChans(id, session);
+  } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 9000); }
 }
 /** A save that failed: the select goes back to what the server last said, so it never shows a door shut that is open (HB-0450). Works with the network down, when a reload would not. */
 function chanSelectBack(select) {
@@ -166,24 +169,30 @@ function chanSelectBack(select) {
   if (drawn) select.value = drawn.value;
 }
 async function chanAllowKnocks(id, on, select) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   try {
-    await api(`/v1/agents/${id}/allow-knocks`, { method: 'POST', body: { on } });
+    await session.request(`/v1/agents/${id}/allow-knocks`, { method: 'POST', body: { on } });
     const a = agents.find(x => x.id === id); if (a) a.allowKnocks = on;
     toast(on ? 'Anyone can knock — you approve each one.' : 'Invite only — strangers are turned away.');
-    void v2LoadChans(id);
-  } catch (e) { chanSelectBack(select); toast(e.message); }
+    void v2LoadChans(id, session);
+  } catch (e) { if (session.lifetime.signal.aborted) return; chanSelectBack(select); toast(e.message); }
 }
 async function chanRichMessages(id, off, select) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   try {
     // null = clear back to the managed default (on) instead of pinning true.
-    await api(`/v1/agents/${id}`, { method: 'PATCH', body: { richMessages: off ? false : null } });
+    await session.request(`/v1/agents/${id}`, { method: 'PATCH', body: { richMessages: off ? false : null } });
     toast(off ? 'Plain text — applies on the next Rebuild.' : 'Rich messages on (default) — applies on the next Rebuild.');
     await refresh(false);
-    void v2LoadChans(id); // drawn afresh: what is saved now is what a later failure goes back to
-  } catch (e) { chanSelectBack(select); toast(e.message, 10000); }
+    void v2LoadChans(id, session); // drawn afresh: what is saved now is what a later failure goes back to
+  } catch (e) { if (session.lifetime.signal.aborted) return; chanSelectBack(select); toast(e.message, 10000); }
 }
 /** Telegram: the group chats the gateway has seen, as the room picker. */
 async function chanFindRooms(id, btn) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   // The room controls of the card pressed, for this agent: the sheet can move
   // to another agent (or draw the card again) while the gateway answers. Put
   // in the next agent's form, its Save gave that agent this one's room (HB-0990).
@@ -191,13 +200,13 @@ async function chanFindRooms(id, btn) {
   const mine = () => !!pick?.isConnected && !!room?.isConnected && $('v2Chans')?.dataset.agent === id;
   await withBusy(btn, async () => {
     try {
-      const { rooms } = await api(`/v1/agents/${id}/group-chats`);
+      const { rooms } = await session.request(`/v1/agents/${id}/group-chats`);
       if (!mine()) return;
       if (!rooms.length) { toast('No group chats seen yet — add the bot to the group (privacy OFF at BotFather), say anything in it, then try again.', 9000); return; }
       const cur = room.value;
       pick.innerHTML = html`${rooms.map(r => html`<option value="${r.id}"${r.id === cur ? ' selected' : ''}>room ${r.id}</option>`)}`;
       room.value = pick.value;
-    } catch (e) { if (mine()) toast(e.message); }
+    } catch (e) { if (session.lifetime.signal.aborted) return; if (mine()) toast(e.message); }
   });
 }
 
@@ -245,10 +254,10 @@ async function openChanSetup(id, kind) {
     let pool = [];
     try { pool = (await api(POOL_UI[kind].path)).bots ?? []; } catch { pool = []; }
     if (!current()) return;
-    if (kind === 'discord') discordPool = pool; else slackPool = pool;
     // Only what this person can take: their own and the shared ones (the
-    // machine's owner also sees other people's in Settings, not here).
-    pool = pool.filter(b => b.mine || b.shared);
+    // machine's owner also sees other people's in Settings, not here), never
+    // one kept for an archived agent's restore alone (HB-1766).
+    pool = pool.filter(b => (b.mine || b.shared) && !b.restoreOnly);
     if (pool.length) parkedHtml = html`<div class="v2chan" style="margin-bottom:10px"><b>Use a parked ${kind === 'slack' ? 'app' : 'bot'}</b>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
         <select id="chanPooled" style="flex:1;min-width:200px"><option value="">— make a new ${kind === 'slack' ? 'app' : 'bot'} instead (steps below) —</option>
@@ -275,14 +284,16 @@ async function openChanSetup(id, kind) {
 }
 /** Its own browser (docs/browser.md): switching rebuilds it. */
 async function v2SetBrowser(id, on, el) {
-  if (!await confirmRebuild(id, on ? 'Giving it a browser' : 'Taking its browser away')) { if (el) el.value = on ? 'off' : 'on'; return; }
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
+  if (!await confirmRebuild(id, on ? 'Giving it a browser' : 'Taking its browser away', undefined, session.lifetime.signal)) { if (el) el.value = on ? 'off' : 'on'; return; }
   try {
-    const r = await api(`/v1/agents/${id}`, { method: 'PATCH', body: { browser: on } });
+    const r = await session.request(`/v1/agents/${id}`, { method: 'PATCH', body: { browser: on } });
     // Busy (a rebuild already under way): saved, but not applied — say so.
     if (r?.browserPending) toast(r.browserPending, 12000);
     else toast(on ? 'Browser on — rebuilding; its browser starts once it is back.' : 'Browser off — rebuilding.', 8000);
     await refresh(false);
-  } catch (e) { toast(e.message, 8000); if (el) el.value = on ? 'off' : 'on'; }
+  } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); if (el) el.value = on ? 'off' : 'on'; }
 }
 // Curated choices are saved separately from the selection recorded at the last
 // build. Neither is a claim that a tool, credential or edited skill file works.
@@ -306,18 +317,20 @@ function v2SkillsSummary(r) {
   return `${r.selected.length} selected · ${r.applied === null ? 'last build selection unknown' : r.applied.length + ' applied at last build'}${r.pending ? ' · changes pending' : ''}`;
 }
 async function v2LoadSkills(id) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const el = $('v2Skills');
   if (!el || el.dataset.agent !== id || !v2SkillsOwner(id)) return;
   const epoch = latest.now('skills'), person = pagePerson, read = latest('skillsRead', el);
   const version = skillsWriteVersions.get(id) || 0;
   const current = () => epoch.ok() && person === pagePerson && v2SkillsOwner(id)
-    && $('v2AgentDlg').open && v2AgentId === id && $('v2Skills') === el && read.ok();
+    && $('v2AgentDlg').open && !session.lifetime.signal.aborted && $('v2Skills') === el && read.ok();
   try {
-    const r = v2SkillsResult(await api(`/v1/agents/${id}/skills`));
+    const r = v2SkillsResult(await session.request(`/v1/agents/${id}/skills`));
     if (!current()) return;
     if ((skillsWriteVersions.get(id) || 0) !== version) throw new Error('The selection changed while reading. Open the library to recheck.');
     el.innerHTML = html`<span class="sub">${v2SkillsSummary(r)}</span> <button ${onAction('click', 'v2SkillsOpen', [`${id ?? ''}`])}>Choose skills</button>`;
-  } catch (e) {
+  } catch (e) { if (session.lifetime.signal.aborted) return;
     if (current()) el.innerHTML = html`<span class="sub">${e.message}</span> <button ${onAction('click', 'v2SkillsOpen', [`${id ?? ''}`])}>Open library</button>`;
   }
 }
@@ -644,6 +657,8 @@ function voiceBrowserNote() {
   return '';
 }
 async function v2LoadVoice(id) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const el = $('v2Voice'), a = v2Find(id);
   if (!el || el.dataset.agent !== id || !a || !v2Mine(a) || pagePersonAway || pageSignedOut) return;
   const epoch = latest.now('voice'), person = pagePerson, read = latest('voiceRead', el);
@@ -651,9 +666,9 @@ async function v2LoadVoice(id) {
   el.dataset.status = 'checking';
   el.innerHTML = html`<b>Browser Talk</b><p class="sub" role="status">Checking voice configuration…</p>${setupHint}<button disabled>Recheck</button>`;
   const current = () => epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut
-    && $('v2AgentDlg').open && v2AgentId === id && $('v2Voice') === el && read.ok() && !!v2Find(id) && v2Mine(v2Find(id));
+    && $('v2AgentDlg').open && !session.lifetime.signal.aborted && $('v2Voice') === el && read.ok() && !!v2Find(id) && v2Mine(v2Find(id));
   let r;
-  try { r = await api(`/v1/agents/${id}/voice`); }
+  try { r = await session.request(`/v1/agents/${id}/voice`); }
   catch { r = { status: 'unavailable' }; }
   if (!current()) return;
   const words = {
@@ -704,8 +719,10 @@ function v2VoiceKeySettings(id) {
   $('mediaKey').focus();
 }
 async function v2SetupVoice(id) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const a = v2Find(id), el = $('v2Voice');
-  if (!a || !v2Mine(a) || a.state !== 'RUNNING' || !window.isSecureContext || !$('v2AgentDlg').open || v2AgentId !== id
+  if (!a || !v2Mine(a) || a.state !== 'RUNNING' || !window.isSecureContext || !$('v2AgentDlg').open || session.lifetime.signal.aborted
     || el?.dataset.agent !== id || !['unconfigured', 'unavailable'].includes(el.dataset.status)
     || voiceWrites.has(id) || pagePersonAway || pageSignedOut) return;
   const epoch = latest.now('voice'), person = pagePerson;
@@ -715,10 +732,10 @@ async function v2SetupVoice(id) {
   for (const btn of el.querySelectorAll('button')) btn.disabled = true;
   el.querySelector('[role="status"]').textContent = 'Setting up Talk for this agent…';
   const here = () => epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut
-    && $('v2AgentDlg').open && v2AgentId === id && !!v2Find(id) && v2Mine(v2Find(id));
+    && $('v2AgentDlg').open && $('v2Voice')?.dataset.agent === id && !!v2Find(id) && v2Mine(v2Find(id));
   const current = () => here() && $('v2Voice') === el && read.ok();
   try {
-    const r = await api(`/v1/agents/${id}/voice`, { method: 'POST', body: {} });
+    const r = await api(`/v1/agents/${id}/voice`, { method: 'POST', body: {}, retrySignal: session.lifetime.signal });
     if (!current()) return;
     toast(r.status === 'configured'
       ? 'Talk is configured. Use Try voice and press the microphone to test a call.'
@@ -727,11 +744,11 @@ async function v2SetupVoice(id) {
         : r.reason === 'network'
           ? 'Choose a Google or OpenAI voice provider in Voice settings, then Set up Talk again.'
         : 'Talk is linked to this agent. Recheck its provider or open Voice settings.', 10000);
-  } catch (e) { if (current()) toast(e.message || 'Could not set up Talk. Recheck and try again.', 10000); }
+  } catch (e) { if (session.lifetime.signal.aborted) return; if (current()) toast(e.message || 'Could not set up Talk. Recheck and try again.', 10000); }
   finally {
     voiceWrites.delete(id);
     // A newly opened card gets a fresh read, never the earlier card's result.
-    if (here() && $('v2Voice')?.dataset.agent === id) await v2LoadVoice(id);
+    if (here()) await v2LoadVoice(id);
   }
 }
 async function v2VoiceOpen(id, view) {
@@ -748,10 +765,14 @@ async function v2VoiceOpen(id, view) {
   if (view === 'chat' && epoch.ok() && $('consoleDlg').open && consoleAgentId === id) toast('Press the microphone in this conversation, then make a short call to check hearing and playback.', 12000);
 }
 async function v2LoadBrowser(id) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const el = $('v2BrowserState');
+  if (!el) return;
+  const read = latest('browserState', el);
   try {
-    const b = await api(`/v1/agents/${id}/browser`);
-    if (!el || el !== $('v2BrowserState')) return; // the agent or tab changed while this read waited
+    const b = await session.request(`/v1/agents/${id}/browser`);
+    if (!read.ok() || el !== $('v2BrowserState')) return; // the agent or tab changed while this read waited
     el.textContent = !b.on ? '' : (b.running ? `· running${b.chromium ? ` (Chromium ${b.chromium})` : ''}` : '· starting (within a minute of the agent)') + (b.keepsLogins ? ` · keeps logins${b.profileMB ? ` (${b.profileMB} MB)` : ''}` : '');
     el.style.color = b.on && b.running ? 'var(--ok)' : '';
     // The sites its sign-in panel opened while it keeps its logins, newest first, with the day.
@@ -761,7 +782,7 @@ async function v2LoadBrowser(id) {
       sites.hidden = !list.length;
       sites.innerHTML = list.length ? html`Signed in through its panel: ${list.map((x, i) => html`${i ? ', ' : ''}${x.site} <span style="opacity:.75">(${new Date(x.at).toLocaleDateString([], { month: 'short', day: 'numeric' })})</span>`)}` : '';
     }
-  } catch { if (el) el.textContent = ''; }
+  } catch { if (read.ok() && session.active && el === $('v2BrowserState')) el.textContent = ''; }
 }
 /*
  * Keep its logins (HB-0680; docs/browser.md): its browser's sign-ins kept on
@@ -770,6 +791,8 @@ async function v2LoadBrowser(id) {
  * browser again, empty.
  */
 async function v2SetKeepLogins(id, on, el) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   if (!el || el.disabled) return;
   const current = sharingRead(el, id);
   if (!current()) return;
@@ -778,26 +801,29 @@ async function v2SetKeepLogins(id, on, el) {
   await withBusy(el, async () => {
     try {
       if (on) {
-        const who = (await api(`/v1/agents/${id}/browser`)).steeredBy || [];
+        const who = (await session.request(`/v1/agents/${id}/browser`)).steeredBy || [];
         if (!current()) return;
         const list = who.length ? who.map((w) => `  • ${w}`).join('\n') : '  • nobody else: only you message it';
-        if (!await askConfirm(`Keep ${name}'s logins?\n\nSites you sign in to in its browser stay signed in until you forget them. While they are, the agent can act as you there, and so can a web page that tricks it, or anyone who can message it:\n${list}\n\nIt can also copy a sign-in out of its browser. Sign it in only where you would let it act for you: never your email, bank or password manager. Logins are not in backups or downloads.\n\nIts browser starts again, empty: sign it in after.`)) { undo(); return; }
-      } else if (!await askConfirm(`Stop keeping ${name}'s logins?\n\nIts browser starts again, signed in nowhere, and what it kept is deleted from this machine.`, { yes: 'Stop keeping', danger: true })) { undo(); return; }
-      const r = await api(`/v1/agents/${id}/browser/logins`, { method: 'PUT', body: { keep: on } });
+        if (!await session.confirm(`Keep ${name}'s logins?\n\nSites you sign in to in its browser stay signed in until you forget them. While they are, the agent can act as you there, and so can a web page that tricks it, or anyone who can message it:\n${list}\n\nIt can also copy a sign-in out of its browser. Sign it in only where you would let it act for you: never your email, bank or password manager. Logins are not in backups or downloads.\n\nIts browser starts again, empty: sign it in after.`)) { undo(); return; }
+      } else if (!await session.confirm(`Stop keeping ${name}'s logins?\n\nIts browser starts again, signed in nowhere, and what it kept is deleted from this machine.`, { yes: 'Stop keeping', danger: true })) { undo(); return; }
+      const r = await session.request(`/v1/agents/${id}/browser/logins`, { method: 'PUT', body: { keep: on } });
       if (!current()) return;
       toast(r?.message || (on ? 'It keeps its logins now.' : 'It keeps no logins now.'), 9000);
       await refresh(false);
-    } catch (e) { if (current()) { toast(e.message, 8000); undo(); } }
+    } catch (e) { if (session.lifetime.signal.aborted) return; if (current()) { toast(e.message, 8000); undo(); } }
   }, { current });
 }
 async function v2ForgetLogins(id) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const name = v2Find(id)?.name ?? 'this agent';
-  if (!await askConfirm(`Forget the logins ${name}'s browser keeps?\n\nIts browser starts again, signed in nowhere, and goes on keeping what you sign it in to next. The sites themselves still count it signed in: to end a session there, sign out of it on the site, or change that password.`, { yes: 'Forget', danger: true })) return;
+  if (!await session.confirm(`Forget the logins ${name}'s browser keeps?\n\nIts browser starts again, signed in nowhere, and goes on keeping what you sign it in to next. The sites themselves still count it signed in: to end a session there, sign out of it on the site, or change that password.`, { yes: 'Forget', danger: true })) return;
   try {
-    const r = await api(`/v1/agents/${id}/browser/logins`, { method: 'DELETE' });
+    const r = await session.request(`/v1/agents/${id}/browser/logins`, { method: 'DELETE' });
     toast(r?.message || 'Forgotten.', 9000);
+    await v2LoadBrowser(id);
     await refresh(false);
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }
 /*
  * "Sign in to a site" (HB-0680; docs/browser-logins-design.md): the agent's own
@@ -809,6 +835,7 @@ async function v2ForgetLogins(id) {
  * still says is ignored.
  */
 let bp = { turn: null, q: [] };
+function bpOpenAgain() { return bpOpen(bp.agent); }
 const BP_KEYS = new Set(['Enter', 'Backspace', 'Tab', 'Delete', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']);
 function bpSay(text, warn = false) { const el = $('bpState'); el.textContent = text || ''; el.classList.toggle('warn', !!warn); }
 function bpClearView() {
@@ -1052,15 +1079,31 @@ async function chanPrefillSlackLink(name, gen) {
     if (link && gen.ok()) link.href = `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(m))}`;
   } catch { /* the plain link and Copy app manifest still work */ }
 }
+/** Read the small field grammar accepted for searching a Slack paste. */
+function chanPastePattern(pattern) {
+  if (typeof pattern !== 'string' || pattern.length > 100) return null;
+  const field = /^\^([A-Za-z][A-Za-z0-9_-]{2,38}-)\[(A-Za-z0-9-|a-z)\](?:\+|\{([1-9]\d{0,3})(?:(,)([1-9]\d{0,3})?)?\})\$$/.exec(pattern);
+  if (!field) return null;
+  const [, prefix, alphabet, lower, comma, upper] = field;
+  const min = Number(lower ?? 1);
+  const limit = 512;
+  const max = comma || !lower ? Number(upper ?? limit) : min;
+  if (min > max || max > limit) return null;
+  const chars = alphabet === 'a-z' ? '[a-z]' : '[A-Za-z0-9-]';
+  // Refuse an overlong run rather than filling a box with its first 512 characters.
+  return new RegExp(prefix + chars + '{' + min + ',' + max + '}(?!' + chars + ')');
+}
 /** Both Slack tokens from one paste: whichever the person copied, in any order. */
 function chanPasteTokens(el) {
   const text = el.value;
-  const bot = /xoxb-[A-Za-z0-9-]{20,}/.exec(text)?.[0], app = /xapp-[A-Za-z0-9-]{20,}/.exec(text)?.[0];
-  for (const [key, val] of [['botToken', bot], ['appToken', app]]) {
+  const missing = [];
+  for (const [key, label] of [['botToken', 'the bot token (xoxb-)'], ['appToken', 'the app-level token (xapp-)']]) {
     const box = $(`chanF-${key}`);
-    if (box && val) { box.value = val; chanCheckField(box); }
+    // The field matches a whole value. In a paste, the same value can be surrounded by prose.
+    const found = chanPastePattern(box?.dataset.pattern)?.exec(text)?.[0];
+    if (found) { box.value = found; chanCheckField(box); }
+    else missing.push(label);
   }
-  const missing = [!bot && 'the bot token (xoxb-)', !app && 'the app-level token (xapp-)'].filter(Boolean);
   $('chanErr').textContent = text.trim() && missing.length ? `Still missing ${missing.join(' and ')}.` : '';
 }
 function chanCheckField(el) {
@@ -1149,60 +1192,114 @@ $('chanDlg').addEventListener('close', () => {
 });
 
 async function chanRecheck(id, kind, btn) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   try {
     await withBusy(btn, async () => {
-      const c = await api(`/v1/agents/${id}/channels/${kind}/recheck`, { method: 'POST', body: {} });
-      if (c.placesChanged && await confirmRebuild(id, `Answering in its new ${kind === 'slack' ? 'channels' : 'servers'}`)) {
-        await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } }).then((r) => toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it answers in the new places from its next start.' : 'Rebuilding — it answers in the new places when it is back.')).catch(e => toast(e.message, 8000));
+      const c = await session.request(`/v1/agents/${id}/channels/${kind}/recheck`, { method: 'POST', body: {} });
+      if (c.placesChanged && await confirmRebuild(id, `Answering in its new ${kind === 'slack' ? 'channels' : 'servers'}`, undefined, session.lifetime.signal)) {
+        await session.request(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } }).then((r) => toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it answers in the new places from its next start.' : 'Rebuilding — it answers in the new places when it is back.')).catch(e => toast(e.message, 8000));
       }
+      if (session.lifetime.signal.aborted) return;
       toast(c.warnings?.length ? `${V2_CHAN_LABEL[kind]}: ${c.warnings.length} thing${c.warnings.length === 1 ? '' : 's'} still to fix.` : `${V2_CHAN_LABEL[kind]}: all good.`);
-      if ($('v2Chans')) void v2LoadChans(id);
+      if ($('v2Chans')) void v2LoadChans(id, session);
     }, { busy: 'Checking…', on: 'failed' });
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }
 async function chanSaveRooms(id, kind, btn) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const mode = $(`chanRoomMode-${kind}`).value;
   const roomId = $(`chanRoom-${kind}`).value.trim();
   if (mode === 'room' && !roomId) { toast(kind === 'telegram' ? 'Pick the room first (Find rooms).' : 'Give the room ID first.'); return; }
   await withBusy(btn, async () => {
     try {
       if (kind === 'telegram') {
-        await api(`/v1/agents/${id}`, { method: 'PATCH', body: { groupAccess: { mode, ...(mode === 'room' ? { roomId } : {}) } } });
+        await session.request(`/v1/agents/${id}`, { method: 'PATCH', body: { groupAccess: { mode, ...(mode === 'room' ? { roomId } : {}) } } });
         toast('Saved — applies on the next Rebuild.', 6000);
       } else {
-        if (!await confirmRebuild(id, 'Changing its group chats')) return; // withBusy gives the button back
-        const r = await api(`/v1/agents/${id}/channels/${kind}`, { method: 'PATCH', body: { rooms: mode === 'room' ? { mode, roomId } : { mode } } });
+        if (!await confirmRebuild(id, 'Changing its group chats', undefined, session.lifetime.signal)) return; // withBusy gives the button back
+        const r = await session.request(`/v1/agents/${id}/channels/${kind}`, { method: 'PATCH', body: { rooms: mode === 'room' ? { mode, roomId } : { mode } } });
         toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: this applies when it next starts.' : mode === 'room' ? `Saved. It restarts to join that ${kind === 'slack' ? 'channel' : 'server'}.` : mode === 'members' ? `Saved: every ${kind === 'slack' ? 'channel' : 'server'} it is in, for people you admitted. It restarts to apply this.` : 'Saved: direct messages only. It restarts to apply this.', 6000);
       }
       await refresh(false);
-      void v2LoadChans(id);
-    } catch (e) { toast(e.message, 8000); }
+      void v2LoadChans(id, session);
+    } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); }
   });
 }
+// Shared with Bulk actions so the owner sees the same consequences before either DELETE.
+function chatDetachConsequences(kind) {
+  const details = [];
+  if (kind === 'telegram' || kind === 'all') details.push(
+    "A Telegram bot goes back to its own pool, which may be the household's shared pool. A pasted token goes into the agent owner's pool if it can be saved, or is forgotten. Detaching Telegram expires every outstanding invite for that agent, including web-chat invites.");
+  if (kind === 'discord' || kind === 'all') details.push('A Discord bot goes to the spare list under Settings → Messaging with its name and servers.');
+  if (kind === 'slack' || kind === 'all') details.push('A Slack app goes to the spare list under Settings → Messaging with its workspace and channels.');
+  if (kind !== 'telegram') details.push('A shared spare stays shared. If parking fails, Hatchabot tells you it could not be saved as a spare.');
+  details.push('People lose access on each detached app. Goodbye messages are best effort. The agent keeps everything it knows.');
+  return details.join(' ');
+}
 async function chanRemove(id, kind) {
-  // (Discord: the bot is parked under Settings → Messaging, name and servers kept.)
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const a = v2Find(id); const label = V2_CHAN_LABEL[kind];
   if (kind === 'telegram') return v2RemoveTelegram(id, a?.name || '', a?.botUsername || '');
-  if (kind !== 'slack'
-    ? !await askConfirm(`Detach Discord from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on Discord and get a goodbye message. The bot is parked under Settings → Messaging, with its name and servers, ready for another agent. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })
-    : !await askConfirm(`Detach ${label} from "${a?.name}"?\n\nIt keeps everything it knows. People stop reaching it on ${label} and get a goodbye message. The app is parked under Settings → Messaging, with its workspace and channels, ready for another agent. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })) return;
+  if (!await session.confirm(`Detach ${label} from "${a?.name}"?\n\n${chatDetachConsequences(kind)} ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })) return;
   try {
-    const r = await api(`/v1/agents/${id}/channels/${kind}`, { method: 'DELETE' });
-    toast((r.parked ? `${label} detached — ${kind === 'slack' ? 'the app' : 'the bot'} is parked for another agent.` : `${label} detached.`) + (r.atNextStart ? ' It stays down; this applies when it next starts.' : ''), 5000);
+    const r = await session.request(`/v1/agents/${id}/channels/${kind}`, { method: 'DELETE' });
+    const outcome = r.parked ? `${label} detached — ${kind === 'slack' ? 'the app' : 'the bot'} is parked for another agent.`
+      : r.parked === false ? `${label} detached. It could not be saved as a spare.` : `${label} detached.`;
+    toast(outcome + (r.atNextStart ? ' It stays down; this applies when it next starts.' : ''), 5000);
     await refresh(false);
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }
 
 async function syncBotName(id, name, kind = 'telegram') {
+  const session = sheetSession;
+  if (session?.id !== id) return;
   const label = V2_CHAN_LABEL[kind] || kind;
   try {
-    const r = await api(`/v1/agents/${id}/bot-name/sync`, { method: 'POST', body: { kind } });
+    const r = await session.request(`/v1/agents/${id}/bot-name/sync`, { method: 'POST', body: { kind } });
     if (r.ok) toast(`${label} bot renamed to “${r.name}”.`);
     else if (r.retryAt) {
       const when = new Date(r.retryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       toast(`${label} won't accept another rename for this bot until ${when} — it's queued and will apply then.`);
     } else toast(`${label} refused the rename: ${r.error || 'unknown reason'}`, 9000);
     await refresh(false);
-    if (kind !== 'telegram') void v2LoadChans(id);
-  } catch (e) { toast(e.message); }
+    if (kind !== 'telegram' && session.active) void v2LoadChans(id, session);
+  } catch (e) { if (session.active) toast(e.message); }
 }
+
+function v2SetBrowserFrom(id, el) { return v2SetBrowser(id, el.value === 'on', el); }
+function v2SetKeepLoginsFrom(id, el) { return v2SetKeepLogins(id, el.value === 'on', el); }
+function chanAllowKnocksFrom(id, el) { return chanAllowKnocks(id, el.value === 'on', el); }
+function chanRichMessagesFrom(id, el) { return chanRichMessages(id, el.value === 'off', el); }
+function chanRoomPicked(kind, value) { const box = $('chanRoom-' + kind); box.hidden = value !== ''; if (value) box.value = value; }
+function chanRoomFound(kind, value) { $('chanRoom-' + kind).value = value; }
+function chanRoomModeChanged(kind, value) {
+  const on = value === 'room', pick = $('chanRoomPick-' + kind), find = $('chanRoomFind-' + kind);
+  if (pick) {
+    pick.hidden = !on;
+    $('chanRoom-' + kind).hidden = !on || kind === 'telegram' || pick.value !== '';
+    if (on && pick.value) $('chanRoom-' + kind).value = pick.value;
+  } else $('chanRoom-' + kind).hidden = !on;
+  if (find) find.hidden = !on;
+}
+
+registerPageHooks('channels', {
+  sheetDrawn(a) {
+    if ($('v2Chans')) void v2LoadChans(a.id);
+    if ($('v2Voice')) void v2LoadVoice(a.id);
+    if ($('v2Skills')) void v2LoadSkills(a.id);
+  },
+  accountLeaving() { v2VoiceForget(); v2SkillsForget(); },
+  accountDialogsClosing() { bpClose(); },
+});
+
+registerActions({
+  bpClose, bpGo, bpOpen, bpOpenAgain, bpSend, bpToggleShow, bpTypeSend, chanAllowKnocksFrom,
+  chanCheckField, chanConnect, chanCopyManifest, chanFindRooms, chanPasteTokens, chanRecheck, chanRemove,
+  chanRichMessagesFrom, chanRoomFound, chanRoomModeChanged, chanRoomPicked, chanSaveRooms, chanSwap,
+  openChanSetup, syncBotName, v2ForgetLogins, v2LoadVoice, v2SetBrowserFrom, v2SetKeepLoginsFrom,
+  v2SetupVoice, v2SkillChange, v2SkillOpen, v2SkillsChanged, v2SkillsCheck, v2SkillsClose, v2SkillsOpen,
+  v2SkillsRead, v2SkillsSave, v2SkillsSetup, v2SkillTry, v2VoiceKeySettings, v2VoiceOpen,
+});

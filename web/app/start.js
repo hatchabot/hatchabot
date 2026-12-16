@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: reportCur, reportFromHash, reportLoading, V2_BACK_SVG, v2RenderWho */
+/* offers: */
 
 // ---- icon picker ---------------------------------------------------------------------
 const V2_EMOJI = ['📈', '💹', '🧾', '⚖️', '💰', '🏢', '🏡', '🚗', '✈️', '🧭', '📅', '✅', '☑️', '🍳', '🥗', '🏃', '🩺', '🛡️',
@@ -98,20 +98,6 @@ async function v2IconAskIdeas(btn) {
 }
 
 // ---- the header's account menu ---------------------------------------------------------
-function v2RenderWho() {
-  // Guarded: a browser that blocks storage used to throw here, inside renderV2, and the home screen never drew (audit, 2026-10-23).
-  let remembered = ''; try { remembered = localStorage.getItem('hatchabot_email') || ''; } catch {}
-  const email = myAccount.email || remembered;
-  const mode = appConfig.authMode;
-  const name = email || myAccount.username || (mode === 'password' ? 'This machine' : 'Signed in');
-  const initial = (email || myAccount.username || 'H').trim()[0].toUpperCase();
-  $('v2AvatarBtn').textContent = initial;
-  $('v2AvatarBig').textContent = initial;
-  $('v2WhoName').textContent = name;
-  $('v2WhoSub').textContent = (mode === 'identity' ? 'Google account' : mode === 'accounts' ? 'Account on this machine' : 'Machine password')
-    + (myAccount.hostOwner ? ' · runs this machine' : '');
-  $('v2AvatarBtn').title = `${name} — account, appearance, sign out`;
-}
 function v2ToggleAccount(force) {
   const pop = $('v2AcctPop');
   const open = force ?? pop.hidden;
@@ -149,15 +135,6 @@ function v2SetTheme(t) {
   v2SyncTheme();
 }
 
-/**
- * Turn every panel into a v2 sheet: a header bar with ‹ Back and the panel's
- * own title (or title row, with whatever controls sit beside it), moved in
- * rather than copied, so ids and handlers inside keep working. Panels stay
- * open underneath what they open, so Back lands where you came from. Back
- * presses the panel's own Close/Cancel when it has one, so any tidy-up that
- * button does still runs.
- */
-const V2_BACK_SVG = html`<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>`;
 // ---- Report a problem (docs/field-reports.md) ---------------------------------------------
 // A private draft per person, written by them here or by the Hatchabot agent
 // (prepare_problem_report). The server adds the facts and masks what must not
@@ -321,6 +298,15 @@ addEventListener('hashchange', reportFromHash);
 // machine facts (runners, backups, OpenClaw) are the machine line under it, its
 // problems Alerts on the Hatchabot agent's tile; Tools went to Bulk actions
 // (Rebuild all) and Settings → Hosts (memory search for every agent).
+/**
+ * Turn every panel into a v2 sheet: a header bar with ‹ Back and the panel's
+ * own title (or title row, with whatever controls sit beside it), moved in
+ * rather than copied, so ids and handlers inside keep working. Panels stay
+ * open underneath what they open, so Back lands where you came from. Back
+ * presses the panel's own Close/Cancel when it has one, so any tidy-up that
+ * button does still runs.
+ */
+
 function v2ConvertPanels() {
   // recoveryDlg: a secret shown once stays until it is saved — no Back arrow.
   // bpDlg: the sign-in panel is the console's kind of window, the agent's browser filling it.
@@ -371,27 +357,12 @@ function initV2() {
   v2SyncTheme();
   addEventListener('scroll', () => $('v2Header').classList.toggle('scrolled', scrollY > 4), { passive: true });
   v2ConvertPanels();
-  // The tasks panel's body, as one movable block for the agent sheet.
-  const cronBody = document.createElement('div');
-  cronBody.id = 'cronBody';
-  for (const el of [...$('cronDlg').children]) if (!el.classList.contains('v2pbar')) cronBody.append(el);
-  $('cronDlg').append(cronBody);
-  // Bodies the Fleet panel and the Overview borrow, each as one movable block.
-  const wrapBody = (dlg, id, withTitle) => {
-    const body = document.createElement('div');
-    body.id = id; body.dataset.v2from = dlg.id;
-    const title = dlg.querySelector(':scope > .v2pbar .v2ptitle');
-    if (withTitle && title) body.append(...title.childNodes); // their Refresh / filter rows
-    for (const el of [...dlg.children]) if (!el.classList.contains('v2pbar')) body.append(el);
-    dlg.append(body);
-  };
-  wrapBody($('healthDlg'), 'healthDlgBody', false);
   // The voice and web-search keys are outside services an agent can use —
   // they sit with the Google accounts under Connections, not with AI sources.
   $('paneConn').insertAdjacentHTML('beforeend', '<h4 class="v2sec" id="extraKeysHead">Keys for extra abilities</h4>');
   $('paneConn').append($('mediaKeyDrawer'), $('searchKeyDrawer'));
   // Long introductions: two lines, with "More" to read the rest.
-  for (const el of document.querySelectorAll('dialog > .sub, section > .sub:first-of-type, #cronBody > .sub, [id$="DlgBody"] > .sub')) {
+  for (const el of document.querySelectorAll('dialog > .sub, section > .sub:first-of-type, [id$="DlgBody"] > .sub')) {
     if (el.textContent.trim().length < 180 || el.querySelector('input, select, button')) continue;
     el.classList.add('v2clamp');
     // Only offer "More" when there is more: two lines that happen to be long
@@ -413,10 +384,23 @@ function initV2() {
   $('v2ClassicMap').hidden = !CLASSIC_WAS_ON;
   $('consoleGearBtn').hidden = false;
   $('consoleGearBtn').onclick = () => { const id = consoleAgentId; closeConsole(); openV2Agent(id); };
-  void loadProposals();
 }
+registerPageHooks('start', {
+  accountFormsCleared() {
+    reportCur = null; latest('report'); reportLoading = null; // a draft still loading does not paint
+    $('reportDrafts').replaceChildren();
+    for (const id of ['reportTitle', 'reportWhat', 'reportRTitle', 'reportBody']) $(id).value = '';
+  },
+  fleetReceived() { if (location.hash.includes('report=')) reportFromHash(); },
+});
+
+registerActions({
+  openReport, openV2Icon, reportCopy, reportCreate, reportDiscard, reportOpenIssue, reportSaveFile,
+  reportShow, v2CloseAccount, v2IconAskIdeas, v2IconDrawPreview, v2IconSave, v2SetTheme, v2ToggleAccount,
+});
+
+$('v2ReportLink').disabled = false;
 initV2();
 initSettingsAdvanced();
 
-loadConfig(); // whoami + auth mode even when the cookie is already valid
-refresh(true);
+void startPageSession();

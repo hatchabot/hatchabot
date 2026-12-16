@@ -65,6 +65,7 @@ async function setup(opts: { authMode?: 'password' | 'accounts' | 'identity'; pu
     owns: (u: string) => entries.some((e) => e.username === u),
     list: () => entries.map((e) => ({ username: e.username, secretRef: `telegram/bot/${e.username}`, leasedTo: e.leasedTo, ownerId: e.ownerId ?? undefined })),
     addToPool: async () => {}, removeFromPool: async () => {},
+    markLeftToCopy: (u: string, agentId: string) => entries.some((e) => e.username === u && e.leasedTo === agentId),
   };
   const channel = { kind: 'telegram', pool, release: async () => {}, discardPending: () => {} } as any;
   const builds: string[] = [];
@@ -437,12 +438,12 @@ describe('forgetting a peer server', () => {
     const w = await world();
     w.store.insertPeer({ id: 'pe1', ownerId: OWNER, name: 'laptop', url: 'https://laptop.example.com', secretRef: 'peer/pe1', createdAt: 'now' });
     await w.secrets.put('peer/pe1', 'fake-peer-token');
-    const del = w.secrets.delete.bind(w.secrets);
-    w.secrets.delete = async () => { throw new Error('disk is read-only'); };
+    const del = w.secrets.deleteOn.bind(w.secrets);
+    w.secrets.deleteOn = () => { throw new Error('disk is read-only'); };
     const r = await w.f.inject({ method: 'DELETE', url: '/v1/peers/pe1', headers: as() });
-    w.secrets.delete = del;
+    w.secrets.deleteOn = del;
     expect(r.statusCode).toBe(500);
-    expect(r.json().error).toBe("Couldn't remove laptop's token here (disk is read-only). It is still listed: forget it again.");
+    expect(r.json().error).toBe("Couldn't remove laptop's token here. It is still listed: forget it again.");
     expect(w.store.getPeer(OWNER, 'pe1')).toBeDefined();
     expect(w.secrets.map.has('peer/pe1')).toBe(true);
   });
@@ -477,6 +478,10 @@ describe('unlinking my chat identities', () => {
     for (const id of [a, b]) w.store.insertChannel({ id: `dc-${id}`, agentId: id, kind: 'discord', accountId: `app-${id}`, secretRef: `chan/${id}`, deepLink: 'https://discord.example/x', createdAt: 'now' });
     expect(w.store.bindMemberIdentity(a, OWNER, 'discord', '111111111111111111')).toBe(true);
     expect(w.store.bindMemberIdentity(b, OWNER, 'discord', '111111111111111111')).toBe(true);
+    const discord = { kind: 'discord' as const, destination: '111111111111111111' };
+    w.store.adoptionRecovery.markInherited(OWNER, [], [discord]);
+    const pending = () => w.store.adoptionRecovery.pending(OWNER, discord.kind, discord.destination);
+    expect(pending()).toBe(true);
     const aRef = w.store.getAgent(a)!.runtimeRef!;
     const onVolume = w.provider.execShellOnVolume.bind(w.provider);
     let aFails = true;
@@ -490,10 +495,12 @@ describe('unlinking my chat identities', () => {
     expect(r.json().error).toMatch(/could not be removed from Kitchen/);
     expect(w.store.memberIdentities(a, OWNER).discord).toBe('111111111111111111'); // kept, so a retry finds it
     expect(w.store.memberIdentities(b, OWNER).discord).toBeUndefined();
+    expect(pending()).toBe(true);
     // The runner is back: the retry scrubs that agent and finishes the unlink.
     aFails = false;
     const again = await w.f.inject({ method: 'DELETE', url: '/v1/account/discord', headers: as() });
     expect(again.json()).toEqual({ unlinked: true, agents: 1 });
+    expect(pending()).toBe(false);
     expect(w.store.memberIdentities(a, OWNER).discord).toBeUndefined();
   });
   it('Discord: each agent is scrubbed of the id IT knows, when they differ (review 2026-10-23 R09)', async () => {

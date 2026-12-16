@@ -226,7 +226,7 @@ describe('data sources travel with an export (lifecycle #1) and a failed import 
     store.insertHost({ id: 'h1', ownerId: owner, kind: hostKind as never, provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'sk-test');
-    const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: channelStub, sleep: async () => {} };
+    const deps = { afterStart: () => {}, store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: channelStub, sleep: async () => {} };
     return { store, secrets, provider, deps };
   }
   async function source(src: Awaited<ReturnType<typeof installation>>, folder: string) {
@@ -252,7 +252,7 @@ describe('data sources travel with an export (lifecycle #1) and a failed import 
       const { data } = await exportAgent(src.deps, 'a1');
       const dst = await installation('importer');
       const logged: Array<[string, Record<string, unknown>]> = [];
-      const agent = await importAgent({ ...dst.deps, log: (e, d) => logged.push([e, d]) }, data, { ownerId: 'importer' });
+      const agent = await importAgent({ ...dst.deps, log: (e, d) => logged.push([e, d]) }, data, { afterStart: () => {}, ownerId: 'importer' });
       const ds = dst.store.listDataSources(agent.id);
       const git = ds.find((d) => d.kind === 'git')!;
       expect(git).toMatchObject({ access: 'rw', mountName: 'recipes', repoUrl: 'git@github.com:example-owner/recipes.git', pubKey: 'ssh-ed25519 AAAA-made-up test' });
@@ -273,7 +273,7 @@ describe('data sources travel with an export (lifecycle #1) and a failed import 
       await source(src, dir);
       const { data } = await exportAgent(src.deps, 'a1');
       const dst = await installation('importer', 'cloud');
-      const agent = await importAgent(dst.deps, data, { ownerId: 'importer' });
+      const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' });
       const ds = dst.store.listDataSources(agent.id);
       expect(ds.map((d) => d.kind)).toEqual(['git']);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -290,7 +290,7 @@ describe('data sources travel with an export (lifecycle #1) and a failed import 
       const realDestroy = dst.provider.destroy.bind(dst.provider);
       dst.provider.destroy = async (ref, opts) => { destroyed.push([ref, !!opts?.purge]); return realDestroy(ref, opts); };
       dst.provider.provision = async () => { throw new Error('the seed failed'); };
-      await expect(importAgent(dst.deps, data, { ownerId: 'importer' })).rejects.toThrow(/seed failed/);
+      await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' })).rejects.toThrow(/seed failed/);
       const tomb = dst.store.listAllActiveAgents();
       expect(tomb).toHaveLength(0);
       expect(destroyed.some(([ref, purge]) => ref.startsWith('mock://') && purge)).toBe(true);

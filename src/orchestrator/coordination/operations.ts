@@ -1,5 +1,7 @@
 import { trackedWork } from '../../util/appShutdown.js';
 import { randomUUID } from 'node:crypto';
+import type { OpKind } from '../../domain/types.js';
+export type { OpKind } from '../../domain/types.js';
 import type { OperationRow, Store } from '../../store/store.js';
 
 /**
@@ -19,25 +21,6 @@ import type { OperationRow, Store } from '../../store/store.js';
  * for short operations and for reconcile.
  */
 
-export type OpKind =
-  | 'move-host'
-  | 'migrate'
-  | 'import'
-  | 'restore-backup'
-  | 'restore-snapshot'
-  | 'provision'
-  | 'rebuild'
-  | 'archive'
-  | 'unarchive'
-  | 'app-install'
-  | 'app-update'
-  | 'app-rollback'
-  | 'install-image'
-  | 'base-build'
-  | 'backup-run'
-  | 'restore-drill'
-  | 'adopt-workspace';
-
 /**
  * The long operations that replace an agent's files. A snapshot taken by hand
  * is refused under one, and one that read the files while one began is not
@@ -47,6 +30,39 @@ export const FILES_REPLACED_BY: ReadonlySet<string> = new Set<OpKind>([
   'move-host', 'migrate', 'import', 'restore-backup', 'restore-snapshot', 'provision', 'rebuild', 'archive', 'app-update', 'app-rollback',
   'adopt-workspace',
 ]);
+/**
+ * Which operations make, replace or move an agent's runtime: its container,
+ * the image that runs in it, or the machine it is on. A rebuild keeps the
+ * runtime's name (`previousRef`), and an agent with no image of its own is
+ * rebuilt on the fleet default as it is then, so the agent's row alone does
+ * not tell (usage/budgets.ts settleOwnerStarts, HB-1709; sources/aiSources.ts,
+ * HB-1713). Every kind is placed here, so a new one fails the typecheck until
+ * it is. A restore of a backup or a snapshot, and an adopt, keep the same
+ * container and host, and start nothing that was stopped.
+ */
+export const REMAKES_RUNTIME: Record<OpKind, boolean> = {
+  provision: true, rebuild: true, 'move-host': true, migrate: true, import: true,
+  'restore-backup': false, 'restore-snapshot': false, 'adopt-workspace': false,
+  // Not STOPPED or RUNNING after it; back from it is a `provision`.
+  archive: false, unarchive: false,
+  'app-install': false, 'app-update': false, 'app-rollback': false,
+  // No agent of their own: never among an agent's operations.
+  'install-image': false, 'base-build': false, 'backup-run': false, 'restore-drill': false,
+};
+
+const nonRemakes = Object.keys(REMAKES_RUNTIME).filter(kind => !REMAKES_RUNTIME[kind as OpKind]);
+
+/**
+ * Was this agent's runtime remade, or being remade, at any time since
+ * `since`: an operation that remakes it (REMAKES_RUNTIME) asked for since, or
+ * not over by then. What a check of its runtime begun at `since` judged may
+ * no longer be what it runs (HB-1713). This relies on every remake having an
+ * operation row: there is no other today.
+ */
+export function runtimeRemadeSince(store: Pick<Store, 'listOperations'>, agentId: string, since: string): boolean {
+  return store.listOperations([agentId], -1, { exceptKinds: nonRemakes }).some((op) => REMAKES_RUNTIME[op.kind as OpKind] === true &&
+    (op.requestedAt >= since || !op.finishedAt || op.finishedAt >= since));
+}
 const filesReplacing = new Map<string, number>();
 /**
  * Counted here as an operation row begins or starts, but not for a setup or
@@ -177,7 +193,7 @@ function appSteps(): StepDef[] {
  */
 export const BACKGROUND_KINDS: readonly string[] = ['rebuild', 'provision'];
 
-export const KIND_LABEL: Record<string, string> = {
+const KIND_LABEL: Record<string, string> = {
   'move-host': 'Move to another machine',
   migrate: 'Move to another Hatchabot',
   import: 'Import',
@@ -293,9 +309,17 @@ function event({ store, journal }: OperationRecorder, op: Operation, name: strin
   }
 }
 
+function stepsOf(kind: string): StepDef[] | undefined {
+  return Object.hasOwn(STEPS, kind) ? STEPS[kind as OpKind] : undefined;
+}
+
+export function kindLabel(kind: string): string {
+  return Object.hasOwn(KIND_LABEL, kind) ? KIND_LABEL[kind]! : kind;
+}
+
 /** The step's place and words, for the page: "step 4 of 9: copying its memory in". */
 export function stepInfo(kind: string, key: string | null | undefined): { n: number; of: number; label: string } | undefined {
-  const steps = STEPS[kind as OpKind];
+  const steps = stepsOf(kind);
   if (!steps || !key) return undefined;
   const i = steps.findIndex((s) => s.key === key);
   if (i < 0) return undefined;
@@ -304,7 +328,7 @@ export function stepInfo(kind: string, key: string | null | undefined): { n: num
 
 /** Is step `a` at or after step `b` in this kind's list? (An unknown `a` is before everything.) */
 export function stepReached(kind: string, a: string | null | undefined, b: string): boolean {
-  const steps = STEPS[kind as OpKind] ?? [];
+  const steps = stepsOf(kind) ?? [];
   const ia = steps.findIndex((s) => s.key === a);
   const ib = steps.findIndex((s) => s.key === b);
   return ia >= 0 && ib >= 0 && ia >= ib;
@@ -335,7 +359,7 @@ export function handleFor(operations: OperationRecorder, id: string): OpHandle {
     start() {
       const op = store.updateOperation(id, { status: 'running', bootId: currentBootId() });
       if (op?.agentId && countsAsItsRowBegins(op.kind)) noteFilesReplacing(op.agentId);
-      if (op) event(operations, op, 'op.started', { label: KIND_LABEL[op.kind] ?? op.kind });
+      if (op) event(operations, op, 'op.started', { label: kindLabel(op.kind) });
     },
     step(key, detail) {
       const op = get();
@@ -380,7 +404,7 @@ export function beginOperation(
   if (!opts.queued && agentId && countsAsItsRowBegins(kind)) store.afterCommit(() => noteFilesReplacing(agentId));
   const op = store.getOperation(id)!;
   // A queued one says "started" when it does (start()).
-  if (!opts.queued) event(operations, op, 'op.started', { label: KIND_LABEL[kind] ?? kind });
+  if (!opts.queued) event(operations, op, 'op.started', { label: kindLabel(kind) });
   return handleFor(operations, id);
 }
 
@@ -447,7 +471,7 @@ export function operationTitles(kind: string, params: Record<string, unknown> | 
     case 'adopt-workspace': return three('Workspace adopt', 'Adopting a workspace', 'Adopted a workspace');
     case 'rebuild': return three('Rebuild', 'Rebuilding', 'Rebuilt');
     case 'provision': return three('Setup', 'Setting up', 'Set up');
-    default: { const k = KIND_LABEL[kind] ?? kind; return three(k, k, k); }
+    default: { const k = kindLabel(kind); return three(k, k, k); }
   }
 }
 
@@ -626,8 +650,7 @@ export function runInBackground<T>(
  */
 const DELETE_ENDS_HOLD: ReadonlySet<string> = new Set<OpKind>(['adopt-workspace']);
 /** The agent's held operation a Delete may go through and ends, if it has one. */
-export function holdDeleteEnds(store: Store, agentId: string): Operation | undefined {
-  const op = store.activeOperationFor(agentId);
+export function holdDeleteEnds(op: Operation | undefined): Operation | undefined {
   return op?.status === 'held' && DELETE_ENDS_HOLD.has(op.kind) ? op : undefined;
 }
 
@@ -709,11 +732,14 @@ export function activeOperation(store: Store, agentId: string): Operation | unde
  */
 export function operationRefusal(store: Store, agentId: string): string | undefined {
   const op = store.activeOperationFor(agentId);
-  if (!op) return undefined;
+  return op && operationWords(op);
+}
+
+export function operationWords(op: Operation): string {
   if (op.status === 'held') {
-    return `${op.outcome ?? `${KIND_LABEL[op.kind] ?? op.kind} was interrupted.`} Choose what to do on its page first (Alerts).`;
+    return `${op.outcome ?? `${kindLabel(op.kind)} was interrupted.`} Choose what to do on its page first (Alerts).`;
   }
-  const what = KIND_LABEL[op.kind] ?? op.kind;
+  const what = kindLabel(op.kind);
   if (op.status === 'interrupted' || (op.status === 'running' && op.bootId !== currentBootId())) {
     return `${what} was interrupted by a restart and is being put right — try again in a minute.`;
   }
@@ -732,7 +758,7 @@ export function publicOperation(op: Operation | undefined, opts: { recovery?: bo
     id: op.id,
     agentId: op.agentId,
     kind: op.kind,
-    kindLabel: KIND_LABEL[op.kind] ?? op.kind,
+    kindLabel: kindLabel(op.kind),
     /** "Moving to Laptop runner" — the Working on line, the CLI's progress. */
     title: titles.doing,
     /** "Moved to Laptop runner", "Move to Laptop runner failed" — the Activity row. */
@@ -741,7 +767,7 @@ export function publicOperation(op: Operation | undefined, opts: { recovery?: bo
     step: op.step,
     stepLabel: info?.label,
     stepN: info?.n,
-    steps: info?.of ?? STEPS[op.kind as OpKind]?.length,
+    steps: info?.of ?? stepsOf(op.kind)?.length,
     outcome: op.outcome,
     requestedAt: op.requestedAt,
     updatedAt: op.updatedAt,

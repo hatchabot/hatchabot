@@ -1,3 +1,4 @@
+import { currentShutdown } from '../util/appShutdown.js';
 /**
  * Telling the owner on Telegram that something is waiting.
  *
@@ -126,8 +127,9 @@ export function createOpsPush(deps: OpsPushDeps): OpsPush {
       // gives its slot back: six of them used the hour, and the next real
       // one was dropped (HB-0938).
       let calledOff = false;
-      const beforeSend = opts?.beforeSend && (() => {
-        const go = opts.beforeSend!();
+      const deadline = currentShutdown()?.deadlineSignal;
+      const beforeSend = (deadline || opts?.beforeSend) && (() => {
+        const go = !deadline?.aborted && (opts?.beforeSend?.() ?? true);
         if (!go && !calledOff) { calledOff = true; budget.giveBack(ownerId, at); }
         return go;
       });

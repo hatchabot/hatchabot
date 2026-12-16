@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { scryptSync } from 'node:crypto';
+import { withSpareSecret } from '../src/store/chatSecrets.js';
 import Database from 'better-sqlite3';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { SecretNotFoundError } from '../src/secrets/secretStore.js';
@@ -29,6 +33,54 @@ describe('LocalSecretStore', () => {
     const rows = db.prepare('SELECT iv, ciphertext FROM secrets ORDER BY ref').all() as any[];
     expect(Buffer.from(rows[0].iv).equals(Buffer.from(rows[1].iv))).toBe(false);
     expect(Buffer.from(rows[0].ciphertext).equals(Buffer.from(rows[1].ciphertext))).toBe(false);
+  });
+
+  it('commits a parked credential with its row in SQLite (HB-1807)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'spare-transaction-'));
+    const file = join(dir, 'spares.sqlite');
+    const db = new Database(file);
+    const reader = new Database(file);
+    try {
+      const s = new LocalSecretStore(db, KEY);
+      db.exec('CREATE TABLE spares (id TEXT PRIMARY KEY)');
+      await withSpareSecret(db, s, 'pool/garden', 'previous spare credential', commit => commit(() => {
+        db.prepare("INSERT INTO spares VALUES ('garden')").run();
+      }));
+      const snapshot = () => reader.prepare('SELECT ref, hex(ciphertext) FROM secrets ORDER BY ref').all();
+      const before = snapshot();
+      for (const ref of ['pool/garden', 'pool/pantry']) {
+        await expect(withSpareSecret(db, s, ref, 'replacement credential', commit => commit(() => {
+          expect(snapshot()).toEqual(before);
+          db.prepare("INSERT INTO spares VALUES ('garden')").run();
+        }))).rejects.toThrow(/UNIQUE/);
+      }
+      await expect(withSpareSecret(db, s, 'pool/pantry', 'pantry credential', commit => commit(() => {
+        db.prepare("INSERT INTO spares VALUES ('pantry')").run();
+        expect(reader.prepare("SELECT id FROM spares WHERE id = 'pantry'").get()).toBeUndefined();
+        throw new Error('refused after insert');
+      }))).rejects.toThrow('refused after insert');
+      db.close();
+      reader.close();
+      const reopened = new Database(file);
+      try {
+        const after = new LocalSecretStore(reopened, KEY);
+        expect(await after.get('pool/garden')).toBe('previous spare credential');
+        await expect(after.get('pool/pantry')).rejects.toBeInstanceOf(SecretNotFoundError);
+        expect(reopened.prepare('SELECT id FROM spares').pluck().all()).toEqual(['garden']);
+      } finally { reopened.close(); }
+    } finally {
+      if (reader.open) reader.close();
+      if (db.open) db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires a shared connection for an atomic park', async () => {
+    const rows = new Database(':memory:');
+    const s = store();
+    try {
+      await expect(withSpareSecret(rows, s, 'pool/garden', 'test value', commit => commit(() => {}))).rejects.toThrow('row transaction');
+    } finally { rows.close(); }
   });
 
   it('cannot decrypt with a different key', async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Broker, type AgentSummary, type ApiClient } from '../src/mgmt/broker.js';
-import { PendingStore, type PendingConfirm } from '../src/mgmt/pendingStore.js';
+import { FilingRefused, PendingStore, type PendingConfirm } from '../src/mgmt/pendingStore.js';
 import { Store } from '../src/store/store.js';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
@@ -164,7 +164,7 @@ class FakeApi implements ApiClient {
   }
 
   // ---- one-call tools (restTools.ts) ----
-  async raw(method: string, path: string, body?: unknown) {
+  async raw(method: string, path: string, body?: unknown): Promise<unknown> {
     if (method === 'GET') {
       if (path === '/v1/ai-profiles') return [{ id: 'p1', name: 'Claude Max' }, { id: 'p2', name: 'Spare Key' }];
       if (path === '/v1/agent-classes') return { classes: [{ id: 'k1', name: 'Heavy' }] };
@@ -544,6 +544,41 @@ describe('broker limits (audit 2026-09-03 coverage)', () => {
     expect(await broker.handleTool('stop_agent', { agent: 'a1' }, WHO)).toMatchObject({ ok: false, error: { code: 'RATE_LIMITED' } });
   });
 
+  it('a filing the store refuses in its own statement (another process filed one after admit counted) is turned away in the door\'s words even when admit, asked again, would find room, files nothing and leaves the change slots as they were (HB-1762)', async () => {
+    const api = new FakeApi(AGENTS, { p1: [] });
+    let seq = 0;
+    let room = false;
+    const admitted: string[] = [];
+    const kept = new Map<string, PendingConfirm>();
+    const backing = {
+      get: (id: string) => kept.get(id),
+      put: (rec: PendingConfirm) => { kept.set(rec.id, rec); },
+      // The store's count, in the insert: full once the other process's card is in.
+      file: (rec: PendingConfirm) => { if (!room) return false; kept.set(rec.id, rec); return true; },
+      resolve: () => true,
+      sweep: () => 0,
+    };
+    const pending = new PendingStore({ genId: () => `c_${++seq}`, backing });
+    const FULL = 'There are already 20 proposals waiting for the owner. Ask them to confirm or cancel some first.';
+    // admit always finds room: the other process's card was answered before it could be asked again.
+    const broker = new Broker(api, pending, { mutateLimit: 2, mutateWindowMs: 60_000, admit: () => { admitted.push('asked'); return undefined; }, full: FULL });
+    broker.setMode(true);
+    expect(await broker.handleTool('stop_agent', { agent: 'a1' }, WHO)).toEqual({ ok: false, tool: 'stop_agent', error: { code: 'TOO_MANY_OPEN', message: FULL } });
+    expect([kept.size, admitted.length]).toEqual([0, 1]); // asked once, before the filing; never again
+    // Without the door's words, the broker's own in the same phrasing: never the error's.
+    const plain = new Broker(api, new PendingStore({ backing }), {});
+    plain.setMode(true);
+    const said = await plain.handleTool('stop_agent', { agent: 'a1' }, WHO);
+    expect(said).toEqual({ ok: false, tool: 'stop_agent', error: { code: 'TOO_MANY_OPEN', message: 'There are already too many proposals waiting for the owner. Ask them to confirm or cancel some first.' } });
+    expect(JSON.stringify(said)).not.toContain(new FilingRefused().message);
+    // Room again: both of the window's slots are still there.
+    room = true;
+    expect((await broker.handleTool('stop_agent', { agent: 'a1' }, WHO)).ok).toBe(true);
+    expect((await broker.handleTool('stop_agent', { agent: 'a1' }, WHO)).ok).toBe(true);
+    expect(await broker.handleTool('stop_agent', { agent: 'a1' }, WHO)).toMatchObject({ ok: false, error: { code: 'RATE_LIMITED' } });
+    expect(kept.size).toBe(2);
+  });
+
   it('a create that never reaches RUNNING times out with a next step, and writes nothing', async () => {
     const api = new FakeApi(AGENTS, { p1: [] });
     let seq = 0;
@@ -634,10 +669,14 @@ describe('base-image candidates from chat — candidate first, promote stays in 
 
   it('refuses while a build is running, and refuses :latest / derived / junk versions', async () => {
     const { broker, api } = make({ rw: true });
-    for (const version of ['latest', 'derived-x', 'a b']) {
+    for (const version of ['latest', 'derived-x', 'a b', 'nightly', '2026.8', '2026.8.1000']) {
       const r = await broker.handleTool('build_base_candidate', { version }, WHO);
       expect(r).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     }
+    const prefixed = await broker.handleTool('build_base_candidate', { version: 'v2026.8.0-1' }, WHO);
+    expect(prefixed).toMatchObject({ ok: true, pending: { summary: expect.stringContaining('OpenClaw 2026.8.0-1') } });
+    await broker.confirm('c_1', 'confirm', { fromUserId: 555, chatId: 100 });
+    expect(api.calls).toEqual(['basebuild:2026.8.0-1']);
     api.building = true;
     const r = await broker.handleTool('build_base_candidate', { version: '2026.9.1' }, WHO);
     expect(r).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
@@ -774,6 +813,20 @@ describe('one-call tools (restTools.ts) — resolved at propose time, replayed o
     expect(api.lists).toBe(2);
   });
 
+  it.each(['telegram', 'slack', 'discord'])('%s detach reports the save outcome after confirmation', async kind => {
+    const { broker, api } = make({ rw: true });
+    for (const parked of [false, true, undefined]) {
+      api.raw = async () => ({ parked, released: 'currentbot', removed: kind });
+      const proposal = await broker.handleTool(kind === 'telegram' ? 'remove_telegram' : 'remove_channel',
+        kind === 'telegram' ? { agent: 'a1' } : { agent: 'a1', channel: kind }, WHO);
+      const out = await confirm(broker, proposal);
+      const text = (out as any).text;
+      if (parked === false) expect(text).toContain(kind === 'telegram' ? '@currentbot detached. Its token could not be saved in its pool.' : 'could not be saved as a spare');
+      else if (parked) expect(text).toContain(kind === 'telegram' ? 'back in its pool' : 'saved as a spare');
+      else expect(text).not.toMatch(/back in its pool|saved as a spare/);
+    }
+  });
+
   it('create_invite puts the link in the done message', async () => {
     const { broker } = make({ rw: true });
     const r = await broker.handleTool('create_invite', { agent: 'a1' }, WHO);
@@ -860,11 +913,11 @@ describe('proposals: a waiting card is not pushed out by a busy day (audit #080)
     const store = new Store(new Database(':memory:'));
     const now = Date.now();
     const card = (id: string, createdAtMs: number): PendingConfirm => ({ id, ownerId: 'user-owner', chatId: 0, fromUserId: 0, messageId: 0, tool: 'stop_agent', resolved: { agentId: 'a1', agentName: 'Kitchen' }, summary: 'Stop Kitchen', createdAtMs, expiresAtMs: now + 3600_000, status: 'pending', source: 'agent' });
-    for (let i = 0; i < 3; i++) store.putMgmtProposal(card(`waiting-${i}`, now - 100_000 + i));
+    for (let i = 0; i < 3; i++) store.mgmtCards.putMgmtProposal(card(`waiting-${i}`, now - 100_000 + i));
     for (let i = 0; i < 50; i++) {
-      store.putMgmtProposal(card(`done-${i}`, now - 50_000 + i));
-      store.resolveMgmtProposal(`done-${i}`, 'confirmed', now - 49_000 + i);
-      store.setMgmtProposalOutcome(`done-${i}`, 'Stopped.');
+      store.mgmtCards.putMgmtProposal(card(`done-${i}`, now - 50_000 + i));
+      store.mgmtCards.resolveMgmtProposal(`done-${i}`, 'confirmed', now - 49_000 + i);
+      store.mgmtCards.setMgmtProposalOutcome(`done-${i}`, 'Stopped.', 'confirmed');
     }
     const listed = store.listMgmtProposals<PendingConfirm>('user-owner', now);
     expect(listed.filter((p) => p.status === 'pending').map((p) => p.id)).toEqual(['waiting-2', 'waiting-1', 'waiting-0']);

@@ -20,8 +20,8 @@ function mutatingRoutes(): string[] {
   const out = new Set<string>();
   for (const f of apiFiles()) {
     const s = readFileSync(f, 'utf8');
-    for (const m of s.matchAll(/app\.(post|put|patch|delete)\s*(?:<[\s\S]*?>)?\s*\(\s*'([^']+)'/g)) {
-      out.add(`${m[1]!.toUpperCase()} ${m[2]}`);
+    for (const m of s.matchAll(/(\/\/ @mutates\s+)?app\.(get|post|put|patch|delete)\s*(?:<[\s\S]*?>)?\s*\(\s*'([^']+)'/g)) {
+      if (m[2] !== 'get' || m[1]) out.add(`${m[2]!.toUpperCase()} ${m[3]}`);
     }
   }
   return [...out].sort();
@@ -31,6 +31,7 @@ describe('management chat coverage', () => {
   const routes = mutatingRoutes();
 
   it('finds the routes (sanity: the scan is not silently empty)', () => {
+    expect(routes).toContain('GET /v1/moves/:id');
     expect(routes.length).toBeGreaterThan(100);
   });
 

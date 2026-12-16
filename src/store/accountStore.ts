@@ -1,3 +1,4 @@
+import { hashToken } from './tokenHash.js';
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { LocalAccount } from '../domain/types.js';
@@ -332,6 +333,32 @@ export class AccountStore {
     return this.listAccounts(ownerId).filter((a) => wanted.has(a.ownerId));
   }
 
+  /** Resolve a private bearer and its authority together, and record this use. */
+  resolveCliToken(token: string): { owner: string; scope: string | null } | undefined {
+    const row = this.db
+      .prepare(
+        // agent_id IS NULL: an agent-scoped A2A call token must NOT authenticate
+        // as a full owner bearer — it only works on the A2A /message endpoint.
+        `SELECT id, owner_id, scope FROM cli_tokens
+         WHERE token_hash = ? AND agent_id IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+      .get(hashToken(token), new Date().toISOString()) as
+      | { id: string; owner_id: string; scope: string | null }
+      | undefined;
+    if (!row) return undefined;
+    this.db
+      .prepare(`UPDATE cli_tokens SET last_used_at = ? WHERE id = ?`)
+      .run(new Date().toISOString(), row.id);
+    return { owner: row.owner_id, scope: row.scope };
+  }
+
+  /** Check a waiting bearer without recording a use before request admission. */
+  hasPersonalCliToken(ownerId: string, token: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM cli_tokens WHERE token_hash = ? AND owner_id = ?
+      AND agent_id IS NULL AND scope IS NOT 'rehost' AND (expires_at IS NULL OR expires_at > ?)`)
+      .get(hashToken(token), ownerId, new Date().toISOString());
+  }
+
   /**
    * "Sign out on every device" ends the person's own command-line sign-ins
    * too (2026-09-30): a 90-day token checks no session epoch, so it outlived
@@ -341,7 +368,7 @@ export class AccountStore {
    */
   revokePersonalCliTokens(ownerId: string): number {
     return this.db
-      .prepare(`DELETE FROM cli_tokens WHERE owner_id = ? AND agent_id IS NULL AND scope IS NULL`)
+      .prepare(`DELETE FROM cli_tokens WHERE owner_id = ? AND agent_id IS NULL AND scope IS NOT 'rehost'`)
       .run(ownerId).changes;
   }
 }

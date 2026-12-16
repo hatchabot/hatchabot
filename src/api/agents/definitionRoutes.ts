@@ -1,3 +1,4 @@
+import { ownerReplyFor } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ownerIdOf } from '../principal.js';
@@ -19,7 +20,7 @@ const SetupValuesBody = z.object({ values: z.unknown().optional(), reset: z.unkn
  * src/orchestrator/definition/). No hook.
  */
 export function registerDefinitionRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { ownedAgent, busyNow } = ctx;
+  const { ownedAgent, refuseAgentWork } = ctx;
   const { values, push } = ctx.definition;
 
   /**
@@ -37,7 +38,8 @@ export function registerDefinitionRoutes(app: FastifyInstance, ctx: RouteContext
       if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
       const ready = values.prepare(agent, SetupValuesBody.safeParse(req.body).data ?? {});
       if (!ready.ok) return reply.code(ready.status).send({ error: ready.error });
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
+      ownerReplyFor(req, agent.id);
       const r = await ready.body();
       if (!r.ok) return reply.code(r.status).send({ error: r.error });
       return r.body;
@@ -60,7 +62,7 @@ export function registerDefinitionRoutes(app: FastifyInstance, ctx: RouteContext
     }
     // The master mid-operation (a restore, a move) has files that are not its
     // definition yet.
-    if (busyNow(master, reply)) return reply;
+    if (refuseAgentWork(master, reply)) return reply;
     const r = await push.push(master, ownerIdOf(req), (id) => ownedAgent(req, id));
     if (!r.ok) return reply.code(r.status).send({ error: r.error });
     return r.body;

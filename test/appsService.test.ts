@@ -102,6 +102,7 @@ function world(): World {
     channel: {} as never,
     withAgentsMdTurn: (_id, fn) => fn(),
     syncDocsHeld: async (a) => { w.synced.push(a.id); },
+    stopped: new AbortController().signal,
   });
   return w;
 }
@@ -156,6 +157,29 @@ describe('the apps', () => {
     w.gone.add('b1');
     expect(await w.svc.installed.savePending(b, { source: w.repo, ref: 'HEAD', values: { mailbox: 'demo@example.org' }, allowShared: false })).toEqual({ saved: false });
     expect(w.store.getAppPending('b1')).toBeUndefined();
+  });
+
+  it('a waiting install keeps only the app\'s own values: an `__allowShared` among them is dropped, and its run still asks about a second copy on one account (HB-1755)', async () => {
+    const w = world();
+    agent(w, 'a1', { name: 'Kitchen', state: 'STOPPED' });
+    // Saved with no clash yet, and no yes from the route: the yes is only in its values.
+    const saved = await w.svc.installed.savePending(w.store.getAgent('a1')!, {
+      source: w.repo, ref: 'HEAD', values: { mailbox: 'demo@example.org', __allowShared: true, __madeUp: 'x' }, allowShared: false,
+    });
+    expect(saved).toEqual({ saved: true, app: 'demoapp', name: 'Demo App' });
+    // Garden takes the same account while it waits; then Kitchen runs.
+    agent(w, 'a2', { name: 'Garden', state: 'STOPPED' });
+    w.store.insertConnection({ id: 'c1', ownerId: OWNER, kind: 'google', email: 'demo@example.org', services: [], secretRef: 'conn/c1' });
+    w.store.attachConnection('a2', 'c1', false);
+    w.store.setAgentApp({ agentId: 'a2', app: 'demoapp', source: w.repo, ref: 'HEAD', sha: SHA, manifest: MANIFEST, installedAt: 'now' });
+    w.store.setAgentState('a1', 'RUNNING');
+    w.store.setAgentRuntimeRef('a1', 'mock://a1');
+    await w.svc.installed.runPendingApp('a1');
+    // The question, not an install: nothing in its values said yes.
+    expect(w.store.getAppPending('a1')!.error).toMatch(/Garden already runs Demo App on the same account/);
+    expect(w.store.getAgentApp('a1')).toBeUndefined();
+    // Nor is it kept: the row holds the app's own values only.
+    expect(w.store.getAppPending('a1')!.values).toEqual({ mailbox: 'demo@example.org' });
   });
 
   it('a waiting install runs once per agent at a time, and a request saved while it runs goes in after it', async () => {

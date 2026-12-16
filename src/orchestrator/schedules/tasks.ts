@@ -32,7 +32,7 @@ export type ScheduleRefusal = { refused: 'not-found' | 'conflict' | 'failed'; er
 /**
  * One agent's scheduled tasks, as its Schedule tab and the CLI's `tasks`
  * change them (HB-0808). Every one is asked of a RUNNING agent that is not
- * busy: the route has checked both (`runningAgent`, `busyNow`) before it
+ * busy: the route has checked both (`runningAgent`, `refuseAgentWork`) before it
  * calls. A change takes the agent's busy flag while it runs (`whileBusy`:
  * AgentBusyError when something else took it meanwhile), and is thrown on to
  * the route, as CronSystemOwnedError is for OpenClaw's own tasks.

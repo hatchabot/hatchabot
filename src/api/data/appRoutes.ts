@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { AppError } from '../../orchestrator/apps/apps.js';
@@ -55,7 +56,8 @@ const SetAccess = z.object({ access: z.enum(['ro', 'rw']) });
  * and `dataSources`.
  */
 export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, ownedAgent, ownsLocalHost, busyNow, agentGone, publicAgent } = ctx;
+  const { store, ownsLocalHost, refuseAgentWork, agentGone, publicAgent } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
   const { appView, pendingView, inspect, installNow, retryPending, savePending, update, rollback, remove } = ctx.apps.installed;
   const { dataSources } = ctx.apps;
 
@@ -80,7 +82,7 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
     const a = ownedAgent(req, req.params.id);
     if (!a) { reply.code(404).send({ error: 'Not found' }); return undefined; }
     if (a.state !== 'RUNNING' || !a.runtimeRef) { reply.code(409).send({ error: `${a.name} is ${a.state.toLowerCase()}; start it first.` }); return undefined; }
-    if (busyNow(a, reply)) return undefined;
+    if (refuseAgentWork(a, reply)) return undefined;
     return a;
   };
   /**

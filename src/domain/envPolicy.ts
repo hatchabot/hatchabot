@@ -31,11 +31,13 @@ export function envValueProblem(name: string, value: string): string | undefined
 
 /**
  * The names the side that builds an agent reads from its own environment
- * (HB-1727). A value with a line break cannot go in the env file the docker
- * client hands the container, so it goes as a bare `-e NAME`, which the
- * client fills from its own environment: under one of these names it would
- * be the client's own setting too. A one-line value goes in the env file,
- * which only the container reads: under any of these names it is ordinary.
+ * (HB-1727). A value with a line break went as a bare `-e NAME`, which the
+ * docker client fills from its own environment: under one of these names it
+ * was the client's own setting too. Since HB-1729 such a value rides in the
+ * env file encoded (ENV_LINES) and no agent's value enters the client's
+ * environment at all; the refusal stays as HB-1727 made it, a fence should
+ * one ever go there again. A one-line value goes in the env file, which only
+ * the container reads: under any of these names it is ordinary.
  * - `DOCKER_*`: which Docker the container is made on, and how it is reached;
  * - GODEBUG, GOMAXPROCS, GOGC, GOMEMLIMIT, GOTRACEBACK: the Go runtime's own
  *   settings, as the docker client is a Go program (by name, so an agent's
@@ -50,7 +52,19 @@ export const CLIENT_READ_ENV = {
   names: ['GODEBUG', 'GOMAXPROCS', 'GOGC', 'GOMEMLIMIT', 'GOTRACEBACK', 'LOCALDOMAIN', 'RES_OPTIONS', 'HOSTALIASES', 'GLIBC_TUNABLES', 'DISPLAY'],
 } as const;
 
-/** A value that goes to the docker client as a bare `-e NAME` (#withEnvFile): one with a line break. */
+/**
+ * Where an agent's value with a line break rides to its container (HB-1729).
+ * An env file holds one line per value, and a bare `-e NAME` is filled from
+ * the docker client's own environment, where an agent's name would sit among
+ * the client's own settings. So the value goes in the env file base64-encoded,
+ * under `HATCHABOT_ENV_B64_<NAME>`, its name listed in `HATCHABOT_ENV_B64`, and
+ * the container turns it back into its own name before its gateway starts
+ * (localDockerProvider.ts `decodedCommand`). Every name that starts so is
+ * Hatchabot's: an agent cannot set one (reservedEnvProblem).
+ */
+export const ENV_LINES = 'HATCHABOT_ENV_B64';
+
+/** A value with a line break, which an env file cannot hold: it rides base64-encoded (ENV_LINES, HB-1729). */
 export function hasLineBreak(value: string): boolean {
   return /[\r\n]/.test(value);
 }
@@ -68,11 +82,13 @@ export function clientEnvProblem(name: string, value: string): string | undefine
 }
 
 /**
- * Whether a value sent as a bare `-e NAME` stays out of the docker client's
- * environment `clientEnv` (HB-1727): a name not of the usual shape, one the
- * client side reads (CLIENT_READ_ENV), or one it has already, which the value
- * would replace for the client itself (HOME, PATH, LD_PRELOAD). An agent's
- * own rows are held to reservedEnvProblem as well (runtimeSpec.ts).
+ * Whether an agent's value with a line break is left out of its build
+ * (HB-1727; runtimeSpec.ts): a name not of the usual shape, one the client
+ * side reads (CLIENT_READ_ENV), or one the service's environment `clientEnv`
+ * has already (HOME, PATH, LD_PRELOAD), which as a bare `-e NAME` would have
+ * replaced the client's own. Such values ride encoded since HB-1729 and reach
+ * no client; the rule is kept as it was. An agent's own rows are held to
+ * reservedEnvProblem as well.
  */
 export function keptFromClient(name: string, clientEnv: Record<string, string | undefined>): boolean {
   return !ENV_NAME_RE.test(name) || clientReadsEnv(name) || Object.hasOwn(clientEnv, name);
@@ -85,7 +101,7 @@ const RESERVED_ENV_EXACT = new Set([
 
 export function reservedEnvProblem(name: string): string | undefined {
   const u = name.toUpperCase();
-  if (RESERVED_ENV_EXACT.has(u)) return `"${name}" is managed by Hatchabot and can't be set here.`;
+  if (RESERVED_ENV_EXACT.has(u) || u.startsWith(ENV_LINES)) return `"${name}" is managed by Hatchabot and can't be set here.`;
   // Proxy vars (read in either case by curl/requests) redirect all traffic.
   if (/(^|_)(HTTP|HTTPS|ALL|NO)_PROXY$/.test(u)) {
     return `"${name}" could redirect the agent's traffic and can't be set here.`;

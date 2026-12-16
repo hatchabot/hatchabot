@@ -9,12 +9,9 @@ import type { Store } from '../../store/store.js';
  * "Forgot password?" — without a terminal, and without an email server
  * (HB-0808 step 15 part B; POST /v1/local-accounts/recover).
  *
- * Every account that has used Telegram with Hatchabot has a Telegram id
- * that is provably theirs: the owner linked it with "That's me", a member
- * was admitted by it. A reset link goes to that id, through a bot it has
- * already talked to (a bot cannot message someone first), and to nowhere
- * else. Being able to type a username is not enough to reset anything: you
- * also have to be holding that person's Telegram.
+ * A reset can go to an account's linked Telegram or Discord through a bot
+ * it has already talked to. A chat identity inherited from the shared owner
+ * needs confirmation from the adopting account before it can receive links.
  *
  * The answer is identical whatever happens — an unknown username, an
  * account with no Telegram, a link sent — so this is not a way to learn who
@@ -35,7 +32,11 @@ import type { Store } from '../../store/store.js';
  * `ask` never says what it did: the route answers the same, in about the
  * same time, whatever happened here.
  */
+type Destination = { kind: 'telegram' | 'discord'; id: string };
+
 export interface TelegramRecovery {
+  settings(owner: string): { telegramRecoveryId?: string; discordUserId?: string; pendingRecovery: Destination[] };
+  confirmDestination(owner: string, destination: Destination): boolean;
   /** Send a reset link (or, for an owner asked from the internet, a note with none), if anything may be sent. */
   ask(username: string, asker: RecoveryAsker): Promise<void>;
   /** Forget every count (for tests: `resetRecoveryLimits` in test/helpers/publicWorld.ts). */
@@ -50,7 +51,7 @@ export interface RecoveryAsker {
 
 export interface TelegramRecoveryDeps {
   store: Pick<AccountStore, 'localAccountByUsername' | 'setLocalAccountClaim'>;
-  support: Pick<Store, 'knownChannelUserId' | 'identityOfUserAnywhere' | 'machineOwners' | 'isMachineOwner' | 'listAllActiveAgents' | 'listAllowedChannelUserIds' | 'getChannelForAgent'>;
+  support: { adoptionRecovery: Pick<Store['adoptionRecovery'], 'confirm' | 'pending' | 'forDelivery'> } & Pick<Store, 'knownChannelUserId' | 'identityOfUserAnywhere' | 'machineOwners' | 'isMachineOwner' | 'listAllActiveAgents' | 'listAllowedChannelUserIds' | 'getChannelForAgent'>;
   secrets: Pick<SecretStore, 'get'>;
   /** The app's addresses (reach/appAddress.ts): the private one, and the one links are made for. */
   appUrlFor: () => string | undefined;
@@ -153,6 +154,17 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     return true;
   };
 
+  const destinations = (owner: string): Destination[] => {
+    const telegram = support.knownChannelUserId(owner);
+    const discord = support.identityOfUserAnywhere(owner, 'discord');
+    const ids: Destination[] = [];
+    if (telegram) ids.push({ kind: 'telegram', id: telegram });
+    if (discord) ids.push({ kind: 'discord', id: discord });
+    return ids;
+  };
+  const pendingDestinations = (owner: string, current = destinations(owner)) => current
+    .filter(d => support.adoptionRecovery.pending(owner, d.kind, d.id));
+
   const ask = async (username: string, asker: RecoveryAsker): Promise<void> => {
     if (!username || username.length > 64) return;
     const key = username.toLowerCase();
@@ -177,8 +189,8 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     if (fromPublic && account.claimCode && account.claimExpires && Date.parse(account.claimExpires) > Date.now()) return;
     // Owner rights are recovered at the private address only (accountsAuth.ts): no link is made from here.
     const ownerFromPublic = fromPublic && support.isMachineOwner(account.id);
-    const tgId = support.knownChannelUserId(account.id);
-    const dcId = support.identityOfUserAnywhere(account.id, 'discord');
+    const tgId = support.adoptionRecovery.forDelivery(account.id, 'telegram', support.knownChannelUserId(account.id));
+    const dcId = support.adoptionRecovery.forDelivery(account.id, 'discord', support.identityOfUserAnywhere(account.id, 'discord'));
     if (!tgId && !dcId) return;
 
     // Only a bot whose token the account's own side holds: its own agents',
@@ -282,6 +294,19 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
 
   return {
     ask,
+    settings(owner) {
+      const current = destinations(owner);
+      return {
+        telegramRecoveryId: current.find(d => d.kind === 'telegram')?.id,
+        discordUserId: current.find(d => d.kind === 'discord')?.id,
+        pendingRecovery: pendingDestinations(owner, current),
+      };
+    },
+    confirmDestination(owner, destination) {
+      if (!pendingDestinations(owner).some(d => d.kind === destination.kind && d.id === destination.id)) return false;
+      support.adoptionRecovery.confirm(owner, destination.kind, destination.id);
+      return true;
+    },
     resetLimits: () => { recoverySentAt.clear(); publicRecovery.perName.clear(); publicRecovery.perAddress.clear(); publicRecovery.all.length = 0; },
   };
 }

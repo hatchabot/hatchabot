@@ -6,6 +6,31 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Console and web chat
 
+### A console identity appears in logs, Activity or the browser
+
+- **Check:** Look at the installed version and an existing Hatchabot log excerpt. An affected gateway connection line shows an owner or guest address ending in `@hatchabot.invalid`. On a fixed version, the same line shows `<redacted>`. Keep original log text private.
+- **Cause:** OpenClaw prints the authenticated identity on connection and can include it in profiles, presence and refusals. Older Hatchabot versions passed those values to browsers and showed them in stored diagnostic details.
+- **Fix:** Upgrade Hatchabot and reopen the console. Hatchabot masks old and new runtime lines and stored event details when it opens Activity or collects diagnostics. If a Docker capture stops partway through a line, the log view keeps the complete lines. In hello snapshots and live events, owners see the full roster with identities masked. Guests see the gateway and can find their own named row by its browser instance ID. The owner administers the gateway and can see its members’ derived identities in the config editor. Owner RPC results preserve the exact values so saving an unrelated edit keeps the admission list and admin scopes intact. A refused WebSocket upgrade or close with a code uses fixed text. A pairing reply still shows the steps for trying again. Existing agents need no rebuild. Docker's own log files and previously saved copies can still contain the original text. If someone saw an admitted identity, follow the gateway-secret replacement instructions in the membership sync entry below.
+- **Fixed in:** — unreleased (HB-1839).
+- **Code:** `src/domain/consoleIdentityShape.ts` — `redactConsoleIdentities`. `src/api/machine/healthRoutes.ts` — `registerHealthRoutes`. `src/api/console/consoleProxy.ts` — `scrubPresence`, `ownerGatewayFrames`, `spliceGuest`. `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`.
+
+### Console membership sync exposes owner and guest identities in process arguments
+
+- **Check:** In the installed source, find the membership write in `ConsoleAccess`. A direct `config set --batch-json` call there passes the allowed identities on the command line.
+- **Cause:** The sync put the whole list in an argument to both Docker and OpenClaw. The gateway accepts those identities from its trusted proxy.
+- **Fix:** Upgrade Hatchabot. The next sync sends the batch over stdin to the container shell. The writer removes the temporary file's name before adding identities. OpenClaw reads it through an open descriptor. This protects identities on the host and runner. Processes running as `node` inside the agent can already read the same names in the gateway configuration. Existing agents pick up the fix on their next sync. Failed rebuilds also mask identities quoted from the previous gateway configuration before shortening the seed diagnostic.
+- **If disclosure is suspected:** Stop the affected agent. An admitted identity seen before the upgrade stays valid while that agent keeps the same gateway secret. An ordinary rebuild preserves the secret. Keep the old gateway stopped until its secret is replaced and the gateway is configured with the new identities. On a release without gateway-secret rotation, provision a replacement agent with a fresh secret and grant access there.
+- **Fixed in:** — unreleased (HB-1830).
+- **Code:** `src/orchestrator/console/consoleAccess.ts` — `ConsoleAccess`, `consoleSyncBatch`. `src/openclaw/configWriter.ts` — `privateConfigBatch`.
+
+### A guest stays on the gateway list after web chat is switched off during a grant
+
+- **Check:** The grant was still writing the gateway settings when web chat was revoked. The removal then reported ready while the gateway still listed the guest.
+- **Cause:** The removal reused the owner-only list cached before the grant wrote. A failed write could also have reached the gateway before the runner reported an error.
+- **Fix:** Upgrade Hatchabot. After any attempted membership write, the queued removal reads the gateway's current list and removes the revoked guest.
+- **Fixed in:** — unreleased (HB-1830).
+- **Code:** `src/orchestrator/console/consoleAccess.ts` — `ConsoleAccess`.
+
 ### Equations show dollar signs and LaTeX commands instead of formatted math
 - **Check:** a completed assistant reply in Hatchabot's embedded console contains a valid formula such as `$$s=\sqrt{x}$$`, and its commands remain visible. A response still streaming, code example, user message, or direct OpenClaw page is outside this enhancement.
 - **Cause:** pinned OpenClaw 2026.9.8's Markdown pipeline does not typeset math. Markdown can also consume escapes and underscores, so rendering its visible text directly would change some formulas.
@@ -187,6 +212,20 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade: on a phone (640 px wide or less) the header's buttons narrow a little so all of them fit with Inbox showing (below 360 px, Resources moves to the account menu only); buttons go under the words they belong to; a dropdown with buttons beside it, a folder's path and the Audit log's filters wrap onto lines of their own, and the longest choices are shorter; long words break; each wide table becomes a card per row, every value named after its column; Files puts a name across the width with its size and age under it; a capability's name and version wrap rather than overlap; a file tapped in the inspector is brought into view when it starts out of sight; the cost chart is drawn at the width of its box, and again when that changes (the phone turned, or a Settings tab shown), its range buttons wrapping as a row. A computer draws the chart the same way, at its box's width up to 640 px: in a usual window its boxes are wider than that (an agent's Usage panel gives it about 750 px), so it looks as before, and in a window narrow enough to make a box narrower its words stay full size instead of shrinking. Nothing else on a desktop changed. Until then, turn the phone sideways or use a computer for those screens.
 - **Fixed in:** `v2.178.0`
 - **Code:** `web/app/core.js` — `phoneQuery`, `isPhone`; `web/app/spend.js` — `mpRow`, `spendChartWidth`, `spendChartSVG`, `spendChartFit`, `spendChartResized`, `spendChartsRefit`; `web/index.html` — `.v2hubactions`, `#v2ResBtn`, `.pair`, `.phone-stack`, `.phone-wrap`, `.phone-flow`, `.reportdraft`, `#inspFileList`, `#setupLogBody`, `.cap-table`; `web/app/templates.js` — `loadInspectFile`; `scripts/ui/phone.js` — `phoneEveryScreenFits`, `phoneInspectorShowsTheFile`
+
+### The fleet image name is cut off in an agent’s Advanced tab on a phone
+- **Check:** open Advanced on a 360 or 390 px wide phone. The image selector shows only the beginning of the fleet default beside the Pin & rebuild button.
+- **Cause:** the button shares a line with the selector and takes the space needed for the image name.
+- **Fix:** turn the phone sideways. With the fix, the selector uses the full line and the button wraps below it.
+- **Fixed in:** — unreleased.
+- **Code:** `web/index.html` — `editImage`; `scripts/ui/phone.js` — `phoneEveryScreenFits`
+
+### An agent’s messaging settings scroll sideways on a phone
+- **Check:** open an agent’s Telegram, Discord or Slack tab on a 360 or 390 px wide phone with that app connected. The Group chats control extends past the right edge. On Telegram the bot details share the same wide column.
+- **Cause:** the longest group-chat option sets the minimum width of the whole column, even when a shorter option is selected.
+- **Fix:** turn the phone sideways on an affected release. With the fix, the selector fits the card and its controls wrap onto another line when needed.
+- **Fixed in:** — unreleased.
+- **Code:** `web/app/channels.js` — `v2LoadChans`, `web/index.html`, `scripts/ui/phone.js` — `phoneEveryScreenFits`
 
 ### A file opened from Files on a phone has no way back
 - **Check:** the app was opened from the phone's home screen (installed), a sound, video or PDF file was tapped in an agent's Files tab, and it filled the screen with no Back: the installed app has no browser bar.
@@ -458,7 +497,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the agent's timeline reads "a console device could not be approved: <OpenClaw's error>", "N console devices could not be approved: …" or "console device approved; N more could not be approved: …".
 - **Cause:** `openclaw devices approve` failed for this browser's request (perhaps while another was approved), another approval took it first, or the waiting requests could not be read; the page took any approval, or an unreadable list, for this browser's.
 - **Fix:** before upgrading, close and reopen the console and press Approve; if it keeps failing, rebuild the agent. After upgrading the failure is said, and the button comes back on its own while this browser is still unpaired.
-- **Fixed in:** `v2.191.0` (HB-1134).
+- **Fixed in:** `v2.191.0` (HB-1134). Pending release (HB-1840) also covers a thrown device-list error. Both the pending check and the Approve button say the list could not be read. Activity and the service journal mask credentials from the agent’s vault before recording the last line. An incomplete reply or an unavailable vault gives a fixed diagnostic.
 - **Code:** `src/api/console/consoleRoutes.ts` — `'/v1/agents/:id/console/approve'`, `pendingConsoleRequests`; `web/app/console.js` — `autoApproveConsole`, `approveConsoleBrowser`, `consolePairingWatch`, `consoleNothingWaiting`
 
 ### A console opens on "pairing required" with no Approve button
@@ -508,7 +547,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** The browser kept an older console page or service worker.
 - **Fix:** Close every tab and installed app window for this Hatchabot address. Open the Hatchabot home address in a fresh tab, launch the console there and update the bookmark. If the home page itself still shows old content, use the browser's developer tools for that site. Under **Application → Service Workers**, unregister entries whose script address is under an agent’s old `/ui/` path. Under **Cache Storage**, delete old `openclaw-control-…` caches. Close all Hatchabot tabs and app windows again before reopening the home address. If you cannot identify the worker, clear site data for that address in browser settings. Clearing site data signs you out and removes local drafts and preferences.
 - **Fixed in:** — (unreleased, HB-0007).
-- **Code:** `web/app/console-workers.js` — `consoleWorkerProblem`; `web/app/console.js` — `openGateway`; `web/app/sheet.js` — `openGuestConsole`.
+- **Code:** `web/app/console-workers.js` — `consoleWorkerProblem`; `web/app/console.js` — `openGateway`, `openGuestConsole`.
 
 ### A guest's pinned conversations disappear from the sidebar after upgrading
 

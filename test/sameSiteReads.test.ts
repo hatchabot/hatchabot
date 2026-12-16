@@ -79,7 +79,7 @@ async function signedInWorld(opts: { oauthFetch?: typeof fetch } = {}) {
     const methods = Array.isArray(r.method) ? r.method : [r.method];
     if (methods.includes('GET')) gets.push(r.url);
   });
-  const auth = await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: () => undefined });
+  const auth = await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliToken: () => undefined });
   const oauthFetch = opts.oauthFetch ?? ((async () => new Response('{"ok":true,"result":[]}', { headers: { 'content-type': 'application/json' } })) as typeof fetch);
   await register({ ...auth, oauthFetch });
   const world: World = { store, secrets, provider, providers, f, owner: ownerId, channel };

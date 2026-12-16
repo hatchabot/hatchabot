@@ -1,3 +1,5 @@
+import { buildRelease } from '../src/openclaw/releaseLabel.mjs';
+import { copyRuntimePins } from './helpers/runtimePinsFixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -28,11 +30,11 @@ function world(opts: { runs?: string; manifest?: boolean; user?: string; inputs?
   const home = join(root, 'home'), bin = join(root, 'bin'), app = join(root, 'my apps', 'hatchabot');
   for (const d of [home, bin, join(app, 'scripts'), join(app, 'docker')]) mkdirSync(d, { recursive: true });
   writeFileSync(join(app, 'scripts', 'build-runtime-image.sh'), readFileSync('scripts/build-runtime-image.sh'), { mode: 0o755 });
-  writeFileSync(join(app, 'scripts', 'runtime-pins.mjs'), readFileSync('scripts/runtime-pins.mjs'));
+  copyRuntimePins(app);
   writeFileSync(join(app, 'docker', 'Dockerfile.runtime'), readFileSync('docker/Dockerfile.runtime'));
   writeFileSync(join(app, 'package.json'), '{\n  "version": "2.170.1"\n}\n');
   // This release's manifest names its image by digest, for the release's own OpenClaw.
-  const openclaw = /ARG OPENCLAW_VERSION=(\S+)/.exec(readFileSync('docker/Dockerfile.runtime', 'utf8'))![1]!;
+  const openclaw = buildRelease(/ARG OPENCLAW_VERSION=(\S+)/.exec(readFileSync('docker/Dockerfile.runtime', 'utf8'))![1])!;
   shim(join(app, 'scripts'), 'release-manifest.sh', opts.manifest ? `echo "ghcr.io/hatchabot/runtime@sha256:fixture ${openclaw}"` : 'exit 10');
   symlinkSync(process.execPath, join(bin, 'node'));
   const log = join(root, 'calls.log');
@@ -53,6 +55,25 @@ exit 0`);
 }
 
 describe('scripts/build-runtime-image.sh (audit, 2026-10-29)', () => {
+  it('takes the unqualified build version and its engine from this checkout’s Dockerfile', () => {
+    const w = world();
+    writeFileSync(join(w.app, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=2026.7.3\n');
+    const r = w.run({ DRYRUN: '1' });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toContain('hatchabot-runtime:2026.7.3 (OpenClaw 2026.7.3, engine baked)');
+  });
+
+  it('uses the custom tag on a prefixed Dockerfile default', () => {
+    const w = world();
+    writeFileSync(join(w.app, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=v2026.9.8\n');
+    const env = { DRYRUN: '1', NODE_IMAGE: 'node:24' };
+    const tag = baseBuildTag(env, 'v2026.9.8');
+    expect(tag).toMatch(/^2026\.9\.8-custom-\d+$/);
+    const run = w.run(env);
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toContain('hatchabot-runtime:' + tag + ' (OpenClaw 2026.9.8, engine none)');
+  });
+
   it('accepts a built image only when its OpenClaw version is the one asked for, exactly (HB-0339)', () => {
     for (const runs of ['OpenClaw 2026.9.80', 'OpenClaw 2026.9.8-2', 'OpenClaw 12026.9.8']) {
       const w = world({ runs });
@@ -317,7 +338,7 @@ describe('scripts/build-runtime-image.sh (audit, 2026-10-29)', () => {
     const long = 'libicu-dev libssl-dev libsqlite3-dev build-essential curl';
     for (const env of [
       {}, { EXTRA_PACKAGES: 'jq curl' }, { EXTRA_PACKAGES: long }, { EXTRA_PACKAGES: 'g++ x' },
-      { OPENCLAW_VERSION: '2026.7.1-2' }, { OPENCLAW_VERSION: '2026.7.1-2', EMBED_ENGINE: 'none' }, { OPENCLAW_VERSION: '2026.7.1-2', EMBED_ENGINE: 'none', EXTRA_PACKAGES: 'jq' },
+      { OPENCLAW_VERSION: 'v2026.9.8' }, { OPENCLAW_VERSION: '2026.7.1-2' }, { OPENCLAW_VERSION: '2026.7.1-2', EMBED_ENGINE: 'none' }, { OPENCLAW_VERSION: '2026.7.1-2', EMBED_ENGINE: 'none', EXTRA_PACKAGES: 'jq' },
       { OPENCLAW_VERSION: '2026.7.1-2', EMBED_ENGINE: 'none', EXTRA_PACKAGES: long }, { OPENCLAW_VERSION: '2026.7.1-2', EMBED_ENGINE: 'none', IMAGE_TAG: '2026.7.1-2', EXTRA_PACKAGES: 'jq' },
       { OPENCLAW_VERSION: '2026.9.6', EMBED_ENGINE: 'none' }, { NODE_IMAGE: 'node:26-slim' }, { NODE_IMAGE: 'node:26-slim', EXTRA_PACKAGES: 'tcpdump' },
       { NODE_IMAGE: 'node:26-slim', OPENCLAW_VERSION: '2026.10.1' }, { IMAGE_TAG: 'trial-1', EXTRA_PACKAGES: 'jq' }, { BAKED_PLUGINS: 'fixture=fixture-plugin', PLUGIN_INSTALL: 'npm' },

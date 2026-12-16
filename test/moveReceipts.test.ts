@@ -14,7 +14,7 @@ import { registerInstallSignIn } from '../src/api/routes.js';
 import { beginOperation, setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { MemSecrets, seedRunningAgent } from './support/world.js';
+import { makeWorld, MemSecrets, seedRunningAgent } from './support/world.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { rmSync } from 'node:fs';
 import { dirs, worlds, world } from './helpers/trackedWorlds.js';
@@ -55,7 +55,7 @@ describe('preflight predicts the source the import picks (audit #001)', () => {
     expect(importProfile(store, OWNER, 'anthropic')?.id).toBe('other');
     const secrets = new MemSecrets();
     await secrets.put('ai/other', 'fixture-value');
-    const imported = await importAgent({ store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider: new MockProvider(), channel: { kind: 'telegram' } as unknown as ChannelProvisioner, sleep: async () => {} }, archive(), { ownerId: OWNER });
+    const imported = await importAgent({ store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider: new MockProvider(), channel: { kind: 'telegram' } as unknown as ChannelProvisioner, sleep: async () => {} }, archive(), { afterStart: () => {}, ownerId: OWNER });
     expect(imported.aiProfileId).toBe('other');
   });
 
@@ -83,10 +83,8 @@ describe('a move receipt belongs to the request that made it (audit #002)', () =
   it('a second request under a taken id writes nothing: the first owner\'s pending move stays its own', () => {
     const store = destination();
     const first = receiveMove(store, 'move-fixture-0001', 'first-account');
-    const second = receiveMove(store, 'move-fixture-0001', 'second-account');
-    second.operation('op-of-the-second');
-    second.finished('failed');
-    expect(store.getMoveReceipt('move-fixture-0001')).toMatchObject({ ownerId: 'first-account', opId: null, outcome: null });
+    expect(() => receiveMove(store, 'move-fixture-0001', 'second-account')).toThrow(/keep your copy/i);
+    expect(store.moveReceipts.getMoveReceipt('move-fixture-0001')).toMatchObject({ ownerId: 'first-account', opId: null, outcome: null });
     expect(moveState(store, 'move-fixture-0001', 'first-account')).toBe('running');
     expect(moveState(store, 'move-fixture-0001', 'second-account')).toBe('unknown');
     first.finished('landed');
@@ -115,7 +113,7 @@ describe('a move receipt belongs to the request that made it (audit #002)', () =
     const again = receiveMove(store, 'move-fixture-0004', OWNER);
     again.operation(beginOperation(quietOperations(store), 'import', null, {}).get().id);
     again.finished('failed');
-    expect(store.getMoveReceipt('move-fixture-0004')).toMatchObject({ opId: mine.get().id, outcome: null });
+    expect(store.moveReceipts.getMoveReceipt('move-fixture-0004')).toMatchObject({ opId: mine.get().id, outcome: null });
   });
 });
 
@@ -126,20 +124,23 @@ describe('a rehost-scoped token reads its move receipt (audit #008)', () => {
     const { token } = store.createCliToken(OWNER, 'peer box', 90, 'rehost');
     const f = Fastify();
     await registerInstallSignIn(f, { mode: 'accounts', secret: Buffer.alloc(32, 9), store,
-      cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
+      cliToken: (t) => store.resolveCliToken(t) });
     f.get('/v1/agents', async () => []);
-    f.get<{ Params: { id: string } }>('/v1/moves/:id', async (req) => ({ state: moveState(store, req.params.id, req.principal!.ownerId) }));
+    f.get<{ Params: { id: string } }>('/v1/moves/:id', async (req) => ({ move: req.params.id, ownerId: req.principal!.ownerId, ...store.moveReceipts.moveStatus(req.params.id, req.principal!.ownerId) }));
+    f.delete('/v1/moves/:id', async () => ({}));
     f.post('/v1/moves/:id', async () => ({}));
     f.get('/v1/moves', async () => []);
     f.get('/v1/cli-tokens', async () => []);
     return { store, token, f };
   }
 
-  it('GET of a receipt answers; nothing else under /v1/moves, and nothing else at all, opens', async () => {
+  it('HB-1836: the peer token may read or cancel a receipt with a valid id', async () => {
     const { token, f } = await app();
     const headers = { authorization: `Bearer ${token}` };
     try {
       expect((await f.inject({ url: '/v1/moves/move-fixture-0003', headers })).statusCode).toBe(200);
+      expect((await f.inject({ method: 'DELETE', url: '/v1/moves/move-fixture-0003', headers })).statusCode).toBe(200);
+      expect((await f.inject({ method: 'DELETE', url: '/v1/moves/short', headers })).statusCode).toBe(401);
       expect((await f.inject({ method: 'POST', url: '/v1/moves/move-fixture-0003', headers, payload: {} })).statusCode).toBe(401);
       expect((await f.inject({ url: '/v1/moves', headers })).statusCode).toBe(401);
       expect((await f.inject({ url: '/v1/moves/short', headers })).statusCode).toBe(401);
@@ -147,7 +148,31 @@ describe('a rehost-scoped token reads its move receipt (audit #008)', () => {
     } finally { await f.close(); }
   });
 
-  it('a move the destination knows failed reads as "no" over the peer token, so the source can be put back', async () => {
+  it.each([undefined, 'other-account'])('HB-1836: cancellation with expected owner %s leaves the offered move open for delivery', async expectedOwner => {
+    const dst = await makeWorld(OWNER, 0, { accountSecret: Buffer.alloc(32, 9) });
+    worlds.push(dst);
+    dst.store.insertLocalAccount({ id: OWNER, username: 'household', pwHash: 'unused', pwSalt: 'unused', hostOwner: true, disabled: false, createdAt: 'now' });
+    const { token } = dst.store.createCliToken(OWNER, 'peer box', 90, 'rehost');
+    const headers = { authorization: `Bearer ${token}` };
+    const offer = await dst.f.inject({ method: 'POST', url: '/v1/agents/preflight', headers,
+      payload: { offerMove: true, slug: 'meal-planner', accountId: 'mealbot', vendor: 'anthropic' } });
+    expect(offer.statusCode).toBe(200);
+    expect(offer.json()).toMatchObject({ ok: true, ownerId: OWNER, moveId: expect.any(String) });
+    const id = offer.json().moveId;
+
+    const cancelled = await dst.f.inject({ method: 'DELETE', url: '/v1/moves/' + id,
+      headers: expectedOwner === undefined ? headers : { ...headers, 'x-hatchabot-move-owner': expectedOwner } });
+    expect(cancelled.statusCode).toBe(200);
+    expect(cancelled.json()).toEqual({ move: id, ownerId: OWNER, state: 'unknown' });
+    expect(dst.db!.prepare('SELECT 1 FROM move_cancellations WHERE move_id = ?').get(id)).toBeUndefined();
+
+    const arrival = await dst.f.inject({ method: 'POST', url: '/v1/agents/restore', payload: archive(),
+      headers: { ...headers, 'content-type': 'application/octet-stream', 'x-hatchabot-move': id, 'x-hatchabot-move-owner': OWNER } });
+    expect(arrival.statusCode).toBe(201);
+    expect(moveState(dst.store, id, OWNER)).toBe('landed');
+  });
+
+  it('a move the destination knows failed gives a terminal receipt over the peer token, so the source can be put back', async () => {
     const { store, token, f } = await app();
     receiveMove(store, 'move-fixture-0004', OWNER).finished('failed');
     try {
@@ -158,8 +183,8 @@ describe('a rehost-scoped token reads its move receipt (audit #008)', () => {
           const r = await f.inject({ method: 'GET', url: new URL(url).pathname, headers: init?.headers as Record<string, string> });
           return new Response(r.body, { status: r.statusCode });
         },
-      }, { id: 'peer', name: 'Family box', url: 'https://family-box.example', secretRef: 'unused' }, 'meal-planner', 2, 'move-fixture-0004');
-      expect(outcome).toBe('no');
+      }, { id: 'peer', name: 'Family box', url: 'https://family-box.example', secretRef: 'unused' }, 'meal-planner', 2, 'move-fixture-0004', { destinationOwnerId: OWNER, accountId: 'mealplannerbot' });
+      expect(outcome).toMatchObject({ move: 'move-fixture-0004', ownerId: OWNER, closedUntil: expect.any(Number) });
     } finally { await f.close(); }
   });
 });
@@ -187,9 +212,10 @@ describe('a move to another Hatchabot (audit #090, #091)', () => {
         sent.push(JSON.parse(String(init.body)));
         return json(preflight(destination.store, destination.owner, JSON.parse(String(init.body)), { openclawVersion: '2026.9.6' }));
       }
+      if (url.includes('/moves/')) return json({ state: 'unknown' });
       return json({ error: 'made-up refusal after the preflight' }, 400);
     };
-    const err = await migrateAgent({ store: source.store, operations: quietOperations(source.store), opsDoor: NO_OPS_DOOR, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
+    const err = await migrateAgent({ afterStart: () => {}, store: source.store, operations: quietOperations(source.store), opsDoor: NO_OPS_DOOR, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
     expect(sent[0]?.openclawVersion).toBe('2026.9.6');
     expect(String(err?.message)).not.toMatch(/older than the agent/);
   });
@@ -212,7 +238,7 @@ describe('a move to another Hatchabot (audit #090, #091)', () => {
       if (url.endsWith('/agents')) return json(destination.store.listAllActiveAgents());
       throw new Error(`unexpected route ${url}`);
     };
-    const err = await migrateAgent({ store: source.store, operations: quietOperations(source.store), opsDoor: NO_OPS_DOOR, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
+    const err = await migrateAgent({ afterStart: () => {}, store: source.store, operations: quietOperations(source.store), opsDoor: NO_OPS_DOOR, secrets: source.secrets, provider: source.provider, channel: source.channel, peerFetch: peerFetch as never, sleep: async () => {} }, id, peer).catch((e) => e);
     expect(String(err?.message)).toMatch(/couldn't confirm whether the agent arrived/);
     expect(source.store.getAgent(id)?.migratedTo).toBeUndefined();
     expect(source.store.listOperations([id])[0]?.status).toBe('held');

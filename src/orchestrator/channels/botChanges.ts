@@ -1,5 +1,6 @@
+import { telegramPoolAllowsSetup } from '../../channels/telegramSpare.js';
 import { randomUUID } from 'node:crypto';
-import { ChannelSetupRequired } from '../../channels/channel.js';
+import { ChannelSetupRequired, type ProvisionedChannel } from '../../channels/channel.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { ConnectorError, type ConnectorKind } from '../../channels/connector.js';
 import { InvalidBotTokenError, verifyBotToken } from '../../channels/telegramManual.js';
@@ -9,14 +10,18 @@ import type { Agent, Channel } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import { holdChatSecret, retireChatSecrets, stageChatSecret, writeChatSecret, withSpareSecret } from '../../store/chatSecrets.js';
+import { keyedLock } from '../../util/queues.js';
 import { ChannelTakenError, type Store } from '../../store/store.js';
-import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
-import { operationRefusal, rethrowIfCrash } from '../coordination/operations.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
+import { botMayAnswerElsewhere, copyElsewhere, type OthersElsewhere } from '../coordination/dockerHold.js';
+import { rethrowIfCrash } from '../coordination/operations.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
 import { claimFirstContact } from '../members/claim.js';
 import { announceToMembers, scrubChannelAllowlist } from '../members/members.js';
 import type { ChatBots } from './chatBots.js';
-import { parkDiscordBot, type DiscordBotRow } from './discordPool.js';
+import { sameParkedApp, parkDiscordBot, restoreOnly, stageDiscordPark, type DiscordBotRow } from './discordPool.js';
 
 /**
  * The bot changes (HB-1621): what changes an agent's chat apps in more than
@@ -73,9 +78,12 @@ export interface BotChanges {
    * meanwhile) and the people on it are told. Slack's tokens are the owner's
    * app: left as is. Part of the archive's finish (archive.ts), so the finish
    * after a restart does it too (audit #093); a row already parked is gone.
-   * registerRoutes held it until HB-1619.
+   * registerRoutes held it until HB-1619. Kept for the agent's restore alone,
+   * and its people not told, while a downloaded copy or its other Docker may
+   * answer on it (HB-1766): `elsewhere`, as the archive's stop recorded it
+   * (archive.ts), or judged again when it recorded none.
    */
-  parkArchivedChannels(agent: Agent): Promise<void>;
+  parkArchivedChannels(agent: Agent, elsewhere?: OthersElsewhere): Promise<void>;
 }
 
 /** What a change answers: the status and the body, sent as they are. */
@@ -103,7 +111,7 @@ export interface BotChangesDeps {
   /** A line to the log AND to the agent's timeline: `trace(agent.id)` gives the function that takes the event and its detail. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** Telegram's provisioner: the pool a bot is leased from and goes back to. */
-  channel: Pick<CompositeTelegramProvisioner, 'kind' | 'pool' | 'provision' | 'release' | 'submitToken' | 'discardPending' | 'syncDisplayName'>;
+  channel: Pick<CompositeTelegramProvisioner, 'kind' | 'pool' | 'provision' | 'release' | 'submitToken' | 'discardPending' | 'consumeSubmission' | 'syncDisplayName'>;
   /** Is an archive of this agent under way (the agent lifecycle's)? */
   isArchiving: (agentId: string) => boolean;
   /** Deleted or being deleted (the routes' agentGone): nothing more is stored for it. */
@@ -147,6 +155,8 @@ const refuse = (status: number, error: string): ChangeAnswer => ({ status, body:
 export const AGENT_GONE = 'It was deleted.';
 /** A pasted token not checked: too many refused lately (TOKEN_CHECK_THROTTLED in src/api/routeContext.ts; test/channelChanges.test.ts holds them equal). */
 export const TOKEN_CHECK_THROTTLED = 'Too many token checks — wait a few minutes and try again.';
+/** A pick of a spare kept for an archived agent a copy of which may answer on it (restoreOnly, HB-1766). */
+export const KEPT_FOR_RESTORE = 'That bot is kept for an archived agent that may still answer on it elsewhere (a downloaded copy, or its other Docker): only that agent takes it back, when it is restored. Pick or paste another.';
 
 export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChanges {
   const { store, secrets, providerFor, trace, isArchiving, agentGone, rebuildOrOwe, kickRebuild } = deps;
@@ -155,17 +165,12 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
   /** The words of a change refused while the agent is held, or being archived (`isBusy`), as the routes word it. */
   const BUSY = 'It is busy with another change — try again in a moment.';
 
-  /** A long operation on disk (operations.ts) refuses with its own line, its id beside it (the routes' operationRefuses, src/api/agentChecks.ts). */
-  const refusedOnDisk = (agent: Agent): ChangeAnswer | undefined => {
-    const onDisk = operationRefusal(store, agent.id);
-    return onDisk ? answer(409, { error: onDisk, operation: store.activeOperationFor(agent.id)?.id }) : undefined;
-  };
-  /** refusedOnDisk, then the agent held by another change, or being archived (the routes' busyNow, in the same words). */
-  const busyNow = (agent: Agent): ChangeAnswer | undefined => {
-    const onDisk = refusedOnDisk(agent);
-    if (onDisk) return onDisk;
-    if (!isBusy(agent.id) && !isArchiving(agent.id)) return undefined;
-    return refuse(409, 'Another operation is already running on this agent.');
+  // Manual provisioning keys the token by handle. Hold it through insertion and any give-back.
+  const pastedBotTurns = keyedLock({ name: 'pastedBotTurns' });
+
+  const refuseAgentWork = (agent: Agent, checks: { isArchiving?: BotChangesDeps['isArchiving']; busyMessage?: string; operationOnly?: boolean }, requesterId = agent.ownerId): ChangeAnswer | undefined => {
+    const block = agentWorkRefusal(agent.id, { ...checks, store, requesterId, ownerRequired: true });
+    return block && answer(409, { error: block.message, ...(block.operation && { operation: block.operation }) });
   };
 
   /** What a reused Discord bot or Slack app tells the people it served before: the seam, in their DMs. */
@@ -232,15 +237,14 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     if (!agent.runtimeRef || (agent.state !== 'RUNNING' && agent.state !== 'STOPPED')) {
       return refuse(409, `Wait until it is running (it is ${agent.state.toLowerCase()}).`);
     }
-    const onDisk = refusedOnDisk(agent);
-    if (onDisk) return onDisk;
-    if (isBusy(agent.id)) return refuse(409, BUSY);
+    const busy = refuseAgentWork(agent, { isArchiving, busyMessage: BUSY }, caller.me);
+    if (busy) return busy;
     const token = ask.token;
+    let username: string | undefined;
     if (token) {
       if (caller.throttled()) return refuse(429, TOKEN_CHECK_THROTTLED);
       // Every check before the token is held: one refused here is never
       // written to disk (telegram/pending/<id>), where it outlived the refusal.
-      let username: string;
       try { username = await verifyBotToken(token, deps.telegramFetch ?? fetch); }
       catch (err) {
         if (err instanceof InvalidBotTokenError) { caller.refused(); return refuse(400, err.userMessage); }
@@ -257,125 +261,111 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
       if (deps.channel.pool.owns(username)) {
         return refuse(400, `@${username} is a spare bot in the pool. Leave the token box empty and the agent takes a spare — or remove it from the pool first.`);
       }
-      // A store that refused it left it held in memory, where the next
-      // attach took it unasked: let go, from memory and disk, before the 500.
-      try { await deps.channel.submitToken(agent.id, token, username); }
-      catch (err) { await deps.channel.discardPending?.(agent.id); throw err; }
-    } else {
-      // From the pool: a token held from an earlier setup (one that failed,
-      // or was answered as the agent got another bot) is not wanted now, and
-      // held, it would win over the pool (composite.ts).
-      deps.channel.discardPending?.(agent.id);
     }
-    let result;
+
+    // Checking a pasted token may wait on Telegram. Once checked, hold the agent from the
+    // first write (or lease) through its channel insert. A competing archive or add cannot
+    // take the agent while the pool is naming its bot.
+    const changed = () => refuse(409, `It changed while its bot was being found (it is ${(store.getAgent(agent.id)?.state ?? 'deleted').toLowerCase()}); the bot was not connected.`);
+    let result: ProvisionedChannel | ChangeAnswer;
     try {
-      // The owner's "own bots only" holds here as at creation and in the ready count (HB-0994).
-      result = await deps.channel.provision({
-        agentId: agent.id, agentName: agent.name, slug: agent.slug, ownerId: agent.ownerId, skipPool: token ? true : undefined,
-        ownBotsOnly: store.ownerPrefs(agent.ownerId).ownBotsOnly,
-      });
-    } catch (err) {
-      if (err instanceof ChannelSetupRequired) {
-        return answer(409, { needsToken: true, error: 'No spare bots in the pool. Create one with @BotFather and paste its token.' });
-      }
-      // Not taken: held, it would outlive this answer, and win over the pool
-      // at the next setup (composite.ts). Gone from memory and disk first.
-      await deps.channel.discardPending?.(agent.id);
-      throw err;
-    }
-    const clash = store.findAgentUsingAccount(result.accountId);
-    if (clash && clash.id !== agent.id) {
-      // A pool bot's lease goes back unused: kept, it stayed leased to this
-      // agent with no row on it, never offered again. Not released: that
-      // told this agent's people "end of this agent" and queued the idle
-      // name onto the other agent's bot (regression review); returnUnused
-      // does neither on a live agent's bot.
-      const pool = (deps.channel as { pool?: { owns(u: string): boolean; returnUnused?(u: string, agentId: string): void } }).pool;
-      if (pool?.returnUnused && pool.owns(result.accountId)) pool.returnUnused(result.accountId, agent.id);
-      return refuse(409, `@${result.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, caller.me, caller.ownsMachine()))}.`);
-    }
-    // The bot found, not connected after all, with no farewell: it never
-    // served this agent. The agent gone meanwhile (`park`), it goes back the
-    // way a detach sends it, a pasted one parked in the pool first. Refused
-    // as busy, a pasted one stays its owner's: only this machine's copy of
-    // its token goes, so pasting it again works. Parked, it was a spare that
-    // the token box then refused, and the sweep renamed the owner's own bot
-    // "unassigned" (HB-1131 review). A pool bot's lease is undone, not
-    // released: a release took this agent's people for the bot's earlier
-    // chats (returnUnused).
-    const giveBack = async (found: typeof result, park: boolean) => {
-      const pool = (deps.channel as { pool?: { owns(u: string): boolean; addToPool(u: string, t: string, o?: string | null): Promise<void>; returnUnused?(u: string, agentId: string): void } }).pool;
-      if (park && pool && !pool.owns(found.accountId)) {
-        try { await pool.addToPool(found.accountId, await secrets.get(found.secretRef), agent.ownerId); }
-        catch (err) { trace(agent.id)('channel.recycle_failed', { error: String(err).slice(0, 200) }); }
-      }
-      if (pool?.returnUnused && pool.owns(found.accountId)) pool.returnUnused(found.accountId, agent.id);
-      else await deps.channel.release(found.accountId, { reason: 'swapped', agentId: agent.id }).catch(() => {});
-      if (found.secretRef.startsWith('channel/')) await secrets.delete(found.secretRef).catch(() => {});
-    };
-    // Under the agent's lock, as the Discord/Slack attach is: two attaches at
-    // once (a double-click) both passed the checks above, and the second's
-    // insert threw ChannelTakenError as a 500 (audit, 2026-10-23).
-    let attached: 'ok' | 'has-one' | 'taken' | 'gone' | 'lost';
-    try {
-      attached = await whileBusy(agent.id, 'telegram-attach', async () => {
-        // Deleted, archived or rebuilding while the bot was found: a row and a
-        // token saved now sat on a tombstone (HB-0296). The bot goes back.
+      const attach = () => whileBusy(agent.id, 'telegram-attach', async () => {
+        if (isArchiving(agent.id)) return refuse(409, BUSY);
         const now = store.getAgent(agent.id);
-        if (!now?.runtimeRef || (now.state !== 'RUNNING' && now.state !== 'STOPPED')) {
-          await giveBack(result, true);
-          return 'gone' as const;
+        if (now?.ownerId !== caller.me) return refuse(404, 'Not found');
+        if (!now?.runtimeRef || (now.state !== 'RUNNING' && now.state !== 'STOPPED') || now.hostId !== agent.hostId || now.migratedTo) return changed();
+        if (store.getChannelForAgent(agent.id)) return refuse(409, 'It already has a Telegram bot.');
+        const refusal = refuseAgentWork(now, { operationOnly: true }, caller.me);
+        if (refusal) return refusal;
+        // Another agent's Add may have committed or parked this pasted handle while we waited.
+        if (username && (store.findAgentUsingAccount(username) || deps.channel.pool.owns(username))) {
+          return refuse(409, 'That bot was connected or parked meanwhile. Look again before adding it.');
         }
-        const has = store.getChannelForAgent(agent.id);
-        if (has) {
-          // Another attach of this agent connected first. The bot this one
-          // found goes back unused, unless it is that very bot (two at once
-          // from the pool find one lease): kept, a spare stayed leased to
-          // an agent with no row on it, and to a gone agent once it was
-          // deleted, never counted again (HB-1263).
-          if (has.accountId.toLowerCase() !== result.accountId.toLowerCase()) await giveBack(result, false);
-          return 'has-one' as const;
-        }
-        // A spare's lease, judged again here: another attach of this agent,
-        // refused as busy, gave it back meanwhile, and a row put on it named
-        // a bot the pool offered the next agent (HB-1263). Not ours now, it
-        // goes back as unused (its idle name queued, while it is free).
-        // (A pool that keeps no leases, a test's stand-in, is not asked.)
-        const pool = deps.channel.pool as { owns(u: string): boolean; list?: () => Array<{ username: string; leasedTo?: string }> };
-        if (pool.list && pool.owns(result.accountId)) {
-          const lease = pool.list().find((b) => b.username.toLowerCase() === result.accountId.toLowerCase())?.leasedTo;
-          if (lease !== agent.id) {
-            await giveBack(result, false);
-            return 'lost' as const;
-          }
-        }
+        let found: ProvisionedChannel;
+        let submission: string | undefined;
         try {
-          store.insertChannel({
-            id: randomUUID(), agentId: agent.id, kind: deps.channel.kind, accountId: result.accountId,
-            secretRef: result.secretRef, deepLink: result.deepLink, createdAt: new Date().toISOString(),
+          if (token) submission = (await deps.channel.submitToken(agent.id, token, username))?.submission;
+          else await deps.channel.discardPending?.(agent.id);
+          found = await deps.channel.provision({
+            agentId: agent.id, agentName: now.name, slug: now.slug, ownerId: now.ownerId, skipPool: token ? true : undefined,
+            stageSecret: (base, value) => stageChatSecret(store.rawDb(), secrets, base, value),
+            ownBotsOnly: store.ownerPrefs(now.ownerId).ownBotsOnly,
           });
         } catch (err) {
-          if (err instanceof ChannelTakenError) return 'taken' as const;
+          if (err instanceof ChannelSetupRequired) {
+            return answer(409, { needsToken: true, error: 'No spare bots in the pool. Create one with @BotFather and paste its token.' });
+          }
+          if (submission) await deps.channel.consumeSubmission(agent.id, submission);
           throw err;
         }
-        return 'ok' as const;
+
+        try {
+          const pool = deps.channel.pool;
+          // Read once after the provision's waits: an agent that changed hands meanwhile is not the caller's.
+          const latest = store.getAgent(agent.id);
+          const clash = store.findAgentUsingAccount(found.accountId);
+          if (clash && clash.id !== agent.id) {
+            // Only undo our lease. Releasing a pasted token could delete the other bot's key.
+            if (pool?.owns(found.accountId)) pool.returnUnused?.(found.accountId, agent.id, found.secretRef);
+            if (latest?.ownerId !== caller.me) return refuse(404, 'Not found');
+            return refuse(409, `@${found.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, caller.me, caller.ownsMachine()))}.`);
+          }
+          // Nothing polled it. Preserve its prior chats for the next lease and send no farewell.
+          const giveBack = async (park: boolean) => {
+            if (park && pool && !pool.owns(found.accountId)) {
+              try { await pool.addToPool(found.accountId, await secrets.get(found.secretRef), agent.ownerId, { handoff: { agentId: agent.id, secretRef: found.secretRef } }); }
+              catch (err) { trace(agent.id)('channel.recycle_failed', { error: String(err).slice(0, 200) }); }
+            }
+            if (pool?.returnUnused && pool.owns(found.accountId)) pool.returnUnused(found.accountId, agent.id, found.secretRef);
+            else if (!found.manualWrite) {
+              await deps.channel.release(found.accountId, { reason: 'swapped', agentId: agent.id, rowSecretRef: found.secretRef }).catch(() => {});
+              retireChatSecrets(store.rawDb(), secrets, () => [found.secretRef]);
+            }
+          };
+          if (latest?.ownerId !== caller.me) {
+            if (!clash) await giveBack(false);
+            return refuse(404, 'Not found');
+          }
+          if (!latest?.runtimeRef || (latest.state !== 'RUNNING' && latest.state !== 'STOPPED')) {
+            await giveBack(true);
+            return changed();
+          }
+          const has = store.getChannelForAgent(agent.id);
+          if (has) {
+            if (has.accountId.toLowerCase() !== found.accountId.toLowerCase()) await giveBack(false);
+            return refuse(409, 'It already has a Telegram bot.');
+          }
+          if (pool?.list && pool.owns(found.accountId) && pool.list().find(b => b.username.toLowerCase() === found.accountId.toLowerCase())?.leasedTo !== agent.id) {
+            await giveBack(false);
+            return refuse(409, `@${found.accountId} went back to the pool while it was being connected; it was not connected. Try again.`);
+          }
+          try {
+            store.transact(() => {
+              if (!telegramPoolAllowsSetup(store.rawDb(), found.accountId, agent.id, found.secretRef, found.poolLease)) {
+                throw new ChannelTakenError('telegram', found.accountId);
+              }
+              store.insertChannel({
+                id: randomUUID(), agentId: agent.id, kind: deps.channel.kind, accountId: found.accountId,
+                secretRef: found.secretRef, deepLink: found.deepLink, createdAt: new Date().toISOString(),
+              });
+            }, 'immediate');
+          } catch (err) {
+            // A losing insert must leave neither an unused lease nor a token with no row.
+            const using = store.findAgentUsingAccount(found.accountId);
+            if (!using) await giveBack(false);
+            else if (using.id !== agent.id && pool?.owns(found.accountId)) pool.returnUnused?.(found.accountId, agent.id, found.secretRef);
+            if (err instanceof ChannelTakenError) return refuse(409, `@${found.accountId} was just connected to another agent. Each agent needs its own bot.`);
+            throw err;
+          }
+          return found;
+        } finally { await found.manualWrite?.finish(); }
       });
+      result = username ? await pastedBotTurns.run(username.toLowerCase(), attach) : await attach();
     } catch (err) {
-      if (err instanceof AgentBusyError) {
-        // Another change took the agent while its bot was found: the lease
-        // was kept, the spare count stayed one short, and the pool called the
-        // bot this agent's with no channel to show for it (HB-1131). It goes
-        // back, unless it is connected here after all (a second attach of
-        // this agent got it in first).
-        if (!store.findAgentUsingAccount(result.accountId)) await giveBack(result, false);
-        return refuse(409, err.userMessage);
-      }
+      if (err instanceof AgentBusyError) return refuse(409, err.userMessage);
       throw err;
     }
-    if (attached === 'gone') return refuse(409, `It changed while its bot was being found (it is ${(store.getAgent(agent.id)?.state ?? 'deleted').toLowerCase()}); the bot was not connected.`);
-    if (attached === 'has-one') return refuse(409, 'It already has a Telegram bot.');
-    if (attached === 'lost') return refuse(409, `@${result.accountId} went back to the pool while it was being connected; it was not connected. Try again.`);
-    if (attached === 'taken') return refuse(409, `@${result.accountId} was just connected to another agent. Each agent needs its own bot.`);
+    if ('status' in result) return result;
     store.setAgentWebOnly(agent.id, false);
     await deps.channel.syncDisplayName?.(result.accountId, agent.name).catch(() => {});
 
@@ -409,15 +399,15 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     if (!agent.runtimeRef || (agent.state !== 'RUNNING' && agent.state !== 'STOPPED')) {
       return refuse(409, `Wait until it is running (it is ${agent.state.toLowerCase()}).`);
     }
-    const onDisk = refusedOnDisk(agent);
-    if (onDisk) return onDisk;
-    if (isBusy(agent.id) || isArchiving(agent.id)) return refuse(409, BUSY);
+    const busy = refuseAgentWork(agent, { isArchiving, busyMessage: BUSY });
+    if (busy) return busy;
     // Same order as archive: stop polling BEFORE the token goes back to the
     // pool, or the next agent to lease it would fight this one for messages.
     // Under the lifecycle lock: a Start arriving between the stop and the
     // release brought the container back up on a token going back to the
     // pool (#10).
     const provider = providerFor(agent.hostId);
+    let parked = false;
     let refused: string | undefined;
     try {
       refused = await whileBusy(agent.id, 'telegram-detach', async () => {
@@ -435,14 +425,20 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
         if (now.state === 'RUNNING') { store.setAgentState(agent.id, 'STOPPED'); noteHandoverStop(agent.id); }
         // Its rebuild is owed from here, before its bot goes anywhere (chatBots.ts owedAfterHandover, HB-0830).
         owedAfterHandover(agent.id);
-        const pool = (deps.channel as { pool?: { owns(u: string): boolean; addToPool(u: string, t: string, o?: string | null): Promise<void> } }).pool;
-        if (pool && !pool.owns(row.accountId)) {
-          try { await pool.addToPool(row.accountId, await secrets.get(row.secretRef), agent.ownerId); }
-          catch (err) { trace(agent.id)('channel.recycle_failed', { error: String(err).slice(0, 200) }); }
+        const pool = deps.channel.pool;
+        parked = pool?.owns(row.accountId) ?? false;
+        if (pool && !parked) {
+          try {
+            await pool.addToPool(row.accountId, await secrets.get(row.secretRef), agent.ownerId, { handoff: { agentId: agent.id, secretRef: row.secretRef } });
+            parked = true;
+          } catch (err) { trace(agent.id)('channel.recycle_failed', { error: String(err).slice(0, 200) }); }
         }
-        await deps.channel.release(row.accountId, { reason: 'detached', agentId: agent.id });
-        if (row.secretRef.startsWith('channel/')) await secrets.delete(row.secretRef).catch(() => {});
-        store.deleteChannelForAgent(agent.id);
+        await deps.channel.release(row.accountId, { reason: 'detached', agentId: agent.id, rowSecretRef: row.secretRef });
+        retireChatSecrets(store.rawDb(), secrets, () => {
+          const current = store.getChannelForAgent(agent.id);
+          store.deleteChannelForAgent(agent.id);
+          return [current?.secretRef];
+        });
         forgetBotName(agent.id);
         store.expireInvitesFor(agent.id, 'agent-detached');
         store.setAgentPendingAction(agent.id, null);
@@ -461,7 +457,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     ).catch(() => false);
     // `agent` as it was before the stop above: stopped by its owner, it stays so.
     const applied = rebuildOrOwe(agent, { handover: true });
-    return answer(202, { released: row.accountId, ...(applied === 'next-start' ? { atNextStart: true } : {}) });
+    return answer(202, { released: row.accountId, parked, ...(applied === 'next-start' ? { atNextStart: true } : {}) });
   };
 
   // ---- Slack and Discord (docs/channels-slack-discord-design.md) ----------
@@ -485,9 +481,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     if (!agent.runtimeRef || (agent.state !== 'RUNNING' && agent.state !== 'STOPPED')) {
       return refuse(409, `Wait until it is running (it is ${agent.state.toLowerCase()}).`);
     }
-    const onDisk = refusedOnDisk(agent);
-    if (onDisk) return onDisk;
-    if (isBusy(agent.id)) return refuse(409, BUSY);
+    const busy = refuseAgentWork(agent, { busyMessage: BUSY });
+    if (busy) return busy;
     if (!(await imageChannelsFor(agent)).includes(kind)) {
       return answer(409, {
         needsImage: true,
@@ -504,6 +499,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     let pooled: DiscordBotRow | undefined;
     if (typeof body.pooled === 'string' && body.pooled) {
       pooled = parkedBotToTake(caller.me, body.pooled, kind);
+      if (!pooled && keptForItsRestore(caller.me, body.pooled)) return refuse(409, KEPT_FOR_RESTORE);
       if (!pooled) return refuse(404, body.pooled === 'first' ? `No spare ${conn.label} bot is parked. Park one under ⚙ Settings → ${conn.label}, or paste a token.` : 'No such parked bot.');
       try { body = conn.credsFromSecret(await secrets.get(pooled.secretRef)); }
       catch { return refuse(409, 'That parked bot has lost its token — delete it from the pool and park it again.'); }
@@ -544,6 +540,15 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
       return !!parked && (parked.kind ?? 'discord') === kind && parked.ownerId !== caller.me && !caller.ownsMachine();
     };
     if (!pooled && parkedByAnother()) return refuse(409, 'That bot is already parked.');
+    // A pasted token of a bot kept for its archived agent's restore alone
+    // (restoreOnly): refused as a pick of it is, to its owner and the machine
+    // owner too, or it went on this agent beside the copy and its kept row
+    // was deleted below (HB-1766 review 2 #1). Asked again under the lock.
+    const keptForRestore = (): boolean => {
+      const parked = store.getDiscordBot(verified.accountId);
+      return !!parked && (parked.kind ?? 'discord') === kind && restoreOnly(store, parked);
+    };
+    if (!pooled && keptForRestore()) return refuse(409, KEPT_FOR_RESTORE);
     const secretRef = `channel/${agent.id}/${kind}`;
     // Written under the agent's busy flag, with "already has one" asked again
     // inside it: two attaches at once (a double-click; the app and the
@@ -551,7 +556,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     // winner's token, which lives under the same key (night review).
     // The agent asked again too: deleted while the platform was asked, the
     // tombstone got a channel row and a stored token (HB-0568).
-    let outcome: 'ok' | 'has-one' | 'taken' | 'gone' | 'not-ready' | 'spare-gone' | 'parked';
+    let outcome: 'ok' | 'has-one' | 'taken' | 'gone' | 'not-ready' | 'spare-gone' | 'parked' | 'kept';
     try {
       outcome = await whileBusy(agent.id, 'channel-attach', async () => {
         if (agentGone(agent.id)) return 'gone' as const;
@@ -561,48 +566,48 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
         // The spare judged as it is once the lock is held, as a swap's is: one
         // removed from the pool while the platform was asked was still connected
         // (HB-1154). One taken by another agent is the insert's ChannelTakenError.
-        const spare = pooled && store.getDiscordBot(pooled.applicationId);
-        if (pooled && (!spare || spare.secretRef !== pooled.secretRef || (spare.kind ?? 'discord') !== kind)) return 'spare-gone' as const;
-        await secrets.put(secretRef, secretValue);
-        // Parked by someone else while the token was stored (another holder of
-        // it, HB-1751): refused as above, with nothing awaited between this and
-        // the insert. Connected anyway, the bot was then both theirs in the pool
-        // and this agent's, and this agent's detach parked it over their row as
-        // its owner's. The key is this agent's own, so this deletes nobody's.
-        if (!pooled && parkedByAnother()) {
-          await secrets.delete(secretRef).catch(() => {});
-          return 'parked' as const;
-        }
-        try {
-          store.insertChannel({
-            id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef,
-            deepLink: verified.deepLink, createdAt: new Date().toISOString(),
-            settings: {
-              ...verified.settings,
-              displayName: verified.displayName,
-              // No list from the platform just now is "unknown", not "none": a
-              // spare's last known rooms come with it, as on a swap (HB-0998, HB-1154).
-              ...(spare && (verified.settings as Record<string, unknown>).servers === undefined ? { servers: spare.servers } : {}),
-              ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
-              warnings: verified.warnings,
-              rooms: { mode: 'off' },
-              // Remembered so a house bot goes back to the house when removed,
-              // and a spare goes back to the pool even on a delete that forgets
-              // the agent's bots (?recycleBot=0; HB-1419 review).
-              ...(pooled && pooled.ownerId === null ? { pooledShared: true } : {}),
-              ...(pooled ? { fromPool: true } : {}),
-            },
-          });
-        } catch (err) {
-          if (err instanceof ChannelTakenError) {
-            // Another AGENT took this app meanwhile. The key is this agent's own
-            // (and the flag keeps its other attaches out), so this deletes nobody's.
-            await secrets.delete(secretRef).catch(() => {});
-            return 'taken' as const;
+        return writeChatSecret(store.rawDb(), secrets, secretRef, secretValue, commit => {
+          const spare = pooled && parkedBotToTake(caller.me, pooled.applicationId, kind);
+          if (pooled && (verified.accountId !== pooled.applicationId || !sameParkedApp(spare, pooled) || (ask.fields.pooled === 'first' && spare?.archivedFor))) return 'spare-gone' as const;
+          if (!pooled && parkedByAnother()) return 'parked' as const;
+          if (keptForRestore()) return 'kept' as const;
+          try {
+            commit(ref => {
+              store.insertChannel({
+                id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef: ref,
+                deepLink: verified.deepLink, createdAt: new Date().toISOString(),
+                settings: {
+                  ...verified.settings,
+                  displayName: verified.displayName,
+                  // No list from the platform just now is "unknown", not "none": a
+                  // spare's last known rooms come with it, as on a swap (HB-0998, HB-1154).
+                  ...(spare && (verified.settings as Record<string, unknown>).servers === undefined ? { servers: spare.servers } : {}),
+                  ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
+                  warnings: verified.warnings,
+                  rooms: { mode: 'off' },
+                  // Remembered so a house bot goes back to the house when removed,
+                  // and a spare goes back to the pool even on a delete that forgets
+                  // the agent's bots (?recycleBot=0; HB-1419 review).
+                  ...(pooled && pooled.ownerId === null ? { pooledShared: true } : {}),
+                  ...(pooled ? { fromPool: true } : {}),
+                },
+              });
+              const taken = store.getDiscordBot(verified.accountId);
+              if (taken && (taken.kind ?? 'discord') === kind) {
+                if (!pooled && taken.ownerId !== caller.me && !caller.ownsMachine()) {
+                  trace(agent.id)('channel.spare_left', { kind, accountId: taken.applicationId });
+                  return;
+                }
+                store.deleteDiscordBot(taken.applicationId);
+                return [taken.secretRef];
+              }
+            });
+          } catch (err) {
+            if (err instanceof ChannelTakenError) return 'taken' as const;
+            throw err;
           }
-          throw err;
-        }
-        return 'ok' as const;
+          return 'ok' as const;
+        });
       });
     } catch (err) {
       if (err instanceof AgentBusyError) return refuse(409, err.userMessage);
@@ -614,27 +619,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     if (outcome === 'taken') return refuse(409, `That ${conn.label} app was just connected to another agent. Each agent needs its own app.`);
     if (outcome === 'spare-gone') return refuse(409, 'That spare bot left the pool meanwhile — pick another one.');
     if (outcome === 'parked') return refuse(409, 'That bot is already parked.');
-    if (pooled) {
-      store.deleteDiscordBot(pooled.applicationId);
-      if (pooled.secretRef !== secretRef) await secrets.delete(pooled.secretRef).catch(() => {});
-    } else {
-      // A pasted bot that was also parked as a spare: its pool row goes, or
-      // "take a spare" and Change bot kept picking it and failing (night review).
-      // Only a row the caller may take out: their own, or any to the machine
-      // owner. One parked by anyone else was refused before the token was
-      // stored and again just before the row was written, and a park asks
-      // again before it writes (HB-1747, HB-1751); one found here anyway is
-      // left as it is, theirs, and said on the timeline.
-      const parked = store.getDiscordBot(verified.accountId);
-      if (parked && (parked.kind ?? 'discord') === kind) {
-        if (parked.ownerId === caller.me || caller.ownsMachine()) {
-          store.deleteDiscordBot(parked.applicationId);
-          if (parked.secretRef !== secretRef) await secrets.delete(parked.secretRef).catch(() => {});
-        } else {
-          trace(agent.id)('channel.spare_left', { kind, accountId: parked.applicationId });
-        }
-      }
-    }
+    if (outcome === 'kept') return refuse(409, KEPT_FOR_RESTORE);
     // The owner's identity on this channel: known from any agent they are on,
     // it is bound here now and the rebuild admits it — no first message to
     // wait for. Not known, the owner's own first DM shows up as a knock they
@@ -671,9 +656,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     if (!conn) return refuse(404, 'Unknown channel.');
     const row = store.getChannelForAgent(agent.id, conn.kind);
     if (!row) return refuse(404, `It has no ${conn.label}.`);
-    const onDisk = refusedOnDisk(agent);
-    if (onDisk) return onDisk;
-    if (isBusy(agent.id)) return refuse(409, BUSY);
+    const busy = refuseAgentWork(agent, { busyMessage: BUSY });
+    if (busy) return busy;
     const mode = ask.mode;
     // "Every server/channel it is in" exists for Discord AND Slack (the seed
     // writes both; the sheet offered it for Slack and this refused it — 2026-09-27).
@@ -704,9 +688,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     if (!conn) return refuse(404, 'Unknown channel.');
     const row = store.getChannelForAgent(agent.id, conn.kind);
     if (!row) return refuse(404, `It has no ${conn.label}.`);
-    const onDisk = refusedOnDisk(agent);
-    if (onDisk) return onDisk;
-    if (isBusy(agent.id)) return refuse(409, BUSY);
+    const busy = refuseAgentWork(agent, { busyMessage: BUSY });
+    if (busy) return busy;
     // The bot is parked for the next agent (its tokens, rooms and name kept)
     // rather than thrown away — Discord's and Slack's alike.
     let parked = false;
@@ -729,8 +712,10 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
         told = await dmChannelPeople(agent, conn.kind, now.secretRef, `👋 ${agent.name} no longer answers on ${conn.label}. Its owner took it off ${conn.label}; it is not gone. Reach it another way, or ask its owner.`);
         try { await parkDiscordBot({ store, secrets }, agent.ownerId, now); parked = true; }
         catch (err) { trace(agent.id)('channel.park_failed', { kind: conn.kind, error: String(err).slice(0, 200) }); }
-        if (!parked) await secrets.delete(now.secretRef).catch(() => {});
-        store.deleteChannelForAgent(agent.id, conn.kind);
+        retireChatSecrets(store.rawDb(), secrets, () => {
+          store.deleteChannelForAgent(agent.id, conn.kind);
+          return parked ? [] : [now.secretRef];
+        });
         return 'done' as const;
       });
     } catch (err) {
@@ -856,7 +841,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
    */
   const swapTelegram = async (agent: Agent): Promise<ChangeAnswer> => {
     if (!agent.runtimeRef) return refuse(404, 'Not found');
-    const busy = busyNow(agent);
+    const busy = refuseAgentWork(agent, { isArchiving });
     if (busy) return busy;
     if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
       return refuse(409, `It is ${agent.state.toLowerCase()} — wait for it to settle first.`);
@@ -892,67 +877,92 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
           // "Own bots only" as the spare count above judged it (HB-0994).
           fresh = await deps.channel.provision({
             agentId: agent.id, agentName: agent.name, slug: agent.slug, ownerId: agent.ownerId, exclude: [old.accountId],
+            stageSecret: (base, value) => stageChatSecret(store.rawDb(), secrets, base, value),
             ownBotsOnly: store.ownerPrefs(agent.ownerId).ownBotsOnly,
           });
         } catch (err) {
           return { code: 409, error: `Could not take a spare bot: ${String((err as Error)?.message ?? err).slice(0, 160)}` };
         }
-        if (fresh.accountId.toLowerCase() === old.accountId.toLowerCase()) {
-          return { code: 409, error: 'No other spare bot to move to. Add one under ⚙ Settings → Messaging → Telegram → Add a bot, then try again.' };
-        }
-        const clash = store.findAgentUsingAccount(fresh.accountId);
-        if (clash && clash.id !== agent.id) {
-          // Back unused, as the attach gives one back: released with no
-          // reason, the lease's agent (this one) was the departing one, and
-          // its people were told "end of this agent" on the other agent's
-          // live bot, whose idle name was queued too.
-          // A pasted token held for this agent, for that agent's bot: only
-          // what is held for this one goes, as the attach's clash leaves it.
-          // Released, its token went, under the bot's name, which may be the
-          // other agent's stored token.
-          const pool = (deps.channel as { pool?: { owns(u: string): boolean; returnUnused?(u: string, agentId: string): void } }).pool;
-          if (pool?.returnUnused && pool.owns(fresh.accountId)) pool.returnUnused(fresh.accountId, agent.id);
-          else await deps.channel.discardPending?.(agent.id);
-          // No caller here: the route is the agent's owner's (wearerWords).
-          return { code: 409, error: `@${fresh.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, agent.ownerId, false))}.` };
-        }
+        try {
+          if (fresh.accountId.toLowerCase() === old.accountId.toLowerCase()) {
+            return { code: 409, error: 'No other spare bot to move to. Add one under ⚙ Settings → Messaging → Telegram → Add a bot, then try again.' };
+          }
+          const clash = store.findAgentUsingAccount(fresh.accountId);
+          if (clash && clash.id !== agent.id) {
+            // Back unused, as the attach gives one back: released with no
+            // reason, the lease's agent (this one) was the departing one, and
+            // its people were told "end of this agent" on the other agent's
+            // live bot, whose idle name was queued too.
+            // A pasted token held for this agent, for that agent's bot: only
+            // what is held for this one goes, as the attach's clash leaves it.
+            // Released, its token went, under the bot's name, which may be the
+            // other agent's stored token.
+            const pool = (deps.channel as { pool?: { owns(u: string): boolean; returnUnused?(u: string, agentId: string, secretRef?: string): void } }).pool;
+            if (pool?.returnUnused && pool.owns(fresh.accountId)) pool.returnUnused(fresh.accountId, agent.id, fresh.secretRef);
+            else await fresh.manualWrite?.consume();
+            // No caller here: the route is the agent's owner's (wearerWords).
+            return { code: 409, error: `@${fresh.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, agent.ownerId, false))}.` };
+          }
 
-        // Say goodbye on the bot that still works, and where to find it next.
-        const told = await announceToMembers(
-          { store, provider: providerFor(now.hostId), log: trace(agent.id) },
-          {
-            agentId: agent.id, runtimeRef: now.runtimeRef, accountId: old.accountId,
-            text: `📮 ${agent.name} is moving to @${fresh.accountId}. Open that bot and say hi — this chat will stop answering. Everything it knows comes with it.`,
-          },
-        ).catch(() => 0);
+          // Say goodbye on the bot that still works, and where to find it next.
+          const told = await announceToMembers(
+            { store, provider: providerFor(now.hostId), log: trace(agent.id) },
+            {
+              agentId: agent.id, runtimeRef: now.runtimeRef, accountId: old.accountId,
+              text: `📮 ${agent.name} is moving to @${fresh.accountId}. Open that bot and say hi — this chat will stop answering. Everything it knows comes with it.`,
+            },
+          ).catch(() => 0);
 
-        // Stopped before its old bot goes anywhere: until its rebuild the
-        // container still polls that token (regression review, 2026-09-28).
-        // Not stopped: nothing changes — the old bot stays its own, the new
-        // lease goes back, and the owner is told to try again.
-        if (!(await stopForBotHandover(now))) {
-          await deps.channel.release(fresh.accountId, { reason: 'swapped', agentId: agent.id }).catch(() => {});
-          return { code: 409, error: `It would not stop, so it stays on @${old.accountId}. Try again in a moment.` };
-        }
-        // An owner's own bot (not from the pool) goes INTO the pool, as Detach
-        // does: release alone deleted its token (use-case audit, 2026-09-27).
-        // Only now, once nothing polls it any more.
-        const tgPool = (deps.channel as { pool?: { owns(u: string): boolean; addToPool(u: string, t: string, o?: string | null): Promise<void> } }).pool;
-        if (tgPool && !tgPool.owns(old.accountId)) {
-          try { await tgPool.addToPool(old.accountId, await secrets.get(old.secretRef), agent.ownerId); }
-          catch (err) { trace(agent.id)('channel.recycle_failed', { error: String(err).slice(0, 200) }); }
-        }
-        // `swapped`: the members were told above where to go; no "removed" notice.
-        await deps.channel.release(old.accountId, { reason: 'swapped', agentId: agent.id }).catch((err: unknown) =>
-          deps.warn({ agentId: agent.id, err: String(err) }, 'old bot release failed'));
-        store.replaceChannelRow(agent.id, 'telegram', {
-          id: randomUUID(), agentId: agent.id, kind: 'telegram',
-          accountId: fresh.accountId, secretRef: fresh.secretRef, deepLink: fresh.deepLink,
-          createdAt: new Date().toISOString(),
-        } as never);
-        forgetBotName(agent.id);
-        trace(agent.id)('channel.swapped', { from: old.accountId, to: fresh.accountId, told });
-        return { fresh, told };
+          // Stopped before its old bot goes anywhere: until its rebuild the
+          // container still polls that token (regression review, 2026-09-28).
+          // Not stopped: nothing changes — the old bot stays its own, the new
+          // lease goes back, and the owner is told to try again.
+          if (!(await stopForBotHandover(now))) {
+            if (fresh.poolLease) deps.channel.pool.returnUnused(fresh.accountId, agent.id, fresh.secretRef);
+            return { code: 409, error: `It would not stop, so it stays on @${old.accountId}. Try again in a moment.` };
+          }
+          const pool = deps.channel.pool;
+          const leftToCopy = pool?.leaseHandedOff?.(old.accountId, agent.id);
+          const replace = () => {
+            if (!telegramPoolAllowsSetup(store.rawDb(), fresh.accountId, agent.id, fresh.secretRef, fresh.poolLease)) {
+              throw new ChannelTakenError('telegram', fresh.accountId);
+            }
+            store.replaceChannelRow(agent.id, 'telegram', {
+              id: randomUUID(), agentId: agent.id, kind: 'telegram',
+              accountId: fresh.accountId, secretRef: fresh.secretRef, deepLink: fresh.deepLink,
+              createdAt: new Date().toISOString(),
+            } as never);
+            if (leftToCopy) pool.markLeftToCopy(old.accountId, agent.id);
+          };
+          try {
+            let replaced = false;
+            if (pool && !pool.owns(old.accountId)) {
+              try {
+                await pool.addToPool(old.accountId, await secrets.get(old.secretRef), agent.ownerId, {
+                  handoff: { agentId: agent.id, secretRef: old.secretRef },
+                  afterPark: () => { replace(); replaced = true; },
+                });
+              } catch (err) {
+                if (err instanceof ChannelTakenError) throw err;
+                replaced = false;
+                trace(agent.id)('channel.recycle_failed', { error: String(err).slice(0, 200) });
+              }
+            }
+            if (!replaced) retireChatSecrets(store.rawDb(), secrets, () => { replace(); return [old.secretRef]; });
+          } catch (err) {
+            if (!(err instanceof ChannelTakenError)) throw err;
+            if (fresh.poolLease) pool.returnUnused?.(fresh.accountId, agent.id, fresh.secretRef);
+            rebuildOrOwe(agent, { handover: true });
+            return { code: 409, error: 'That bot changed while the agent stopped. Its previous bot is still connected.' };
+          }
+          if (leftToCopy) await pool.removeFromPool(old.accountId, { leasedTo: agent.id }).catch(() =>
+            trace(agent.id)('pool.left_lease_kept', { username: old.accountId, agentId: agent.id }));
+          else await deps.channel.release(old.accountId, { reason: 'swapped', agentId: agent.id, rowSecretRef: old.secretRef }).catch((err: unknown) =>
+            deps.warn({ agentId: agent.id, err: String(err) }, 'old bot release failed'));
+          forgetBotName(agent.id);
+          trace(agent.id)('channel.swapped', { from: old.accountId, to: fresh.accountId, told });
+          return { fresh, told };
+        } finally { await fresh.manualWrite?.finish(); }
       });
     } catch (err) {
       if (err instanceof AgentBusyError) return refuse(409, err.userMessage);
@@ -981,7 +991,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
    */
   const swapApp = async (agent: Agent, kindAsked: string, ask: { pooled: string }, caller: ChangeCaller): Promise<ChangeAnswer> => {
     if (!agent.runtimeRef) return refuse(404, 'Not found');
-    const busy = busyNow(agent);
+    const busy = refuseAgentWork(agent, { isArchiving });
     if (busy) return busy;
     if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') return refuse(409, `It is ${agent.state.toLowerCase()} — wait for it to settle first.`);
     const conn = connectorFor(kindAsked);
@@ -990,6 +1000,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     const old = store.getChannelForAgent(agent.id, kind);
     if (!old) return refuse(409, `This agent has no ${conn.label} bot to change.`);
     const wanted = parkedBotToTake(caller.me, ask.pooled, kind);
+    if (!wanted && keptForItsRestore(caller.me, ask.pooled)) return refuse(409, KEPT_FOR_RESTORE);
     if (!wanted) {
       return refuse(409, `No spare bot to move to. Park one under ⚙ Settings → Messaging, then try again.`);
     }
@@ -1001,16 +1012,17 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     const clash = store.findAgentUsingAccount(verified.accountId, kind);
     if (clash) return refuse(409, 'That bot is already connected to an agent.');
     // The stop first (HB-0997), then the new row (one transaction; a spare
-    // taken meanwhile is a 409 and nothing has moved), then the goodbye, then
-    // the old bot is parked. The old order parked the bot before the insert,
-    // so a lost race left the agent with no row and its bot already gone
-    // (30th audit). Busy for the whole of it: a second swap or a rebuild waits.
+    // taken meanwhile is a 409 and nothing has moved) and, with nothing
+    // awaited between, the old bot parked, then the goodbye. An older order
+    // parked the bot before the insert, so a lost race left the agent with no
+    // row and its bot already gone (30th audit); the next one parked it after
+    // the goodbye, so it was neither worn nor parked while the platform was
+    // asked (HB-1752). Busy for the whole of it: a second swap or a rebuild waits.
     const newName = String((verified.settings as Record<string, unknown>).botName ?? 'its new bot');
     // The new bot's token under a key of its own: the old bot's token sits under
     // `channel/<agent>/<kind>` (or an earlier swap's key), and writing the new one
     // there overwrote it — the old bot was parked holding the NEW token and its
     // secret then deleted, cutting the agent off both (use-case audit, 2026-09-27).
-    const secretRef = `channel/${agent.id}/${kind}/${verified.accountId}`;
     let told = 0;
     /** Whom the spare wrote to for the agent it served before (read once the lock is held). */
     let priorChats: string[] = [];
@@ -1031,45 +1043,85 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
         if (!spare || spare.secretRef !== wanted.secretRef) return 'spare-gone' as const;
         priorChats = spare.priorChatIds ?? [];
         if (store.findAgentUsingAccount(verified.accountId, kind)) return 'taken' as const;
-        // The new bot's token first, under its own key, which nothing reads
-        // until the row names it: a store that refuses it refuses the swap
-        // before anything has stopped.
-        await secrets.put(secretRef, token);
-        const dropNew = async () => { if (secretRef !== old.secretRef) await secrets.delete(secretRef).catch(() => {}); };
         // Stopped, and confirmed, BEFORE anything is committed, as the
         // Telegram swap does. A stop that could not be confirmed still
         // replaced the row, deleted the old bot's token and used up the
         // spare, and answered swapped: true while the old container could
         // still be answering on the old bot (HB-0997). Not stopped: nothing
         // has moved, the old bot stays and the spare stays parked.
-        if (!(await stopForBotHandover(agent))) { await dropNew(); return 'not-stopped' as const; }
+        if (!(await stopForBotHandover(agent))) return 'not-stopped' as const;
         stopped = true;
+        // Replace the channel and park the departing bot without yielding between the rows
+        // (HB-1752). A failed park still lets the swap finish. A refused channel replacement
+        // leaves the old bot on its agent and discards the prepared credentials.
+        const replace = () => {
+          try {
+            writeChatSecret(store.rawDb(), secrets, `channel/${agent.id}/${kind}/${verified.accountId}`, token, commit => {
+              const current = parkedBotToTake(caller.me, wanted.applicationId, kind);
+              if (verified.accountId !== wanted.applicationId || !sameParkedApp(current, wanted) || (ask.pooled === 'first' && current?.archivedFor)) throw new ChannelTakenError(kind, wanted.applicationId);
+              commit(secretRef => {
+                store.replaceChannelRow(agent.id, kind, {
+                  id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef,
+                  deepLink: verified.deepLink, createdAt: new Date().toISOString(),
+                  settings: {
+                    ...verified.settings, displayName: verified.displayName,
+                    // No list from the platform just now is "unknown", not "none"
+                    // (discord.ts): the spare's last known rooms come with it, or
+                    // "every server it is in" closed them all at the rebuild (HB-0998).
+                    ...((verified.settings as Record<string, unknown>).servers === undefined ? { servers: spare.servers } : {}),
+                    ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
+                    warnings: verified.warnings, rooms: (old.settings?.rooms as unknown) ?? { mode: 'off' },
+                    ...(wanted.ownerId === null ? { pooledShared: true } : {}),
+                    fromPool: true,
+                  },
+                });
+                store.deleteDiscordBot(wanted.applicationId);
+                return [wanted.secretRef];
+              });
+            });
+            return { ok: true as const };
+          } catch (error) {
+            return { ok: false as const, error };
+          }
+        };
+        let replacement: ReturnType<typeof replace> | undefined;
+        let farewellRef = old.secretRef;
+        let departing: ReturnType<typeof holdChatSecret> | undefined;
+        let parkError: unknown;
         try {
-          store.replaceChannelRow(agent.id, kind, {
-            id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef,
-            deepLink: verified.deepLink, createdAt: new Date().toISOString(),
-            settings: {
-              ...verified.settings, displayName: verified.displayName,
-              // No list from the platform just now is "unknown", not "none"
-              // (discord.ts): the spare's last known rooms come with it, or
-              // "every server it is in" closed them all at the rebuild (HB-0998).
-              ...((verified.settings as Record<string, unknown>).servers === undefined ? { servers: spare.servers } : {}),
-              ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
-              warnings: verified.warnings, rooms: (old.settings?.rooms as unknown) ?? { mode: 'off' },
-              ...(wanted.ownerId === null ? { pooledShared: true } : {}),
-              fromPool: true,
-            },
+          const { parked: row, token: departingToken } = await stageDiscordPark({ store, secrets }, agent.ownerId, old);
+          await withSpareSecret(store.rawDb(), secrets, row.secretRef, departingToken, commit => {
+            commit(ref => {
+              replacement = replace();
+              if (!replacement.ok) throw replacement.error;
+              const prior = store.getDiscordBot(row.applicationId)?.secretRef;
+              store.upsertDiscordBot({ ...row, secretRef: ref });
+              farewellRef = ref;
+              return [prior, old.secretRef];
+            });
+            departing = holdChatSecret(store.rawDb(), secrets, farewellRef);
           });
-        } catch (err) {
-          await dropNew();
-          if (err instanceof ChannelTakenError) return 'taken' as const;
-          throw err;
+          parked = true;
+        } catch (err) { parkError = err; }
+        if (!parked && (!replacement || replacement.ok)) {
+          // The spare insert rolled back, or staging failed. Commit the swap
+          // alone, retaining its old token until the farewell finishes.
+          store.transact(() => {
+            replacement = replace();
+            if (replacement.ok) {
+              farewellRef = old.secretRef;
+              departing = holdChatSecret(store.rawDb(), secrets, farewellRef);
+            }
+          }, 'immediate');
         }
-        told = await dmChannelPeople(agent, kind, old.secretRef, `📮 ${agent.name} is moving to the bot “${newName}”. Message that one from now on — this chat will stop answering. Everything it knows comes with it.`);
-        try { await parkDiscordBot({ store, secrets }, agent.ownerId, old); parked = true; }
-        catch (err) { trace(agent.id)('channel.park_failed', { kind, error: String(err).slice(0, 200) }); if (old.secretRef !== secretRef) await secrets.delete(old.secretRef).catch(() => {}); }
-        store.deleteDiscordBot(wanted.applicationId);
-        if (wanted.secretRef !== secretRef) await secrets.delete(wanted.secretRef).catch(() => {});
+        if (!replacement?.ok) {
+          if (replacement?.error instanceof ChannelTakenError) return 'taken' as const;
+          throw replacement?.error;
+        }
+        if (!parked) trace(agent.id)('channel.park_failed', { kind, error: String(parkError).slice(0, 200) });
+        try {
+          told = await dmChannelPeople(agent, kind, farewellRef, `📮 ${agent.name} is moving to the bot “${newName}”. Message that one from now on — this chat will stop answering. Everything it knows comes with it.`);
+        } finally { await departing?.finish(); }
         return 'ok' as const;
       });
     } catch (err) {
@@ -1105,15 +1157,40 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     return answer(200, { swapped: true, from: old.accountId, to: verified.accountId, told, parked, rebuilding: applied === 'rebuilding', ...(applied === 'next-start' ? { atNextStart: true } : {}), channel: publicChannel(store.getChannelForAgent(agent.id, kind)!) });
   };
 
-  const parkArchivedChannels = async (agent: Agent): Promise<void> => {
+  /** A bot this caller could otherwise take by name, kept for its archived agent's restore alone (restoreOnly): refused in its own words. */
+  const keptForItsRestore = (me: string, pooled: string): boolean => {
+    const b = pooled === 'first' ? undefined : store.getDiscordBot(pooled);
+    return !!b && (b.ownerId === null || b.ownerId === me) && restoreOnly(store, b);
+  };
+
+  /**
+   * An archive's Discord bot and Slack app, parked for the archived agent
+   * (`archivedFor`): its Unarchive wears them again. While a downloaded copy
+   * or its container on its other Docker may answer on them (`elsewhere`,
+   * recorded with the archive's stop, archive.ts; judged here for an archive
+   * an older release began), they are kept the same way, token and all, but
+   * nobody is told the agent no longer answers there, as it may; and no pick
+   * by name takes them (restoreOnly, discordPool.ts): only its restore, or
+   * its delete, which forgets them (HB-1766 review 1 #2).
+   */
+  const parkArchivedChannels = async (agent: Agent, elsewhere?: OthersElsewhere): Promise<void> => {
+    const why = elsewhere ?? (copyElsewhere(agent) ? 'a copy was downloaded' : botMayAnswerElsewhere(store, agent.id) ? 'held' : false);
     for (const kind of ['discord', 'slack'] as const) {
       const dc = store.getChannelForAgent(agent.id, kind);
       if (!dc) continue;
-      const told = await dmChannelPeople(agent, kind, dc.secretRef, `📥 ${agent.name} has been archived by its owner. This bot does not answer for it while it is archived.`);
-      try { await parkDiscordBot({ store, secrets }, agent.ownerId, dc, { archivedFor: agent.id }); }
-      catch (err) { trace(agent.id)('channel.park_failed', { kind, error: String(err).slice(0, 200) }); await secrets.delete(dc.secretRef).catch(() => {}); }
-      store.deleteChannelForAgent(agent.id, kind);
-      trace(agent.id)('channel.detached', { kind, accountId: dc.accountId, parked: true, told, archived: true });
+      if (why) trace(agent.id)('bot.kept_for_restore', { kind, why });
+      const told = why ? 0 : await dmChannelPeople(agent, kind, dc.secretRef, `📥 ${agent.name} has been archived by its owner. This bot does not answer for it while it is archived.`);
+      let parked = false;
+      try { await parkDiscordBot({ store, secrets }, agent.ownerId, dc, { archivedFor: agent.id }); parked = true; }
+      catch (err) {
+        trace(agent.id)('channel.park_failed', { kind, error: String(err).slice(0, 200) });
+        if (why) store.reserveExistingSpare(dc.accountId, kind, agent.id);
+      }
+      retireChatSecrets(store.rawDb(), secrets, () => {
+        store.deleteChannelForAgent(agent.id, kind);
+        return parked ? [] : [dc.secretRef];
+      });
+      trace(agent.id)('channel.detached', { kind, accountId: dc.accountId, parked, told, archived: true });
     }
   };
 

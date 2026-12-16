@@ -368,7 +368,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     const cfg = publicConfig();
     const next = evaluateSafeguards({
       authMode: opts.mode,
-      managed: !!process.env.HATCHABOT_MANAGED_BY?.trim(),
+      managed: !!envSettings.managedBy.read(),
       admins: admins(),
       invitedOnly: cfg.invitedOnly,
       ownerHeader: process.env.HATCHABOT_ALLOW_OWNER_HEADER === '1',
@@ -823,7 +823,11 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
         }
         if (need === 'guest') return reply.code(403).send({ error: GUEST_CHAT_ONLY, secondFactor: 'guest' });
         // Sent to enrolment only when they arrived by a fresh invitation, reset link or recovery; otherwise told where to get one.
-        if (pass.en > now) return reply.code(403).send({ error: MUST_ENROL_NOW, secondFactor: 'enrol' });
+        if (pass.en > now) {
+          // The page can bind enrolment to this account before its first write. Its settings stay locked.
+          const who = req.method === 'GET' && req.routeOptions.url === '/v1/account' ? { ownerId: principal.ownerId } : {};
+          return reply.code(403).send({ error: MUST_ENROL_NOW, secondFactor: 'enrol', ...who });
+        }
         return reply.code(403).send({ error: MUST_ENROL_NEEDS_LINK, secondFactor: 'enrol-link' });
       }
       const sfAt = factorAt(req, pass, principal.ownerId);

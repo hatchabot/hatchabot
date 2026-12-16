@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ownerIdOf } from '../principal.js';
@@ -21,7 +22,8 @@ const BotTokenBody = z.object({ token: z.string().nullish(), fromWorkspace: z.st
  * src/orchestrator/agentSecrets/). No hook.
  */
 export function registerAgentSecretRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, ownedAgent, agentGone, publicAgent, ownsLocalHost } = ctx;
+  const { store, agentGone, publicAgent, ownsLocalHost } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
   const { env, botToken } = ctx.agentSecrets;
 
   // On-demand Control UI credential — same shape as the bot-token reveal, so

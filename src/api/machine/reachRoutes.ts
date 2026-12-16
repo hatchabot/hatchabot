@@ -17,6 +17,7 @@ import { funnelOff, funnelOn, funnelPreflight, funnelStatus, targetsPort, unsetE
 import { clearPublicIntent, keepCleanupRecord, readCleanupRecord, readPublicIntent, releaseCleanupRecord, writePublicIntent, switchErrorCode, switchTargets, type CleanupTarget, type PublicIntent, type SwitchTarget } from '../../ops/publicIntent.js';
 import type { PublicCleanupStore } from '../../store/publicCleanupStore.js';
 import { proxyPort } from '../proxyListener.js';
+import { clearUnkeptOffMarks, markUnkeptOff } from '../../ops/publicOffMark.js';
 import { underWay } from '../../util/queues.js';
 import { remainingCleanupMs, type AppShutdown } from '../../util/appShutdown.js';
 
@@ -71,6 +72,27 @@ export interface PublicRecovery {
 
 const envPath = (): string => process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
 
+/**
+ * What the stop keeps of what it has `left` for the steps after its last try
+ * at an Off nothing could keep: a quarter of its deadline (2.5 s of 10), or
+ * half of what is left once a drain took more than half the stop. The
+ * database's checkpoint comes first, a child Node process that opens the
+ * database and folds its write-ahead log back in: a few hundred milliseconds
+ * idle, seconds on the loaded machine a slow readback means. Then the
+ * database's close, the rollback note and the lock (HB-1750 review 1). After
+ * a long drain the settings still get the other half: kept all for the
+ * checkpoint, they were said to reopen unread (review 2).
+ */
+const stopReserveMs = (deadlineMs: number, left: number): number => Math.min(deadlineMs / 4, left / 2);
+
+/** Whether `work` answers true within `ms`: false once they have passed. */
+async function inTime(work: Promise<boolean>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>(resolve => { timer = setTimeout(resolve, Math.max(0, ms), false); });
+  try { return await Promise.race([work, late]); }
+  finally { clearTimeout(timer); }
+}
+
 export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | undefined, security: Security, records: PublicCleanupStore, shutdown?: AppShutdown) {
   if (!api) return;
   /**
@@ -82,6 +104,24 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
    * process that dies first, as Off's answer says.
    */
   let unkept: CleanupTarget[] | undefined;
+  /**
+   * The doctor's mark follows `unkept` (HB-1726): written while this process
+   * holds such an Off, tried again at each pass while it could not be, and
+   * removed once the Off is kept. A stop that kept nothing leaves it: the
+   * doctor then says the Off went with the process, and the next start
+   * removes it, saying so.
+   */
+  const offMark = records.file();
+  let markWritten = false;
+  const syncMark = () => {
+    if (!offMark) return;
+    if (unkept && !markWritten) markWritten = markUnkeptOff(offMark);
+    else if (!unkept && markWritten) markWritten = !clearUnkeptOffMarks(offMark, [process.pid]).length;
+  };
+  if (offMark) {
+    const left = clearUnkeptOffMarks(offMark);
+    if (left.length) app.log.warn({ pids: left }, 'public.off_unkept_lost: the last Hatchabot stopped holding an Off of public access that nothing could keep; this start reads public access from the saved settings');
+  }
   const inTests = !!process.env.VITEST && !process.env.HATCHABOT_TAILSCALE_BIN?.trim();
   const retry = 'hatchabot reach off';
   const incomplete = (operation: string, code: string, advice = '', command = retry): PublicRecovery => ({
@@ -226,6 +266,7 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
       unkept = next;
       issue = { ...issue, warning: `${issue.warning} Nothing could keep this decision: until ${retry} succeeds, a restart can turn public access back on.` };
     }
+    syncMark();
     return issue;
   };
 
@@ -294,11 +335,16 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
   /**
    * The saved public settings cleared, and read back as the service would load
    * them: the readback decides, a failed write or not (HB-1722 review 1), and
-   * says whether a restart then opens nothing.
+   * says whether a restart then opens nothing. The write may take `writeMs`;
+   * the readback, once begun, what `readMs` says then. Either out of time:
+   * false.
    */
-  const settingsCleared = async (): Promise<boolean> => {
-    try { await unsetEnvVar(envPath(), ...PUBLIC_SETTINGS); } catch { /* the readback decides */ }
-    try { await verifyPublicSettingsOff(envPath()); return true; } catch { return false; }
+  const settingsCleared = async (writeMs: number, readMs: () => number): Promise<boolean> => {
+    const write = async () => { try { await unsetEnvVar(envPath(), ...PUBLIC_SETTINGS); } catch { /* the readback decides */ } return true; };
+    if (!(await inTime(write(), writeMs))) return false;
+    const ms = readMs();
+    const readback = async () => { try { await verifyPublicSettingsOff(envPath(), process.platform, process.execPath, ms); return true; } catch { return false; } };
+    return inTime(readback(), ms);
   };
   /**
    * The stop's last try at an Off nothing could keep (HB-1722), once the drain
@@ -306,17 +352,28 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
    * before the database closes: the store first, else the saved settings,
    * within the time the stop has left. Either is enough for the next start to
    * read public access off. Neither: the log says what a restart can do.
+   *
+   * Both keep stopReserveMs of what the stop has left for the steps after:
+   * the settings write has half the stop's time at most, and never more than
+   * what is left but the reserve, so a hung settings folder leaves the
+   * checkpoint and the database's close theirs however long the drain took.
+   * The readback, once begun, has all that is left but the reserve, not only
+   * the write's share: a loaded machine could take longer than the share
+   * over it alone, and the stop would have said a restart could reopen what
+   * the settings read back as off (HB-1750).
    */
-  shutdown?.onDispose('public access off', async () => {
+  if (shutdown) shutdown.onDispose('public access off', async () => {
     if (!unkept) return;
     try { keepCleanupRecord(records, unkept); unkept = undefined; return; }
     catch { /* the store still refuses: the settings, then */ }
-    let timer: NodeJS.Timeout | undefined;
-    const late = new Promise<false>(resolve => { timer = setTimeout(resolve, Math.min(5000, remainingCleanupMs()), false); });
-    try { if (await Promise.race([settingsCleared(), late])) { unkept = undefined; return; } }
-    finally { clearTimeout(timer); }
+    const left = Math.min(remainingCleanupMs(), shutdown.deadlineMs), began = performance.now();
+    const reserve = stopReserveMs(shutdown.deadlineMs, left);
+    const readLeft = () => left - reserve - (performance.now() - began);
+    if (await settingsCleared(Math.min(shutdown.deadlineMs / 2, left - reserve), readLeft)) { unkept = undefined; return; }
     app.log.error({ targets: unkept }, `public.off_unkept: nothing could keep turning public access off; until ${retry} succeeds, a restart can turn public access back on`);
   });
+  // After that last try (the disposals run in turn): its mark goes if it kept the Off, and stays if it did not.
+  if (shutdown) shutdown.onDispose('public access off mark', syncMark);
   /** An Off this process holds because nothing could keep it (HB-1722): On is refused while it is. */
   const unkeptOff = (): CleanupTarget[] | undefined => unkept;
   return { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff };
@@ -334,7 +391,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
    * owner's; the manager first). The same rule as a password reset link.
    */
   const telegram = async (ownerId: string, text: string): Promise<boolean> => {
-    const tgId = store.accountTelegram(ownerId) ?? store.knownChannelUserId(ownerId);
+    const tgId = store.adoptionRecovery.forDelivery(ownerId, 'telegram', store.knownChannelUserId(ownerId));
     if (!tgId) return false;
     const owners = new Set(store.machineOwners());
     const mayCarry = (a: Agent) => a.ownerId === ownerId || owners.has(a.ownerId);

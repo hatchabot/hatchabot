@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Agent, AIProfile } from '../src/domain/types.js';
 import type { ModelApplied } from '../src/domain/sourceRules.js';
+import type { RuntimeRead } from '../src/domain/modelOptions.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import type { createAiSources } from '../src/orchestrator/sources/aiSources.js';
 import { createSourceChanges } from '../src/orchestrator/sources/sourceChanges.js';
@@ -275,23 +276,23 @@ it('the source services receive exactly their own writes and supporting operatio
     pushModelList: (profileId: string) => Promise<void>;
   }>();
   expectTypeOf<Parameters<typeof createAiSources>[0]>().toEqualTypeOf<{
-    store: Pick<Store, 'getAgent' | 'getHost' | 'activeOperationFor' | 'transact' | 'afterCommit' | 'setAgentAIProfile' | 'setAgentModel'
-      | 'listAgents' | 'modelGeneration' | 'listAllActiveAgents' | 'getAIProfile' | 'clearStaleAgentModels'>
+    store: Pick<Store, 'isMachineOwner' | 'getAgent' | 'getHost' | 'activeOperationFor' | 'transact' | 'afterCommit' | 'setAgentAIProfile' | 'setAgentModel'
+      | 'listAgents' | 'modelGeneration' | 'listAllActiveAgents' | 'getAIProfile' | 'clearStaleAgentModels' | 'listOperations' | 'setAgentHold' | 'clearAgentHold'>
       & { aiSources: Pick<SourceWrites, 'setAIProfileModel' | 'setAIProfileModels'> };
     trace?: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
     secretOf: (ref: string) => Promise<string>;
     providerFor: (hostId: string) => RuntimeProvider;
     agentGone: (id: string) => boolean;
     models: {
-      sourceSwitchRuntime(a: Agent, target: AIProfile, image?: string | null): Promise<{ dropPin?: boolean; problem?: string }>;
-      subscriptionRuntimeProblem(agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null): Promise<string | undefined>;
+      sourceSwitchRuntime(a: Agent, target: AIProfile, image?: string | null): Promise<{ dropPin?: boolean; problem?: string; unanswered?: true; read?: RuntimeRead }>;
+      subscriptionRuntimeCheck(agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null, runs?: string): Promise<{ problem?: string; read?: RuntimeRead }>;
       applyModelToRuntime(agentId: string): Promise<ModelApplied>;
       askToApply(agentId: string): void;
       pushModelList(profileId: string): Promise<void>;
     };
     detachClassIfDrifted: (agentId: string) => { detached: boolean | 'pending'; limits?: Promise<KeptLimits> };
     withSourceHold: <T>(id: string | undefined, fn: () => Promise<T>) => Promise<T>;
-    kickRebuild: (agentId: string, opts: { checkpoint: boolean; recoverOn?: string }) => boolean;
+    kickRebuild: (agentId: string, opts: { checkpoint: boolean; recoverOn?: string; judgedImage?: { image: string | null; imageId?: string } }) => boolean;
     oweRebuild: (agentId: string) => unknown;
     recoverAfterRebuild: (agentId: string) => void;
   }>();

@@ -157,6 +157,16 @@ const RECORDED = `
 123 45602fd20a79
 124 3e2c59a14068
 125 5920862b544c
+126 492e2813d24f
+127 777a42965512
+128 06d16093a4a2
+129 ab1033f0c737
+130 3d642f8b07ed
+131 be99371c347b
+132 55809c456efc
+133 fa1073a7b47e
+134 c50dbe08ac1c
+135 57b808e447d8
 `;
 
 type Db = Database.Database;
@@ -180,7 +190,7 @@ const rowsOf = (db: Db, table: string, cols = '*'): unknown[] => db.prepare(`SEL
  *     backup restored from before then (HB-1085).
  *   - practice_usage: what each skill Practice spent, per model (HB-0933).
  */
-const TABLES_SINCE_2_190 = ['adopt_carried_tasks', 'agent_holds', 'ai_profile_tombstones', 'connection_cleanups', 'connection_removed', 'console_image_digests', 'practice_usage', 'public_cleanup'];
+const TABLES_SINCE_2_190 = ['adopt_carried_tasks', 'adoption_recovery', 'agent_holds', 'ai_profile_tombstones', 'connection_cleanups', 'connection_removed', 'console_image_digests', 'move_cancellations', 'move_offers', 'move_request_leases', 'practice_usage', 'public_cleanup'];
 /**
  * The steps since v2.190.0 (its schema was step 112): a column or an index
  * each, added to a table v2.190.0 had. Where a database is held to the v2.190.0 schema,
@@ -259,6 +269,8 @@ describe('a database from before the schema had a number', () => {
       new Store(db);
 
       expect(version(db)).toBe(N);
+      // Older releases could clear an export timestamp and prune its history.
+      expect(db.prepare('SELECT DISTINCT pool_export_uncertain FROM agents').pluck().all()).toEqual([1]);
       expect(schemaOf(db)).toEqual(before.schema);
       expect(tablesOf(db).filter((t) => !before.rows.has(t))).toEqual([...TABLES_SINCE_2_190, 'schema_steps'].sort());
       for (const [table, rows] of before.rows) expect(rowsAsTheyWere(table), table).toEqual(rows);
@@ -468,6 +480,19 @@ describe('a database a newer release has changed', () => {
       + `Hatchabot is not starting, and has changed nothing in the database. `
       + `Install the release that wrote it, or newer (hatchabot upgrade).`,
     );
+    db.close();
+  });
+
+  it('the release before still opens a database with a rebuild cut off in flight, and keeps its row (step 131 is additive)', () => {
+    const db = new Database(':memory:');
+    const store = new Store(db);
+    store.insertOperation({ id: 'replacement', agentId: 'garden', kind: 'rebuild', status: 'running', bootId: 'old',
+      params: { buildRevision: 'replacement' }, step: 'hook-attempted', requestedAt: 'then', updatedAt: 'then' });
+    for (const previous of [125, 130]) {
+      expect(() => new Store(db, SCHEMA_STEPS.slice(0, previous))).not.toThrow();
+      expect(schemaStanding(db, SCHEMA_STEPS.slice(0, previous))).toMatchObject({ refused: false });
+    }
+    expect(store.getOperation('replacement')?.status).toBe('running');
     db.close();
   });
 

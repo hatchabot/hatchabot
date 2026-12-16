@@ -1,7 +1,7 @@
 /**
  * Which management-chat tool covers each route that changes something, or
  * why the chat deliberately can't. A test (mgmtCoverage.test.ts) reads every
- * POST/PUT/PATCH/DELETE route in src/api and fails if one is missing here, or
+ * POST/PUT/PATCH/DELETE route and each GET marked @mutates in src/api. It fails for a missing entry, or
  * if a named tool doesn't exist, so the chat can't quietly fall behind the app.
  *
  * `app:` entries are choices, not gaps. The categories:
@@ -70,6 +70,8 @@ export const COVERAGE: Record<string, string> = {
   'POST /v1/agents/:id/adopt-workspace': 'app: browser — adopting a hand-built OpenClaw workspace from host paths',
   'POST /v1/agents/import': 'app: browser — uploading a .hatchabot file',
   'POST /v1/agents/restore': 'app: browser — uploading a backup file',
+  'DELETE /v1/moves/:id': 'app: internal — peer cancels a move before restarting its source',
+  'GET /v1/moves/:id': 'app: internal — peer reconciliation closes a failed move reservation',
   'POST /v1/agents/preflight': 'app: internal — cross-server move check',
   'POST /v1/agents/:id/message': 'app: internal — agent-to-agent consult',
   'POST /v1/agents/:id/seen': 'app: internal — opening a console marks its messages read',
@@ -249,6 +251,7 @@ export const COVERAGE: Record<string, string> = {
   'POST /v1/security/sign-out/:ownerId': 'app: fleet-wide/irreversible — ending every session of another person',
   'DELETE /v1/cli-tokens/:id': 'app: later — revoke an access token',
   'DELETE /v1/account/telegram': 'app: later — unlink your Telegram',
+  'PATCH /v1/account/recovery-destination': 'app: browser — confirm your own recovery destination',
   'PATCH /v1/account/prefs': 'app: browser — your own preferences (Settings → Messaging → Telegram: own bots only)',
   'DELETE /v1/account/discord': 'app: later — unlink your Discord',
   'PUT /v1/operator-profile': 'app: later — "about you"',

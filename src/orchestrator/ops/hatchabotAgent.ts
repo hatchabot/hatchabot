@@ -9,7 +9,7 @@ import { createOpsNotifier, type OpsNotifier } from '../../ops/notify.js';
 import type { OpsDoor } from '../../ops/opsServer.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { createAgentRecord } from '../provisioning/setup.js';
 import { slugify } from '../../domain/slug.js';
 import { coalescer, keyedLock } from '../../util/queues.js';
@@ -126,7 +126,7 @@ export function createOpsTurns(
   const opsAgentOf = (ownerId: string) => listActiveAgents().find((a) => a.ownerId === ownerId && a.ops);
   /** Hand the management agent one turn, in its own conversation. */
   const runOpsTurn = async (agent: OpsTurnAgent, message: string) => {
-    if (isBusy(agent.id)) return { ok: false, error: 'busy' };
+    if (agentWorkRefusal(agent.id)) return { ok: false, error: 'busy' };
     // It lands in the agent's main conversation, so the console shows it — and
     // it stays unread, which is the point: it is for the owner to read.
     forgetSessions(agent.id);
@@ -150,7 +150,7 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps,
 ): HatchabotAgent {
   const { opsAgentOf, runTurn: runOpsTurn, notifier: opsNotifier } = turns;
   const { store, providerFor, trace, loopbackDoorman: allowsLoopback } = deps;
-  const operatorFanout = keyedLock(); // per-owner turns for the operator-profile push
+  const operatorFanout = keyedLock({ name: 'operatorFanout' }); // per-owner turns for the operator-profile push
 
   /**
    * Who may use the management agents' door: their own doormen, nobody else.

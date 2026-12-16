@@ -1,5 +1,6 @@
 import { serviceEnvironment } from '../config/liveSettings.js';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { IMAGE_FACTS_FORMAT } from './provider.js';
 import { descendants } from '../util/processTree.js';
 
 /**
@@ -11,7 +12,7 @@ import { descendants } from '../util/processTree.js';
  * the image is used) and words every outcome; the docker CLI runs here,
  * inside the provider boundary, with the arguments it had there.
  *
- * Not the provider's buildImage (localDockerProvider.ts), which a recipe's
+ * Not the provider's buildImage (dockerImages.ts), which a recipe's
  * build on any machine uses: this one streams docker's output to a log as it
  * comes, leads a process group of its own so a stop ends all it started, is
  * stopped by its caller's signal and time limit across its steps (an inspect
@@ -23,20 +24,23 @@ import { descendants } from '../util/processTree.js';
  */
 export function derivedBuildDocker(docker: string, ended: () => boolean) {
   let proc: ChildProcess | undefined;
+  /** One docker command beside the build: its output read, never logged. `failed`: docker could not be run. */
+  const step = (args: string[]) => new Promise<{ code: number | null; out: string; err: string; failed?: string }>((done) => {
+    if (ended()) return done({ code: null, out: '', err: '' });
+    let p: ChildProcess;
+    try { p = spawn(docker, args, { env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'pipe'], detached: true }); }
+    catch (err) { const m = err instanceof Error ? err.message : String(err); return done({ code: null, out: '', err: m, failed: m }); }
+    proc = p;
+    let said = '', whined = '';
+    p.stdout?.on('data', (d: Buffer) => { said = (said + d.toString()).slice(-4000); });
+    p.stderr?.on('data', (d: Buffer) => { whined = (whined + d.toString()).slice(-4000); });
+    p.on('error', (e) => done({ code: null, out: said, err: whined || e.message, failed: e.message }));
+    p.on('close', (code) => done({ code, out: said, err: whined }));
+  });
   return {
-    /** One docker command beside the build: its output read, never logged. `failed`: docker could not be run. */
-    step: (args: string[]) => new Promise<{ code: number | null; out: string; err: string; failed?: string }>((done) => {
-      if (ended()) return done({ code: null, out: '', err: '' });
-      let p: ChildProcess;
-      try { p = spawn(docker, args, { env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'pipe'], detached: true }); }
-      catch (err) { const m = err instanceof Error ? err.message : String(err); return done({ code: null, out: '', err: m, failed: m }); }
-      proc = p;
-      let said = '', whined = '';
-      p.stdout?.on('data', (d: Buffer) => { said = (said + d.toString()).slice(-4000); });
-      p.stderr?.on('data', (d: Buffer) => { whined = (whined + d.toString()).slice(-4000); });
-      p.on('error', (e) => done({ code: null, out: said, err: whined || e.message, failed: e.message }));
-      p.on('close', (code) => done({ code, out: said, err: whined }));
-    }),
+    inspectImage: (ref: string) => step(['image', 'inspect', '--format', IMAGE_FACTS_FORMAT, ref]),
+    tagImage: (id: string, to: string) => step(['tag', id, to]),
+    removeImageTag: (ref: string) => step(['rmi', ref]),
     /**
      * Start `docker build -t <tag> --label k=v … <contextDir>`, its output
      * piped for the caller to read. Throws what spawn throws (a bad argument,

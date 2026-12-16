@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { onCommand } from './helpers/modelCommands.js';
+import { describe, expect, it, vi } from 'vitest';
 import { testWorld } from './helpers/testWorld.js';
-import { openclawAtLeast, subscriptionModelProblem } from '../src/domain/modelOptions.js';
+import { openclawAtLeast, subscriptionModelProblem } from '../src/openclaw/modelCompatibility.js';
 import { machineTz } from '../src/orchestrator/usage/budgets.js';
 
 /**
@@ -11,6 +12,7 @@ import { machineTz } from '../src/orchestrator/usage/budgets.js';
  */
 describe('openclawAtLeast', () => {
   it('compares versions as numbers and ignores a suffix', () => {
+    expect(openclawAtLeast('v2026.9.6', '2026.9.7')).toBe(false);
     expect(openclawAtLeast('2026.9.6', '2026.9.7')).toBe(false);
     expect(openclawAtLeast('2026.9.7', '2026.9.7')).toBe(true);
     expect(openclawAtLeast('2026.9.10', '2026.9.7')).toBe(true);
@@ -108,6 +110,93 @@ describe('the budget and a source switch go through the same check (HB-0425)', (
     const w = await app('2026.9.8', { planModels: [FABLE, OPUS55, OPUS5] });
     await overBudget(w);
     expect(w.store.getAgent('a1')!.model).toBe(OPUS55);
+  });
+
+  it.each(['2026.9.6', '2026.9.9'])('the Fable budget downgrade checks and keeps the owed image on %s', async version => {
+    const w = await app('2026.9.8', { planModels: [FABLE, OPUS55] });
+    const save = await w.f.inject({ method: 'PUT', url: '/v1/agents/a1/skills', headers: as, payload: { selected: ['hatchabot-writing'] } });
+    expect(save.json().pending).toBe(true);
+    const image = 'hatchabot-runtime:trial';
+    w.store.setAgentImage('a1', image);
+    w.provider.tags = [{ tag: w.provider.image, imageId: 'old-default', openclawVersion: '2026.9.6' },
+      { tag: image, imageId: 'budget-image', openclawVersion: version }];
+    await overBudget(w);
+    const allowed = version === '2026.9.9';
+    expect(w.store.getAgent('a1')?.model).toBe(allowed ? OPUS55 : undefined);
+    expect(w.store.agentHold('a1', 'judged-image')).toBe(allowed ? JSON.stringify({ image, imageId: 'budget-image', by: 'model' }) : undefined);
+  });
+
+  it.each(['2026.9.6', '2026.9.9'])('after a failed pause the cheaper model checks and keeps the newly owed image on %s', async version => {
+    const w = await app('2026.9.8');
+    await overBudget(w);
+    expect(w.store.getAgent('a1')?.model).toBe(OPUS55);
+    const save = await w.f.inject({ method: 'PUT', url: '/v1/agents/a1/skills', headers: as, payload: { selected: ['hatchabot-writing'] } });
+    expect(save.json().pending).toBe(true);
+    w.provider.tags = [{ tag: w.provider.image, imageId: 'after-pause', openclawVersion: version }];
+    w.store.setBudget('machine', OWNER, 10, 'pause', new Date().toISOString());
+    vi.spyOn(w.provider, 'stop').mockRejectedValue(Error('still running'));
+    w.provider.execLog.length = 0;
+    await overBudget(w);
+    expect(moved(w)[0]).toContain(FABLE);
+    if (version === '2026.9.6') {
+      expect(w.store.getAgent('a1')?.model).toBeUndefined();
+      expect(moved(w).some(m => m?.includes(OPUS55))).toBe(false);
+      expect(w.store.agentHold('a1', 'judged-image')).toBeUndefined();
+    } else {
+      expect(w.store.getAgent('a1')?.model).toBe(OPUS55);
+      expect(w.store.agentHold('a1', 'judged-image')).toBe(JSON.stringify({ image: null, imageId: 'after-pause', by: 'model' }));
+    }
+  });
+
+  it.each(['absent', 'previous', 'replaced'])('a refused live downgrade restores only its own image hold (%s)', async how => {
+    const w = await app('2026.9.8');
+    w.store.setRebuildOnStart('a1', 'owed');
+    const previous = JSON.stringify({ image: null, imageId: 'before' });
+    const later = JSON.stringify({ image: null, imageId: 'after' });
+    if (how !== 'absent') w.store.setAgentHold('a1', 'judged-image', previous);
+    let tried = false;
+    onCommand(w.provider, argv => {
+      if (argv[0] !== 'models' || argv[1] !== 'set') return;
+      tried = true;
+      if (how === 'replaced') w.store.setAgentHold('a1', 'judged-image', later);
+      return { code: 1, stdout: '', stderr: 'refused' };
+    });
+    await overBudget(w);
+    expect(tried).toBe(true);
+    expect(w.store.getAgent('a1')?.model).toBeUndefined();
+    expect(w.store.openCheaperPause('a1')).toBeUndefined();
+    expect(w.store.agentHold('a1', 'judged-image')).toBe(how === 'replaced' ? later : how === 'previous' ? previous : undefined);
+  });
+
+  it('a budget rereads the owed tag before writing the downgrade', async () => {
+    const w = await app('2026.9.8');
+    w.store.setRebuildOnStart('a1', 'owed');
+    const info = w.provider.currentImageInfo.bind(w.provider);
+    vi.spyOn(w.provider, 'currentImageInfo').mockImplementationOnce(async pin => {
+      const checked = await info(pin);
+      w.provider.tags = [{ tag: w.provider.image, imageId: 'older', openclawVersion: '2026.9.6' }];
+      return checked;
+    });
+    await overBudget(w);
+    expect(w.store.getAgent('a1')?.model).toBeUndefined();
+    expect(w.store.openCheaperPause('a1')).toBeUndefined();
+    expect(w.store.agentHold('a1', 'judged-image')).toBeUndefined();
+  });
+
+  it('a failed budget image hold rolls back the cheaper pin, apply request and pause', async () => {
+    const w = await app('2026.9.8');
+    w.store.setRebuildOnStart('a1', 'owed');
+    const set = w.store.setAgentHold.bind(w.store);
+    let attempted = false;
+    vi.spyOn(w.store, 'setAgentHold').mockImplementation((id, kind, value) => {
+      if (kind === 'judged-image') { attempted = true; throw Error('cannot store image hold'); }
+      set(id, kind, value);
+    });
+    await overBudget(w);
+    expect(attempted).toBe(true);
+    expect(w.store.getAgent('a1')?.model).toBeUndefined();
+    expect(w.store.agentHold('a1', 'model-apply')).toBeUndefined();
+    expect(w.store.openCheaperPause('a1')).toBeUndefined();
   });
 
   it('PATCH onto a subscription drops a pin the image cannot run there; the default stands in', async () => {

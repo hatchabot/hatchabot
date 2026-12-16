@@ -8,8 +8,32 @@
 # moving to a new laptop with Migration Assistant, a fresh shell profile, or an
 # `npm link` that failed during setup. Safe to re-run.
 set -euo pipefail
-[ -x "$(dirname "$0")/../.node/bin/node" ] && PATH="$(cd "$(dirname "$0")/.." && pwd)/.node/bin:$PATH" && export PATH  # a bundle install's own Node (install.sh)
-cd "$(dirname "$0")/.."
+CDPATH="" cd "$(dirname "$0")/.."
+case "$PWD" in *$'\n'*) echo "The checkout path contains a newline. Nothing was linked." >&2; exit 2 ;; esac
+# shellcheck source=scripts/cli-launcher.sh
+. scripts/cli-launcher.sh
+if [ -x .node/bin/node ] && [[ "$PWD" != *:* ]]; then
+  export PATH="$PWD/.node/bin:$PATH"
+fi
+
+# Add a directory a new shell can use as a single PATH entry. Colons
+# separate entries even inside a quoted shell assignment.
+add_cli_to_path() {
+  local bin_q line rc
+  case "$BIN" in
+    *:*) echo "A PATH entry cannot contain a colon. Please run the linked commands by their full paths."; return ;;
+  esac
+  case ":$PATH:" in *":$BIN:"*) return ;; esac
+  bin_q="$(escape_for_quotes "$BIN")"
+  line="export PATH=\"$bin_q:\$PATH\""
+  for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    [ -f "$rc" ] || [ "$rc" = "$HOME/.$(basename "${SHELL:-bash}")rc" ] || continue
+    grep -qF "$bin_q" "$rc" 2>/dev/null || { printf '\n# hatchabot CLI\n%s\n' "$line" >> "$rc"; echo "added to $rc: $line"; }
+  done
+  if [ "${1:-}" = native ]; then export PATH="$BIN:$PATH"; fi
+  echo "Open a new terminal (or run: $line) for the change to take effect there."
+}
+
 # A bundle install has its own Node and no npm: the commands are two small
 # launchers in ~/.local/bin that run this install's CLI with its Node.
 if [ -f BUNDLE.json ] && [ -x .node/bin/node ]; then
@@ -18,32 +42,45 @@ if [ -f BUNDLE.json ] && [ -x .node/bin/node ]; then
   # The folder goes inside the launcher's double quotes: a $, `, " or \ in it
   # escaped, or running the command expanded it a second time (a folder named
   # bundle$HOME, audit #039). uninstall.sh finds the launchers by the same text.
-  HERE="$(printf '%s' "$PWD" | sed -e 's/[\\$`"]/\\&/g')"
-  # What is already at $1 is a Hatchabot command, and so this script's to
-  # replace: a launcher it wrote (for any install), or a link that ends at a
-  # Hatchabot CLI (an npm-linked native install's, or hbt linked to one of
-  # these), followed as far as it goes, gone or not. Anything else there is
-  # another program, which a fresh launcher went in over (HB-1077).
-  hatchabot_launcher() { [ -f "$1" ] && grep -q 'written by scripts/link-cli.sh' "$1" 2>/dev/null; }
-  # And as hatchabot only (it wrote no hbt), the launcher the rename from
-  # AgentClaw wrote (scripts/migrate-rename-host.sh): exactly its two lines,
-  # and the checkout it runs gone or a Hatchabot one. Another tool's tsx
-  # wrapper can look much the same (review of HB-1077).
+  HERE="$(escape_for_quotes "$PWD")"
+  hatchabot_package() {
+    [ -f "$1/package.json" ] && .node/bin/node -e '
+      const pkg = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      process.exitCode = pkg?.name === "hatchabot" ? 0 : 1;
+    ' "$1/package.json" 2>/dev/null
+  }
+  # migrate-rename-host.sh wrote only hatchabot, pointing to $HOME/hatchabot-prod.
+  # A moved checkout can still identify itself with its top-level package name.
   renamed_launcher() {
     local dir
-    [ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -l < "$1" | tr -d ' ')" = 2 ] && [ "$(sed -n 1p "$1")" = '#!/usr/bin/env bash' ] || return 1
-    dir="$(sed -n '2s|^cd "\([^"]*\)" && exec node_modules/\.bin/tsx src/cli\.ts "\$@"$|\1|p' "$1")"
-    [ -n "$dir" ] && { [ ! -e "$dir" ] || grep -q '"name": *"hatchabot"' "$dir/package.json" 2>/dev/null; }
+    [ ! -L "$1" ] || return 1
+    dir="$(recorded_launcher_dir migration "$1" "$HOME/hatchabot-prod")" || return 1
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+      [ "$dir" = "$HOME/hatchabot-prod" ]
+      return
+    fi
+    hatchabot_package "$dir"
   }
   hatchabot_command() { # PATH NAME
     local t
     if [ -L "$1" ]; then
-      t="$(readlink -f "$1" 2>/dev/null || readlink "$1" 2>/dev/null)" || return 1
-      case "$t" in */bin/hatchabot.mjs) return 0 ;; esac
-      hatchabot_launcher "$t"
-      return
+      # Repair a removed native install. If its package directory survives,
+      # its manifest can still identify the owner of a missing executable.
+      if [ ! -e "$1" ]; then
+        t="$(readlink "$1" && printf .)" || return 1
+        t="${t%$'\n.'}"
+        case "$t" in /*) ;; *) t="${1%/*}/$t" ;; esac
+        case "$t" in */bin/hatchabot.mjs) ;; *) return 1 ;; esac
+        t="${t%/bin/hatchabot.mjs}"
+        if [ -e "$t" ] || [ -L "$t" ]; then hatchabot_package "$t"; return; fi
+        return 0
+      fi
+      [ -f "$1" ] || return 1
+      t="$(readlink -f "$1" && printf .)" || return 1
+      t="${t%$'\n.'}"
+      case "$t" in */bin/hatchabot.mjs) hatchabot_package "${t%/bin/hatchabot.mjs}"; return ;; esac
     fi
-    hatchabot_launcher "$1" || { [ "$2" = hatchabot ] && renamed_launcher "$1"; }
+    recorded_launcher_dir bundle "$1" "$PWD" >/dev/null || { [ "$2" = hatchabot ] && renamed_launcher "$1"; }
   }
   LINKED=""; UNLINKED=0
   for name in hatchabot hbt; do
@@ -59,24 +96,12 @@ if [ -f BUNDLE.json ] && [ -x .node/bin/node ]; then
     # through: the redirect followed it and overwrote that install's CLI with
     # this launcher (audit #038).
     rm -f "$BIN/$name"
-    printf '#!/usr/bin/env bash\n# Hatchabot (%s) — written by scripts/link-cli.sh\nexec "%s/.node/bin/node" "%s/bin/hatchabot.mjs" "$@"\n' "$name" "$HERE" "$HERE" > "$BIN/$name"
+    bundle_launcher "$name" "$HERE" > "$BIN/$name"
     chmod 755 "$BIN/$name"
     LINKED="${LINKED:+$LINKED, }$BIN/$name"
   done
   [ -z "$LINKED" ] || echo "linked: $LINKED"
-  case ":$PATH:" in
-    *":$BIN:"*) ;;
-    *)
-      # Escaped inside the line's double quotes, as the launcher's folder is:
-      # a home named home$X was expanded by every new shell (audit, 2026-10-29).
-      BIN_Q="$(printf '%s' "$BIN" | sed -e 's/[\\$`"]/\\&/g')"
-      LINE="export PATH=\"$BIN_Q:\$PATH\""
-      for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
-        [ -f "$rc" ] || [ "$rc" = "$HOME/.$(basename "${SHELL:-bash}")rc" ] || continue
-        grep -qF "$BIN_Q" "$rc" 2>/dev/null || { printf '\n# hatchabot CLI\n%s\n' "$LINE" >> "$rc"; echo "added to $rc: $LINE"; }
-      done
-      echo "Open a new terminal (or run: $LINE) for the change to take effect there." ;;
-  esac
+  add_cli_to_path
   [ "$UNLINKED" = 0 ] || exit 1
   [ "${1:-}" = --no-doctor ] && exit 0
   echo; "$BIN/hatchabot" doctor || true
@@ -107,22 +132,7 @@ else
 fi
 echo "linked: $BIN/hatchabot$([ -L "$BIN/hbt" ] && echo ", $BIN/hbt")"
 
-# The shell profile, once. zsh on a Mac, bash elsewhere; both if unsure.
-case ":$PATH:" in
-  *":$BIN:"*) ;;
-  *)
-    # Escaped inside the line's double quotes, as above (audit, 2026-10-29).
-    BIN_Q="$(printf '%s' "$BIN" | sed -e 's/[\\$`"]/\\&/g')"
-    LINE="export PATH=\"$BIN_Q:\$PATH\""
-    for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
-      [ -f "$rc" ] || [ "$rc" = "$HOME/.$(basename "${SHELL:-bash}")rc" ] || continue
-      grep -qF "$BIN_Q" "$rc" 2>/dev/null || { printf '\n# hatchabot CLI\n%s\n' "$LINE" >> "$rc"; echo "added to $rc: $LINE"; }
-    done
-    export PATH="$BIN:$PATH"
-    echo "Open a new terminal (or run: $LINE) for the change to take effect there."
-    ;;
-esac
-
+add_cli_to_path native
 [ "${1:-}" = --no-doctor ] && exit 0
 echo
 "$BIN/hatchabot" doctor || true

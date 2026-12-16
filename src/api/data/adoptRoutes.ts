@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { AdoptError } from '../../orchestrator/transfer/adopt.js';
@@ -25,7 +26,8 @@ const WorkspacePath = z.object({ path: z.string().min(1) });
  * Registered where the adopt routes stood in routes.ts.
  */
 export function registerAdoptRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { ownedAgent, ownsLocalHost, busyNow } = ctx;
+  const { ownsLocalHost, refuseAgentWork } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
   const adopts = ctx.transfers.adopts;
 
   /** Every OpenClaw agent installed for the user this server runs as, so the
@@ -83,7 +85,7 @@ export function registerAdoptRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       if (!ownsLocalHost(req)) return reply.code(403).send({ error: HOST_PATH_DENIED });
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       const parsed = WorkspacePath.safeParse(req.body);
       if (!parsed.success) return reply.code(400).send({ error: 'path required' });
       const path = parsed.data.path;
@@ -107,7 +109,7 @@ export function registerAdoptRoutes(app: FastifyInstance, ctx: RouteContext): vo
       // owner, looking again, asks for it there.
       const now = ownedAgent(req, agent.id);
       if (!now) return reply.code(404).send({ error: 'Not found' });
-      if (busyNow(now, reply)) return reply;
+      if (refuseAgentWork(now, reply)) return reply;
       if (now.hostId !== agent.hostId || now.runtimeRef !== agent.runtimeRef || now.migratedTo !== agent.migratedTo) {
         return reply.code(409).send({ error: 'It moved to another machine while its snapshot was taken. Look again, then adopt the workspace.' });
       }

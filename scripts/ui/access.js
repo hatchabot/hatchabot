@@ -71,11 +71,10 @@
     },
     accessMachineView: async () => {
       const fineB = { ...accOv(true), agentId: 'a2', name: 'Soccer Schedule' };
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       let answer;
       window.__override['/v1/access'] = { agents: [accOv(), fineB] };
-      window.fetch = (input, init) => String(input) === '/v1/access'
-        ? new Promise(resolve => { answer = resolve; }) : realFetch(input, init);
+      window.__intercept('GET /v1/access', () => window.__heldReply(resolve => { answer = resolve; }));
       try {
         openV2Agent('a1', 'sharing');
         const opening = openAiDlg('security');
@@ -94,9 +93,12 @@
         byText('#accessMapOut button', 'Open its Sharing tab').click();
         ok('it opens that agent on its Sharing tab', v2AgentDlg.open && v2AgentId === 'a1' && v2Tab === 'sharing' && !aiDlg.open);
         v2Close();
-      } finally { window.fetch = realFetch; delete window.__override['/v1/access']; if (aiDlg.open) aiDlg.close(); if (v2AgentDlg.open) v2Close(); }
+      } finally { window.__reply = realFetch; delete window.__override['/v1/access']; if (aiDlg.open) aiDlg.close(); if (v2AgentDlg.open) v2Close(); }
     },
     recommended: async () => {
+      scenarioReply('POST /v1/recommendations/cheaper%3Aa9/dismiss', { ok: true, id: 'cheaper:a9' });
+      scenarioReply('POST /v1/proposals/c9/cancel', { done: false, text: 'Cancelled.' });
+      scenarioReply('PATCH /v1/agents/a1/crons/job-9', { ok: true, enabled: false });
       // Recommended at the top of Usage (made-up items, in the server's order).
       const loop = { id: 'loop:ti_9', kind: 'loop', agents: [{ id: 'a1', name: 'Homework Helper' }], title: 'Homework Helper is stuck in a loop',
         concern: 'Scheduled task "Quiz" failed 9 runs in a row (last 08:19) — which is also why it passed $50 this month',
@@ -246,21 +248,21 @@
       // Files (made-up data): a slow read of the folder left behind lands last (#94); a folder
       // named .openclaw-something is not OpenClaw's state (#117); each failed upload's reason
       // stays after the folder is drawn again (#118).
-      const realFetch = window.fetch;
-      let release; const held = new Promise((r) => { release = r; });
+      const realFetch = window.__reply;
+      let release; const held = window.__heldReply((r) => { release = r; });
       let holdOld = true;
-      window.fetch = async (input, init = {}) => {
+      window.__intercept('GET /v1/agents/a1/fs', async (input, init = {}) => {
         const url = String(typeof input === 'string' ? input : input.url);
         const [path, qs] = url.split('?');
         if (path === '/v1/agents/a1/fs' && (init.method || 'GET').toUpperCase() === 'GET') {
           const p = new URLSearchParams(qs || '').get('path') || '';
-          window.__calls.push({ method: 'GET', path, url });
+
           if (p === 'old' && holdOld) { holdOld = false; await held; }
           const entries = [{ name: 'in-' + (p || 'home').replace(/\W/g, '-') + '.md', type: 'file', size: 1, mtime: '' }];
           return new Response(JSON.stringify({ path: p, entries }), { status: 200, headers: { 'content-type': 'application/json' } });
         }
         return realFetch(input, init);
-      };
+      });
       try {
         openV2Agent('a1', 'files');
         await until(() => $('v2Files')?.textContent.includes('in-home.md'));
@@ -279,7 +281,7 @@
         await v2UploadFiles('a1', 'inbox', [new File(['x'], 'huge.zip'), new File(['y'], 'notes.txt')]);
         const note = $('v2UploadNote');
         ok('the count and the reason, after the redraw: ' + note.textContent, !note.hidden && note.textContent.includes('1 of 2 uploaded') && note.textContent.includes('huge.zip: Too big (300 MB'));
-      } finally { window.fetch = realFetch; release?.(); window.__answer = {}; if (v2AgentDlg.open) v2Close(); v2FilesPath.delete('a1'); }
+      } finally { window.__reply = realFetch; release?.(); window.__answer = {}; if (v2AgentDlg.open) v2Close(); v2FilesPath.delete('a1'); }
     },
     suggestionsDoNotCoverSecondFactor: async () => {
       const h = auditHold(), manager = agents.find(a => a.ops);
@@ -287,7 +289,7 @@
       window.__answer = { 'POST /v1/ops-agent/suggest': [{ body: { asked: true, agentId: manager.id, slug: manager.slug } }] };
       try {
         if (consoleDlg.open) closeConsole();
-        h.once(/^\/v1\/ops-agent\/suggest$/, 'POST');
+        h.once('/v1/ops-agent/suggest', 'POST');
         asking = askOpsSuggest(); await until(() => h.held.length === 1);
         sfDlg.showModal();
         await h.free(); await asking;
@@ -302,7 +304,7 @@
       window.__answer = { 'GET /v1/agents/a1/inspect': [{ status: 500, body: { error: 'Old archive is unavailable' } }] };
       window.__override['/v1/agents/a2/inspect'] = { files: [{ name: 'AGENTS.md', bytes: 12 }], transcriptTurns: 0 };
       try {
-        h.once(/^\/v1\/agents\/a1\/inspect$/, 'GET');
+        h.once('/v1/agents/a1/inspect', 'GET');
         const old = openInspect('a1', 'First archived agent'); await until(() => h.held.length === 1);
         await openInspect('a2', 'Second archived agent');
         await h.free(); await old;
@@ -313,6 +315,13 @@
         if (inspectDlg.open) inspectDlg.close();
       }
     },
+    reportWaitsForRegistration: async () => {
+      eq('footer click before start leaves the report closed', window.__earlyReportClick, [true, false]);
+      scenarioReply('GET /v1/problem-reports', []);
+      $('v2ReportLink').click();
+      try { ok('the registered footer opens Report a problem', $('reportDlg').open); }
+      finally { if ($('reportDlg').open) $('reportDlg').close(); }
+    },
     reportOpeningAndCreationKeepNewerWork: async () => {
       const h = auditHold();
       const person = pagePerson;
@@ -320,7 +329,7 @@
       window.__override['/v1/problem-reports'] = [];
       for (const id of ['report-old', 'report-new']) window.__override['/v1/problem-reports/' + id] = draft(id, id);
       try {
-        h.once(/^\/v1\/problem-reports$/, 'GET');
+        h.once('/v1/problem-reports', 'GET');
         const first = openReport('report-old'); await until(() => h.held.length === 1);
         await openReport('report-new');
         await h.free(); await first;
@@ -328,7 +337,7 @@
         await openReport();
         $('reportTitle').value = 'First report'; $('reportWhat').value = 'First details';
         window.__answer = { 'POST /v1/problem-reports': [{ body: draft('created-old', 'First report') }] };
-        h.once(/^\/v1\/problem-reports$/, 'POST');
+        h.once('/v1/problem-reports', 'POST');
         const creating = reportCreate(); await until(() => h.held.length === 1);
         await openReport();
         $('reportTitle').value = 'New report'; $('reportWhat').value = 'New details';
@@ -338,7 +347,7 @@
         reportPaint(draft('report-old', 'Old account report'));
         $('reportBody').value = 'Edited before switching accounts';
         window.__answer = { 'PATCH /v1/problem-reports/report-old': [{ body: draft('report-old', 'Old account report') }] };
-        h.once(/^\/v1\/problem-reports\/report-old$/, 'PATCH');
+        h.once('/v1/problem-reports/report-old', 'PATCH');
         const saving = reportSaveEdits(); await until(() => h.held.length === 1);
         pagePerson = 'another-fixture-account'; latest('report'); reportCur = null;
         await h.free();
@@ -360,14 +369,14 @@
       window.__override['/v1/problem-reports'] = [];
       window.__override['/v1/problem-reports/' + A] = view(A, 'Backups stopped');
       window.__override['/v1/problem-reports/' + B] = view(B, 'Uploads fail');
-      const realFetch = window.fetch;
-      let release; const held = new Promise((r) => { release = r; });
+      const realFetch = window.__reply;
+      let release; const held = window.__heldReply((r) => { release = r; });
       let holdA = true;
-      window.fetch = async (input, init = {}) => {
+      window.__intercept(`GET /v1/problem-reports/${A}`, async (input, init = {}) => {
         const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
         if (path === '/v1/problem-reports/' + A && (init.method || 'GET').toUpperCase() === 'GET' && holdA) { holdA = false; await held; }
         return realFetch(input, init);
-      };
+      });
       try {
         await openReport();
         const slow = reportShow(A);
@@ -384,7 +393,7 @@
         await reportDiscard();
         ok('one already gone counts as discarded', reportCur === null && $('reportReview').hidden);
       } finally {
-        window.fetch = realFetch; release?.(); window.__answer = {}; window.__confirmAnswer = true;
+        window.__reply = realFetch; release?.(); window.__answer = {}; window.__confirmAnswer = true;
         for (const k of ['/v1/problem-reports', '/v1/problem-reports/' + A, '/v1/problem-reports/' + B]) delete window.__override[k];
         if (reportDlg.open) reportDlg.close();
       }
@@ -396,7 +405,7 @@
       window.__answer = { 'POST /v1/agents/a1/channels/discord': [{ body: { displayName: 'Fixture bot', atNextStart: true } }] };
       try {
         await openChanSetup('a1', 'discord'); $('chanF-botToken').value = 'made-up-first-credential';
-        h.once(/^\/v1\/agents\/a1\/channels\/discord$/, 'POST');
+        h.once('/v1/agents/a1/channels/discord', 'POST');
         const connecting = chanConnect($('chanGo')); await until(() => h.held.length === 1);
         chanDlg.close(); await openChanSetup('a2', 'discord');
         $('chanF-botToken').value = 'made-up-second-credential';
@@ -408,6 +417,32 @@
         ok('the new Connect action remains available', !$('chanGo').hidden && !$('chanGo').disabled);
       } finally {
         await h.free(); window.__answer = {}; chanFields = fields;
+        delete window.__override['/v1/discord-bots']; clearInterval(chanWatch); chanWatch = null;
+        if (chanDlg.open) chanDlg.close();
+      }
+    },
+    chanRestoreOnlyNotOffered: async () => {
+      // A spare kept for an archived agent a copy of which may answer on it (restoreOnly, HB-1766): not
+      // in the connect dialog's parked list, and in Settings → Messaging under its own heading (made-up bots).
+      const fields = chanFields;
+      chanFields = [{ kind: 'discord', label: 'Discord', fields: [{ key: 'botToken', label: 'Bot token', pattern: '^.+$', help: 'Fixture credential' }] }];
+      window.__override['/v1/discord-bots'] = { bots: [
+        { applicationId: 'app-kept-for-copy', botName: 'Pantry helper', mine: true, shared: false, servers: [], warnings: [], archivedFor: 'a2', restoreOnly: true },
+        { applicationId: 'app-kept', botName: 'Garden helper', mine: true, shared: false, servers: [], warnings: [], archivedFor: 'a3' },
+        { applicationId: 'app-free', botName: 'Porch helper', mine: true, shared: false, servers: [], warnings: [] },
+      ], inUse: [], availableBots: 1 };
+      try {
+        await openChanSetup('a1', 'discord');
+        await until(() => chanDlg.open && $('chanPooled'));
+        const offered = [...$('chanPooled').options].map((o) => o.value).filter(Boolean);
+        eq('the dialog offers the free and the plainly kept bot, not the one kept for its restore alone', offered, ['app-kept', 'app-free']);
+        chanDlg.close();
+        await loadPoolPane('discord');
+        const pane = $('dpoolList').textContent;
+        ok('Settings lists it under its own heading: ' + pane.slice(0, 200), pane.includes('Kept for an archived agent’s restore alone') && pane.includes('Pantry helper'));
+        ok('the plain heading keeps the other', pane.includes('another agent may take it first') && pane.includes('Garden helper'));
+      } finally {
+        chanFields = fields;
         delete window.__override['/v1/discord-bots']; clearInterval(chanWatch); chanWatch = null;
         if (chanDlg.open) chanDlg.close();
       }
@@ -445,18 +480,19 @@
       ok('degraded with no other cause still says something', bare.some((x) => x.includes('slow to respond')));
     },
     reportSaveAndDiscardKeepWhatCameAfter: async () => {
+      scenarioReply('DELETE /v1/problem-reports/r-a', { ok: true });
       // HB-0585: what is typed while a save is under way is kept, and saved too before it goes on.
       // HB-0586: discarding A leaves B, opened while A was deleted.
       const h = auditHold();
       const toastText = () => $('toastBox').textContent;
-      const draft = (id, title, body) => ({ id, title, body, by: 'person', createdAt: new Date().toISOString(), issueUrl: 'https://example.com/' + id, fileName: id + '.md' });
+      const draft = (id, title, body) => ({ id, title, body, ownerId: 'o1', by: 'person', createdAt: new Date().toISOString(), issueUrl: 'https://example.com/' + id, fileName: id + '.md' });
       try {
         reportPaint(draft('r-a', 'Draft A', 'It stopped.'));
         $('reportBody').value = 'It stopped on home-server.';
         window.__answer = { 'PATCH /v1/problem-reports/r-a': [
           { body: draft('r-a', 'Draft A', 'It stopped on {name}.') }, { body: draft('r-a', 'Draft A', 'It stopped on {name}. Typed while it saved.') }] };
         const patches = calls('PATCH', /\/v1\/problem-reports\/r-a$/).length;
-        h.once(/\/v1\/problem-reports\/r-a$/, 'PATCH');
+        h.once('/v1/problem-reports/r-a', 'PATCH');
         const rs = reportSaveEdits();
         await until(() => h.held.length === 1);
         $('reportBody').value = 'It stopped on home-server. Typed while it saved.';
@@ -469,8 +505,11 @@
         ok('the masking is said: ' + toastText(), toastText().includes('the report shows what will be sent'));
         // Discard A; B is opened, and typed in, while A is deleted.
         window.__confirmAnswer = true;
-        window.__override['/v1/problem-reports/r-b'] = draft('r-b', 'Draft B', 'body of B');
-        h.once(/\/v1\/problem-reports\/r-a$/, 'DELETE');
+        const b = draft('r-b', 'Draft B', 'body of B');
+        window.__override['/v1/problem-reports/r-b'] = b;
+        const { id, title, by, createdAt, ownerId } = b;
+        window.__answer['GET /v1/problem-reports'] = [{ body: [{ id, title, by, createdAt, ownerId }] }];
+        h.once('/v1/problem-reports/r-a', 'DELETE');
         const gone = reportDiscard();
         await until(() => h.held.length === 1);
         await reportShow('r-b');

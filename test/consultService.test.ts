@@ -90,6 +90,18 @@ describe('a consult', () => {
     expect(w.c.turns.inFlight('b')).toBe(false);
   });
 
+  it.each(['answer', 'provider error'])('rechecks the owner before returning a delayed consult %s', async kind => {
+    const w = world();
+    w.agent('a'); w.agent('b');
+    w.store.setAgentPeers('a', ['b']);
+    w.answer = async () => {
+      w.db.prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(OTHER, 'b');
+      if (kind === 'provider error') throw Error('Fixture runtime detail');
+      return { code: 0, stdout: 'Fixture reply', stderr: '' };
+    };
+    expect(await w.c.consult(w.tokenOf('a'), 'b', 'hi')).toEqual({ ok: false, status: 403, error: 'Not allowed to consult that agent.' });
+  });
+
   it('is refused without a call token, to an agent that is not there, without a grant, and to the Hatchabot agent', async () => {
     const w = world();
     w.agent('a'); w.agent('b'); w.agent('c'); w.agent('ops', { ops: true }); w.agent('x', { owner: OTHER });

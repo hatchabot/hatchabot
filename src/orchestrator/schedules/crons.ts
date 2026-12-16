@@ -1,3 +1,4 @@
+import { supportsConversationDelivery } from '../../openclaw/compatibility.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import type { CronMarkStore } from '../../store/cronMarkStore.js';
@@ -308,22 +309,13 @@ export function cronTargetFor(store: CronTargetStore, agent: { id: string; owner
 
 const isConversation = (t: CronTarget | undefined): t is ConversationTarget => !!t && 'session' in t;
 
-/**
- * Whether this OpenClaw can write a task's result into a conversation: the
- * `current` session target, with its result committed to the bound
- * conversation ("announce -> current session: commits to this conversation"),
- * proven on 2026.9.6 (2026-09-30). 2026.7's CLI knows only main|isolated.
- */
-export function conversationDeliverySupported(openclawVersion: string | undefined): boolean {
-  const m = /^(\d{4})\.(\d+)/.exec(openclawVersion ?? '');
-  return !!m && (Number(m[1]) > 2026 || (Number(m[1]) === 2026 && Number(m[2]) >= 9));
-}
+export { supportsConversationDelivery as conversationDeliverySupported } from '../../openclaw/compatibility.js';
 
 /** A conversation target the agent's OpenClaw cannot serve is no target: the task stays quiet, as before. */
 async function usableTarget(provider: RuntimeProvider, runtimeRef: string, target: CronTarget | undefined): Promise<CronTarget | undefined> {
   if (!isConversation(target)) return target;
   const v = await provider.info(runtimeRef).then((i) => i.openclawVersion, () => undefined);
-  return conversationDeliverySupported(v) ? target : undefined;
+  return supportsConversationDelivery(v) ? target : undefined;
 }
 
 /**

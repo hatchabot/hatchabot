@@ -1,3 +1,5 @@
+import { channelMediaLimitKey, configKeys, memoryKeyPrefix, needsPortHeal, supportsModelPolicy, supportsTalkAgentDefault } from './compatibility.js';
+export { memoryKeyPrefix, moveCrossesDown, needsPortHeal, supportsModelPolicy as hasModelPolicy } from './compatibility.js';
 import { BROWSER_CDP_URL, BROWSER_PROFILE } from '../providers/browserContainer.js';
 import { filesMb, FILES_MB_DEFAULT } from '../domain/filesLimit.js';
 import type { OpenClawConfigPatch } from '../providers/provider.js';
@@ -21,7 +23,7 @@ const hasBinding = (agentId: string, channel: string, accountId: string): string
  *   channels.telegram.accounts.<id>       — bot token + DM policy
  *   agents.defaults.models.<model>        — switchable models (/model picker);
  *                                           claude-cli runtime for subscription auth
- *   agents.defaults.modelPolicy.allow     — the same list, on 2026.9+ (hasModelPolicy)
+ *   agents.defaults.modelPolicy.allow     — the same list, on 2026.9+ (supportsModelPolicy)
  *   auth.profiles                         — oauth profile for subscription auth
  *   gateway.mode / gateway.auth           — headless gateway inside the runtime
  *
@@ -124,51 +126,8 @@ export function openclawUserPath(p: string, home = homedir()): string {
  */
 export const EMBED_PLUGIN_DIR = '/opt/agentclaw/llama-cpp/llama-cpp-provider';
 
-/**
- * Where OpenClaw keeps its memory-search settings: 2026.8 moved them from
- * `agents.defaults.memorySearch` to `memory.search`. One rule, here.
- */
-export function memoryKeyPrefix(openclawVersion: string | undefined): string {
-  const m = /^(\d{4})\.(\d+)/.exec(openclawVersion ?? '');
-  const moved = !!m && (Number(m[1]) > 2026 || (Number(m[1]) === 2026 && Number(m[2]) >= 8));
-  return moved ? 'memory.search' : 'agents.defaults.memorySearch';
-}
 export const EMBED_MODEL_PATH = '/opt/agentclaw/models/embeddinggemma-300m-qat-Q8_0.gguf';
 
-/**
- * OpenClaw 2026.8+ (the 2026.9 port, docs/embedder-and-openclaw-port-design.md):
- * a volume written by 2026.7 needs healing before its CLI will run at all.
- * Found on the first 2026.9.6 candidate (2026-09-24): `meta.lastTouchedAt`
- * and `agents.defaults.memorySearch` are unrecognized keys that fail config
- * validation; a roster of more than one agent needs `agents.ownership =
- * "explicit"`; `agents.list` moved to keyed `agents.entries`; and the state
- * database wants a schema migration that only `openclaw doctor --fix` runs.
- */
-export function needsPortHeal(version: string | undefined): boolean {
-  return memoryKeyPrefix(version) === 'memory.search';
-}
-/**
- * Does this OpenClaw choose an agent's selectable models from
- * `agents.defaults.modelPolicy.allow` (HB-0666)? 2026.9.6 and 2026.9.8 do
- * (checked 2026-11-11): with the list set, the model picker offers exactly
- * it; without, the primary and the claude-cli catalogue, not the source's
- * list; and OpenClaw's upgrade of an older volume fills the list once and
- * never again. 2026.7.1 and 2026.6.11 refuse the key ("Unrecognized key:
- * modelPolicy"), which fails the whole config set; 2026.8 was not checked.
- * So only 2026.9 and later, and an unknown version counts as old.
- */
-export function hasModelPolicy(version: string | undefined): boolean {
-  const m = /^(\d{4})\.(\d+)/.exec(version ?? '');
-  return !!m && (Number(m[1]) > 2026 || (Number(m[1]) === 2026 && Number(m[2]) >= 9));
-}
-
-/** Talk ownership is verified on 2026.9.8. Unknown and prerelease schemas
- * are left alone; a numeric packaging suffix has the same runtime schema. */
-function hasTalkAgentDefault(version: string | undefined): boolean {
-  const m = /^(\d{4})\.(\d+)\.(\d+)(?:-\d+)?$/.exec(version ?? '');
-  return !!m && (Number(m[1]) > 2026 || (Number(m[1]) === 2026 &&
-    (Number(m[2]) > 9 || (Number(m[2]) === 9 && Number(m[3]) >= 8))));
-}
 /**
  * An agent's switchable models, as the build writes them and a live change
  * writes them again (HB-0666, HB-0668): `agents.defaults.models`, which the
@@ -194,18 +153,10 @@ export function switchableModelCommands(o: {
   const cmds: ConfigCommand[] = [
     { argv: ['config', 'set', 'agents.defaults.models', JSON.stringify(Object.fromEntries(all.map((m) => [m, entry]))), '--replace'] },
   ];
-  if (hasModelPolicy(o.openclawVersion)) {
+  if (supportsModelPolicy(o.openclawVersion)) {
     cmds.push({ argv: ['config', 'set', 'agents.defaults.modelPolicy.allow', JSON.stringify(all), '--replace'] });
   }
   return cmds;
-}
-/**
- * Would running `to` strand data written by `from`? Only going DOWN across
- * the 2026.8 line: 2026.7 cannot read a volume migrated to 2026.8+. Up is the
- * normal path; unknown versions pass (the build is the judge).
- */
-export function moveCrossesDown(from: string | undefined, to: string | undefined): boolean {
-  return !!from && !!to && needsPortHeal(from) && !needsPortHeal(to);
 }
 /**
  * Every OpenClaw plugin an agent's working depends on, and where Hatchabot
@@ -263,6 +214,8 @@ export const CHANNEL_ACCOUNT = 'hatchabot';
  * The single-set form hands OpenClaw a string it parses as JSON5; batch
  * mode takes `value` literally, so an object must be passed as an object or
  * it lands in the config as a string ("expected record, received string").
+ * Encode strings supplied by the patch with JSON.stringify at the set site:
+ * a token of digits and a model named 'false' must survive either form.
  */
 function asValue(raw: string): unknown {
   // JSON.parse IS the discriminator, matching the single-set form's JSON5
@@ -542,9 +495,9 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     // the engine (label embed-engine=none).
     const k = memoryKeyPrefix(patch.openclawVersion);
     cmds.push({ argv: ['config', 'set', `${k}.provider`, 'openai-compatible'] });
-    cmds.push({ argv: ['config', 'set', `${k}.model`, patch.embed.model] });
-    cmds.push({ argv: ['config', 'set', `${k}.remote.baseUrl`, patch.embed.baseUrl] });
-    cmds.push({ argv: ['config', 'set', `${k}.remote.apiKey`, patch.embed.token], sensitive: true });
+    cmds.push({ argv: ['config', 'set', `${k}.model`, JSON.stringify(patch.embed.model)] });
+    cmds.push({ argv: ['config', 'set', `${k}.remote.baseUrl`, JSON.stringify(patch.embed.baseUrl)] });
+    cmds.push({ argv: ['config', 'set', `${k}.remote.apiKey`, JSON.stringify(patch.embed.token)], sensitive: true });
   } else {
     cmds.push({ argv: ['config', 'set', 'agents.defaults.memorySearch.provider', 'local'] });
     // Point at the image-baked model, not the plugin's default `hf:` URI — the URI
@@ -617,7 +570,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
   } else if (patch.gatewayToken) {
     cmds.push({ argv: ['config', 'set', 'gateway.auth.mode', 'token'] });
     cmds.push({
-      argv: ['config', 'set', 'gateway.auth.token', patch.gatewayToken],
+      argv: ['config', 'set', 'gateway.auth.token', JSON.stringify(patch.gatewayToken)],
       sensitive: true,
     });
     cmds.push({ argv: ['config', 'set', 'gateway.bind', 'auto'] });
@@ -719,7 +672,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
 
   // Event-triggered tasks: convergent like richMessages — an explicit opt-in
   // writes true, everything else re-asserts false on every provision/rebuild.
-  cmds.push({ argv: ['config', 'set', 'cron.triggers.enabled', patch.cronTriggers === true ? 'true' : 'false'] });
+  cmds.push({ argv: ['config', 'set', configKeys.cronTriggers, patch.cronTriggers === true ? 'true' : 'false'] });
   // Only explicit library choices are managed. Keep legacy enablement, custom
   // files and each entry's credentials untouched; never replace skills.entries.
   if (!patch.ops && patch.curatedSkills !== undefined) {
@@ -753,7 +706,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     cmds.push({ argv: ['config', 'set', 'browser.enabled', 'false'] });
   }
   // Its time zone (timezone.ts): unset, OpenClaw falls back to the container's UTC.
-  if (patch.userTimezone) cmds.push({ argv: ['config', 'set', 'agents.defaults.userTimezone', patch.userTimezone] });
+  if (patch.userTimezone) cmds.push({ argv: ['config', 'set', configKeys.timeZone, JSON.stringify(patch.userTimezone)] });
 
   // The management agent: only Hatchabot's tools (an HTTP MCP server, reached
   // with its propose-only key), its memory, and its own workspace files. No
@@ -783,7 +736,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     // Hatchabot's managed default is ON; only an explicit per-agent opt-out
     // writes false. Missing from the patch (older caller) also lands true.
     cmds.push({ argv: ['config', 'set', 'channels.telegram.richMessages', richMessages === false ? 'false' : 'true'] });
-    if (patch.telegram.proxy) cmds.push({ argv: ['config', 'set', 'channels.telegram.proxy', patch.telegram.proxy], sensitive: true });
+    if (patch.telegram.proxy) cmds.push({ argv: ['config', 'set', 'channels.telegram.proxy', JSON.stringify(patch.telegram.proxy)], sensitive: true });
     // One JSON set for the whole account object keeps the command count down
     // and matches the shape observed in a live 2026.6.11 config.
     const account: Record<string, unknown> = {
@@ -820,7 +773,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     const admitted = (allowFrom?.length ?? 0) > 0;
     const policy = groupAccess?.mode === 'off' || (groupAccess?.mode === 'room' && !admitted) ? 'disabled' : 'allowlist';
     cmds.push({ argv: ['config', 'set', 'channels.telegram.groupPolicy', policy] });
-    cmds.push({ argv: ['config', 'set', 'channels.telegram.mediaMaxMb', String(filesMb('telegram', patch.filesMaxMb))] });
+    cmds.push({ argv: ['config', 'set', channelMediaLimitKey('telegram'), String(filesMb('telegram', patch.filesMaxMb))] });
     // `members` (the default) needs a "*" entry to mean anything: under
     // groupPolicy allowlist, OpenClaw treats an EMPTY groups map as "no group
     // is allowed" (resolveChannelGroupPolicy → allowed: false), so no group
@@ -860,7 +813,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
       cmds.push(enable('slack'));
       cmds.push({ argv: ['config', 'set', 'channels.slack.enabled', 'true'] });
       cmds.push({ argv: ['config', 'set', 'channels.slack.mode', 'socket'] });
-      cmds.push({ argv: ['config', 'set', 'channels.slack.mediaMaxMb', String(filesMb('slack', patch.filesMaxMb))] });
+      cmds.push({ argv: ['config', 'set', channelMediaLimitKey('slack'), String(filesMb('slack', patch.filesMaxMb))] });
       // A room with nobody admitted yet is written CLOSED: OpenClaw reads a
       // room entry without `users` as "everyone in it", so the whole
       // workspace could have driven the agent until its owner linked
@@ -891,7 +844,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
       cmds.push(channelPlugin('discord'));
       cmds.push(enable('discord'));
       cmds.push({ argv: ['config', 'set', 'channels.discord.enabled', 'true'] });
-      cmds.push({ argv: ['config', 'set', 'channels.discord.mediaMaxMb', String(filesMb('discord', patch.filesMaxMb))] });
+      cmds.push({ argv: ['config', 'set', channelMediaLimitKey('discord'), String(filesMb('discord', patch.filesMaxMb))] });
       // The rooms it answers in, each for admitted people only (see the Slack
       // note above): one by id, or every server it is in ('members' — the
       // same answer Telegram's default gives, which on Discord has to be
@@ -904,7 +857,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
       const guilds = Object.fromEntries(roomIds.map((g) => [g, { requireMention: true, ignoreOtherMentions: true, users: dc.allowFrom }]));
       cmds.push({ argv: ['config', 'set', 'channels.discord.guilds', JSON.stringify(guilds)] });
       // Discord's websocket ignores HTTPS_PROXY; it has its own setting.
-      if (dc.proxy) cmds.push({ argv: ['config', 'set', 'channels.discord.proxy', dc.proxy], sensitive: true });
+      if (dc.proxy) cmds.push({ argv: ['config', 'set', 'channels.discord.proxy', JSON.stringify(dc.proxy)], sensitive: true });
       cmds.push({
         argv: ['config', 'set', 'channels.discord.accounts', JSON.stringify({
           [CHANNEL_ACCOUNT]: { enabled: true, token: dc.token, applicationId: dc.applicationId, dmPolicy: dc.dmPolicy ?? 'pairing', allowFrom: dc.allowFrom },
@@ -938,7 +891,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
   // owner, after the agent exists. Preserve authored ownership and every
   // provider/voice setting; credentials remain an explicit setup choice.
   // A stdin patch stays outside batching, which must retain this skipIf.
-  if (hasTalkAgentDefault(patch.openclawVersion)) {
+  if (supportsTalkAgentDefault(patch.openclawVersion)) {
     cmds.push({
       argv: ['config', 'patch', '--stdin'],
       stdin: JSON.stringify({ talk: { agentId: patch.agentId } }),
@@ -974,7 +927,7 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
   // batch that runs anyway), so OpenClaw's pairing never promotes the first
   // member approved (2026-09-29).
   if (patch.commandOwners) {
-    cmds.push({ argv: ['config', 'set', 'commands.ownerAllowFrom', JSON.stringify(patch.commandOwners)] });
+    cmds.push({ argv: ['config', 'set', configKeys.commandOwners, JSON.stringify(patch.commandOwners)] });
   }
   // Route Slack and Discord to this agent on EVERY build: `agents add` runs
   // only on a fresh volume, so a channel added later would otherwise have no
@@ -1068,9 +1021,9 @@ export const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
  * through shell builtins (printf, redirection — no process of their own):
  *  - stdin commands (paste-token) are piped from printf, as before;
  *  - a sensitive `config set` — batched or single — is written to a private
- *    temp file (mktemp: 0600, in the one-shot's own /tmp) and read with
+ *    unlinked regular file in the container and read with
  *    `--batch-file`, which on 2026.9 must be a regular file (/dev/stdin is
- *    refused). The file goes whether the set worked or not.
+ *    refused). Closing the writer releases the file, including on SIGKILL.
  * Same CLI starts as before: nothing here adds an `openclaw` run.
  */
 export function seedInvocation(cmd: ConfigCommand): string {
@@ -1079,8 +1032,23 @@ export function seedInvocation(cmd: ConfigCommand): string {
   if (cmd.stdin) return `printf %s ${shellQuote(cmd.stdin)} | ${invoke(cmd.argv)}`;
   const entries = cmd.sensitive ? sensitiveSetEntries(cmd.argv) : undefined;
   if (!entries) return invoke(cmd.argv);
-  return `{ __hb_f=$(mktemp); printf %s ${shellQuote(entries)} > "$__hb_f"; __hb_rc=0; ` +
-    `openclaw config set --batch-file "$__hb_f" --replace || __hb_rc=$?; rm -f "$__hb_f"; [ "$__hb_rc" -eq 0 ]; }`;
+  return privateConfigBatch(entries);
+}
+
+/** Keep the file open in this Bash subshell. OpenClaw can reopen its procfs path
+ * even if its launcher respawns. Unlink before writing the first secret byte. */
+export function privateConfigBatch(entries: string): string {
+  return [
+    '( umask 077',
+    'export PATH=/usr/local/bin:/usr/bin:/bin TMPDIR=/tmp',
+    'unset NODE_OPTIONS NODE_PATH',
+    '__hb_dir=$(/usr/bin/mktemp -d /tmp/hb-config.XXXXXXXX)',
+    'exec 3<>"$__hb_dir/batch"',
+    '/usr/bin/rm -- "$__hb_dir/batch"',
+    '/usr/bin/rmdir -- "$__hb_dir"',
+    `builtin printf %s ${shellQuote(entries)} >&3`,
+    '/usr/local/bin/node /usr/local/bin/openclaw config set --batch-file "/proc/$BASHPID/fd/3" --replace 3>&-; exit $? )',
+  ].join(' && ');
 }
 
 /** A sensitive `config set` as batch-file JSON; undefined for anything else. */

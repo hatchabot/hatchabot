@@ -70,7 +70,7 @@ describe('manager: what a confirmed change actually did (audit #077, #078)', () 
     const cases: Array<[Record<string, unknown>, RegExp]> = [
       [{ live: true }, /^✅ .*\nIt answers on claude-haiku-4-5 from its next message\./],
       [{ staged: true }, /^✅ .*\nIt is stopped: claude-haiku-4-5 is written to it/],
-      [{ rebuild: true }, /^✅ .*\nAn AI-source switch is waiting for its rebuild too/],
+      [{ rebuild: true, rebuildReason: 'The current container cannot apply this model.' }, /^✅ .*\nThe current container cannot apply this model/],
       [{}, /^✅ .*\nRecorded, but not on the agent yet/],
     ];
     for (const [how, said] of cases) {

@@ -1,3 +1,5 @@
+import { AppShutdown } from '../src/util/appShutdown.js';
+import { AdoptionBarrier } from '../src/util/adoptionBarrier.js';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -38,7 +40,7 @@ it('family switching, recovery and the directory work with account methods only 
   const services = createAccounts({
     security,
     store: {
-      accounts, localAccountNeverUsed: unused, transact: unused, adoptLocalOwnerData: unused,
+      accounts, adoptionRecovery: { pending: unused, confirm: unused, forDelivery: unused }, adoption: new AdoptionBarrier(), localAccountNeverUsed: unused, transact: unused, adoptLocalOwnerData: unused,
       knownChannelUserId: unused, identityOfUserAnywhere: unused, machineOwners: unused, isMachineOwner: unused,
       listAllActiveAgents: unused, listAllowedChannelUserIds: unused, getChannelForAgent: unused, listMemberships: unused,
       listCliTokens: unused, createCliToken: unused, revokeCliToken: unused,
@@ -90,6 +92,26 @@ describe('switching to an account per person', () => {
     expect(acct.recoveryHash).toBeTruthy();
     expect(w.env()).toMatch(/^HATCHABOT_AUTH=accounts$/m);
     expect(w.traced).toEqual(['auth.family_accounts_on']);
+  });
+
+  it('drains before writing the family account or mode and checks the machine owner again', async () => {
+    const w = family({ hashPassword: async () => ({ hash: 'example', salt: 'example' }) });
+    const work = new AppShutdown(() => {});
+    work.adoption = w.store.adoption;
+    let finish!: () => void;
+    const active = work.request(() => new Promise<void>(resolve => { finish = resolve; }));
+    let owns = true;
+    const writing = vi.spyOn(w.store.adoption, 'exclusive');
+    const change = w.svc.switchOn({ ownsMachine: () => owns }, chosen());
+    try {
+      await vi.waitFor(() => expect(writing).toHaveBeenCalledOnce());
+      expect(w.store.countLocalAccounts()).toBe(0);
+      expect(w.env()).not.toContain('HATCHABOT_AUTH=accounts');
+      owns = false;
+    } finally { finish(); await active; }
+    expect(await change).toEqual({ ok: false, why: 'machine-owner' });
+    expect(w.store.countLocalAccounts()).toBe(0);
+    expect((await w.svc.switchOn(OWNER, chosen())).ok).toBe(true);
   });
 
   it('never backwards: an install with accounts already is refused first, before who is asking', async () => {
@@ -224,6 +246,7 @@ function recovery(over: Partial<TelegramRecoveryDeps> = {}, storeOver: Record<st
     },
   };
   const support = {
+    adoptionRecovery: { pending: () => false, forDelivery: (_owner: string, _kind: string, id?: string) => id },
     knownChannelUserId: (id: string) => tg[id],
     identityOfUserAnywhere: () => undefined,
     machineOwners: () => accounts.filter((a) => a.hostOwner).map((a) => a.id),
@@ -253,6 +276,55 @@ const PRIVATE = { fromPublic: false, address: () => { throw new Error('the priva
 const fromAddress = (address: string) => ({ fromPublic: true, address: () => address });
 
 describe('"Forgot password?" by Telegram', () => {
+  it('withholds inherited Telegram and Discord until their individual confirmations', async () => {
+    const db = new Database(':memory:');
+    onTestFinished(() => { db.close(); });
+    const store = new Store(db), me = 'acct-owner';
+    store.insertAgent({ id: 'a1', name: 'Garden', slug: 'garden', ownerId: 'dev-owner', state: 'RUNNING',
+      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+    store.insertMembership({ id: 'seat', agentId: 'a1', userId: 'dev-owner', role: 'owner', status: 'active', channelUserId: '424242' });
+    store.bindMemberIdentity('a1', 'dev-owner', 'discord', '434343');
+    store.insertMembership({ id: 'old', agentId: 'other', userId: me, role: 'user', status: 'active' });
+    store.bindMemberIdentity('other', me, 'discord', '434343');
+    store.revokeMembership('other', me);
+    store.adoptLocalOwnerData(me);
+    const dm = vi.fn(async () => true);
+    const r = recovery({ connectorFor: () => ({ dm }) as never }, {
+      adoptionRecovery: new Store(db).adoptionRecovery,
+      knownChannelUserId: store.knownChannelUserId.bind(store),
+      identityOfUserAnywhere: store.identityOfUserAnywhere.bind(store),
+      listAllowedChannelUserIds: store.listAllowedChannelUserIds.bind(store),
+      getChannelForAgent: () => ({ secretRef: 'bot', accountId: 'example' }),
+    });
+    await r.svc.ask('owner', PRIVATE);
+    expect(r.accounts[0]!.claimCode).toBeUndefined();
+    expect(r.sent).toHaveLength(0);
+    expect(dm).not.toHaveBeenCalled();
+    expect(r.svc.confirmDestination(me, { kind: 'discord', id: 'somebody-else' })).toBe(false);
+    expect(r.svc.confirmDestination(me, { kind: 'discord', id: '434343' })).toBe(true);
+    r.svc.resetLimits();
+    await r.svc.ask('owner', PRIVATE);
+    expect(dm).toHaveBeenCalledOnce();
+    expect(r.sent).toHaveLength(0);
+    expect(r.svc.confirmDestination(me, { kind: 'telegram', id: '424242' })).toBe(true);
+    r.svc.resetLimits();
+    await r.svc.ask('owner', PRIVATE);
+    expect(r.sent[0]?.chat).toBe('424242');
+  });
+
+  it('delivers to the adopter’s existing Telegram seat while the inherited explicit link awaits confirmation', async () => {
+    const db = new Database(':memory:');
+    onTestFinished(() => { db.close(); });
+    const store = new Store(db);
+    store.insertMembership({ id: 'mine', agentId: 'a1', userId: 'acct-owner', role: 'owner', status: 'active', channelUserId: '424242' });
+    store.setAccountTelegram('dev-owner', '434343');
+    store.adoptLocalOwnerData('acct-owner');
+    const r = recovery({}, { adoptionRecovery: store.adoptionRecovery, knownChannelUserId: store.knownChannelUserId.bind(store) });
+    expect(r.svc.settings('acct-owner').pendingRecovery).toEqual([{ kind: 'telegram', id: '434343' }]);
+    await r.svc.ask('owner', PRIVATE);
+    expect(r.sent.map(s => s.chat)).toEqual(['424242']);
+  });
+
   it('sends a member a one-use link for the address links are made for, and logs that it did', async () => {
     const r = recovery();
     await r.svc.ask('member', PRIVATE);

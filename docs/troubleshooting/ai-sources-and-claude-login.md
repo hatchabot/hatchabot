@@ -6,6 +6,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## AI sources and Claude login
 
+### Deleting a class takes time to return “Not found”
+
+- **Check:** Check which account sent the delete. On affected versions, a request for another account's class could wait until that account finished editing it, then return HTTP 404.
+- **Cause:** Delete joined the class queue before checking ownership.
+- **Fix:** Use the account that owns the class to delete it. After upgrading, a foreign or missing class id returns 404 immediately. An owner’s delete checks ownership again when its turn starts.
+- **Fixed in:** — unreleased (HB-1832).
+- **Code:** `src/api/agents/classRoutes.ts` — `registerClassRoutes`. `src/store/classMembership.ts` — `ownedAgentClass`.
+
+### Deleting an unused AI source briefly says an agent is switching to it
+
+- **Check:** Look for a Set class request that answered “No such class” while the owner deleted the class's AI source. Confirm that no agent was being assigned to that source by its owner.
+- **Cause:** A refused assignment could hold the destination class's AI source and enter its class queue before checking ownership. The source owner could see a temporary refusal, and class deletion could wait for the assignment.
+- **Fix:** Retry the deletion. After upgrading, Set class checks ownership before taking the hold or entering the queue.
+- **Fixed in:** — (unreleased, HB-1829).
+- **Code:** `src/api/agents/classRoutes.ts` — `registerClassRoutes`. `src/store/classMembership.ts` — `ownedAgentClass`. `src/orchestrator/lifecycle/sourceHolds.ts` — `createSourceHolds`.
+
 ### An unused encrypted key remains after adding or deleting an AI source
 
 - **Check:** on a read-only connection to the installation database, this query counts stored AI source keys that no source references. It reads no credential values.
@@ -128,7 +144,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** on a subscription, OpenClaw presents itself to Anthropic as a fixed Claude Code version, and the newest models refuse an old one. OpenClaw 2026.9.6 says 2.1.278; 2026.9.7 and later say 2.1.280. Measured on 2026.9.6: Opus 5.5 is refused; Sonnet 5.5, Fable 5.1 and Sonnet 5 answer. An API-key source is not affected.
 - **Fix:** switch the conversation back to a model the source accepts (Sonnet 5 or Opus 4.8) in the chat's model menu, or set the agent's model in Hatchabot. To use the newer model: an agent on OpenClaw 2026.9.7 or later (Settings → Advanced → Runtime images: try a newer image on that agent), or an API-key source. Since v2.137.0 Hatchabot refuses that model for such an agent and says why; a choice in OpenClaw's own chat menu still fails this way.
 - **Fixed in:** —
-- **Code:** `docker/Dockerfile.runtime` — `OPENCLAW_VERSION`; `src/domain/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`, `subscriptionModelProblem`
+- **Code:** `docker/Dockerfile.runtime` — `OPENCLAW_VERSION`; `src/openclaw/modelCompatibility.ts` — `SUBSCRIPTION_MIN_OPENCLAW`, `subscriptionModelProblem`
 
 ### An AI source shows "rate-limited" hours after the plan's limit reset
 - **Check:** Settings → AI sources shows the source limited with no refused call since.
@@ -254,7 +270,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** choosing that model for the agent itself is refused on such a runtime, but a class gave it without the same check.
 - **Fix:** upgrade: a class whose model the agent's OpenClaw cannot run on a subscription is refused for that agent (it shows under the class change's skipped agents). For one already on it, set its model back in Hatchabot, or move it to a newer runtime image.
 - **Fixed in:** `v2.168.0`
-- **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeProblem`; `src/domain/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`
+- **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `applyClassToAgent`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeProblem`; `src/openclaw/modelCompatibility.ts` — `SUBSCRIPTION_MIN_OPENCLAW`
 
 ### Every message fails with "request format rejected, HTTP 400" after clearing an agent's model, giving it a class with only a source, or pinning it to an older image
 - **Check:** the agent is on a Claude subscription source whose default is claude-opus-5-5 (or it is pinned to that model), it now runs OpenClaw older than 2026.9.7 (Settings → Advanced → Runtime images), and its gateway log has `claude_code_version_too_old`. Just before, its model was cleared (back to the source's default), it was given a class that sets only an AI source, or its image was pinned without changing its model.
@@ -280,9 +296,17 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### After Hatchabot restarted, an agent is still in a class it no longer follows, and the class's next change undid a model set by hand
 - **Check:** the agent's model, source or image was changed by hand while a change of its class was being applied (that answer said `classDetached: "pending"`), and Hatchabot restarted before the class change answered. Afterwards the agent still shows the class, and runs something the class does not set. Its timeline has no `class.detached`.
 - **Cause:** an agent that drifts from its class while the class is being changed leaves the class once that change is done. That decision was held in memory, and the class change ended with the process too, so after the restart nothing took the agent out. The next change of the class then wrote the class's model over the owner's choice.
-- **Fix:** upgrade: the decision is kept in the database with the write that drifted the agent, and a restart before it is made has the next start make it, before any request is served. Its timeline says "left its class when Hatchabot started again". On an older release, take the class off the agent by hand and set its model again.
+- **Fix:** upgrade: the decision is kept in the database with the write that drifted the agent, and the next start attempts it before serving requests. If the agent still differs, it leaves and its timeline records the detach. An agent that matches stays. A refused write leads to the [busy response below](#saving-a-class-says-this-class-is-busy-while-hatchabot-recovers-a-pending-detach). On an older release, take the class off the agent by hand and set its model again.
 - **Fixed in:** `v2.191.0`
 - **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `detachClassIfDrifted`, `decideDetach`, `limitsAfterRestart`; `src/store/store.ts` — `setAgentHold`, `agentHolds`
+
+### Saving a class says “This class is busy while Hatchabot recovers a pending detach”
+
+- **Check:** Look in the service log for `class.detach_failed` after the class edit or at startup. Its `why` field gives the storage error.
+- **Cause:** The owner changed an agent’s settings during a class edit. The database refused the write that settles [the interrupted class change](#after-hatchabot-restarted-an-agent-is-still-in-a-class-it-no-longer-follows-and-the-classs-next-change-undid-a-model-set-by-hand). The agent may still match the class. Until the decision commits, editing or deleting the class or changing its membership could overwrite the owner’s choice. Restoring, downloading or moving that member could also carry forward the wrong memory limits.
+- **Fix:** If the error persists, resolve the reported storage problem, such as a full disk or a read-only database. Hatchabot checks every ten seconds while recovery is pending. Once the write succeeds, an agent whose settings differ leaves the class and one that matches stays in it. Retry the operation after recovery. A held restore keeps its volume and both choices available while you wait.
+- **Fixed in:** — pending release (HB-1819)
+- **Code:** `src/orchestrator/lifecycle/classChanges.ts` — `decidePendingDetaches`, `decideDetach`, `classEditRefusal`, `limitsAfterRestart`
 
 ### After Hatchabot restarted, an agent shows a model as waiting though it was changed live
 - **Check:** the agent's page shows a model "waiting" (`pendingModel`) after a restart of Hatchabot. The model was set on its page (not in Edit), by a class change, or by its budget, moments before the restart, and no rebuild is owed. On a release with the fix its timeline has `model.after_restart`.
@@ -424,7 +448,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** from 2026.9, OpenClaw offers an agent only the models on `agents.defaults.modelPolicy.allow`. Its upgrade of an older volume filled that list once, from the models the agent had then. Hatchabot wrote only `agents.defaults.models`, so models added to the source later were never allowed. A model change from the app set the model anyway, so the agent could run a model its own picker did not show.
 - **Fix:** upgrade, then rebuild the agent, change its model in the app, or save its source's model list (each writes the allowlist from the source). Before the fix, set it by hand in the agent's console to the source's models, each with `anthropic/` in front: `openclaw config set agents.defaults.modelPolicy.allow '["anthropic/claude-sonnet-5","anthropic/claude-opus-5-5"]' --replace`, listing every model you want, then check with `openclaw models list`. Older OpenClaw (2026.7 and earlier) has no allowlist and refuses the key; nothing is written there.
 - **Fixed in:** `v2.179.1`
-- **Code:** `src/openclaw/configWriter.ts` — `switchableModelCommands`, `hasModelPolicy`, `buildConfigCommands`; `src/orchestrator/lifecycle/modelRuntime.ts` — `switchableModelsFor`, `applyModelNow`, `applyModelToRuntime`
+- **Code:** `src/openclaw/configWriter.ts` — `switchableModelCommands`, `buildConfigCommands`; `src/openclaw/compatibility.ts` — `supportsModelPolicy`; `src/orchestrator/lifecycle/modelRuntime.ts` — `switchableModelsFor`, `applyModelNow`, `applyModelToRuntime`
 
 ### A model added to an AI source does not show in a running agent's model picker until it is rebuilt
 - **Check:** the source's list in Settings → AI sources has the model; the agent's `/model` menu, or `openclaw config get agents.defaults.models --json` in its console, does not.
@@ -527,6 +551,87 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.193.0` (HB-1340).
 - **Code:** `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`
 
+### A model another window added to a source's list is gone after a new default was applied
+
+- **Symptom:** In Settings → AI, you change a source's default and the Apply dialog opens. Meanwhile, in another window or tab, a model is added to the source's "Also switchable" list (or taken off it). Once the first dialog is sent, that addition is gone (or the model is back).
+- **Check:** The other window's edit was saved after the Apply dialog opened and before its button was pressed.
+- **Cause:** The apply merged the list from the source as the server read it when the dialog was sent, which already had the other window's edit; the dialog's older list then wrote over it.
+- **Fix:** Add the model again (or take it off again). On a release containing the fix, the dialog sends the list it was opened on (`modelsWas`), and the merge starts from that: what another window added or took off since stays so.
+- **Fixed in:** — pending release (HB-1713).
+- **Code:** `web/app/sources.js` — `openApplyModel`, `applyModelToSelected`; `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`; `src/api/usage/aiSourceRoutes.ts` — `/v1/ai-profiles/:id/apply-default-model`
+
+### On a Claude plan, an agent takes a model the OpenClaw it ends up on cannot run, after a rebuild or an image change during a switch or an Apply
+
+- **Symptom:** An agent is switched to a Claude plan source, or follows a plan source's new default, and its messages then fail with a model error ("request format rejected", HTTP 400). The model is one that needs a newer OpenClaw on a plan (today Claude Opus 5.5).
+- **Check:** For an Apply: in Activity, the agent's rebuild began, or was still running, while the apply checked it; the agent has no image of its own (Settings shows it on the default). For a switch: the machine's default OpenClaw image was changed (rolled back, say) while the switch checked it.
+- **Cause:** The check of such a model reads what the agent will run on: an Apply reads the running container, and a switch reads the image its rebuild will use. The write that followed compared only the agent's machine, image and runtime name to tell whether that had changed. A rebuild in place keeps all three when the agent has no image of its own, and a moved default image changes none of them.
+- **Fix:** Set its model by hand to one its runtime can use, or switch again. On a release containing the fix, an Apply holds an agent whose container was remade, or was being remade, since its check began (a rebuild, a move, a copy) on what it runs ("its runtime changed while the new model was being checked"); a snapshot restore or an app install does not count. A check that read an image reads it again just before the write, and one whose tag now names another image is skipped (the switch: "its model or runtime changed during the check") or held (an Apply of an agent with no container yet). A model with no OpenClaw minimum is checked against no runtime, so a rebuild queued or under way holds nothing. The default image changing after the switch is written and before its rebuild runs is the next entry; the apply's words for a runtime changed during its check are the one after.
+- **Fixed in:** — pending release (HB-1713).
+- **Code:** `src/orchestrator/sources/aiSources.ts` — `sameRuntime`, `applyDefaultModel`, `switchAgentToSource`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeCheck`, `sourceSwitchRuntime`; `src/orchestrator/coordination/operations.ts` — `runtimeRemadeSince`, `REMAKES_RUNTIME`
+
+### On a Claude plan, a switched agent is rebuilt onto a default image changed while its rebuild waited, and fails with a model error
+
+- **Symptom:** An agent with no image of its own is switched to a Claude plan source, with a model that needs a newer OpenClaw on a plan (today Claude Opus 5.5). Its rebuild waits its turn (other rebuilds are running, or Hatchabot restarted). Meanwhile the machine's default OpenClaw image is changed, rolled back say. Once rebuilt, its messages fail with a model error ("request format rejected", HTTP 400).
+- **Check:** In Activity, the default image changed between the switch and its rebuild's start. Settings → Images shows the default now on an OpenClaw older than the model needs.
+- **Cause:** The switch checked the image its rebuild would use, and then the rebuild used whatever the default named when it ran.
+- **Fix:** Set the agent's model by hand to one its runtime can use, or give it a newer image and rebuild it. On a release containing the fix, the switch keeps the image it checked with its rebuild, a restart included. If the image has moved by the time the rebuild runs, the new one is checked first. One that cannot run the agent's model refuses the rebuild with nothing changed: the agent keeps running as it was built, with its old source's settings, until a rebuild onto an image that can run its model, and the rebuild's operation says "The runtime image it would be rebuilt on changed after its source switch was checked". Activity shows `rebuild.failed` with `imageMoved`. An image that can run the model is rebuilt onto as before. A switch made from the agent's own settings or by a class, a switch of a stopped agent, and a Rebuild pressed later are the next entry.
+- **Fixed in:** — pending release (HB-1763).
+- **Code:** `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`; `src/orchestrator/provisioning/rebuild.ts` — `imageNotJudged`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `createRebuildQueue`; `src/orchestrator/lifecycle/operationsResume.ts` — `requeueRebuild`
+
+### On a Claude plan, an agent switched from its own settings, by a class, or while stopped is rebuilt onto a default image changed since, and fails with a model error
+
+- **Symptom:** An agent with no image of its own is switched to a Claude plan source, with a model that needs a newer OpenClaw on a plan (today Claude Opus 5.5): from its own settings (Use this, then Rebuild), by putting it in a class with that source or changing its class's source, or while it is stopped (it is rebuilt at its next start). Meanwhile the machine's default OpenClaw image is changed, rolled back say. After the rebuild (the one the page offers, the one the class says it needs, a later Rebuild, or the start), its messages fail with a model error ("request format rejected", HTTP 400).
+- **Check:** In Activity, the default image changed after the switch and before its rebuild. Settings → Images shows the default now on an OpenClaw older than the model needs.
+- **Cause:** Only the switch from Settings → AI (Move agents here) read the image again before writing the switch and handed it to its rebuild. These switches write the source alone and leave the rebuild for later (a separate request, or the next start), which used whatever the default named then. A switch from the agent's settings or a class did not read the image again before its write either.
+- **Fix:** Set the agent's model by hand to one its runtime can use, or give it a newer image and rebuild it. On a release containing the fix, every source switch reads the image it checked again just before it is written: one whose tag now names another image is refused with nothing changed (from the agent's settings, 409 "The runtime image it would be rebuilt on changed during the check. Nothing was changed; try again."; a class says "the runtime image it would be rebuilt on changed during the check; try again" for that agent, which keeps its source, a join answering 409). An agent moved to another machine, or given or cleared an image of its own, while its switch was checked is refused too: 409 "It was moved to another machine, or its image was changed, during the check. Nothing was changed; try again." Asking again checks it as it is then. Once written, the image checked is kept on the agent for its rebuild, however it comes, a restart included. That rebuild checks the image it would land on against the model the agent runs then, and refuses one that cannot run it, nothing changed, as in the entry above (a stopped agent stays stopped with its rebuild still owed). On the image checked, that refusal says "Its model changed after its source switch was checked", with `imageMoved: false` in Activity: a model chosen after the switch, before its rebuild, that this image cannot run. A rebuild that made its container lets go of the image; so does a switch to a source or model that needs no particular OpenClaw.
+- **Fixed in:** — pending release (HB-1772).
+- **Code:** `src/orchestrator/coordination/judgedImage.ts` — `keepJudgedImage`, `judgedImageHeld`, `imageMoved`, `imageMovedOn`; `src/orchestrator/lifecycle/agentEdits.ts` — `SWITCH_IMAGE_MOVED`, `SWITCH_RUNTIME_MOVED`; `src/orchestrator/lifecycle/classChanges.ts` — `imageReadAgain`, `applyClassToAgent`; `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`; `src/orchestrator/provisioning/rebuild.ts` — `imageNotJudged`
+
+### On a Claude plan, a model chosen while an agent's rebuild waits is taken, and the rebuild then fails with a model error
+
+- **Symptom:** An agent is switched to a Claude plan source whose default needs no particular OpenClaw (a Sonnet model, say), or it is stopped with a change saved that its next start rebuilds it for. Before that rebuild, it is given a model that needs a newer OpenClaw on a plan (today Claude Opus 5.5): from its own settings, by applying the source's new default to it, or by its class's model. The model is taken. After the rebuild (the one the page offers, a later Rebuild, or the start), its messages fail with a model error ("request format rejected", HTTP 400).
+- **Check:** When the model was chosen, the agent's switch was still waiting for its Rebuild (or it was stopped with its rebuild owed at its next start). Settings → Advanced → Runtime images shows the image it was rebuilt on (its own, or the default) on an OpenClaw older than the model needs, while the container it ran before was newer.
+- **Cause:** The model was checked against the container the agent was running, which was new enough. While a source switch waits for its rebuild, a model chosen lands only with that rebuild, on the agent's own image or the default; so does one chosen for a stopped agent whose next start rebuilds it.
+- **Fix:** Set its model by hand to one that image can run, or give the agent a newer image, then rebuild. On a release containing the fix, while a rebuild waits, a model is checked against the image that rebuild lands on. One that image cannot run is refused with nothing changed ("claude-opus-5-5 needs OpenClaw 2026.9.7 or newer on a Claude subscription, and the rebuild its source switch waits for lands on the fleet default image, which runs 2026.9.6: …"; for a stopped agent, "the rebuild its next start makes"); an Apply holds such an agent on what it runs, with that reason; a class refuses it (a join) or skips it (an edit). A model the image can run is taken, and the image checked is kept for the rebuild: if by then the image has moved to one that cannot run the model, the rebuild is refused with nothing changed, its operation saying "The runtime image it would be rebuilt on changed after its model was checked". An agent with no rebuild waiting is checked against its running container, as before.
+- A running agent can owe a rebuild after saving curated skills. When its current container cannot apply the saved model, the picker explains why it needs a rebuild. That rebuild stays owed even if another setting finishes applying live. An incompatible rebuild leaves the current container, its memory settings and the manager’s door token intact. The same image check protects combined model and image edits and an automatic budget downgrade from Fable to Opus 5.5, including a retry after a failed pause. A rebuild waiting for a slot checks the effective model when its turn comes. On a runner with only the pre-rename runtime tag, the check reads that image.
+- **Fixed in:** — pending release (HB-1787).
+- **Code:** `src/domain/modelOptions.ts` — `modelLandsOn`; `src/orchestrator/lifecycle/modelRuntime.ts` — `modelChoiceCheck`, `keepModelJudged`; `src/orchestrator/coordination/judgedImage.ts` — `keepModelJudgedImage`; `src/api/agents/modelRoutes.ts` — `/v1/agents/:id/model`; `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`; `src/orchestrator/lifecycle/classChanges.ts` — `checkClassFor`; `src/orchestrator/lifecycle/agentEdits.ts` — `createAgentEdits`; `src/orchestrator/provisioning/rebuild.ts` — `imageNotJudged`
+
+### Switching a source or choosing a model fails for an agent whose runner disappeared
+
+- **Symptom:** On affected releases the app reports a generic server error (500). A source switch or Apply may stop part-way. On an API-key source, or for a model with no minimum OpenClaw version, the model may already have been saved.
+- **Check:** Look for `No such host` in the Hatchabot server log at the time of the request. Check whether the agent’s runner still appears under Settings → Hosts. A registered runner that is offline will still have a record there.
+- **Cause:** The agent still points to a removed runner record. Some older model checks first looked up the runner after storing the new model.
+- **Fix:** Recover the original runner record from a Hatchabot backup, or restore an agent backup onto a registered machine. Check the agent’s current source and model before retrying. On releases with the fix, the affected agent gets “its machine is no longer known” and the batch continues with the next agent. For a registered runner that could not report its image version, bring it online and retry the rebuild. Hatchabot checks the image again before provisioning.
+- **Fixed in:** — pending release (HB-1788, HB-1792).
+- **Code:** `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntime`, `modelChoiceCheck`; `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`; `src/orchestrator/provisioning/rebuild.ts` — `imageNotJudged`
+
+### Applying a source's new default says an agent's runtime is too old, though its runtime is new enough
+
+- **Symptom:** In Settings → AI, you apply a Claude plan source's new default. The message says an agent was "not switched" because its runtime is too old for the model, or counts other accounts' agents as too old. The agent's runtime can run the model, and applying again switches it.
+- **Check:** The agent was rebuilt, moved or copied, or the machine's default image changed, while the apply checked its runtime.
+- **Cause:** The apply holds an agent whose runtime changed while it checked it, since the check no longer says anything about what the agent runs. The message filed that reason under runtimes too old.
+- **Fix:** Apply the default again. On a release containing the fix, the message names such an agent apart: "its runtime changed while the model was being checked — apply it again to check it anew". It counts other accounts' agents held so apart too, and their own timeline line says so.
+- **Fixed in:** — pending release (HB-1763).
+- **Code:** `src/orchestrator/sources/aiSources.ts` — `applyDefaultModel`; `web/app/sources.js` — `applyModelToSelected`; `src/orchestrator/health/eventLabels.ts`
+
+### A model another window added to a source's list is gone after Save, Sync models or opening Settings → AI
+
+- **Symptom:** In Settings → AI, you add a model to a source's "Also switchable" list, or take one off, and press Save (or press ⟳ Sync models, or open Settings → AI, which takes off models the source's runtime no longer serves). Meanwhile, in another window or tab, a model was added to the same list (or taken off). Afterwards the other window's addition is gone (or the model it took off is back).
+- **Check:** The other window saved after your page drew the source's row and before you pressed Save or Sync models. The page redraws the list only after its own actions.
+- **Cause:** Save, Sync models and the clean-up each sent the whole list as the page had it, and the server wrote it over the list as it was.
+- **Fix:** Add the model again (or take it off again). On a release containing the fix, each sends the list it was worked out from, as the Apply dialog does. The server merges from it under the write lock, so what another window added or took off since stays so, and the default Save sends stays in the list. A merge that would hold more than 16 models is refused, with nothing saved, and says so. The list is read again and drawn with the other window's models (and, after Save, your edit), so you can take some off and try again; a second Sync works from that list. A default another window applied meanwhile is the next entry.
+- **Fixed in:** — pending release (HB-1763).
+- **Code:** `web/app/sources.js` — `saveAiProfile`, `syncModels`; `web/app/settings.js`; `src/orchestrator/sources/sourceChanges.ts` — `createSourceChanges`, `SourceListFull`; `src/orchestrator/sources/aiSources.ts` — `mergeModelEdit`; `src/api/usage/aiSourceRoutes.ts` — `/v1/ai-profiles/:id`
+
+### A source's default model goes back to the one it had after a Save of only its list, and its agents with it
+
+- **Symptom:** In Settings → AI, a source's new default is applied in another window or tab. Back in the first window, without reloading, you change only the source's "Also switchable" list and press Save. The source's default is the old one again, and the agents that follow it are moved back to it (the model ledger shows 'source-default' changes).
+- **Check:** The other window applied the default after your page drew the source's row and before you pressed Save.
+- **Cause:** Save always sent the default as the row was drawn, and the server wrote whatever default it was sent.
+- **Fix:** Apply the new default again. On a release containing the fix, Save sends the default as the row was drawn with the one it wants (`modelWas`). When they are the same and the server's default has changed since, the server keeps its default and the agents on it, and the default kept stays on the list. A Save that changes the default from the one drawn writes it, as before.
+- **Fixed in:** — pending release (HB-1776).
+- **Code:** `web/app/sources.js` — `saveAiProfile`; `src/orchestrator/sources/sourceChanges.ts` — `edit`; `src/api/usage/aiSourceRoutes.ts` — `/v1/ai-profiles/:id`
 ### Applying a source's new default ends in an error when the source was deleted meanwhile
 - **Symptom:** in Settings → AI, saving a source's new default for its agents ends in a server error (500), and the source is gone from the list.
 - **Check:** the source was deleted, after its agents were moved to another, while the apply was still checking their runtimes.

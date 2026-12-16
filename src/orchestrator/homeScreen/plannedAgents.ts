@@ -1,8 +1,17 @@
+import type { PlannedAgentRow, PlannedAgentStore } from '../../store/plannedAgentStore.js';
 import type { Store } from '../../store/store.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 
 /** A planned agent, as the store lists it. */
-export type PlannedAgent = ReturnType<Store['listAgentTodos']>[number];
+export type PlannedAgent = PlannedAgentRow;
+
+/**
+ * What the service takes of the store: the plans' three operations
+ * (`store.plannedAgents`, src/store/plannedAgentStore.ts) and, of Store, the
+ * owner's agents, for a name one of them has already; nothing else
+ * (test/plannedAgentStore.test.ts holds the type).
+ */
+export type PlansStore = { plannedAgents: Pick<PlannedAgentStore, 'listAgentTodos' | 'addAgentTodo' | 'deleteAgentTodo'> } & Pick<Store, 'listAgents'>;
 
 /**
  * Planned agents (HB-0808 step 15, part C): a launchpad of agents its owner
@@ -17,19 +26,20 @@ export interface PlannedAgents {
   remove(ownerId: string, id: string): boolean;
 }
 
-export function createPlannedAgents(deps: { store: Store }): PlannedAgents {
+export function createPlannedAgents(deps: { store: PlansStore }): PlannedAgents {
   const { store } = deps;
+  const { plannedAgents: plans } = store;
   return {
-    list: (ownerId) => store.listAgentTodos(ownerId),
+    list: (ownerId) => plans.listAgentTodos(ownerId),
     add: (ownerId, b) => {
       const name = (b.name ?? '').trim().slice(0, 64);
       if (!name) return refused(400, 'Give the planned agent a name.');
-      if (store.listAgentTodos(ownerId).length >= 100) return refused(400, 'That is a lot of plans — create or remove some first.');
+      if (plans.listAgentTodos(ownerId).length >= 100) return refused(400, 'That is a lot of plans — create or remove some first.');
       // Yours already, archived ones too: said now, not a plan that can never be carried out (HB-0447).
       const taken = store.listAgents(ownerId).find((a) => a.name.trim().toLowerCase() === name.toLowerCase());
       if (taken) return refused(409, `You already have an agent called "${taken.name}"${taken.state === 'ARCHIVED' ? ' (archived)' : ''}. Plan another name.`);
-      return said({ todo: store.addAgentTodo(ownerId, name, (b.note ?? '').trim().slice(0, 500) || undefined) });
+      return said({ todo: plans.addAgentTodo(ownerId, name, (b.note ?? '').trim().slice(0, 500) || undefined) });
     },
-    remove: (ownerId, id) => store.deleteAgentTodo(ownerId, id),
+    remove: (ownerId, id) => plans.deleteAgentTodo(ownerId, id),
   };
 }

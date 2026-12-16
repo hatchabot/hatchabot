@@ -1,3 +1,4 @@
+import { registryPlugins } from '../src/openclaw/capabilityProbe.cjs';
 /**
  * What the core-features live test (scripts/core-scenarios.mjs) and the
  * candidate gate (scripts/candidate-gate.sh) decide from what a running agent
@@ -60,8 +61,7 @@ export function judgeSearch(out, expected) {
 
 /** The plugins of `openclaw plugins list --json`, by id. */
 export function pluginsById(listed) {
-  const a = Array.isArray(listed) ? listed : Array.isArray(listed?.plugins) ? listed.plugins : [];
-  return new Map(a.filter((p) => p && typeof p.id === 'string').map((p) => [p.id, p]));
+  return registryPlugins(listed, false) ?? new Map();
 }
 
 /**

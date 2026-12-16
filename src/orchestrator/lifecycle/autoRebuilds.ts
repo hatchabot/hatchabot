@@ -7,7 +7,7 @@ import { writeEnvVar } from '../../ops/tailnet.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { cachedReads, sixAtATime, underWay } from '../../util/queues.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { renderRefusedRecently } from '../coordination/renderRefusals.js';
 import { MAX_REBUILD_CONCURRENCY } from './rebuildQueue.js';
 
@@ -153,7 +153,7 @@ export function createAutoRebuilds(deps: AutoRebuildsDeps): AutoRebuilds {
         id: a.id,
         state: a.state,
         ops: a.ops,
-        busy: isBusy(a.id) || isInFlight(a.id) || renderRefusedRecently(a.id),
+        busy: !!agentWorkRefusal(a.id, { isInFlight }) || renderRefusedRecently(a.id),
         need,
         switchPending,
         overdue,

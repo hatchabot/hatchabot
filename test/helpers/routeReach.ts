@@ -287,14 +287,14 @@ export function countRawContext(text: string): number {
   return n;
 }
 
-const featureStores = new Set(['usage', 'connections', 'accounts', 'budgets', 'members', 'aiSources', 'inbox', 'modelLedger', 'memoryProposals', 'agentCalls', 'appPending', 'problemReports', 'cronMarks']);
+const featureStores = new Set(['usage', 'connections', 'accounts', 'budgets', 'members', 'aiSources', 'inbox', 'modelLedger', 'memoryProposals', 'agentCalls', 'appPending', 'problemReports', 'cronMarks', 'plannedAgents', 'agentEnv', 'contextResets', 'mgmtCards']);
 
 /**
  * Recognize Store and its feature stores as write receivers, including local
  * names bound by a type annotation, assignment or destructuring pattern.
  */
 function storeReceivers(text: string, toks: Tok[]): (i: number) => boolean {
-  const names = new Set([...text.matchAll(/([A-Za-z_$][\w$]*)\s*\??\s*:\s*(?:(?:Readonly|Pick|Omit|Partial|Required)<\s*)?(?:Store|BudgetStorage|MemberData|LedgerStorage|ProposalsStore|PeersStore|ConsultsStore|AgentAppsStore|PendingDropStore|OldPendingStore|ReportsServiceStore|SweepsStore|TasksStore|TriggersStore|TemplateTasksStore|CronTargetStore|ModelReviewStore|AiSourceStore|InboxStore|ModelLedgerStore|MemoryProposalStore|AgentCallStore|AppPendingStore|ProblemReportStore|CronMarkStore|MemberStore|BudgetStore|UsageStore|ConnectionStore|AccountStore)\b(?![\w$])/g)].map((m) => m[1]!));
+  const names = new Set([...text.matchAll(/([A-Za-z_$][\w$]*)\s*\??\s*:\s*(?:(?:Readonly|Pick|Omit|Partial|Required)<\s*)?(?:Store|BudgetStorage|MemberData|LedgerStorage|ProposalsStore|PeersStore|ConsultsStore|AgentAppsStore|PendingDropStore|OldPendingStore|ReportsServiceStore|SweepsStore|TasksStore|TriggersStore|TemplateTasksStore|CronTargetStore|ModelReviewStore|PlansStore|EnvValuesStore|ContextRecoveryStore|MgmtCardsStore|InterruptedCardsStore|CardStorage|AiSourceStore|InboxStore|ModelLedgerStore|MemoryProposalStore|AgentCallStore|AppPendingStore|ProblemReportStore|CronMarkStore|PlannedAgentStore|AgentEnvStore|ContextResetStore|MgmtCardStore|MemberStore|BudgetStore|UsageStore|ConnectionStore|AccountStore)\b(?![\w$])/g)].map((m) => m[1]!));
   const storeAt = (i: number) => toks[i]?.k === 'name'
     && (toks[i]!.v === 'store' || (names.has(toks[i]!.v) && !isMember(toks, i)));
   const receiverAt = (i: number) => storeAt(i)
@@ -324,7 +324,7 @@ function storeReceivers(text: string, toks: Tok[]): (i: number) => boolean {
     if (source[end + 1]?.v !== ':') continue;
     let type = end + 2;
     if (source[type + 1]?.v === '<' && ['Readonly', 'Pick', 'Omit', 'Partial', 'Required'].includes(source[type]!.v)) type += 2;
-    if (['Store', 'BudgetStorage', 'MemberData', 'LedgerStorage', 'ProposalsStore', 'PeersStore', 'ConsultsStore', 'AgentAppsStore', 'PendingDropStore', 'OldPendingStore', 'ReportsServiceStore', 'SweepsStore', 'TasksStore', 'TriggersStore', 'TemplateTasksStore', 'CronTargetStore', 'ModelReviewStore'].includes(source[type]?.v ?? '')) takePattern(source, at, true);
+    if (['Store', 'BudgetStorage', 'MemberData', 'LedgerStorage', 'ProposalsStore', 'PeersStore', 'ConsultsStore', 'AgentAppsStore', 'PendingDropStore', 'OldPendingStore', 'ReportsServiceStore', 'SweepsStore', 'TasksStore', 'TriggersStore', 'TemplateTasksStore', 'CronTargetStore', 'ModelReviewStore', 'PlansStore', 'EnvValuesStore', 'ContextRecoveryStore', 'MgmtCardsStore', 'InterruptedCardsStore', 'CardStorage'].includes(source[type]?.v ?? '')) takePattern(source, at, true);
   }
   const decls = declarations(toks);
   for (const at of parameterTargets(toks)) takePattern(toks, at, false);

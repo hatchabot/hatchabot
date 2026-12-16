@@ -8,18 +8,20 @@
 //   node scripts/runtime-pins.mjs plugin   <openclawVersion> <json list of plugin versions>
 //   node scripts/runtime-pins.mjs embed-engine <openclawVersion>   prints baked or none
 //
+//   node scripts/runtime-pins.mjs build-release <label>          prints the canonical build version
+//   node scripts/runtime-pins.mjs version-behind <installed> <default>   prints older or keep
+//   node scripts/runtime-pins.mjs memory-key <imageLabel>         prints the seed memory prefix
+//   node scripts/runtime-pins.mjs practice-release               prints the verified Practice release
+//
 // No dependencies: it runs on a host that has only what Hatchabot itself needs.
 
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { versionBehind, buildRelease, isPublishedRelease, compareReleaseNumbers, memoryKeyPrefix, recordedRelease, needsSharedEmbedder, parseRelease, PRACTICE_OPENCLAW } from '../src/openclaw/releaseLabel.mjs';
 
-const parse = (v) => {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(v).trim());
-  return m ? { n: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] ?? '' } : null;
-};
-const cmp = (a, b) => {
-  for (let i = 0; i < 3; i++) if (a.n[i] !== b.n[i]) return a.n[i] < b.n[i] ? -1 : 1;
-  return 0;
+const parse = (label) => {
+  const p = parseRelease(label);
+  return p?.patch ? p : undefined;
 };
 
 /** Does `version` fit an npm "engines" range such as ">=24.16.0 <25 || >=26.1.0"? */
@@ -32,7 +34,7 @@ export function satisfies(version, range) {
     return parts.length > 0 && parts.every((p) => {
       const m = /^(>=|<=|>|<|=)?v?(\d+(?:\.\d+){0,2})$/.exec(p);
       if (!m) return false; // a form we don't read: never claim a fit we can't prove
-      const c = cmp(v, pad(m[2]));
+      const c = compareReleaseNumbers(v.numbers, pad(m[2]).numbers);
       return { '>=': c >= 0, '<=': c <= 0, '>': c > 0, '<': c < 0, '=': c === 0 }[m[1] ?? '='];
     });
   });
@@ -48,8 +50,8 @@ export function pickPlugin(openclawVersion, pluginVersions) {
   if (!want) return undefined;
   return pluginVersions
     .map((s) => ({ s, p: parse(s) }))
-    .filter((x) => x.p && !x.p.pre && cmp(x.p, want) <= 0)
-    .sort((a, b) => cmp(a.p, b.p))
+    .filter((x) => x.p && !x.p.suffix && compareReleaseNumbers(x.p.numbers, want.numbers) <= 0)
+    .sort((a, b) => compareReleaseNumbers(a.p.numbers, b.p.numbers))
     .pop()?.s;
 }
 
@@ -60,9 +62,16 @@ export function pickPlugin(openclawVersion, pluginVersions) {
  * their agents use the shared memory search service (src/embedder).
  */
 export function embedEngine(openclawVersion) {
-  const v = parse(openclawVersion);
-  if (!v) return 'baked';
-  return cmp(v, parse('2026.8.0')) >= 0 ? 'none' : 'baked';
+  const release = buildRelease(openclawVersion);
+  if (!release) return undefined;
+  return needsSharedEmbedder(release) ? 'none' : 'baked';
+}
+
+/** For installed images the absent label meant baked. Older releases also have lite builds. */
+export function inspectedEngine(version, label) {
+  if (label === 'none') return 'none';
+  if (label && label !== '<no value>' && label !== 'baked') return undefined;
+  return needsSharedEmbedder(version) ? undefined : 'baked';
 }
 
 // Run as a command, by its path on disk: compared as a URL, an install whose
@@ -73,8 +82,23 @@ const isMain = () => {
 };
 if (isMain()) {
   const [, , verb, a, b] = process.argv;
+  if (verb === 'version-behind') { console.log(versionBehind(a, b) ? 'older' : 'keep'); process.exit(0); }
+  if (verb === 'published-build') process.exit(buildRelease(a) && isPublishedRelease(a) ? 0 : 1);
   if (verb === 'node-ok') process.exit(satisfies(b, a) ? 0 : 1);
-  if (verb === 'embed-engine') { console.log(embedEngine(a)); process.exit(0); }
+  if (verb === 'installed-release') { console.log(recordedRelease(a) ?? a); process.exit(0); }
+  if (verb === 'practice-release') { console.log(PRACTICE_OPENCLAW); process.exit(0); }
+  if (verb === 'installed-engine') {
+    const engine = inspectedEngine(a, b);
+    if (!engine) process.exit(1);
+    console.log(engine); process.exit(0);
+  }
+  if (verb === 'memory-key') { console.log(memoryKeyPrefix(a)); process.exit(0); }
+  if (verb === 'build-release' || verb === 'embed-engine') {
+    const value = verb === 'build-release' ? buildRelease(a, b) : embedEngine(a);
+    if (!value) { console.error('Name a complete OpenClaw release to build.'); process.exit(1); }
+    console.log(value);
+    process.exit(0);
+  }
   if (verb === 'plugin') {
     const got = pickPlugin(a, JSON.parse(b || '[]'));
     if (!got) process.exit(1);

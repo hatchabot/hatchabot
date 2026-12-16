@@ -1,3 +1,4 @@
+import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
@@ -111,17 +112,30 @@ describe('DELETE /v1/agents/:id teardown', () => {
     expect((await del(f)).statusCode).toBe(404);
   });
 
+  it('deleting an agent preserves its env credential when a legacy pool row names it', async () => {
+    const { store, secrets, f } = await world();
+    const ref = 'agent-env/e1';
+    const previous = await secrets.get(ref);
+    const pool = new TelegramPoolProvisioner(store.rawDb(), secrets);
+    store.rawDb().prepare('INSERT INTO telegram_pool (username, secret_ref) VALUES (?, ?)').run('gardenbot', ref);
+    expect((await del(f)).statusCode).toBe(200);
+    expect(store.listAgentEnv('a1')).toEqual([]);
+    expect(await secrets.get(ref)).toBe(previous);
+    await pool.removeFromPool('gardenbot');
+    expect(secrets.map.has(ref)).toBe(false);
+  });
+
   it('a stored key that will not delete keeps the agent retryable, with the rows that name it (C089)', async () => {
     const { store, secrets, f } = await world();
     await secrets.put('agent-call-token/a1', 'CALL-TOKEN');
-    const realDelete = secrets.delete.bind(secrets);
-    secrets.delete = async (r: string) => { if (r === 'agent-env/e1') throw new Error('database is locked'); return realDelete(r); };
+    const realDelete = secrets.deleteOn.bind(secrets);
+    secrets.deleteOn = (db, r) => { if (r === 'agent-env/e1') throw new Error('database is locked'); return realDelete(db, r); };
     const res = await del(f);
     expect(res.statusCode).toBe(502);
     expect(store.getAgent('a1')!.state).toBe('FAILED');
     expect(secrets.map.has('agent-env/e1')).toBe(true);
     expect(store.listAgentEnv('a1').map((e) => e.secretRef)).toEqual(['agent-env/e1']); // still named, so a retry finds it
-    secrets.delete = realDelete;
+    secrets.deleteOn = realDelete;
     const again = await del(f);
     expect(again.statusCode).toBe(200);
     expect(store.getAgent('a1')!.state).toBe('DELETED');

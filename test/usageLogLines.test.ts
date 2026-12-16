@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fixtureShell, readerHome } from './helpers/scriptEnv.js';
+import * as liveSettings from '../src/config/liveSettings.js';
+import { afterEach, onTestFinished, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -65,23 +66,62 @@ describe('a model-call marker quoted inside another line (HB-0005)', () => {
   });
 });
 
+/** Every Docker shim runs with a private home, an explicit tool path and no inherited settings. */
+function dockerFixture(tools: string[], script: string) {
+  const home = readerHome('hb-usage-logs-');
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const { env } = fixtureShell(home, tools);
+  vi.spyOn(liveSettings, 'serviceEnvironment').mockReturnValue(env);
+  const docker = join(home, 'bin', 'docker');
+  writeFileSync(docker, script, { mode: 0o700 });
+  return new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'test-image:latest' });
+}
+afterEach(() => vi.restoreAllMocks());
+
 describe('docker logs writing stdout and stderr in pieces (HB-0006)', () => {
+  it('masks merged output before clipping a Docker client failure for the service log', async () => {
+    const identity = ['guest-' + 'b'.repeat(24), 'hatchabot.invalid'].join('@');
+    const provider = dockerFixture(['sh'], `#!/bin/sh\nprintf '%s\\n' '${'x'.repeat(285)}${identity} remaining diagnostic ${identity}'\nexit 126\n`);
+    await expect(provider.logs('docker://hatchabot-pantry', 10)).rejects.toMatchObject({ message: 'docker unavailable: ' + 'x'.repeat(285) + '<redacted> rema' });
+  });
+
+  it('keeps complete diagnostic lines when Docker capture cuts the next identity in half', async () => {
+    const identity = ['owner-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@');
+    const first = 'gateway started';
+    const padding = 8 * 1024 * 1024 - first.length - 1 - identity.indexOf('@') - 3;
+    const provider = dockerFixture(['sh'], `#!/bin/sh
+printf '%s\\n' '${first}'
+printf '%*s%s\\n' ${padding} '' '${identity}'
+`);
+    expect(await provider.logs('docker://hatchabot-pantry', 10)).toBe(first);
+  });
+
+  it('keeps the Docker error and complete lines when a runner exits 255 mid-line', async () => {
+    const localPart = 'guest-' + 'c'.repeat(24);
+    const provider = dockerFixture(['sh'], `#!/bin/sh
+printf '%s\\n' 'gateway started' 'docker: runner disconnected' >&2
+printf '%s' 'connection for ${localPart}@hatch'
+exit 255
+`);
+    expect(await provider.logs('docker://hatchabot-pantry', 10)).toBe('gateway started\ndocker: runner disconnected');
+  });
+
   it('a half line on one stream is not spliced onto the other\'s', async () => {
     vi.spyOn(process, 'getuid').mockReturnValue(1000);
-    const dir = mkdtempSync(join(tmpdir(), 'hb-logs-'));
-    const stub = join(dir, 'docker');
+    const identity = ['owner-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@');
     // The stdout line arrives in two pieces with a stderr piece between them.
-    writeFileSync(stub, `#!/usr/bin/env bash
+    const p = dockerFixture(['sleep'], `#!/bin/sh
 printf '2026-09-15T15:52:00.000000000Z 2026-09-15T15:52:00.000+00:00 [provider-transport-fetch] [model-fe'
 sleep 0.2
 printf '2026-09-15T15:52:00.100000000Z [gateway] still wor' >&2
 sleep 0.2
-printf 'tch] response provider=anthropic model=claude-opus-4-8 status=429 elapsedMs=9\\n'
+printf 'tch] response provider=anthropic model=${identity} status=429 elapsedMs=9\\n'
 sleep 0.2
-printf 'king\\n' >&2
-`, { mode: 0o755 });
-    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' });
+printf 'king\\n2026-09-15T15:52:01Z Auto-compaction failed: ${identity}\\n' >&2
+`);
     const text = await p.modelCallLog('docker://hatchabot-pantry', '2026-09-15T15:00:00Z');
+    expect(text).toContain('model=<redacted> status=429');
+    expect(text).toContain('Auto-compaction failed: <redacted>');
     expect(parseModelCalls(text).map((c) => [c.key, c.status])).toEqual([['2026-09-15T15:52:00.000000000Z', 429]]);
   });
 });
@@ -89,14 +129,7 @@ printf 'king\\n' >&2
 describe('a log read Docker broke off (HB-1064)', () => {
   /** A docker on a PATH of its own whose `logs` prints these lines, then exits `code`. */
   function logs(lines: string[], code: number) {
-    const dir = mkdtempSync(join(tmpdir(), 'hb-logs-cut-'));
-    const bin = join(dir, 'bin');
-    mkdirSync(bin);
-    symlinkSync(process.execPath, join(bin, 'node'));
-    vi.stubEnv('HOME', dir); vi.stubEnv('PATH', bin);
-    const docker = join(bin, 'docker');
-    writeFileSync(docker, `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(lines.map((l) => `${l}\n`).join(''))});\nprocess.exit(${code});\n`, { mode: 0o755 });
-    return new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'test-image:latest' });
+    return dockerFixture([], `#!${process.execPath}\nrequire('node:fs').writeFileSync(1, ${JSON.stringify(lines.join('\n') + '\n')});\nprocess.exitCode = ${code};\n`);
   }
   const COMPACT = '2026-09-15T15:01:00.000000000Z 2026-09-15T15:01:00.000+00:00 [agent] Auto-compaction failed: context overflow';
   /** The usage pass at 16:00, its cursor at 15:00, reading through `real`. */
@@ -107,7 +140,6 @@ describe('a log read Docker broke off (HB-1064)', () => {
     await sampleAgentUsage({ store, providerFor: () => provider }, store.getAgent('a')!, Date.parse('2026-09-15T16:00:00Z'));
     return store;
   }
-  afterEach(() => vi.unstubAllEnvs());
 
   it('cut off after a loop line and before any call: a failure, and the cursor stays for the next pass', async () => {
     const real = logs([COMPACT], 255);

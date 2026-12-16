@@ -275,11 +275,13 @@ it('budget services receive exactly their ledger operations, supporting store op
     store: ExpectedStore<PassSupport, PassLedger>;
     tell(ownerId: string, agent: Agent, text: string): Promise<boolean>;
     pause(agent: Agent): Promise<boolean>;
-    resume(agent: Agent, authorized: () => boolean): Promise<boolean>;
+    resume(agent: Agent, authorized: (at?: 'rebuilt') => boolean, pause: BudgetPauseRow): Promise<boolean>;
     downgrade?(agent: Agent, hold: (from: string | null, to: string) => void, made: Switch): Promise<ModelChange | undefined>;
     restoreModel?(agent: Agent, pin: string | null, claimForPause?: (pin: string | null) => boolean): Promise<boolean>;
     reapplyCheaper?(agent: Agent, model: string | null, made: Switch): Promise<boolean | 'settled'>;
     isBusy(agentId: string): boolean;
+    afterStart?(agentId: string): void;
+    settledWithoutMark?(agentId: string): void;
     runtimePhase?(agent: Agent): Promise<Awaited<ReturnType<RuntimeProvider['status']>>['phase']>;
     log?: Log;
     info?(detail: Record<string, unknown>, event: string): void;
@@ -295,7 +297,7 @@ it('budget services receive exactly their ledger operations, supporting store op
   };
   type Monthly = {
     store: ExpectedStore<MonthlySupport, PassLedger | 'setBudgetPauseReplies' | 'disownBudgetPause' | 'dropCheaperPause'>
-      & { modelLedger: { addModelChange(change: ModelChangeRow): boolean } };
+      & { modelLedger: { addModelChange(change: ModelChangeRow, opts?: { oncePerProposal?: boolean }): boolean } };
     shutdown?: AppShutdown;
     providerFor: (hostId: string) => RuntimeProvider;
     trace: (agentId?: string) => Log;
@@ -303,12 +305,15 @@ it('budget services receive exactly their ledger operations, supporting store op
     chatReaches: (ownerId: string, agentId?: string) => boolean;
     secretOf: (ref: string) => Promise<string>;
     inFlight: (agentId: string) => boolean;
-    startStopped: (agent: Agent, opts: { authorized: () => boolean }) => Promise<{ ok: boolean; rebuilding?: boolean }>;
+    startStopped: (agent: Agent, opts: { authorized: (at?: 'rebuilt') => boolean; pause: BudgetPauseRow }) => Promise<{ ok: boolean; rebuilding?: boolean }>;
+    afterStart?: (agentId: string) => void;
+    settledWithoutMark?: (agentId: string) => void;
     applyModelToRuntime: (agentId: string) => Promise<ModelApplied>;
     subscriptionRuntimeProblem: (agent: Agent, profile: AIProfile, model: string | null | undefined) => Promise<string | undefined>;
     log?: { info(detail: Record<string, unknown>, event: string): void };
     warn: (detail: Record<string, unknown>, msg: string) => void;
     pausedReplyEveryMs: number;
+    bootStatusMs?: number;
   };
   expectTypeOf<DepsWithStore<Parameters<typeof runBudgets>[0]>>().toEqualTypeOf<DepsWithStore<Pass>>();
   expectTypeOf<DepsWithStore<Parameters<typeof pausedReplySweep>[0]>>().toEqualTypeOf<DepsWithStore<Reply>>();

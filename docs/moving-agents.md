@@ -143,22 +143,35 @@ What happens, in order:
    copy running.
 4. **Verify** — if it did not come up there, the move is undone.
 
-**If anything fails, your agent is put back exactly as it was.** The
-destination rolls itself back completely, and the source is restarted. The one
-thing that is *not* automatic is deleting the source: it is left **stopped**,
-because an automatic delete would make a mistaken move unrecoverable. Delete it
-yourself once you have confirmed the agent works on the other machine — and
-until then, never start it, or two runtimes will fight over one bot token.
+After a successful move, the source copy stays **stopped**. Once you have
+confirmed the agent works on the other machine, you can delete the source copy.
 
-When the destination's answer is lost (a dropped connection, a proxy's 504),
-the source asks the destination about that very move: each move carries an id
-the destination records the moment the request arrives, before its agent
-appears in any list. Only "that import failed there" (or "that request never
-arrived", asked twice) restarts the source. A destination older than v2.158.1
-can only show its agent list, and an agent missing from it may simply not be
-made yet, so then the source stays **stopped** and the move waits (Hatchabot
-asks again every 10 minutes, or you say on the agent's page whether it
-arrived).
+If the transfer times out, Hatchabot asks the destination about that move.
+The destination records an arriving import before it appears in the agent
+list. Before export the destination gives this move a one-use id. If the
+agent is absent and the first delivery has not claimed that id, the source
+can ask the destination to cancel it for this account. The destination records the cancellation before it replies
+and refuses a late delivery with the same move id for 90 days. The source
+checks that the receipt names this move and the account it asked at preflight.
+If the destination has already expired the move history, the source stays
+stopped. The agent may have moved onward even when the destination is empty.
+
+If the destination cannot confirm the outcome, the source stays **stopped**.
+This also applies when an older server can only show an empty agent list.
+After a source restart, a failure under an older, reusable move id can refer
+to a later delivery. Check the destination and any onward moves in Alerts.
+Hatchabot asks again every ten minutes. Check the destination for the agent
+and for an import in progress before choosing a recovery action in Alerts.
+Choosing **It is not on … — keep it here** asks the destination to cancel the move.
+If you find the agent on the destination or on a server it moved to, keep
+that copy and choose **It is running on …**. If you cannot establish where
+it went, leave the source stopped.
+
+To block a queued delivery, disconnect the destination from the network and
+restart Hatchabot there. Before reconnecting it, revoke the move token in
+Settings → Security. Check Activity for unfinished imports and follow any
+later moves. Confirm **I blocked delivery** only when you have checked that
+there is no other copy. An inconclusive retry keeps this choice available.
 
 ## Moving by file instead
 
@@ -241,7 +254,7 @@ purpose:
 | A move to another machine, before the agent was recorded there | Undoes it: removes the half-made copy there (if that machine answers), and starts the agent again where it was if it was running. If it will not start, the move ends as failed and says so: the agent stays there stopped, with Start and Rebuild open |
 | A move to another machine, after it was recorded there | Finishes it: starts it there, settles its skills and memory index, then removes the old copy |
 | An import (a file, or a move arriving from another Hatchabot) | Undoes it completely — a half-imported agent never starts. Import the file again |
-| A move to another Hatchabot, after the agent was packed up | Asks the other server whether it arrived: yes — this copy stays stopped, marked as moved; no — it is started here again |
+| A move to another Hatchabot, after the agent was packed up | Keeps the source stopped after a confirmed arrival. Restarts a previously running source once the destination confirms closure for this move and account |
 | A restore from a backup, before the copy of how it was had been saved | Undoes it: nothing was changed, and the agent is started again if it was running |
 | A restore from a backup, after that copy was saved (to `restore-safety-<install's mark>/` beside the backups) | Its memory may be half-restored, so it stays **stopped** and waits for you: **Finish the restore** or **Put back the copy from before**. (If only the restart itself was left, it finishes by itself.) |
 | A restore of a snapshot, part-way through its files | Waits for you: **Finish** or **Revert to the copy taken before** (the snapshot taken just before the restore). If none of its files had changed yet, or all had, it settles by itself |

@@ -2,9 +2,9 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: confirmRebuild, cronEditingId, del, endCronEdit, invite, invShare, invWebFor, loadCrons, loadRecommended,
-   prepareCrons, reasonFor, reasonsSaid, rebuild, rebuildChangesIt, rebuildOrMark, rebuildOtherReasons,
-   recEarlierSpike, renderBotWho, renderEditMembers, tgWebLink, updateBlurb */
+/* offers: confirmRebuild, del, forgetInvite, loadCrons, loadRecommended, prepareCrons, reasonFor, reasonsSaid,
+   rebuild, rebuildChangesIt, rebuildOrMark, rebuildOtherReasons, recEarlierSpike, renderBotWho,
+   renderEditMembers, tgWebLink, updateBlurb */
 
 // ---- Recommended (recommendations.ts, docs/recommendations-design.md) ------------
 // One ranked list of the cost, model and token advice: the top of Usage, and each
@@ -18,6 +18,8 @@ const v2RecItems = new Map();
 const v2RecCache = new Map();
 let v2RecFocus = null;
 async function loadRecommended(agentId = '', fresh = false) {
+  const session = agentId && sheetSession?.id === agentId ? sheetSession : null;
+  const request = session ? session.request.bind(session) : api;
   const box = () => (agentId ? ($('v2RecBody')?.dataset.agent === agentId ? $('v2RecBody') : null) : $('fleetRecommended'));
   if (!box()) return;
   const hit = v2RecCache.get(agentId);
@@ -25,9 +27,9 @@ async function loadRecommended(agentId = '', fresh = false) {
   if (!fresh && hit && Date.now() - hit.at < 30_000) items = hit.items;
   else {
     try {
-      const r = await api(agentId ? `/v1/agents/${encodeURIComponent(agentId)}/recommendations` : '/v1/recommendations');
+      const r = await request(agentId ? `/v1/agents/${encodeURIComponent(agentId)}/recommendations` : '/v1/recommendations');
       items = Array.isArray(r?.items) ? r.items : [];
-    } catch (e) { const el = box(); if (el) { el.hidden = false; el.innerHTML = html`<div class="sub">${e.message}</div>`; } return; }
+    } catch (e) { if (session?.lifetime.signal.aborted) return; const el = box(); if (el) { el.hidden = false; el.innerHTML = html`<div class="sub">${e.message}</div>`; } return; }
     v2RecCache.set(agentId, { at: Date.now(), items });
   }
   const el = box(); if (!el) return; // the sheet moved on meanwhile
@@ -69,6 +71,8 @@ async function recReload() {
   if (ag) void loadRecommended(ag, true);
 }
 async function recAct(id, i, btn) {
+  const session = btn?.closest?.('#v2Pane') ? sheetSession : null;
+  const request = session ? session.request.bind(session) : api;
   const it = v2RecItems.get(id); if (!it) return;
   const a = i < 0 ? it.action : it.secondary?.[i];
   if (!a) return;
@@ -78,61 +82,65 @@ async function recAct(id, i, btn) {
   if (a.kind === 'open-sources') { if ($('fleetUsageDlg').open) $('fleetUsageDlg').close(); return void openAiDlg('ai'); }
   if (a.kind === 'open-budgets') { if ($('fleetUsageDlg').open) $('fleetUsageDlg').close(); return void openBudgets(); }
   if (!a.path) return;
-  if (a.confirm && !await askConfirm(a.confirm)) return;
+  if (a.confirm && !await askConfirm(a.confirm, { signal: session?.lifetime.signal })) return;
   const row = [...btn?.closest('.rec-btns')?.querySelectorAll('button') ?? []];
   try {
     await withBusy(row, async () => {
-      const r = await api(a.path, { method: a.method || 'POST', body: a.body || {}, headers: { 'x-hatchabot-recommendation': it.id } });
+      const r = await request(a.path, { method: a.method || 'POST', body: a.body || {}, headers: { 'x-hatchabot-recommendation': it.id } });
       toast(r?.message || r?.text || 'Done.', 6000);
       await recReload();
       void loadProposals(); void refresh(false);
     }, { on: 'failed' });
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (session?.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }
 async function recNotNow(id, btn) {
+  const session = btn?.closest?.('#v2Pane') ? sheetSession : null;
+  const request = session ? session.request.bind(session) : api;
   const it = v2RecItems.get(id); if (!it) return;
   try {
     await withBusy([...btn?.closest('.rec-btns')?.querySelectorAll('button') ?? []], async () => {
       // A card behind it is cancelled, as its Cancel did (the agent hears so).
-      if (it.proposalId) await api(`/v1/proposals/${encodeURIComponent(it.proposalId)}/cancel`, { method: 'POST', body: {} }).catch(() => {});
-      await api(`/v1/recommendations/${encodeURIComponent(id)}/dismiss`, { method: 'POST', body: {} });
+      if (it.proposalId) await request(`/v1/proposals/${encodeURIComponent(it.proposalId)}/cancel`, { method: 'POST', body: {} }).catch(() => {});
+      await request(`/v1/recommendations/${encodeURIComponent(id)}/dismiss`, { method: 'POST', body: {} });
       for (const el of document.querySelectorAll(`[data-rec="${CSS.escape(id)}"]`)) el.remove();
       toast('Put away — it comes back if its cause changes.', 5000);
       await recReload();
       void refresh(false);
     }, { on: 'failed' });
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (session?.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }
 /** From an Alerts line: the agent's Usage tab, with that item marked. */
 function v2OpenRec(agentId, recId) { v2RecFocus = recId; openV2Agent(agentId, 'usage'); }
 
 // ---- health, inline on an agent's Overview -----------------------------------------------
 function v2InlineHealth(id, name) {
-  const slot = $('v2HealthSlot'); if (!slot) return;
-  healthAgentId = id;
-  $('healthAgent').textContent = name;
-  slot.append($('healthDlgBody'));
+  const s = sheetSession, slot = s?.field('v2HealthSlot');
+  if (!slot || s.id !== id) return;
+  if (slot.hidden) slot.append($('healthForm').content.cloneNode(true));
   slot.hidden = false;
-  void loadHealth();
+  return loadHealth(s);
 }
 
-let healthAgentId = null;
+function closeInlineHealth() {
+  const session = sheetSession, slot = session?.field('v2HealthSlot');
+  if (!slot) return;
+  session.cancel('health');
+  slot.hidden = true;
+  slot.replaceChildren();
+  session.root.querySelector('[data-on-click="v2InlineHealth"]')?.focus();
+}
+
 const HEALTH_BADGE = {
   healthy: ['var(--ok)', 'Responding'],
   degraded: ['var(--warn)', 'Degraded'],
   unreachable: ['var(--bad)', 'Not answering'],
 };
-// The health pane moves between agents' sheets (v2InlineHealth): each check a turn (latest), and only the newest
-// drawn, for the agent it is now. A slower check of another agent painted its result under this one's name (HB-1046).
-async function loadHealth() {
-  if (!healthAgentId) return;
-  const id = healthAgentId, mine = latest('health');
-  const current = () => mine.ok() && healthAgentId === id;
-  $('healthBody').innerHTML = 'Checking…';
-  try {
-    const h = await api(`/v1/agents/${id}/health?doctor=1`);
-    if (current()) renderHealth(h);
-  } catch (e) { if (current()) $('healthBody').innerHTML = html`<div class="sub">${e.message}</div>`; }
+async function loadHealth(s = sheetSession) {
+  const body = s?.field('healthBody');
+  if (!body) return;
+  body.textContent = 'Checking…';
+  await s.run('health', signal => api(`/v1/agents/${s.id}/health?doctor=1`, { signal }),
+    h => renderHealth(h, body), { replace: true, failed: e => { body.innerHTML = html`<div class="sub">${e.message}</div>`; } });
 }
 
 // Resources: docker stats per host, one call each; polled while the view is open.
@@ -207,7 +215,7 @@ function healthRow(label, ok, detail) {
   return html`<div class="pair"><span class="grow"><span style="color:${dot}">●</span> ${label}</span>
     <span class="sub">${detail ? detail : ''}</span></div>`;
 }
-function renderHealth(h) {
+function renderHealth(h, target) {
   // A gateway's config warnings go in as text once the rows are placed (HB-1623).
   const texts = untrustedTexts('health');
   // The gateway can answer while its AI source refuses every turn (2026-09-30).
@@ -219,7 +227,7 @@ function renderHealth(h) {
       <div class="sub">${h.checkedAt ? 'checked ' + ago(new Date(h.checkedAt).toISOString()) : 'just now'}</div></div>
   </div>`;
   if (!h.reachable) {
-    $('healthBody').innerHTML = html`${body}<div class="sub">The gateway didn't answer. If this keeps happening, try Rebuild.</div>`;
+    target.innerHTML = html`${body}<div class="sub">The gateway didn't answer. If this keeps happening, try Rebuild.</div>`;
     return;
   }
   const rows = [];
@@ -256,8 +264,8 @@ function renderHealth(h) {
       rows.push(healthRow('Config lint', true, `${h.doctor.checksRun} checks clean${h.doctor.mutedCount ? ` (+${h.doctor.mutedCount} known)` : ''}`));
     }
   }
-  $('healthBody').innerHTML = html`${body}${rows}`;
-  texts.fill($('healthBody'));
+  target.innerHTML = html`${body}${rows}`;
+  texts.fill(target);
 }
 
 async function renderEditMembers() {
@@ -277,9 +285,9 @@ async function renderEditMembers() {
   }
   try {
     void loadWebChatPeople();
-    const ms = await api(`/v1/agents/${forId}/members`);
+    const ms = await r.request(`/v1/agents/${forId}/members`);
     if (!r.mine()) return;
-    members[forId] = ms;
+    rememberMembers(forId, ms);
     const shown = ms.filter(m => m.status !== 'revoked');
     el.innerHTML = shown.length ? html`${shown.map(m => {
       const label = m.role === 'owner' && (DEMO || !m.displayName) ? 'You' : html`<span class="pii">${m.displayName || m.userId.slice(0, 12)}</span>`;
@@ -325,10 +333,10 @@ async function renderEditMembers() {
  */
 /** Web chat on or off for a member; turning it ON says what it gives them (2026-09-29). */
 async function setWebChat(agentId, userId, name, on) {
-  if (on && !await askConfirm(`Let ${name} chat with this agent on the web?\n\nThey will have a member's rights, exactly like a Telegram member: they can chat and ask it to use its tools, but not schedule tasks or change its settings.\n\nThey get OpenClaw's own chat with only their own conversations (on an agent rebuilt with this release; until then, Hatchabot's simpler chat).`)) return;
   const f = forAgent(agentId);
+  if (on && !await f.confirm(`Let ${name} chat with this agent on the web?\n\nThey will have a member's rights, exactly like a Telegram member: they can chat and ask it to use its tools, but not schedule tasks or change its settings.\n\nThey get OpenClaw's own chat with only their own conversations (on an agent rebuilt with this release; until then, Hatchabot's simpler chat).`)) return;
   try {
-    await api(`/v1/agents/${agentId}/members/${encodeURIComponent(userId)}/web-chat`, { method: 'PUT', body: { on } });
+    await f.request(`/v1/agents/${agentId}/members/${encodeURIComponent(userId)}/web-chat`, { method: 'PUT', body: { on } });
     f.say(on ? `${name} can chat with it on the web now.` : `Web chat is off for ${name}.`);
     await f.draw(renderEditMembers);
   } catch (e) { f.fail(e, 8000); }
@@ -354,10 +362,10 @@ function handleTyped(v) {
  * changed); '': left empty, unless `required`; else the handle, without its
  * @s or link.
  */
-async function askHandle(question, { required = false } = {}) {
+async function askHandle(question, { required = false, signal } = {}) {
   let asked = question, given = '';
   for (let tries = 0; tries < 3; tries++) {
-    const typed = await askText(asked, { value: given });
+    const typed = await askText(asked, { value: given, signal });
     if (typed === null) return null;
     if (!typed.trim() && !required) return '';
     const handle = handleTyped(typed);
@@ -385,6 +393,7 @@ async function askHandle(question, { required = false } = {}) {
  * for again only while its Members list is the one shown.
  */
 async function reopenDoor(agentId, userId, name, invitedAs, needsHandle) {
+  const f = forAgent(agentId), page = sharingPage();
   const url = `/v1/agents/${agentId}/members/${encodeURIComponent(userId)}/reopen`;
   const current = sharingRead($('tgMemberList'), agentId);
   if (!current()) return;
@@ -395,19 +404,22 @@ async function reopenDoor(agentId, userId, name, invitedAs, needsHandle) {
     handle = await askHandle(needsHandle
       ? `Let ${them} in again: the door opens for 30 minutes on the app they joined with.\n\nTheir invite named them by a link with no name in it, so Hatchabot can't tell who to let in. Their @handle (Telegram username, or their Slack / Discord name) — only they will be let in:`
       : `Let ${them} in again: the door opens for 30 minutes on the app they joined with.\n\nTheir @handle (Telegram username, or their Slack / Discord name), and only they are let in. Leave empty to let in whoever writes first:`,
-    { required: !!needsHandle });
+    { required: !!needsHandle, signal: f.signal });
     if (handle === null || !current()) return;
   }
-  const f = forAgent(agentId), page = sharingPage();
   try {
     let r;
-    try { r = await api(url, { method: 'POST', body: handle ? { handle } : {} }); }
+    try { r = await api(url, { method: 'POST', body: handle ? { handle } : {}, retrySignal: f.signal }); }
     catch (e) {
-      if (e.code !== 'needs-handle' || !current()) throw e;
+      if (!current()) {
+        if (page() && !f.mine() && e.name !== 'AbortError') toast(agentPrefix(agentId) + e.message, 8000);
+        return;
+      }
+      if (e.code !== 'needs-handle') throw e;
       // Asked in the server's words: why it needs one is the server's to say (HB-1439 review).
-      handle = await askHandle(`${e.message}\n\nTheir @handle (Telegram username, or their Slack / Discord name) — only they will be let in:`, { required: true });
+      handle = await askHandle(`${e.message}\n\nTheir @handle (Telegram username, or their Slack / Discord name) — only they will be let in:`, { required: true, signal: f.signal });
       if (!handle) return;
-      r = await api(url, { method: 'POST', body: { handle } });
+      r = await f.request(url, { method: 'POST', body: { handle } });
     }
     if (!page()) return;
     const where = r.on?.length === 1 ? ` on ${r.on[0][0].toUpperCase()}${r.on[0].slice(1)}` : '';
@@ -428,7 +440,7 @@ async function renderKnownPeople() {
   // Add buttons add to that agent (another's forms opened meanwhile are not where they go).
   const r = sheetRead(el), forId = r.id;
   try {
-    const people = await api(`/v1/agents/${forId}/known-people`);
+    const people = await r.request(`/v1/agents/${forId}/known-people`);
     if (!people.length) return;
     r.draw(() => {
       el.innerHTML = html`<div class="sub" style="margin-bottom:4px">Already uses another of your agents — add without an invite:</div>${
@@ -439,10 +451,10 @@ async function renderKnownPeople() {
 }
 
 async function addKnownPerson(forId, userId, name) {
-  if (!await askConfirm(`Let ${name} message this agent?\n\nThey can already talk to another of your agents, so no invite or pairing is needed — they are added straight away.`)) return;
   const f = forAgent(forId);
+  if (!await f.confirm(`Let ${name} message this agent?\n\nThey can already talk to another of your agents, so no invite or pairing is needed — they are added straight away.`)) return;
   try {
-    await api(`/v1/agents/${forId}/members/known`, { method: 'POST', body: { userId } });
+    await f.request(`/v1/agents/${forId}/members/known`, { method: 'POST', body: { userId } });
     f.say(`${name} can now message this agent.`);
     await f.draw(renderEditMembers);
   } catch (e) { f.fail(e); }
@@ -464,7 +476,7 @@ async function showBotToken() {
   }
   const page = sharingPage(); // the token, and a refusal, never shown once the page is another person's (HB-1486 review)
   try {
-    const t = await api(`/v1/agents/${r.id}/bot-token`);
+    const t = await r.request(`/v1/agents/${r.id}/bot-token`);
     if (!page()) return;
     const shown = r.fill([input], () => { // shown, not typed
       input.value = t.botToken;
@@ -482,9 +494,8 @@ async function renameAgent() {
   // it saved keeps its own header and the name being typed in it (HB-0475).
   const f = sheetSave('editName').hold('renameBtn');
   try {
-    await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { name } });
+    await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { name } });
     f.saved();
-    f.draw(() => { $('editAgent').textContent = name; });
     f.say('Renamed');
     await refresh(false);
   } catch (e) { f.fail(e); }
@@ -495,7 +506,7 @@ async function saveDescription() {
   const persona = $('editDesc').value.trim();
   const f = sheetSave('editDesc').hold('descBtn');
   try {
-    await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { persona } });
+    await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { persona } });
     f.saved();
     f.say(persona ? 'Description saved' : 'Description cleared');
     await refresh(false); // repaint the card's one-liner
@@ -503,7 +514,6 @@ async function saveDescription() {
   finally { f.done(); }
 }
 
-let cronAgentId = null;
 function cronScheduleLabel(c) {
   if (c.scheduleKind === 'cron') return c.scheduleExpr + (c.scheduleTz ? ' · ' + c.scheduleTz : '');
   if (c.scheduleKind === 'every' && c.everyMs) {
@@ -516,167 +526,145 @@ function cronScheduleLabel(c) {
   if (c.scheduleKind === 'at' && c.atMs) return 'once at ' + new Date(c.atMs).toLocaleString();
   return c.scheduleKind || 'schedule';
 }
-function prepareCrons(id, name) {
-  sheetFill(['cronBody'], () => { // the form as it stands for this open: a draft kept, nothing new typed
-    // A response from an earlier opening must not fill this one: its turns are ended (latest).
-    latest('crons'); latest('cronTriggers');
-    // Another agent's: a task typed for the one before is not carried to it, nor added there
-    // (HB-0591, as the edit forms' boxes), and an Edit begun there ends: its Save would change
-    // the other agent's task (a leftover edit once deleted an unrelated task, 10th audit).
-    if (id !== cronAgentId) { clearCronForm(); cancelCronEdit(); }
-    // The same agent again keeps what was typed, and an Edit under way stays one while the sheet
-    // is open (closing it ends the edit: endCronEdit), with its button, its note and what it put
-    // in the form, until Cancel or Save: ended by the tab drawn again (Overview and back), Save
-    // added the task being edited as a second one.
-    cronAgentId = id;
-    sheetButton('cronAddBtn', id); // its own: off only while its own save is out (addCronJob, HB-1484)
-    $('cronTriggers').checked = !!(agents.find(x => x.id === id) || {}).cronTriggers;
-    $('cronAgent').textContent = name;
-    $('cronErr').textContent = '';
-    $('cronList').innerHTML = 'Loading…';
-  });
+function prepareCrons(agent, slot, kept) {
+  const root = $('scheduleForm').content.firstElementChild.cloneNode(true);
+  slot.append(root);
+  const s = new ScheduleSheetSession(agent.id, root);
+  s.field('cronTriggers').checked = !!agent.cronTriggers;
+  s.field('cronList').textContent = 'Loading…';
+  if (kept?.id === agent.id) {
+    s.editingId = kept.editingId;
+    s.baseline = kept.baseline;
+    fillCronForm(s, kept.draft);
+    if (s.editingId) showCronEdit(s);
+  }
+  return s;
 }
-function cancelCronEdit() {
-  sheetFill(['cronNote'], () => {
-    cronEditingId = null; cronEditFilled = null;
-    $('cronAddBtn').textContent = 'Add task';
-    $('cronEditNote').style.display = 'none';
-    $('cronNote').checked = false;
-  });
+function cancelCronEdit(s = scheduleSession) {
+  if (!s) return;
+  s.editingId = null;
+  s.field('cronAddBtn').textContent = 'Add task';
+  s.field('cronEditNote').style.display = 'none';
+  s.baseline = s.emptyDraft;
+  fillCronForm(s, s.baseline);
 }
-async function loadCrons() {
-  if (!cronAgentId) return;
-  const read = latest('crons');
-  $('cronErr').textContent = '';
-  const forId = cronAgentId; // an Edit + Save on another agent's list would create its task here
-  try {
-    const { crons, waiting, notes, noteReach } = await api(`/v1/agents/${forId}/crons`);
-    if (cronAgentId !== forId || !read.ok()) return;
-    cronCache = crons;
-    cronNotes = new Set(notes || []);
-    cronNoteReach = noteReach !== false;
-    cronNoteFormState();
-    renderCrons(crons, waiting || []);
-  } catch (e) { if (cronAgentId !== forId || !read.ok()) return; $('cronList').innerHTML = ''; $('cronErr').textContent = e.message; }
+async function loadCrons(s = scheduleSession) {
+  if (!s) return;
+  s.field('cronErr').textContent = '';
+  s.listLoaded = false;
+  const confirmedNotes = new Map();
+  await s.run('list', signal => api(`/v1/agents/${s.id}/crons`, { signal }), ({ crons, waiting, notes, noteReach }) => {
+    s.tasks = crons;
+    s.listLoaded = true;
+    s.notes = new Set(notes || []);
+    for (const [id, on] of confirmedNotes) { if (on) s.notes.add(id); else s.notes.delete(id); }
+    s.noteReach = noteReach !== false;
+    cronNoteFormState(s);
+    renderCrons(s, crons, waiting || []);
+  }, { replace: true, value: confirmedNotes, failed: () => { s.field('cronList').textContent = ''; } });
 }
-let cronEditingId = null, cronCache = [];
-/**
- * What Edit put in the form (cronFormOf the task then): Save sends only the fields changed from it,
- * so a change made elsewhere since is not undone; the interval box showing just what Edit put there
- * is the task's own interval, unchanged (HB-0588).
- */
-let cronEditFilled = null;
-/** A task as Edit puts it in the form: the interval in minutes to two places, as the box shows it. */
-function cronFormOf(c) {
+/** A task as Edit puts it in the form: interval in minutes to two places. */
+function cronFormOf(s, c) {
   return { name: c.name || '', message: c.message || '', mode: c.everyMs && !c.scheduleExpr ? 'every' : 'cron',
-    every: c.everyMs ? String(Math.round(c.everyMs / 600) / 100) : '', cron: c.scheduleExpr || '', tz: c.scheduleTz || '', notify: cronNotes.has(c.id) };
+    every: c.everyMs ? String(Math.round(c.everyMs / 600) / 100) : '', cron: c.scheduleExpr || '', tz: c.scheduleTz || '', notify: s.notes.has(c.id) };
 }
-/** The visible draft, including text typed while a save waits. */
-function cronFormDraft() {
-  return { name: $('cronName').value, message: $('cronMsg').value, mode: $('cronMode').value,
-    every: $('cronEvery').value, cron: $('cronExpr').value, tz: $('cronTz').value, notify: $('cronNote').checked };
+function fillCronForm(s, draft) {
+  s.field('cronName').value = draft.name;
+  s.field('cronMsg').value = draft.message;
+  s.field('cronMode').value = draft.mode;
+  s.field('cronEvery').value = draft.every;
+  s.field('cronExpr').value = draft.cron;
+  s.field('cronTz').value = draft.tz;
+  s.field('cronNote').checked = draft.notify;
+  cronModeChanged(s);
+  cronNoteFormState(s);
 }
-/**
- * An Edit ended with nothing saved by the sheet closing: it ends, and what it put in the form goes
- * with it, so the form does not hold the task under Add task. Kept only while the sheet is open.
- */
-function endCronEdit() {
-  if (!cronEditingId) return;
-  sheetFill(['cronBody'], () => { cancelCronEdit(); clearCronForm(); });
-}
-/** The task form empty, as for a new task: every box, and the kind back to a schedule. Its caller notes it (sheetFill). */
-function clearCronForm() {
-  for (const box of ['cronName', 'cronMsg', 'cronExpr', 'cronEvery', 'cronTz']) $(box).value = '';
-  $('cronMode').value = 'cron'; cronModeChanged();
-}
-// The tasks told on the owner's phone when they run, and whether a note can reach them (HB-0537).
-let cronNotes = new Set(), cronNoteReach = true;
-/** The form's "tell me" box: off while no note can reach the owner, unless it is already on for the task being edited. */
-function cronNoteFormState() {
-  const box = $('cronNote');
-  box.disabled = !cronNoteReach && !box.checked;
-  $('cronNoteLbl').style.opacity = box.disabled ? '.55' : '';
+function cronNoteFormState(s) {
+  const box = s.field('cronNote');
+  box.disabled = !s.noteReach && !box.checked;
+  s.field('cronNoteLbl').style.opacity = box.disabled ? '.55' : '';
 }
 /** Where the "tell me" notes come from, said once under the list while they cannot reach the owner. */
-function cronNoteHint() {
-  if (cronNoteReach) return '';
+function cronNoteHint(s) {
+  if (s.noteReach) return '';
   const ops = (agents || []).find(a => a.ops);
   const fix = ops
-    ? html`Give your Hatchabot agent a Telegram bot and send it a message, so it knows where you are — <button type="button" class="linkish" ${onAction('click', 'closeDialog openV2Agent', [["cronDlg"], [`${ops.id ?? ''}`, "messaging"]])}>its chat apps</button>.`
+    ? html`Give your Hatchabot agent a Telegram bot and send it a message, so it knows where you are — <button type="button" class="linkish" ${onAction('click', 'openV2Agent', [`${ops.id ?? ''}`, "messaging"])}>its chat apps</button>.`
     : 'Set up your Hatchabot agent and give it a Telegram bot first.';
-  return html`<div class="sub cron-note-hint" style="margin:6px 0">📱 "Tell me on Telegram when it runs" sends a note from your Hatchabot agent's bot. ${fix}${cronNotes.size ? ' Until then, the notes already asked for are not sent.' : ''}</div>`;
+  return html`<div class="sub cron-note-hint" style="margin:6px 0">📱 "Tell me on Telegram when it runs" sends a note from your Hatchabot agent's bot. ${fix}${s.notes.size ? ' Until then, the notes already asked for are not sent.' : ''}</div>`;
 }
 async function setCronNote(jobId, on, box) {
-  const forId = cronAgentId;
-  $('cronErr').textContent = '';
-  if (box) box.disabled = true;
-  try {
-    await api(`/v1/agents/${forId}/crons/${encodeURIComponent(jobId)}`, { method: 'PATCH', body: { notify: on } });
-    if (cronAgentId !== forId) return;
-    if (on) cronNotes.add(jobId); else cronNotes.delete(jobId);
+  const s = scheduleSession;
+  box.disabled = true;
+  s.field('cronErr').textContent = '';
+  await s.run('note ' + jobId, signal => api(`/v1/agents/${s.id}/crons/${encodeURIComponent(jobId)}`, { method: 'PATCH', body: { notify: on }, signal }), () => {
+    if (on) s.notes.add(jobId); else s.notes.delete(jobId);
+    s.pending.get('list')?.value.set(jobId, on);
     toast(on ? 'You will get a note on Telegram each time it runs — a link, not the result.' : 'No more notes for this task.', 5000);
-  } catch (e) { if (box) box.checked = !on; if (cronAgentId === forId) $('cronErr').textContent = e.message; }
-  finally { if (box) box.disabled = !cronNoteReach && !box.checked; }
+  }, { value: on });
+  // Refresh may have replaced the row while the PATCH was out.
+  if (s.lifetime.signal.aborted || s.pending.has('note ' + jobId)) return;
+  const live = s.root.querySelector('[data-cron-note="' + CSS.escape(jobId) + '"]');
+  if (live) {
+    live.checked = s.notes.has(jobId);
+    live.disabled = !s.noteReach && !live.checked;
+  }
 }
 async function saveCronTriggers(on) {
-  const forId = cronAgentId, write = latest('cronTriggers');
-  try {
-    const r = await api(`/v1/agents/${forId}`, { method: 'PATCH', body: { cronTriggers: on } });
-    toast(r.cronTriggersPending || (on ? 'Event-triggered tasks allowed — tell the agent it can wire its trigger script now.' : 'Event-triggered tasks disabled.'), r.cronTriggersPending ? 12000 : 7000);
-    await refresh(false);
-  } catch (e) { toast(e.message, 9000); if (cronAgentId === forId && write.ok()) $('cronTriggers').checked = !on; }
+  const s = scheduleSession;
+  await s.run('triggers', signal => api(`/v1/agents/${s.id}`, { method: 'PATCH', body: { cronTriggers: on }, signal }), r => {
+    toast(r.cronTriggersPending || (r.cronTriggers ? 'Event-triggered tasks allowed — tell the agent it can wire its trigger script now.' : 'Event-triggered tasks disabled.'), r.cronTriggersPending ? 12000 : 7000);
+    const agent = v2Find(s.id);
+    if (agent) {
+      agent.cronTriggers = !!r.cronTriggers;
+      latest.now('refresh').confirmedTriggers?.set(agent.id, agent.cronTriggers);
+    }
+    s.field('cronTriggers').checked = !!r.cronTriggers;
+  }, { replace: true, failed: (e) => { toast(e.message, 9000); s.field('cronTriggers').checked = !on; } });
 }
-function cronModeChanged() {
-  const every = $('cronMode').value === 'every';
-  $('cronExpr').style.display = every ? 'none' : '';
-  $('cronEvery').style.display = every ? '' : 'none';
-  $('cronTz').style.display = every ? 'none' : '';
+function cronModeChanged(s = scheduleSession) {
+  const every = s.field('cronMode').value === 'every';
+  s.field('cronExpr').style.display = every ? 'none' : '';
+  s.field('cronEvery').style.display = every ? '' : 'none';
+  s.field('cronTz').style.display = every ? 'none' : '';
+}
+function showCronEdit(s) {
+  s.field('cronAddBtn').textContent = 'Save changes';
+  const note = s.field('cronEditNote');
+  note.style.display = '';
+  note.innerHTML = html`Editing <b style="overflow-wrap:anywhere">${s.baseline.name || '(unnamed task)'}</b> — <button type="button" class="linkish" ${onAction('click', 'cancelCronEdit')}>cancel</button>`;
 }
 function editCronJob(id) {
-  const c = cronCache.find(x => x.id === id);
+  const s = scheduleSession;
+  const c = s.tasks.find(x => x.id === id);
   if (!c) return;
   if (c.payloadKind === 'command') { toast('Shell-command tasks are edited by asking the agent (they carry scripts, not messages).'); return; }
-  // Cron-expression AND interval tasks load into the form (the form used to be
-  // cron-only, so an interval task like a 90s inbox poll couldn't be edited).
-  // One-shot ("at") tasks are still edited by asking the agent.
   if (!c.scheduleExpr && !c.everyMs) { toast('This is a one-shot task — edit it by asking the agent, or delete and re-add.'); return; }
-  cronEditingId = id; // the form is filled by this press, with no event: while it is armed, a state redraw waits (HB-0444)
-  const filled = cronEditFilled = cronFormOf(c);
-  sheetFill(['cronBody'], () => { // the task as saved; while Edit is armed, cronEditingId holds the redraw
-    $('cronName').value = filled.name;
-    $('cronMode').value = filled.mode;
-    cronModeChanged();
-    $('cronEvery').value = filled.every;
-    $('cronExpr').value = filled.cron;
-    $('cronTz').value = filled.tz;
-    $('cronMsg').value = filled.message;
-    $('cronNote').checked = filled.notify;
-    cronNoteFormState();
-  });
-  $('cronAddBtn').textContent = 'Save changes';
-  const note = $('cronEditNote');
-  note.style.display = '';
-  note.innerHTML = html`Editing <b>${c.name || '(unnamed task)'}</b> — <button type="button" class="linkish" ${onAction('click', 'cancelCronEdit')}>cancel</button>`;
-  // The form sits under the list: with a dozen tasks it is off-screen, and
-  // Edit looked like it did nothing (one agent, 2026-09-26). Bring it up.
-  note.scrollIntoView({ block: 'start', behavior: 'smooth' });
-  setTimeout(() => $('cronName').focus(), 250);
+  s.editingId = id;
+  s.baseline = cronFormOf(s, c);
+  fillCronForm(s, s.baseline);
+  showCronEdit(s);
+  s.field('cronEditNote').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  s.field('cronName').focus({ preventScroll: true });
   toast(`"${c.name || 'The task'}" is in the form below — change it and Save.`, 4000);
 }
 async function addCronJob() {
-  const name = $('cronName').value.trim(), message = $('cronMsg').value.trim();
-  const every = $('cronMode').value === 'every';
-  const cron = every ? '' : $('cronExpr').value.trim();
-  const everyMinutes = every ? Number($('cronEvery').value) : 0;
-  const editing = cronEditingId && cronCache.find(x => x.id === cronEditingId);
-  // What Edit put in the form (or, not known, the task as listed): only what differs from it is sent.
-  const filled = editing ? cronEditFilled ?? cronFormOf(editing) : null;
+  const s = scheduleSession, submitted = s.draft;
+  const name = submitted.name.trim(), message = submitted.message.trim(), every = submitted.mode === 'every';
+  const cron = every ? '' : submitted.cron.trim(), everyMinutes = every ? Number(submitted.every) : 0;
+  const editId = s.editingId, editing = editId && s.tasks.find(x => x.id === editId);
+  if (editId && !editing) {
+    if (s.listLoaded) s.field('cronErr').textContent = 'That task is no longer in the list — cancel, and add it again if it is gone.';
+    // While loading or after a failed read, keep the list's status and the draft.
+    return;
+  }
+  const filled = editing ? s.baseline : null;
   // A new task with the Timezone box blank runs in the viewer's own zone, not
   // the container's UTC ("0 8 * * *" fired at 04:00 in Toronto; night review).
   // An edited schedule task keeps what it had.
   let browserTz = '';
   try { browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { /* old browser: leave blank */ }
-  const tzBox = $('cronTz').value.trim();
+  const tzBox = submitted.tz.trim();
   const tz = every ? '' : (tzBox || (filled?.mode === 'cron' ? '' : browserTz));
   // The 0.25-minute floor is for an interval set or changed here: a task made elsewhere that
   // runs more often keeps its cadence through a new name or message (HB-0588). Kept means the
@@ -684,59 +672,51 @@ async function addCronJob() {
   // set here (near the old one, a change to a 2-second task was dropped unsaid).
   // Compared as numbers: 1.670 is the 1.67 Edit put there.
   const keptInterval = !!(every && filled?.mode === 'every' && filled.every !== ''
-    && $('cronEvery').value.trim() !== '' && everyMinutes === Number(filled.every));
-  if (!name || !message || (every ? !(everyMinutes >= 0.25 || keptInterval) : !cron)) { $('cronErr').textContent = every ? 'Name, an interval (≥ 0.25 min), and message are all needed.' : 'Name, cron expression, and message are all needed.'; return; }
-  if (cronEditingId && !editing) { $('cronErr').textContent = 'That task is no longer in the list — cancel, and add it again if it is gone.'; return; }
-  // The agent this save is for: another agent's Schedule tab can be opened
-  // while it waits, and its form must not be cleared by this one (#69).
-  const forId = cronAgentId, editId = editing ? editing.id : null;
-  const notify = $('cronNote').checked && !$('cronNote').disabled;
-  const submitted = cronFormDraft();
-  // Off while it is out, and given back to its own agent's form only: another agent's Schedule
-  // form, opened meanwhile, has its own (prepareCrons), and may have its own save out (HB-1484).
-  const pressed = sheetPress('cronAddBtn', forId);
-  $('cronErr').textContent = '';
-  try {
-    if (editing) {
-      // Changed in place, sending only what changed. It used to be re-created,
-      // and the new one went to the owner's chat: a task that posted to a
-      // member's chat or a group moved to the owner (2026-10-10). In place,
-      // where it posts, whether it is quiet or paused, and its runs all stay.
-      // Changed from what Edit put in the form, not from the task as listed now: a field left
-      // as it was does not put back what was changed elsewhere since (the agent, another page).
-      const change = {};
-      if (name !== filled.name.trim()) change.name = name;
-      if (message !== filled.message.trim()) change.message = message;
-      if (every) {
-        if (filled.mode !== 'every' || !keptInterval) change.everyMinutes = everyMinutes;
-      } else {
-        if (filled.mode !== 'cron' || cron !== filled.cron) change.cron = cron;
-        // The box emptied on a task with a zone: "yours if blank", or no zone
-        // of its own when the browser names none. Ignored, the old zone stayed (HB-0366).
-        if (filled.mode !== 'cron') { if (tz) change.tz = tz; }
-        else if (tzBox !== filled.tz) change.tz = tz || (filled.tz ? browserTz : '');
-      }
-      if (notify !== filled.notify) change.notify = notify;
-      if (Object.keys(change).length) {
-        await api(`/v1/agents/${forId}/crons/${encodeURIComponent(editing.id)}`, { method: 'PATCH', body: change });
-        toast('Task saved');
-      } else toast('Nothing was changed.');
+    && submitted.every.trim() !== '' && everyMinutes === Number(filled.every));
+  if (!name || !message || (every ? !(everyMinutes >= 0.25 || keptInterval) : !cron)) { s.field('cronErr').textContent = every ? 'Name, an interval (≥ 0.25 min), and message are all needed.' : 'Name, cron expression, and message are all needed.'; return; }
+  const notify = submitted.notify && !s.field('cronNote').disabled;
+  s.field('cronErr').textContent = '';
+  let send, messageOnSave = 'Task saved';
+  if (editing) {
+    // Changed in place, sending only what changed. It used to be re-created,
+    // and the new one went to the owner's chat: a task that posted to a
+    // member's chat or a group moved to the owner (2026-10-10). In place,
+    // where it posts, whether it is quiet or paused, and its runs all stay.
+    // Changed from what Edit put in the form, not from the task as listed now: a field left
+    // as it was does not put back what was changed elsewhere since (the agent, another page).
+    const change = {};
+    if (name !== filled.name.trim()) change.name = name;
+    if (message !== filled.message.trim()) change.message = message;
+    if (every) {
+      if (filled.mode !== 'every' || !keptInterval) change.everyMinutes = everyMinutes;
     } else {
-      await api(`/v1/agents/${forId}/crons`, { method: 'POST', body: { ...(every ? { name, everyMinutes, message } : { name, cron, message, tz: tz || undefined }), ...(notify ? { notify: true } : {}) } });
-      toast(notify ? 'Task saved — you will get a note on Telegram each time it runs.' : 'Task saved');
+      if (filled.mode !== 'cron' || cron !== filled.cron) change.cron = cron;
+      // The box emptied on a task with a zone: "yours if blank", or no zone
+      // of its own when the browser names none. Ignored, the old zone stayed (HB-0366).
+      if (filled.mode !== 'cron') { if (tz) change.tz = tz; }
+      else if (tzBox !== filled.tz) change.tz = tz || (filled.tz ? browserTz : '');
     }
-    if (cronAgentId !== forId) return;
-    // Empty only the submitted draft. New typing stays, and another Save
-    // compares it with this successful save, including a field reverted to
-    // its earlier value while the request waited.
-    if (cronEditingId === editId) {
-      if (JSON.stringify(cronFormDraft()) === JSON.stringify(submitted)) {
-        sheetFill(['cronBody'], () => { cancelCronEdit(); clearCronForm(); }); // its interval and zone too: left, they went into the next task unseen
-      } else if (editing && cronEditFilled === filled) cronEditFilled = submitted;
+    if (notify !== filled.notify) change.notify = notify;
+    if (Object.keys(change).length) {
+      send = signal => api(`/v1/agents/${s.id}/crons/${encodeURIComponent(editing.id)}`, { method: 'PATCH', body: change, signal });
+    } else {
+      messageOnSave = 'Nothing was changed.';
+      send = () => {};
     }
-    await loadCrons();
-  } catch (e) { if (cronAgentId === forId) $('cronErr').textContent = e.message; else toast(e.message, 9000); }
-  finally { pressed(cronAgentId === forId); }
+  } else {
+    const body = { ...(every ? { name, everyMinutes, message } : { name, cron, message, tz: tz || undefined }), ...(notify ? { notify: true } : {}) };
+    send = signal => api(`/v1/agents/${s.id}/crons`, { method: 'POST', body, signal });
+    if (notify) messageOnSave = 'Task saved — you will get a note on Telegram each time it runs.';
+  }
+  await s.run('save', send, () => {
+    toast(messageOnSave);
+    if (s.editingId === editId && (!editing || s.baseline === filled)) {
+      if (JSON.stringify(s.draft) === JSON.stringify(submitted)) {
+        cancelCronEdit(s);
+      } else if (editing) s.baseline = submitted;
+    }
+    return loadCrons(s);
+  }, { button: s.field('cronAddBtn') });
 }
 /** How a task's runs are going, from the scheduler's own state: a task that
  *  fails every day looked exactly like a healthy one (night review). */
@@ -771,31 +751,30 @@ function cronWaitingRows(waiting, texts) {
   })}<div style="margin:4px 0 8px"><button id="cronWaitingRetry" ${onAction('click', 'retryWaitingCrons')}>Try adding ${waiting.length === 1 ? 'it' : 'them'} now</button></div>`;
 }
 async function retryWaitingCrons() {
-  const forId = cronAgentId;
-  $('cronErr').textContent = '';
-  try {
-    const { waiting } = await api(`/v1/agents/${forId}/crons/waiting`, { method: 'POST', body: {} });
-    if (cronAgentId !== forId) return;
+  const s = scheduleSession;
+  s.field('cronErr').textContent = '';
+  await s.run('retry', signal => api(`/v1/agents/${s.id}/crons/waiting`, { method: 'POST', body: {}, signal }), ({ waiting }) => {
     toast(waiting.length ? `${waiting.length === 1 ? 'A task is' : `${waiting.length} tasks are`} still waiting — the reason is under ${waiting.length === 1 ? 'it' : 'each'}.` : 'Added.', 8000);
-    await loadCrons();
-  } catch (e) { if (cronAgentId === forId) $('cronErr').textContent = e.message; }
+    return loadCrons(s);
+  });
 }
 /** The row's "tell me" box (HB-0537): on, or off — and off cannot be turned on while no note can reach the owner. */
-function cronNoteBox(c) {
-  const on = cronNotes.has(c.id), off = !on && !cronNoteReach;
+function cronNoteBox(s, c) {
+  const pending = s.pending.get('note ' + c.id);
+  const on = pending?.value ?? s.notes.has(c.id), off = !on && !s.noteReach;
   return html`<label class="sub cron-note" style="display:inline-flex;gap:5px;align-items:center;cursor:${off ? 'default' : 'pointer'};font-weight:400;margin-top:3px${off ? ';opacity:.55' : ''}"
     title="${off ? 'Your Hatchabot agent has no Telegram bot that reaches you yet — see the note above the tasks.' : 'A short message from your Hatchabot agent\'s Telegram bot each time it has run, with a link to the agent. The result itself stays in Hatchabot.'}">
-    <input type="checkbox" style="width:auto;margin:0;flex:none" ${on ? 'checked' : ''} ${off ? 'disabled' : ''} ${onAction('change', 'setCronNote', [`${c.id ?? ''}`, { $: 'checked' }, { $: 'el' }])}> 📱 Tell me on Telegram when it runs</label>`;
+    <input type="checkbox" data-cron-note="${c.id}" style="width:auto;margin:0;flex:none" ${on ? 'checked' : ''} ${off || pending ? 'disabled' : ''} ${onAction('change', 'setCronNote', [`${c.id ?? ''}`, { $: 'checked' }, { $: 'el' }])}> 📱 Tell me on Telegram when it runs</label>`;
 }
-function renderCrons(crons, waiting = []) {
+function renderCrons(s, crons, waiting = []) {
   // Each task's message goes in as text once the list is placed (HB-1623).
   const texts = untrustedTexts('cron');
   if (!crons.length) {
-    $('cronList').innerHTML = html`${cronWaitingRows(waiting, texts)}${waiting.length ? '' : html`<div class="sub">No scheduled tasks yet — add one below.</div>`}`;
-    texts.fill($('cronList'));
+    s.field('cronList').innerHTML = html`${cronWaitingRows(waiting, texts)}${waiting.length ? '' : html`<div class="sub">No scheduled tasks yet — add one below.</div>`}`;
+    texts.fill(s.field('cronList'));
     return;
   }
-  $('cronList').innerHTML = html`${cronNoteHint()}${cronWaitingRows(waiting, texts)}${crons.map(c => {
+  s.field('cronList').innerHTML = html`${cronNoteHint(s)}${cronWaitingRows(waiting, texts)}${crons.map(c => {
     const msg = (c.message || '').replace(/\s+/g, ' ').trim();
     // OpenClaw's own upkeep (its weekly skill review, memory dreaming): shown so
     // nothing runs unseen, but the gateway refuses to change or remove it.
@@ -812,7 +791,7 @@ function renderCrons(crons, waiting = []) {
         <div class="sub">⏱ ${cronScheduleLabel(c)}${c.payloadKind === 'command' ? ' · shell' : ''}</div>
         ${cronRunLine(c)}
         ${msg ? html`<div class="sub" style="margin-top:2px;opacity:.85" ${texts.slot(`${msg.slice(0, 160)}${msg.length > 160 ? '…' : ''}`)}></div>` : ''}
-        ${cronNoteBox(c)}
+        ${cronNoteBox(s, c)}
       </span>
       <button ${onAction('click', 'editCronJob', [`${c.id ?? ''}`])} title="Load this task into the form below to change it">✏️ Edit</button>
       <button ${onAction('click', 'toggleCron', [`${c.id ?? ''}`, (!c.enabled)])}>${c.enabled ? 'Disable' : 'Enable'}</button>
@@ -820,36 +799,30 @@ function renderCrons(crons, waiting = []) {
       <button ${onAction('click', 'deleteCron', [`${c.id ?? ''}`, `${(c.name || 'this task') ?? ''}`])}>Delete</button>
     </div>`;
   })}`;
-  texts.fill($('cronList'));
+  texts.fill(s.field('cronList'));
 }
 async function toggleCron(jobId, enabled) {
-  $('cronErr').textContent = '';
-  try {
-    await api(`/v1/agents/${cronAgentId}/crons/${encodeURIComponent(jobId)}`, { method: 'PATCH', body: { enabled } });
+  const s = scheduleSession;
+  s.field('cronErr').textContent = '';
+  await s.run('toggle ' + jobId, signal => api(`/v1/agents/${s.id}/crons/${encodeURIComponent(jobId)}`, { method: 'PATCH', body: { enabled }, signal }), () => {
     toast(enabled ? 'Task enabled' : 'Task disabled');
-    await loadCrons();
-  } catch (e) { $('cronErr').textContent = e.message; }
+    return loadCrons(s);
+  });
 }
-let cronRunBusy = false;
 async function runCron(jobId, isShell) {
-  if (cronRunBusy) return; // a second click would double-fire the task
-  if (isShell && !await askConfirm('Run this shell task now? It executes a command on the agent.')) return;
-  cronRunBusy = true;
-  $('cronErr').textContent = '';
-  try {
-    await api(`/v1/agents/${cronAgentId}/crons/${encodeURIComponent(jobId)}/run`, { method: 'POST', body: {} });
+  const s = scheduleSession;
+  s.field('cronErr').textContent = '';
+  await s.run('run', signal => api(`/v1/agents/${s.id}/crons/${encodeURIComponent(jobId)}/run`, { method: 'POST', body: {}, signal }), () => {
     toast('Fired — watch for the result where the task normally reports');
-  } catch (e) { $('cronErr').textContent = e.message; }
-  finally { cronRunBusy = false; }
+  }, { question: isShell && (signal => s.askTask(signal, 'Run this shell task now? It executes a command on the agent.')) });
 }
 async function deleteCron(jobId, name) {
-  if (!await askConfirm(`Delete "${name}"? This removes the scheduled task from the agent, and can't be undone here.`, { yes: 'Delete', danger: true })) return;
-  $('cronErr').textContent = '';
-  try {
-    await api(`/v1/agents/${cronAgentId}/crons/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+  const s = scheduleSession;
+  s.field('cronErr').textContent = '';
+  await s.run('delete ' + jobId, signal => api(`/v1/agents/${s.id}/crons/${encodeURIComponent(jobId)}`, { method: 'DELETE', signal }), () => {
     toast('Task deleted');
-    await loadCrons();
-  } catch (e) { $('cronErr').textContent = e.message; }
+    return loadCrons(s);
+  }, { question: signal => s.askTask(signal, `Delete "${name}"? This removes the scheduled task from the agent, and can't be undone here.`, 'Delete', true) });
 }
 // Telegram Web's documented deep-link: the #@username hash form only resolves
 // in some client states, but tgaddr survives reliably (needs a logged-in
@@ -857,7 +830,18 @@ async function deleteCron(jobId, name) {
 const tgWebLink = (username) =>
   `https://web.telegram.org/k/#?tgaddr=${encodeURIComponent(`tg://resolve?domain=${username}`)}`;
 
-let invShare = null; // { name, link, message } for the current invite dialog
+let inviteOpening = null;
+function endInviteOpening() {
+  inviteOpening?.lifetime.abort();
+  inviteOpening = null;
+}
+function forgetInvite() {
+  endInviteOpening();
+  for (const id of ['invWebLink', 'invLink', 'invTgLink']) $(id).textContent = '';
+  $('invTgQr').removeAttribute('src');
+  if ($('inviteDlg').open) $('inviteDlg').close();
+}
+
 /**
  * An invite may name WHO it is for. The claim window it opens then admits
  * only that Telegram account, instead of binding whoever messages the bot
@@ -872,22 +856,29 @@ async function invite(id, name) {
   const webOnly = web && !!a && !v2ChannelKinds(a).length;
   // A new object per opening: an answer for an invite opened before (another
   // agent's, or this one's last time) finds it gone and fills nothing (audit #063).
-  const mine = invWebFor = { id, name, epoch: latest.now('sharing'), person: pagePerson, shown: false };
-  invShare = null;
+  endInviteOpening();
+  const lifetime = new AbortController();
+  const sheet = sheetSession?.id === id && $('v2AgentDlg').open ? sheetSession.sheetLifetime.signal : null;
+  const mine = inviteOpening = { id, name, lifetime, epoch: latest.now('sharing'), person: pagePerson, shown: false };
   $('invWeb').hidden = !web;
   $('invWebLink').hidden = true; $('invWebLink').textContent = '';
   $('invWebCopy').hidden = true; $('invWebBtn').hidden = false; $('invWebBtn').disabled = false;
   $('invApps').hidden = webOnly;
   document.querySelectorAll('#inviteDlg .invAppBtn').forEach((b) => { b.hidden = webOnly; });
-  if (webOnly) { $('invAgent').textContent = name; invShare = null; mine.shown = true; $('inviteDlg').showModal(); return; }
+  if (webOnly) { $('invAgent').textContent = name; mine.shown = true; $('inviteDlg').showModal(); return; }
+  // Until the result opens its own dialog, it also belongs to the sheet that asked.
+  const stop = () => lifetime.abort();
+  sheet?.addEventListener('abort', stop, { once: true });
+  const current = () => inviteCurrent(mine) && (!sheet || $('v2AgentDlg').open);
   try {
     // One that is no handle is asked for again, never sent to be kept as none: the invite was anyone's (HB-1439 review).
     const who = await askHandle(
       `Who is this invite for?\n\nTheir Telegram @handle — then only they can use it, and anyone else who messages the bot is turned away.\n\nLeave blank if you don't know it: whoever redeems the web link and messages first within 30 minutes is admitted. Someone who comes by the Telegram link always waits for your tap.`,
+      { signal: lifetime.signal },
     );
-    if (who === null) return; // cancelled
-    const inv = await api(`/v1/agents/${id}/invites`, { method: 'POST', body: { for: who || undefined } });
-    if (!inviteCurrent(mine)) return;
+    if (who === null || !current()) return;
+    const inv = await api(`/v1/agents/${id}/invites`, { method: 'POST', body: { for: who || undefined }, retrySignal: lifetime.signal });
+    if (!current()) return;
     $('invAgent').textContent = name;
     $('invLink').textContent = inv.url ?? (location.origin + inv.path);
     const link = a?.deepLink ?? '';
@@ -897,7 +888,8 @@ async function invite(id, name) {
     if (link) qr.src = `/v1/agents/${id}/qr.svg`;
     // A ready-to-send message, not just the bare URL. The invite's code rides
     // along: copying or sharing it opens the knock window (2026-09-30).
-    invShare = { id, name, link, code: inv.code, invite: mine, message: link ? `Chat with ${name} on Telegram: ${link}` : '' };
+    mine.link = link; mine.code = inv.code;
+    mine.message = link ? `Chat with ${name} on Telegram: ${link}` : '';
     // Who it is for, as the server kept it, not as typed: what it said in green was what was typed (HB-1439 review).
     const kept = inv.for || '';
     $('invTgFor').textContent = kept ? `Only @${kept}'s message is shown; anyone else's is turned away.` : '';
@@ -911,27 +903,30 @@ async function invite(id, name) {
     $('invShareBtn').style.display = (link && navigator.share) ? '' : 'none';
     mine.shown = true;
     $('inviteDlg').showModal();
-  } catch (e) { if (inviteCurrent(mine)) toast(e.message); }
+  } catch (e) { if (current()) toast(e.message); }
+  finally {
+    sheet?.removeEventListener('abort', stop);
+    if (!mine.shown && inviteOpening === mine) endInviteOpening();
+  }
 }
 
 /** The web-chat link: minted only when asked for — each one is a way in (2026-09-29). */
-let invWebFor = null;
 function inviteCurrent(inv) {
-  return !!inv && invWebFor === inv && inv.epoch.ok() && inv.person === pagePerson && !pagePersonAway && !pageSignedOut;
+  return !!inv && inviteOpening === inv && !inv.lifetime.signal.aborted && inv.epoch.ok() && inv.person === pagePerson && !pagePersonAway && !pageSignedOut;
 }
 $('inviteDlg').addEventListener('close', () => {
   // close is queued: the next invitation may already be waiting for its API
   // response while the dialog is still shut. Only retire an opening actually shown.
-  if (!$('inviteDlg').open && invWebFor?.shown) { invWebFor = null; invShare = null; }
+  if (!$('inviteDlg').open && inviteOpening?.shown) endInviteOpening();
 });
 async function makeWebChatInvite() {
-  if (!inviteCurrent(invWebFor) || !$('inviteDlg').open) return;
+  if (!inviteCurrent(inviteOpening) || !$('inviteDlg').open) return;
   // The invite this link is for: closed, and another agent's opened while it was
   // made, A's link landed in B's invite, ready to copy as B's (audit #063).
-  const forInv = invWebFor, current = () => inviteCurrent(forInv) && $('inviteDlg').open;
+  const forInv = inviteOpening, current = () => inviteCurrent(forInv) && $('inviteDlg').open;
   try {
     await withBusy($('invWebBtn'), async () => {
-      const inv = await api(`/v1/agents/${forInv.id}/invites`, { method: 'POST', body: { webChat: true } });
+      const inv = await api(`/v1/agents/${forInv.id}/invites`, { method: 'POST', body: { webChat: true }, retrySignal: forInv.lifetime.signal });
       if (!current()) return;
       $('invWebLink').textContent = inv.url ?? (location.origin + inv.path);
       $('invWebLink').hidden = false;
@@ -952,17 +947,18 @@ async function copyWebChatInvite() {
  */
 const SHARE_NOTE = "They chat with it on the web, with a member's rights. It appears on their home screen straight away.";
 async function loadWebChatPeople() {
+  const session = sheetSession;
   const row = $('tgShareRow');
   if (!row) return;
   // For the agent the forms are filled for, drawn (and its Share button armed) only while this sharing read is the latest.
   const r = sheetRead(row), forId = r.id, current = r.mine;
-  sharePeopleFor = null;
+  session.sharePeopleFor = null;
   row.hidden = true;
   $('tgSharePerson').textContent = '';
   const a = agents.find((x) => x.id === forId);
   if (appConfig.authMode === 'password' || !a || a.ops || !v2Mine(a)) return;
   let people = [];
-  try { people = (await api(`/v1/agents/${forId}/web-chat/people`)).people || []; } catch { return; }
+  try { people = (await r.request(`/v1/agents/${forId}/web-chat/people`)).people || []; } catch { return; }
   const open = people.filter((p) => !p.shared);
   if (!open.length) return;
   const kind = { google: 'Google', password: 'password' };
@@ -970,7 +966,7 @@ async function loadWebChatPeople() {
     $('tgSharePerson').innerHTML = html`<option value="">Share with someone on this Hatchabot…</option>${open.map((p) =>
       html`<option value="${p.userId}">${p.label}${p.username ? ` (${p.username})` : ''} · ${kind[p.kind] || p.kind}</option>`)}`;
     $('tgShareNote').textContent = SHARE_NOTE;
-    sharePeopleFor = { id: forId, current };
+    session.sharePeopleFor = { id: forId, current };
     row.hidden = false;
     // On as the agent has it: off while a share of its is still out (HB-1489). Turned on here by hand, a read of its
     // list again while one was out let a second share be sent.
@@ -978,7 +974,8 @@ async function loadWebChatPeople() {
   });
 }
 async function shareWebChatWith() {
-  const target = sharePeopleFor;
+  const session = sheetSession;
+  const target = session.sharePeopleFor;
   if (!target?.current() || $('tgShareRow').hidden) return;
   const forId = target.id, sel = $('tgSharePerson'), userId = sel.value;
   if (!userId) { $('tgShareNote').textContent = 'Choose who to share it with first.'; return; }
@@ -988,7 +985,7 @@ async function shareWebChatWith() {
   // page is another person's. Its list is read again, and a refusal put by the share, only while that list is the one read.
   const f = sheetSave().hold('tgShareBtn'), page = sharingPage();
   try {
-    await api(`/v1/agents/${forId}/web-chat/people`, { method: 'POST', body: { userId } });
+    await f.request(`/v1/agents/${forId}/web-chat/people`, { method: 'POST', body: { userId } });
     if (!page()) return;
     f.say(`Shared with ${who}: it's on their home screen now`);
     if (target.current()) await f.draw(renderEditMembers);
@@ -1013,11 +1010,11 @@ async function copyInvite() {
  * the reason. The copy comes first, while the press still lets the page write
  * the clipboard, so the link was out with the door shut, and nothing said so (HB-1363).
  */
-async function openInviteKnockWindow(inv = invShare, sent = '') {
-  const current = () => invShare === inv && inviteCurrent(inv?.invite) && $('inviteDlg').open;
+async function openInviteKnockWindow(inv, sent = '') {
+  const current = () => inviteCurrent(inv) && $('inviteDlg').open;
   if (!current() || !inv?.code || !inv?.id) return null;
   try {
-    const r = await api(`/v1/agents/${inv.id}/invites/${encodeURIComponent(inv.code)}/knock-window`, { method: 'POST', body: {} });
+    const r = await api(`/v1/agents/${inv.id}/invites/${encodeURIComponent(inv.code)}/knock-window`, { method: 'POST', body: {}, retrySignal: inv.lifetime.signal });
     if (!current()) return null;
     return r.alreadyOpen ? ' Anyone can knock on this agent, so their request will show under Alerts.'
       : ` For the next ${r.minutes} minutes their message shows under Alerts — tap Let them in.`;
@@ -1034,8 +1031,8 @@ function withStop(text) {
 const INVITE_DOOR_SHUT = 'their message will not show under Alerts until this works: press Copy Telegram invite again in a moment.';
 
 async function copyInviteTg() {
-  if (!invShare?.message) { toast('This agent has no Telegram bot yet'); return; }
-  const inv = invShare;
+  const inv = inviteOpening;
+  if (!inv?.message) { toast('This agent has no Telegram bot yet'); return; }
   const ok = await copyText(inv.message);
   const door = await openInviteKnockWindow(inv, ok ? `The invite is copied, but ${INVITE_DOOR_SHUT}` : '');
   if (door === null) return; // the reason is on screen
@@ -1043,8 +1040,8 @@ async function copyInviteTg() {
 }
 
 async function shareInviteTg() {
-  if (!invShare?.link) return;
-  const inv = invShare;
+  const inv = inviteOpening;
+  if (!inv?.link) return;
   try { await navigator.share({ title: `Chat with ${inv.name}`, text: inv.message, url: inv.link }); }
   catch { return; /* user cancelled the share sheet, or it's unavailable — no door opened */ }
   const door = await openInviteKnockWindow(inv, `The invite is shared, but ${INVITE_DOOR_SHUT}`);
@@ -1074,23 +1071,26 @@ function rebuildOtherReasons(a) {
  * `what` names the action; the answer is the user's, so the caller stops on false.
  * `a`: the agent as the server has just said it, when the caller has that (newer than the page's poll).
  */
-async function confirmRebuild(id, what, a = agents.find(x => x.id === id)) {
+async function confirmRebuild(id, what, a = agents.find(x => x.id === id), signal) {
   if (!a || a.state !== 'RUNNING') return true;
   const now = a.busy
     ? `It is working on something right now — that stops, unfinished, and it starts again from its memory.`
     : `Anything it is doing stops, and it starts again from its memory.`;
-  return await askConfirm(`${what} rebuilds "${a.name}" now, which takes it offline for a minute or two.\n${now}\n\nGo ahead?`);
+  return await askConfirm(`${what} rebuilds "${a.name}" now, which takes it offline for a minute or two.\n${now}\n\nGo ahead?`, { signal });
 }
-async function rebuild(id) {
-  if (!await confirmRebuild(id, 'Rebuild')) return;
+async function rebuild(id, button) {
+  const signal = button && sheetSession?.root.contains(button) ? sheetSession.lifetime.signal : undefined;
+  if (!await confirmRebuild(id, 'Rebuild', undefined, signal) || signal?.aborted) return;
   // Asked for by name, this is the one thing that does start a stopped agent: say so.
   const down = agents.find(x => x.id === id);
-  if (down?.state === 'STOPPED' && !await askConfirm(`A rebuild ends with "${down.name}" running, on its chat apps and able to spend on its AI source. It is ${down.hibernatedAt ? 'asleep' : 'stopped'} now.\n\nRebuild and start it?`)) return;
+  if (down?.state === 'STOPPED' && !await askConfirm(`A rebuild ends with "${down.name}" running, on its chat apps and able to spend on its AI source. It is ${down.hibernatedAt ? 'asleep' : 'stopped'} now.\n\nRebuild and start it?`, { signal })) return;
+  if (signal?.aborted) return;
   try {
-    await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: {} });
+    await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: {}, signal });
+    if (signal?.aborted) return;
     toast('Rebuilding — memory is kept');
     await refresh(false);
-  } catch (e) { toast(e.message); }
+  } catch (e) { if (!signal?.aborted) toast(e.message); }
 }
 
 /**
@@ -1193,13 +1193,14 @@ async function del(id, name) {
   // A copy downloaded while it stood stopped may be answering elsewhere: its bot is not parked then.
   const copyElsewhere = !!a?.exportedAt && a.state !== 'RUNNING';
   // Held while Hatchabot's Docker had none of this machine's agents (HB-1733): its container may still run on the other one.
-  const heldElsewhere = !!a?.dockerHold;
+  // Not once "Rebuild here, empty" was chosen: the server parks its bot then (HB-1741).
+  const heldElsewhere = !!a && v2DockerHeld(a);
   const botNote = a?.botUsername
     ? heldElsewhere
       ? `\n\nIts container may still run on the other Docker, so its Telegram bot @${a.botUsername} is NOT parked for reuse here — that container may still answer on it. Stop it there first (docker --context <it> stop <its container>).`
       : copyElsewhere
       ? `\n\nA copy of it was downloaded, so its Telegram bot @${a.botUsername} is NOT parked for reuse here — the copy may be talking on it. (Settings → Messaging → Telegram → Add to pool parks it by hand if you want that.)`
-      : `\n\nIts Telegram bot @${a.botUsername} is kept in the Bot pool for the next agent (remove it there if you don't want that). "Delete chat" on it in Telegram clears your old conversation view.`
+      : `\n\nIts Telegram bot @${a.botUsername} is kept in the Bot pool for the next agent (remove it there if you don't want that). "Delete chat" on it in Telegram clears your old conversation view.${v2EmptyHereStop(a)}`
     : '';
   // Its volume stays in the nightly backup sets until they age out
   // (scripts/backup-volumes.sh, 14 days) — say so, not "forever" (2026-09-30).
@@ -1219,18 +1220,35 @@ async function del(id, name) {
 }
 
 async function kick(agentId, userId, label) {
+  const f = forAgent(agentId), page = sharingPage();
   // For the agent whose Members list it was pressed in: its list is read again only while its forms are (HB-1487). The
   // button's then read the members of whichever agent was shown by then. Said in a toast, as before, with the agent's name
   // once another agent's sheet is shown (HB-1486); nothing once the page is another person's, or signed out (HB-1486 review):
   // the page as it was at the press, before the question (the page's own dialog, HB-1626).
-  const f = forAgent(agentId), page = sharingPage();
-  if (!await askConfirm(`Remove ${label}? They lose access to this agent immediately.\n\nAnything they set up through it (scheduled tasks) keeps running; check Schedule.`, { yes: 'Remove', danger: true })) return;
+  if (!await f.confirm(`Remove ${label}? They lose access to this agent immediately.\n\nAnything they set up through it (scheduled tasks) keeps running; check Schedule.`, { yes: 'Remove', danger: true })) return;
   try {
-    await api(`/v1/agents/${agentId}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+    await f.request(`/v1/agents/${agentId}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' });
     if (!page()) return;
     f.say(`${label} removed`);
-    pairTick = 0; // refetch members on next poll
+    requestPairingRefresh();
     await refresh(false);
     await f.draw(renderEditMembers);
   } catch (e) { if (page()) f.say(e.message); }
 }
+
+function inviteFromEdit() { return invite(sheetSession.id, v2Find(sheetSession.id)?.name || ''); }
+
+registerPageHooks('panels', {
+  sheetDrawn(a) {
+    if ($('v2RecBody')) void loadRecommended(a.id);
+  },
+});
+
+registerActions({
+  addCronJob, addKnownPerson, cancelCronEdit, closeInlineHealth, copyInvite, copyInviteTg,
+  copyWebChatInvite, cronModeChanged, del, deleteCron, editCronJob, fleetResClear, fleetResSortBy,
+  inviteFromEdit, kick, loadCrons, loadHealth, makeWebChatInvite, openFleetResources, rebuild,
+  rebuildAll, recAct, recNotNow, renameAgent, reopenDoor, retryWaitingCrons, runCron, saveCronTriggers,
+  saveDescription, setCronNote, setWebChat, shareInviteTg, shareWebChatWith, showBotToken, toggleCron,
+  v2InlineHealth, v2OpenRec,
+});

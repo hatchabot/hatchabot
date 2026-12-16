@@ -32,7 +32,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the page read the remembered sign-in email from browser storage while drawing the home screen, with no guard; a browser that refuses storage threw, and the grid was never drawn.
 - **Fix:** upgrade. Every storage read and write is guarded; the page draws without storage (it only forgets per-device conveniences such as the console tabs).
 - **Fixed in:** `v2.165.0`
-- **Code:** `web/app/start.js` — `v2RenderWho`; `web/app/home.js` — `renderV2`
+- **Code:** `web/app/home.js` — `v2RenderWho`, `renderV2`
 
 ### A digit or # keycap emoji (1️⃣, #️⃣) is refused as an agent's icon
 - **Check:** setting the icon to a keycap does nothing, or the API answers that the icon is not one emoji.
@@ -117,3 +117,76 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade to the fix. Delayed automatic picks skip deleted, deleting and ownership-changed agents.
 - **Fixed in:** `v2.200.0`.
 - **Code:** `src/orchestrator/homeScreen/homeIcons.ts` — `auto`; `test/homeScreenService.test.ts`
+
+### Creating an agent says "N of -1 agents used — at the limit", and the create goes through anyway
+- **Symptom:** the new-agent dialog says the account is at its limit with a negative cap (`2 of -1 agents used`), while creating an agent is not refused.
+- **Check:** `grep HATCHABOT_MAX_AGENTS_PER_ACCOUNT .env`: a value that is not a positive number (negative, a word, `Infinity`) is no cap at all for the create path and the security check. A word or `Infinity` reached the page as no number and showed no cap, as before.
+- **Cause:** the page was handed the cap as `Number` reads the text, while the create path (`capacity.ts`) and the security check read a positive number, else no cap (HB-1730).
+- **Fix:** upgrade: the page is handed the cap the create path enforces, so such a value shows no cap, as nothing enforces one. To have a cap, set a positive number (0 or unset is none) and restart.
+- **Fixed in:** — (unreleased, HB-1730).
+- **Code:** `src/orchestrator/reach/appConfig.ts` — `createAppConfig`; `src/config/envCatalog.ts` — `maxAgentsPerAccount`, `positiveNumber`; `src/orchestrator/lifecycle/capacity.ts` — `createCapacity`; `web/app/create.js`
+
+### On a phone, a message at the foot of the screen runs off its right edge
+- **Symptom:** a short message at the foot of the screen (a toast), such as `"…" is in the form below — change it and Save.` after pressing Edit on a scheduled task, runs past the right edge of a phone's screen, and its end cannot be read.
+- **Check:** the message names something typed as one long word with no spaces (a task, file or agent name). Messages with spaces wrap.
+- **Cause:** the toast's box was held to the screen's width, but a word longer than the box was not broken, so it overflowed the box.
+- **Fix:** upgrade: a toast breaks a long word to stay inside the screen. Until then, rotate the phone or read the name in the list.
+- **Fixed in:** — pending release (found by HB-1671's phone check).
+- **Code:** `web/index.html` (the `.toast` style); `web/app/panels.js` — `editCronJob`
+
+### Pressing Personality leaves the agent on Overview
+
+- **Symptom:** just after reloading the home screen, opening an agent and pressing Personality can leave Overview on screen.
+- **Check:** Overview is still selected and the browser's Network panel shows no request for `SOUL.md`. Press Personality again and check that the editor opens.
+- **Cause:** a fleet refresh could replace the tab buttons between pressing and releasing the pointer. The replacement lost the click that opens the editor.
+- **Fix:** press the tab again, or upgrade to a version that keeps the buttons in place when the tab row stays the same.
+- **Fixed in:** — pending release (HB-1827).
+- **Code:** `web/app/sheet.js` — `v2RenderSheet`, `v2RefreshSheet`; `web/app/connections.js` — `prepareEdit`, `loadEditFile`.
+
+### Install as an app or Report a problem does nothing during page load
+
+- **Check:** this happens on a fresh page while the last page script is still downloading. Opening the menu again after the download finishes works.
+- **Cause:** the menu and report footer accepted clicks before their actions had registered.
+- **Fix:** wait for the page to finish loading and click again. The fixed page enables the report footer once its action registers and enables the account button once its menu actions register.
+- **Fixed in:** — (unreleased, HB-1672).
+- **Code:** `web/app/start.js` — `v2ToggleAccount`, `openReport`. `web/app/pwa.js` — `installApp`.
+
+### Pressing Close leaves the agent's settings open
+
+- **Check:** press and hold Close through a fleet refresh, then release. The sheet stays open. A second click closes it.
+- **Cause:** the refresh replaced the pressed header button before the browser delivered its click.
+- **Fix:** click Close again. After upgrading, Close stays in place for the current opening, even when a poll updates the elapsed time of an active operation.
+- **Fixed in:** — pending release (HB-1833).
+- **Code:** `web/app/sheet.js` — `v2RenderSheetBar`.
+
+### The fleet shows another account's agents or reverts to an older source or host list
+
+- **Check:** the account name stayed the same during a failed account read, but the agent list changed after a sign-in in another tab. For sources and hosts, a newer list briefly appeared before an earlier Settings read finished.
+- **Cause:** a poll accepted its agents even when its companion identity read failed. Settings and fleet refreshes also used different rules to decide which source or host reply could replace the list.
+- **Fix:** reload the page under the intended account. The fixed poll keeps the last verified agent list through a failed identity check and reads the fleet again when it discovers an account change. The previous account's tiles, runner rows and machine summary retire immediately. Hosts shows a loading message until the new account's runner list is verified. A full read can finish updating the sources and hosts after a newer poll has updated just the agents. Replacement and standalone reads verify their account alongside their lists. A fresh invitation uses its verified owner for **Share my AI source** even while the home page is still reading the account. If an invitation's source read fails or a newer read overtakes it, the invitation leaves existing source sharing in place.
+- **Fixed in:** — (unreleased, HB-1841).
+- **Code:** `web/app/cards.js` — `fleetIdentity`, `refreshNow`. `web/app/core.js` — `verifyListIdentity`, `readProfiles`, `readHosts`, `readFleetMeta`.
+
+### The previous agent tiles stay on screen after signing back in
+
+- **Check:** the sign-in completes, the account read fails, and selecting a tile leaves the chat closed.
+- **Cause:** the page cleared its fleet in memory and waited for another successful poll to redraw the tiles.
+- **Fix:** let the next successful poll restore the fleet, then open the chat. The updated page clears the tiles as soon as the account lookup fails after sign-in. A returning account gets its draft back when its agent is visible again.
+- **Fixed in:** — (unreleased, HB-1841).
+- **Code:** `web/app/signin.js` — `pageSignedIn`. `web/app/sheet.js` — `openWebChatPanel`.
+
+### A bookmarked console opens the home screen after sign-in
+
+- **Check:** the bookmark ends in `#console=` followed by the agent's slug or ID. The agent appears in the fleet and opens from its tile after sign-in.
+- **Cause:** the account change checked the bookmark against an empty fleet before the agent list arrived.
+- **Fix:** reopen the bookmark after the agents appear. The fixed page keeps the bookmark through sign-in and opens it when the verified list arrives.
+- **Fixed in:** — (unreleased, HB-1841).
+- **Code:** `web/app/console.js` — `consoleFromHash`. `web/app/cards.js` — `refreshNow`.
+
+### Opening the sign-in page logs a 401 for the bot pool or proposals
+
+- **Check:** in the browser's Network panel, compare the failed GET with the successful login POST. If the GET started first and the same route succeeds after a reload with the session cookie, the failure came from opening the signed-out page.
+- **Cause:** the page requested proposals during setup and started the pool read before it knew whether the browser had a session.
+- **Fix:** sign in normally. The updated page uses the startup configuration to show the sign-in form when the browser has no credentials. It reads the pool after verifying the account and proposals with the accepted fleet.
+- **Fixed in:** — (unreleased, HB-1841).
+- **Code:** `src/api/machine/configRoutes.ts` — `registerConfigRoutes`. `web/app/signin.js` — `startPageSession`. `web/app/cards.js` — `refreshNow`, `loadProposals`.

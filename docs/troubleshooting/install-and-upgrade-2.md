@@ -215,7 +215,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the bundle's launchers put the folder inside double quotes as it was, so running the command expanded a `$` (or a backtick) in it a second time, and a quote ended the string early. The link step itself succeeded.
 - **Fix:** upgrade, then `./scripts/link-cli.sh` in the install folder: the folder is written with those characters escaped (uninstall finds the launchers by the same text). On an older release, move the install to a folder whose name has none of them.
 - **Fixed in:** `v2.168.0`
-- **Code:** `scripts/link-cli.sh` — `HERE`; `scripts/uninstall.sh` — `REPO_IN_LAUNCHER`
+- **Code:** `scripts/link-cli.sh` — `HERE`; `scripts/uninstall.sh` — `owns_cli_command`
 
 ### Re-running the installer on a clone install left it on a release it cannot run
 - **Check:** `git -C ~/hatchabot describe --tags` shows the new tag, but the service fails on import, or `node_modules` is missing.
@@ -579,6 +579,38 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-1077).
 - **Code:** `scripts/link-cli.sh` — `hatchabot_command`, `renamed_launcher`
 
+### Relinking refuses a migrated launcher or replaces another tool's wrapper
+
+- **Check:** Read the whole launcher, including anything after the line that runs the CLI. For a migrated checkout or a native CLI symlink, check the top-level package name in the checkout's manifest.
+- **Cause:** Older linkers accepted a marker anywhere in a wrapper, a CLI filename, or a package name elsewhere in the manifest. They also treated a missing migration directory as evidence of ownership and could misread a directory containing shell escapes.
+- **Fix:** Upgrade and run `./scripts/link-cli.sh` from the intended bundle. A missing migration checkout is recognized only at its original destination, `$HOME/hatchabot-prod`. If a launcher is kept, identify its owner before moving it aside. A surviving native package directory must still identify itself even if its executable is missing. Restore any previously overwritten custom wrapper from its backup.
+- **Fixed in:** — (HB-1808, unreleased)
+- **Code:** `scripts/link-cli.sh` — `hatchabot_command`, `renamed_launcher`; `scripts/cli-launcher.sh` — `bundle_launcher`
+
+### Uninstall leaves a short CLI link or removes another install's launcher
+
+- **Check:** Inspect both commands in `~/.local/bin` and the result of `command -v hbt`. Follow symlinks and compare the entire launcher, including the paths of Node and the CLI, with the install being removed.
+- **Cause:** Older uninstallers found short symlinks only through PATH. They recognized a substring in the target. A comment, overlapping checkout names or shell escapes could change that decision.
+- **Fix:** Upgrade before uninstalling. Uninstall checks the local commands and the on-PATH short link while their targets still exist. It follows the launcher's recorded checkout and compares directory identity, including through a symlink. On a migrated host it checks the old agentclaw link before removing its target. It reports ambiguous files and dangling links so their owner can inspect them. Restore a foreign launcher removed by an older release from its backup.
+- **Fixed in:** — (HB-1808, unreleased)
+- **Code:** `scripts/uninstall.sh` — `owns_cli_command`, `same_cli_target`
+
+### The linked CLI runs by full path but its directory contains a colon
+
+- **Check:** Run `"$HOME/.local/bin/hatchabot" version` on a bundle install and look for a colon in the paths printed by `./scripts/link-cli.sh --no-doctor`. If uninstall reports that it cannot read the database, check whether the selected bundle's own Node runs by full path.
+- **Cause:** Shells split PATH entries at each colon, including colons inside a quoted assignment. An older uninstaller could lose the bundle's Node this way.
+- **Fix:** Run the linked commands by full path. If an older linker added this directory to a shell profile, remove that Hatchabot PATH line and open a new terminal. Upgrade before uninstalling so the database reader uses the selected bundle's Node directly. When `--installed` selects a native checkout, uninstall can use the invoking bundle's Node to read it.
+- **Fixed in:** — (HB-1808, unreleased)
+- **Code:** `scripts/link-cli.sh` — `add_cli_to_path`; `scripts/uninstall.sh` — `agent_names`
+
+### Linking or uninstalling stops because the checkout path contains a newline
+
+- **Check:** From the checkout, run `printf '%q\n' "$PWD"` in Bash and look for a newline escape in the printed path.
+- **Cause:** Shell command substitution dropped trailing newlines. A checkout whose name ended in a newline could select a sibling's helpers or write a launcher for that sibling.
+- **Fix:** Use a checkout path without a newline. Verify the service's install directory before retrying uninstall.
+- **Fixed in:** — (HB-1808, unreleased). Both scripts refuse a newline in their invoking checkout path before changing files. Uninstall also checks the selected service directory. On macOS, it reads the arguments from each service and backup plist. An unreadable job, or jobs pointing to different checkouts, stop uninstall before it unloads anything; inspect the files in `~/Library/LaunchAgents` with `plutil -p`, and unload and remove a job no install uses any more before retrying. A job whose checkout is gone is not counted as the service's install (as with a systemd unit): uninstall says so and goes on with the clone it is in.
+- **Code:** `scripts/link-cli.sh`, `scripts/uninstall.sh`
+
 ### An upgrade fetched OpenClaw, but agents still rebuild on the old one
 - **Symptom:** an upgrade printed `The runtime image here carries OpenClaw X; this release's default is Y — fetching it…`, but agents still rebuild on the old OpenClaw, or a custom image went back a version.
 - **Check:** `grep -E '^[[:space:]]*HATCHABOT_IMAGE(_REGISTRY)?[[:space:]]*=' .env` names an image or mirror, and its openclaw-version label shows the old version.
@@ -836,3 +868,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** before upgrading, write the earlier rollback's time back by hand: `printf '%s\n' <time> > <database>.rolled-back`; after upgrading, nothing.
 - **Fixed in:** `v2.192.0` (HB-1455).
 - **Code:** `scripts/upgrade-helpers.sh` (for `scripts/upgrade.sh` and `scripts/deploy-release.sh`) — `mark_rolled_back`, `unmark_rolled_back`; `scripts/restart.sh` — `mark_rolled_back`, `onto_upgrade_target`
+
+### The CLI cannot change to the install directory after an AgentClaw migration
+
+- **Check:** Run the migrated CLI from another directory and compare the path in its Bash `cd` error with the install directory. Look for literal dollar signs in the home directory.
+- **Cause:** The installed launcher expanded shell syntax in the directory name each time it started.
+- **Fix:** Regenerate the launcher with the corrected migration script. It writes the install directory as a literal Bash word and forwards the CLI arguments.
+- **Fixed in:** — (HB-1804, unreleased)
+- **Code:** `scripts/migrate-rename-host.sh`

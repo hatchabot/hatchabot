@@ -106,7 +106,7 @@ said_kind() {
       # unless this user may not write it either (a record of the install's
       # made read-only), as a redirection's would be.
       *": line "[0-9]*": "*": Permission denied"*)
-        p="${line%: Permission denied*}"; p="${p##*: }"
+        p="$(said_path "$line")"
         case "$p" in
           /*) ;;
           *) p="$PWD/$p" ;;
@@ -152,7 +152,9 @@ said_path() {
   # Not a warning's (said_kind): gyp's WARN names its dev dir, though the step
   # may fail for another reason.
   t="$(printf '%s\n' "$1" | grep -vE '(^| )WARN |npm warn |[Ww]arning: ' || true)"
-  p="$(printf '%s\n' "$t" | sed -nE -e "/$w/s/.*'([^']+)'.*/\\1/p" -e "/$w/s/.*\"([^\"]+)\".*/\\1/p" | sed -n 1p)"
+  # Bash supplies a line-number prefix, so the path between it and the errno can contain spaces.
+  p="$(printf '%s\n' "$t" | sed -nE -e 's/^.*: line [0-9]+: ((cd|pushd|popd): )?(.+): ([Pp]ermission denied|[Rr]ead-only file system)$/\3/p' -e t \
+    -e "/$w/s/.*'([^']+)'.*/\\1/p" -e "/$w/s/.*\"([^\"]+)\".*/\\1/p" | sed -n 1p)"
   [ -n "$p" ] || p="$(printf '%s\n' "$t" | sed 's/^/ /' | sed -nE 's/.*[[:space:]]([^[:space:]:]*[/.][^[:space:]:]*): ([Pp]ermission denied|[Rr]ead-only file system).*/\1/p' | sed -n 1p)"
   printf '%s\n' "$p"
 }

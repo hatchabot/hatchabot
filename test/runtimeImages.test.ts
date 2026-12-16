@@ -1,19 +1,23 @@
-import { describe, expect, it } from 'vitest';
-import { testWorld } from './helpers/testWorld.js';
+import { buildRelease } from '../src/openclaw/releaseLabel.mjs';
+import { expectedBuild, releaseLabels } from './fixtures/openclawReleases.js';
+import { describe, expect, it, vi } from 'vitest';
+import { APP_DEFAULT, testWorld } from './helpers/testWorld.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { needsSharedEmbedder } from '../src/orchestrator/machines/buildFailure.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fixtureBin, readerHome, scriptEnv } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // Runtime tab (v1.2.0): fleet image inventory, promote, base build, classes
 // carrying an image, and the 🧪 trial flag.
 
 const OWNER = 'user-owner';
+const dockerfileRelease = buildRelease(/^ARG OPENCLAW_VERSION=(\S+)/m.exec(readFileSync('docker/Dockerfile.runtime', 'utf8'))![1])!;
 const as = { 'x-hatchabot-owner': OWNER };
 
-async function world(buildBase?: (o: { version?: string; candidate: boolean; logPath: string; engine?: 'none' }) => Promise<{ ok: boolean; error?: string }>) {
+async function world(buildBase?: typeof APP_DEFAULT | ((o: { version?: string; candidate: boolean; logPath: string; engine?: 'none' | 'baked' }) => Promise<{ ok: boolean; error?: string }>)) {
   const { store, provider, f, register } = testWorld();
   provider.tags = [
     { tag: 'hatchabot-runtime:latest', imageId: 'img-A' },
@@ -29,8 +33,8 @@ async function world(buildBase?: (o: { version?: string; candidate: boolean; log
     store.insertAgent({ id, ownerId: OWNER, name, slug: name.toLowerCase(), state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
     store.setAgentRuntimeRef(id, runtimeRef); store.setAgentState(id, 'RUNNING');
   }
-  await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any, ...(buildBase ? { buildBase } : {}) });
-  return { store, provider, f };
+  const routes = await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any, ...(buildBase ? { buildBase } : {}) });
+  return { store, provider, f, routes };
 }
 
 describe('GET /v1/runtime/images', () => {
@@ -352,6 +356,35 @@ describe('image history + delete', () => {
 });
 
 describe('POST /v1/runtime/build', () => {
+  it('a refused historical claim and result retry leave a newer build running', async () => {
+    let release!: (r: { ok: boolean }) => void;
+    const { store, provider, f, routes } = await world(() => new Promise(r => { release = r; }));
+    const build = () => f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { candidate: true, version: '2026.7.9' } });
+    store.insertOperation({ id: 'old-build', agentId: null, hostId: 'h1', kind: 'base-build', bootId: 'old', status: 'running',
+      requestedAt: 'then', updatedAt: 'then', params: { tag: 'candidate', latest: 'fleet:latest' } });
+    const update = store.updateOperation.bind(store);
+    let refuse = 'running';
+    vi.spyOn(store, 'updateOperation').mockImplementation((id, patch) => {
+      if (id === 'old-build' && patch.status === refuse) throw new Error('fixture refused write');
+      return update(id, patch);
+    });
+    vi.spyOn(provider, 'inspectImage').mockResolvedValue({ id: 'same', labels: {}, layers: [], user: 'node' });
+    try {
+      await routes.resumeOperations();
+      expect(store.getOperation('old-build')?.status).toBe('interrupted');
+      expect((await build()).statusCode).toBe(202);
+      refuse = 'succeeded';
+      const timer = routes.startOperationRetryLoop(5);
+      try {
+        await vi.waitFor(() => expect(store.getOperation('old-build')?.status).toBe('running'));
+        expect((await build()).statusCode).toBe(409);
+        refuse = '';
+        await vi.waitFor(() => expect(store.getOperation('old-build')?.status).toBe('succeeded'));
+        expect((await build()).statusCode).toBe(409);
+      } finally { clearInterval(timer); }
+    } finally { release?.({ ok: true }); await routes.stop(); await f.close(); }
+  });
+
   it('runs the base build through the hook, reports progress and refuses a second concurrent build', async () => {
     let release!: (r: { ok: boolean }) => void;
     const { f } = await world(() => new Promise((r) => { release = r; }));
@@ -429,17 +462,27 @@ describe('POST /v1/runtime/build', () => {
     expect(builds).toBe(0);
   });
 
+  it('the CLI post-build check retains the selected engine when inspection loses the label', async () => {
+    const { f, provider } = await world();
+    provider.currentImageInfo = async () => ({});
+    for (const [version, engine] of [['2026.9.8', undefined], ['2026.9.8', 'none'], ['2026.7.1', 'none']] as const) {
+      const query = new URLSearchParams({ tag: 'hatchabot-runtime:' + version, version, built: '1' });
+      if (engine) query.set('engine', engine);
+      const r = await f.inject({ url: '/v1/runtime/build/check?' + query, headers: as });
+      expect(r.json()).toMatchObject({ built: true, refused: expect.stringContaining('shared service is off') });
+    }
+  });
   it('GET /v1/runtime/build/check?built=1 asks what a default build is asked as it ends: an engine-free image with the shared service off, agents it would strand, not the pins (HB-1450 review)', async () => {
     const { f, store, provider } = await world(async () => ({ ok: true }));
     const check = async (q: string) => (await f.inject({ method: 'GET', url: `/v1/runtime/build/check?${q}`, headers: as })).json();
     // Kitchen pinned to the tag it built: its tag names the new image by now, so no refusal.
-    store.setAgentImage('a1', 'hatchabot-runtime:2026.9.4');
-    expect(await check('tag=hatchabot-runtime%3A2026.9.4&version=2026.9.4')).toEqual({ refused: expect.stringMatching(/is pinned by Kitchen/) });
+    store.setAgentImage('a1', 'hatchabot-runtime:2026.7.1-2');
+    expect(await check('tag=hatchabot-runtime%3A2026.7.1-2&version=2026.7.1-2')).toEqual({ refused: expect.stringMatching(/is pinned by Kitchen/) });
     // Said to be the once-built answer: a service from before it answers the check above, which the CLI does not take.
-    expect(await check('tag=hatchabot-runtime%3A2026.9.4&version=2026.9.4&built=1')).toEqual({ refused: null, built: true });
+    expect(await check('tag=hatchabot-runtime%3A2026.7.1-2&version=2026.7.1-2&built=1')).toEqual({ refused: null, built: true });
     // Built engine-free, with the shared memory service off: no agent could be built on it.
     provider.imageEmbedEngine = 'none';
-    expect(await check('tag=hatchabot-runtime%3A2026.9.4&version=2026.9.4&built=1')).toEqual({ refused: 'it has no memory search engine of its own and the shared service is off, so no agent could be built on it. It is kept as hatchabot-runtime:2026.9.4: turn the service on (Settings → Hosts), then promote it.', built: true });
+    expect(await check('tag=hatchabot-runtime%3A2026.7.1-2&version=2026.7.1-2&built=1')).toEqual({ refused: 'it has no memory search engine of its own and the shared service is off, so no agent could be built on it. It is kept as hatchabot-runtime:2026.7.1-2: turn the service on (Settings → Hosts), then promote it.', built: true });
     // The check before the build does not ask that: the image is not built yet.
     store.setAgentImage('a1', null);
     expect(await check('tag=hatchabot-runtime%3A2026.9.4&version=2026.9.4')).toEqual({ refused: null });
@@ -598,17 +641,109 @@ describe('POST /v1/runtime/build', () => {
     const ok = await f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { version: '2026.7.1-2' } });
     expect(ok.statusCode).toBe(202); expect(ok.json().engine).toBe('baked');
     await new Promise((r) => setTimeout(r, 10));
-    expect(seen[0]?.engine).toBeUndefined();
+    expect(seen[0]?.engine).toBe('baked');
+  });
+
+  it('builds each concrete candidate with its release engine and requires shared search for engine-free images', async () => {
+    for (const row of releaseLabels) {
+      const { label } = row;
+      const { release, engine } = expectedBuild(row, dockerfileRelease, needsSharedEmbedder(dockerfileRelease) ? 'none' : 'baked');
+      for (const shared of [false, true]) {
+        vi.stubEnv('HATCHABOT_EMBED_URL', shared ? 'http://embedder.example.invalid' : '');
+        try {
+          const started: Array<{ version?: string; engine?: string }> = [];
+          const { f } = await world(async o => { started.push(o); return { ok: true }; });
+          const r = await f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { version: label, candidate: true, engine: 'baked' } });
+          if (!release || (engine === 'none' && !shared)) {
+            expect(r.statusCode, label).toBe(400);
+            if (release) expect(r.json().error).toContain('shared memory search service');
+            expect(started).toEqual([]);
+          } else {
+            expect(r.statusCode, label).toBe(202);
+            expect(r.json()).toMatchObject({ version: release, engine });
+            await until('the stub build to start', () => started.length === 1);
+            expect(started[0]?.version).toBe(release);
+            expect(started[0]?.engine ?? 'baked').toBe(engine);
+          }
+        } finally { vi.unstubAllEnvs(); }
+      }
+    }
+  });
+
+  it('keeps the checked engine requirement through promotion when the image label is unavailable', async () => {
+    vi.stubEnv('HATCHABOT_EMBED_URL', 'http://search.example.invalid');
+    try {
+      let finish!: (r: { ok: boolean }) => void;
+      const { f, provider } = await world(() => new Promise(resolve => { finish = resolve; }));
+      const r = await f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { candidate: false } });
+      expect(r.statusCode).toBe(202);
+      vi.stubEnv('HATCHABOT_EMBED_URL', '');
+      provider.currentImageInfo = async () => ({});
+      finish({ ok: true });
+      const state = await until('the default build to finish', async () => {
+        const result = (await f.inject({ method: 'GET', url: '/v1/runtime/build', headers: as })).json();
+        return !result.running && result;
+      });
+      expect(state.error).toContain('shared service is off');
+      expect(provider.tagged).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('promotes the release and engine approved for the build even with conflicting service settings', async () => {
+    const root = readerHome('hb-approved-build-');
+    const dirs = [root];
+    const savedEnv = process.env;
+    try {
+      const bin = fixtureBin(root, dirs);
+      // The settings vitest.config.ts gives every test, which a whole new env would drop.
+      const given = Object.fromEntries((['HATCHABOT_ALLOW_OWNER_HEADER', 'HATCHABOT_OPS_PORT', 'HATCHABOT_BACKUP_DIR', 'TZ'] as const)
+        .flatMap((k) => savedEnv[k] === undefined ? [] : [[k, savedEnv[k]!]]));
+      process.env = scriptEnv(root, bin, { VITEST: 'true', HATCHABOT_DB: join(root, 'data', 'fixture.sqlite'), ...given,
+        HATCHABOT_EMBED_URL: 'http://search.example.invalid', OPENCLAW_VERSION: '2026.7.1', EMBED_ENGINE: 'none' });
+      writeFileSync(join(bin, 'bash'), `#!/bin/sh
+[ "$1" = scripts/build-runtime-image.sh ] || exit 2
+printf '%s\\n' "$OPENCLAW_VERSION" "$EMBED_ENGINE" "$NO_LATEST" > "$HOME/build-inputs"
+tag="$HATCHABOT_IMAGE_REPO:$OPENCLAW_VERSION"
+if [ "$EMBED_ENGINE" = none ] && [ "$OPENCLAW_VERSION" = 2026.7.99 ]; then tag="$tag-lite"; fi
+printf '%s' "$tag" > "$HOME/built-tag"
+`, { mode: 0o700 });
+      for (const version of [undefined, '2026.7.99']) {
+        const engine = version ? 'baked' : 'none';
+        const expected = version ?? dockerfileRelease;
+        const tag = 'hatchabot-runtime:' + expected;
+        const { f, provider } = await world(APP_DEFAULT);
+        const promote = provider.tagImage.bind(provider);
+        provider.tagImage = async (from, to) => {
+          const built = readFileSync(join(root, 'built-tag'), 'utf8');
+          provider.tags.push({ tag: built, imageId: 'img-built' });
+          return promote(from, to);
+        };
+        try {
+          const r = await f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { version, candidate: false } });
+          expect(r.json()).toMatchObject({ version: expected, engine });
+          const outcome = await until('the spawned build to finish', async () => {
+            const state = (await f.inject({ url: '/v1/runtime/build', headers: as })).json();
+            return !state.running && state;
+          });
+          expect(outcome.ok, outcome.error).toBe(true);
+          expect(readFileSync(join(root, 'build-inputs'), 'utf8').trimEnd().split('\n')).toEqual([expected, engine, '1']);
+          expect(provider.tagged).toEqual([[tag, 'hatchabot-runtime:latest']]);
+          expect(provider.tags.find(t => t.tag === 'hatchabot-runtime:latest')?.imageId).toBe('img-built');
+        } finally { await f.close(); }
+      }
+    } finally {
+      process.env = savedEnv;
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("a build with no version is judged by the Dockerfile's OpenClaw, which it builds (HB-1185)", async () => {
     const seen: Array<{ version?: string; engine?: string }> = [];
     const { f } = await world(async (o) => { seen.push(o); return { ok: true }; });
-    const dockerfile = /^ARG OPENCLAW_VERSION=(\S+)/m.exec(readFileSync('docker/Dockerfile.runtime', 'utf8'))![1]!;
-    expect(needsSharedEmbedder(dockerfile)).toBe(true); // the release builds 2026.8+
+    expect(needsSharedEmbedder(dockerfileRelease)).toBe(true); // the release builds 2026.8+
     const none = await f.inject({ method: 'POST', url: '/v1/runtime/build', headers: as, payload: { candidate: true } });
     expect(none.statusCode).toBe(400);
-    expect(none.json().error).toBe(`OpenClaw ${dockerfile} has no memory search engine of its own to bake, so its agents need the shared memory search service: start it first (Settings → Hosts).`);
+    expect(none.json().error).toBe(`OpenClaw ${dockerfileRelease} has no memory search engine of its own to bake, so its agents need the shared memory search service: start it first (Settings → Hosts).`);
     await new Promise((r) => setTimeout(r, 10));
     expect(seen).toEqual([]);
   });

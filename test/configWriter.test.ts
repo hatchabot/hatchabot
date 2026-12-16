@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fixtureBin, fixtureToolPath, readerHome, readerOptions, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 import { runInNewContext } from 'node:vm';
 import {
   batchConfigCommands,
@@ -49,6 +49,24 @@ describe('batchConfigCommands', () => {
     ]);
     // agents add must still sit between them: config order is load-bearing
     expect(batched.map((c) => c.argv[0])).toEqual(['config', 'agents', 'config']);
+  });
+
+  it.each(['null', '[1]', '{"garden":1}'])('preserves the exact JSON-looking model %s alongside typed settings', model => {
+    const digits = '1234567890'.repeat(3);
+    const cmds = batchConfigCommands(buildConfigCommands({
+      agentId: 'a1', authMode: 'api-key', gatewayToken: digits,
+      embed: { token: 'false', model, baseUrl: 'http://example.invalid/v1' },
+      telegram: { accountId: 'garden', botToken: 'fixture', dmPolicy: 'pairing', allowFrom: [] },
+    }));
+    const entries = cmds.filter(c => c.argv[2] === '--batch-json')
+      .flatMap(c => JSON.parse(c.argv[3]!) as Array<{ path: string; value: unknown }>);
+    expect(Object.fromEntries(entries.map(e => [e.path, e.value]))).toMatchObject({
+      'gateway.auth.token': digits,
+      'agents.defaults.memorySearch.remote.apiKey': 'false',
+      'agents.defaults.memorySearch.model': model,
+      'channels.telegram.enabled': true,
+      'channels.telegram.mediaMaxMb': 50,
+    });
   });
 
   it('keeps a stdin command (paste-token) separate and marks the batch sensitive', () => {
@@ -184,7 +202,7 @@ describe('the initial Talk owner', () => {
   });
 
   it('delivers the narrow patch through stdin without replacing the Talk object', () => {
-    const home = mkdtempSync(join(tmpdir(), 'hb-talk-seed-'));
+    const home = readerHome('hb-talk-seed-');
     try {
       const bin = join(home, 'bin'); mkdirSync(bin);
       symlinkSync(process.execPath, join(bin, 'node'));
@@ -192,8 +210,7 @@ describe('the initial Talk owner', () => {
       writeFileSync(join(bin, 'openclaw'), '#!/usr/bin/env node\n' +
         'const fs = require("node:fs"); fs.writeFileSync(process.env.HB_TEST_CAPTURE, JSON.stringify({argv:process.argv.slice(2), input:JSON.parse(fs.readFileSync(0,"utf8"))}));\n', { mode: 0o755 });
       const result = spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${seedInvocation(talkCommand(build('2026.9.8'))!)}`], {
-        encoding: 'utf8', env: { HOME: home, PATH: bin, HB_TEST_CAPTURE: capture,
-          GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
+        ...readerOptions(home), env: scriptEnv(home, bin, { HB_TEST_CAPTURE: capture }),
       });
       expect(result.status, result.stderr).toBe(0);
       expect(JSON.parse(readFileSync(capture, 'utf8'))).toEqual({ argv: ['config', 'patch', '--stdin'], input: { talk: { agentId: 'recipe' } } });
@@ -279,7 +296,7 @@ describe('buildConfigCommands multi-model', () => {
       gatewayToken: 'gw-secret-token',
     });
     expect(argFor(cmds, 'gateway.auth.mode')).toBe('token');
-    expect(argFor(cmds, 'gateway.auth.token')).toBe('gw-secret-token');
+    expect(JSON.parse(argFor(cmds, 'gateway.auth.token')!)).toBe('gw-secret-token');
     expect(argFor(cmds, 'gateway.bind')).toBe('auto');
     // page origin varies (localhost/tailnet/LAN) — token is the real gate
     expect(argFor(cmds, 'gateway.controlUi.allowedOrigins')).toBe('["*"]');
@@ -391,14 +408,14 @@ describe('group-chat access (GroupAccess → openclaw config)', () => {
   });
 
   it("'room' opens exactly ONE bound chat, mention-gated — never channel-wide", () => {
-    const cmds = buildConfigCommands(tg({ mode: 'room', roomId: '-1001234567890' }));
+    const cmds = buildConfigCommands(tg({ mode: 'room', roomId: '-103' }));
     expect(argFor(cmds, 'channels.telegram.groupPolicy')).toBe('allowlist'); // channel stays closed
     const groups = JSON.parse(argFor(cmds, 'channels.telegram.groups')!);
-    expect(groups).toEqual({ '-1001234567890': { groupPolicy: 'allowlist', requireMention: true } }); // admitted people only, since 2026-09-25
+    expect(groups).toEqual({ '-103': { groupPolicy: 'allowlist', requireMention: true } }); // admitted people only, since 2026-09-25
   });
 
   it("'room' with nobody admitted yet is written closed (2026-09-25)", () => {
-    const cmds = buildConfigCommands({ ...tg({ mode: 'room', roomId: '-1001234567890' }), telegram: { ...tg({ mode: 'room', roomId: '-1001234567890' }).telegram, allowFrom: [] } });
+    const cmds = buildConfigCommands({ ...tg({ mode: 'room', roomId: '-103' }), telegram: { ...tg({ mode: 'room', roomId: '-103' }).telegram, allowFrom: [] } });
     expect(argFor(cmds, 'channels.telegram.groupPolicy')).toBe('disabled');
     expect(JSON.parse(argFor(cmds, 'channels.telegram.groups')!)).toEqual({});
   });
@@ -595,16 +612,16 @@ describe('channel plugins on an npm-install image (2026.8+ trust model)', () => 
     // `openclaw` that records its calls. Before the fix, a volume that had
     // never had the plugin made the probe's `cat` fail, and `pipefail` +
     // `set -e` ended the seed on that line — every first Discord attach.
-    const home = mkdtempSync(join(tmpdir(), 'hb-seed-'));
+    const home = readerHome('hb-seed-');
     try {
       const opt = join(home, 'opt'); mkdirSync(join(opt, 'plugins/discord/node_modules/@openclaw/discord'), { recursive: true });
       writeFileSync(join(opt, 'plugins/discord/node_modules/@openclaw/discord/package.json'), JSON.stringify({ version: '2026.9.6' }));
       mkdirSync(join(home, 'bin')); const calls = join(home, 'calls');
-      writeFileSync(join(home, 'bin/openclaw'), `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(calls)}\necho "Installed plugin: discord"\n`, { mode: 0o755 });
+      writeFileSync(join(home, 'bin/openclaw'), `#!/usr/bin/env bash\necho "$*" >> ${shellWord(calls)}\necho "Installed plugin: discord"\n`, { mode: 0o755 });
       const line = buildConfigCommands({ ...base, channelPlugins: ['discord'], pluginInstall: 'npm', discord: { token: 't', applicationId: 'a', allowFrom: [], rooms: { mode: 'off' } } })
         .find((c) => c.rawShell?.includes('@openclaw/discord@$V'))!.rawShell!
-        .replaceAll('/opt/hatchabot', opt).replaceAll('/home/node', home);
-      const run = () => spawnSync('bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { encoding: 'utf8', env: { ...process.env, PATH: `${join(home, 'bin')}:${process.env.PATH}` } });
+        .replaceAll('/opt/hatchabot', () => './opt').replaceAll('/home/node', () => '.');
+      const run = () => spawnSync('bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { ...readerOptions(home), env: scriptEnv(home, `${join(home, 'bin')}:${dirname(process.execPath)}:/usr/bin:/bin`) });
       // Never installed: the seed goes on, and the install ran.
       let r = run();
       expect(r.status).toBe(0); expect(r.stdout).toContain('seed-continues');
@@ -648,22 +665,26 @@ describe('channel plugins on an npm-install image (2026.8+ trust model)', () => 
     expect(buildConfigCommands({ ...base, openclawVersion: '2026.7.1-2', bakedPlugins: ['brave'] }).some((c) => c.rawShell?.includes('brave-plugin'))).toBe(false);
   });
   it('brave is reinstalled only when the copy on the volume is not the baked version (review, 2026-09-29)', () => {
-    const home = mkdtempSync(join(tmpdir(), 'hb-seed-'));
+    const home = readerHome('hb-seed-');
     try {
       const opt = join(home, 'opt'); mkdirSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin'), { recursive: true });
       writeFileSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin/package.json'), JSON.stringify({ version: '2026.9.6' }));
       // A confined PATH: the stub openclaw plus only the tools the line uses.
       const bin = join(home, 'bin'); mkdirSync(bin); const calls = join(home, 'calls'); writeFileSync(calls, '');
-      writeFileSync(join(bin, 'openclaw'), `#!/bin/sh\necho "$*" >> ${JSON.stringify(calls)}\necho "Installed plugin: brave"\n`, { mode: 0o755 });
-      for (const tool of ['node', 'ls', 'tail']) {
-        const real = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
-        symlinkSync(real, join(bin, tool));
-      }
+      writeFileSync(join(bin, 'openclaw'), `#!/bin/sh\necho "$*" >> ${shellWord(calls)}\necho "Installed plugin: brave"\n`, { mode: 0o755 });
+      const startup = join(home, 'bash-startup'), marker = join(home, 'discovery-started-bash');
+      writeFileSync(startup, `: > ${shellWord(marker)}\n`);
+      vi.stubEnv('BASH_ENV', startup);
+      try {
+        for (const tool of ['node', 'ls', 'tail']) {
+          symlinkSync(systemTool(tool), join(bin, tool));
+        }
+        expect(existsSync(marker)).toBe(false);
+      } finally { vi.unstubAllEnvs(); }
       const line = buildConfigCommands({ ...base, pluginInstall: 'npm', bakedPlugins: ['duckduckgo', 'brave'] })
         .find((c) => c.rawShell?.includes('@openclaw/brave-plugin@$V'))!.rawShell!
-        .replaceAll('/opt/hatchabot', opt).replaceAll('/home/node', home);
-      const run = () => spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { encoding: 'utf8',
-        env: { PATH: bin, HOME: home, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' } });
+        .replaceAll('/opt/hatchabot', () => './opt').replaceAll('/home/node', () => '.');
+      const run = () => spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { ...readerOptions(home), env: scriptEnv(home, bin) });
       // Never had brave: nothing to move.
       let r = run();
       expect(r.stdout).toContain('seed-continues'); expect(readFileSync(calls, 'utf8')).toBe('');
@@ -681,7 +702,7 @@ describe('channel plugins on an npm-install image (2026.8+ trust model)', () => 
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
   it('an agent with a Brave key gets the plugin installed on a volume that has none, and a failed install ends the seed (HB-1597)', () => {
-    const home = mkdtempSync(join(tmpdir(), 'hb-seed-'));
+    const home = readerHome('hb-seed-');
     try {
       const opt = join(home, 'opt'); mkdirSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin'), { recursive: true });
       writeFileSync(join(opt, 'plugins/brave/node_modules/@openclaw/brave-plugin/package.json'), JSON.stringify({ version: '2026.9.8' }));
@@ -689,16 +710,15 @@ describe('channel plugins on an npm-install image (2026.8+ trust model)', () => 
       const proj = join(home, '.openclaw/npm/projects/openclaw-brave-plugin-ab12__openclaw-generation__g-1/node_modules/@openclaw/brave-plugin');
       // A stand-in openclaw: it says what it was asked, and installs the version asked for unless told to fail.
       writeFileSync(join(bin, 'openclaw'), `#!/bin/sh
-echo "$*" >> ${JSON.stringify(calls)}
-[ -f ${JSON.stringify(join(home, 'install-fails'))} ] && { echo "npm error: cache miss"; exit 1; }
-mkdir -p ${JSON.stringify(proj)}
+echo "$*" >> ${shellWord(calls)}
+[ -f ${shellWord(join(home, 'install-fails'))} ] && { echo "npm error: cache miss"; exit 1; }
+mkdir -p ${shellWord(proj)}
 V=$(echo "$3" | sed 's/.*@//')
-printf '{"version":"%s"}' "$V" > ${JSON.stringify(join(proj, 'package.json'))}
+printf '{"version":"%s"}' "$V" > ${shellWord(join(proj, 'package.json'))}
 echo "Installed plugin: brave"
 `, { mode: 0o755 });
-      for (const tool of ['node', 'ls', 'tail', 'mkdir', 'sed', 'printf']) {
-        const real = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
-        if (real.startsWith('/')) symlinkSync(real, join(bin, tool));
+      for (const tool of ['node', 'ls', 'tail', 'mkdir', 'sed']) {
+        symlinkSync(systemTool(tool), join(bin, tool));
       }
       const cmds = buildConfigCommands({ ...base, pluginInstall: 'npm', bakedPlugins: ['duckduckgo', 'brave'], needsBrave: true });
       const cmd = cmds.find((c) => c.rawShell?.includes('@openclaw/brave-plugin@$V'))!;
@@ -707,9 +727,8 @@ echo "Installed plugin: brave"
       expect(cmd.rawShell!.trimEnd().endsWith('|| true')).toBe(false);
       expect(cmd.rawShell).not.toMatch(/BRAVE_API_KEY/);
       expect(cmds.indexOf(cmd)).toBeGreaterThan(cmds.findIndex((c) => c.rawShell?.includes('hb-npm-cache')));
-      const line = cmd.rawShell!.replaceAll('/opt/hatchabot', opt).replaceAll('/home/node', home);
-      const run = () => spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { encoding: 'utf8',
-        env: { PATH: bin, HOME: home, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' } });
+      const line = cmd.rawShell!.replaceAll('/opt/hatchabot', () => './opt').replaceAll('/home/node', () => '.');
+      const run = () => spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { ...readerOptions(home), env: scriptEnv(home, bin) });
       // A volume that never had Brave: installed, at the baked version.
       let r = run();
       expect(r.status, r.stderr).toBe(0);
@@ -774,7 +793,7 @@ describe('command owners (2026-09-29)', () => {
 describe('seed lines keep secrets off command lines', () => {
   // Built at run time: nothing here should look like a real credential.
   const BOT = ['made', 'up', 'bot', 'secret'].join('-');
-  const GW = ['made', 'up', 'gateway', 'secret'].join('-');
+  const GW = '1234567890'.repeat(3);
   const OPS = ['made', 'up', 'ops', 'secret'].join('-');
   const SETUP = ['made', 'up', 'setup', 'secret'].join('-');
   const patch = {
@@ -804,48 +823,56 @@ describe('seed lines keep secrets off command lines', () => {
       for (const secret of [BOT, GW, OPS, SETUP]) expect(call.split('||')[0]).not.toContain(secret);
     }
     // The batch with the tokens really is a batch-file run now.
-    expect(cmds.filter((c) => c.sensitive && !c.stdin).every((c) => seedInvocation(c).includes('--batch-file "$__hb_f"'))).toBe(true);
+    expect(cmds.filter((c) => c.sensitive && !c.stdin).every((c) => seedInvocation(c).includes('--batch-file "/proc/$BASHPID/fd/3"'))).toBe(true);
   });
 
   it('runs: openclaw gets only a file path, the file holds the batch, and it is gone after — success or failure', () => {
-    const home = mkdtempSync(join(tmpdir(), 'hb-seed-'));
+    const home = readerHome('hb-seed-');
+    const cleanup = [home];
     try {
-      const bin = join(home, 'bin'); mkdirSync(bin); mkdirSync(join(home, 'tmp'));
-      const argvLog = join(home, 'argv'), files = join(home, 'files');
-      writeFileSync(argvLog, ''); writeFileSync(files, '');
-      // The stub records its argv, and the content of any --batch-file it is handed.
-      writeFileSync(join(bin, 'openclaw'), `#!/bin/bash
-echo "$*" >> ${JSON.stringify(argvLog)}
-prev=""; for a in "$@"; do if [ "$prev" = "--batch-file" ]; then cat "$a" >> ${JSON.stringify(files)}; echo >> ${JSON.stringify(files)}; echo "$a" >> ${JSON.stringify(join(home, 'paths'))}; fi; prev="$a"; done
-[ -f ${JSON.stringify(join(home, 'fail'))} ] && exit 3
-exit 0
-`, { mode: 0o755 });
-      for (const tool of ['mktemp', 'rm', 'cat']) {
-        const real = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
-        symlinkSync(real, join(bin, tool));
-      }
-      const cmds = batchConfigCommands(buildConfigCommands(patch as never)).filter((c) => c.sensitive && !c.stdin);
+      const bin = fixtureBin(home, cleanup);
+      const tools = fixtureToolPath(bin, []);
+      mkdirSync(join(home, 'tmp'));
+      writeFileSync(join(home, 'openclaw.cjs'), `
+const fs = require('node:fs');
+const argv = process.argv.slice(2), file = argv[3];
+const entry = { argv, batch: JSON.parse(fs.readFileSync(file, 'utf8')), links: fs.statSync(file).nlink };
+fs.appendFileSync('calls', JSON.stringify(entry) + '\\n');
+if (fs.existsSync('kill-writer')) {
+  if (file !== '/proc/' + process.ppid + '/fd/3') throw new Error('Unexpected fixture writer');
+  fs.writeFileSync('killed-path', file);
+  process.kill(process.ppid, 'SIGKILL');
+}
+if (fs.existsSync('fail')) process.exit(3);
+`);
+      const cmds = batchConfigCommands(buildConfigCommands(patch as never)).filter(c => c.sensitive && !c.stdin);
       expect(cmds.length).toBeGreaterThan(0);
-      const script = cmds.map(seedInvocation).join('\n');
-      const run = () => spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${script}\necho seed-continues`], { encoding: 'utf8',
-        env: { PATH: bin, HOME: home, TMPDIR: join(home, 'tmp') } });
-      let r = run();
-      expect(r.stdout, r.stderr).toContain('seed-continues');
-      const argv = readFileSync(argvLog, 'utf8');
-      for (const secret of [BOT, GW, OPS]) expect(argv).not.toContain(secret);
-      expect(argv).toMatch(/^config set --batch-file \S+ --replace$/m);
-      const written = readFileSync(files, 'utf8').trim().split('\n').flatMap((l) => JSON.parse(l) as Array<{ path: string; value: unknown }>);
+      const script = cmds.map(seedInvocation).join('\n')
+        .replaceAll('/usr/local/bin/node /usr/local/bin/openclaw', '"$FIXTURE_NODE" openclaw.cjs')
+        .replaceAll('/tmp/hb-config.', './tmp/hb-config.');
+      writeFileSync(join(home, 'seed.sh'), `set -euo pipefail\n${script}\necho seed-continues\n`, { mode: 0o600 });
+      const run = () => spawnSync('/bin/bash', ['seed.sh'], { ...readerOptions(home), timeout: 5000, killSignal: 'SIGKILL',
+        env: scriptEnv(home, tools, { FIXTURE_NODE: process.execPath, TMPDIR: join(home, 'missing') }) });
+      const result = run();
+      expect(result.stdout, result.stderr).toContain('seed-continues');
+      const calls = readFileSync(join(home, 'calls'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      for (const { argv, links } of calls) {
+        expect(argv).toEqual(['config', 'set', '--batch-file', expect.stringMatching(/^\/proc\/\d+\/fd\/3$/), '--replace']);
+        expect(links).toBe(0);
+      }
+      const written = calls.flatMap(c => c.batch);
       expect(JSON.stringify(written)).toContain(BOT);
-      expect(JSON.stringify(written)).toContain(GW);
-      expect(written.find((e) => e.path === 'mcp.servers.hatchabot')?.value).toMatchObject({ headers: { Authorization: `Bearer ${OPS}` } });
-      expect(spawnSync('/bin/ls', ['-A', join(home, 'tmp')], { encoding: 'utf8' }).stdout).toBe('');
+      expect(written.find(e => e.path === 'gateway.auth.token')?.value).toBe(GW);
+      expect(written.find(e => e.path === 'mcp.servers.hatchabot')?.value).toMatchObject({ headers: { Authorization: `Bearer ${OPS}` } });
       // A failing set ends the seed (set -e) and still leaves no file behind.
       writeFileSync(join(home, 'fail'), '');
-      r = run();
-      expect(r.status).not.toBe(0);
-      expect(r.stdout).not.toContain('seed-continues');
-      expect(spawnSync('/bin/ls', ['-A', join(home, 'tmp')], { encoding: 'utf8' }).stdout).toBe('');
-    } finally { rmSync(home, { recursive: true, force: true }); }
+      expect(run()).toMatchObject({ status: 3, stdout: '' });
+      rmSync(join(home, 'fail'));
+      writeFileSync(join(home, 'kill-writer'), '');
+      expect(run().status).toBe(137);
+      expect(existsSync(readFileSync(join(home, 'killed-path'), 'utf8'))).toBe(false);
+      expect(readdirSync(join(home, 'tmp'))).toEqual([]);
+    } finally { for (const dir of cleanup) rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('a single sensitive set becomes a one-entry batch with the value parsed as the plain form would', () => {

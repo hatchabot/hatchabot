@@ -185,6 +185,10 @@ HATCHABOT_PUBLIC_URL=http://127.0.0.1:${PORT[$u]}"
   tenant "$u" "grep -q '^HATCHABOT_AGENT_MEMORY=' ~/hatchabot/.env && { sed -i '/^HATCHABOT_AGENT_MEMORY=/d' ~/hatchabot/.env; systemctl --user restart hatchabot; }" >/dev/null 2>&1
   # Older releases' setup did not record a non-8080 port for the CLI.
   tenant "$u" "mkdir -p ~/.config/hatchabot; grep -q '^HATCHABOT_URL=' ~/.config/hatchabot/env 2>/dev/null || echo HATCHABOT_URL=http://127.0.0.1:${PORT[$u]} >> ~/.config/hatchabot/env; chmod 600 ~/.config/hatchabot/env" >/dev/null 2>&1
+  # A previous owner setup may have saved its credentials and then failed to restart.
+  if tenant "$u" 'test -s ~/.hb-owner-setup.json'; then
+    tenant "$u" 'systemctl --user start hatchabot' || { bad "$u: saved owner setup is waiting for the tenant service"; continue; }
+  fi
   if tenant "$u" 'systemctl --user is-active hatchabot' 2>/dev/null | grep -q '^active'; then
     ok "$u: installed from $INSTALLER_URL on port ${PORT[$u]} ($(sed -n 's/.*channel [a-z0-9.]* → release \(v[0-9.]*\).*/\1/p' "$OUT/$u-install.log" | sed -n 1p))"
   else
@@ -225,15 +229,20 @@ for i in $(seq 1 "$TENANTS"); do
   else
     # Rootless: the machine's own loopback is every container's too, so even
     # here the first account needs the setup code (v2.89.2). No code, no account.
-    BOOT=$(tenant "$u" "curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{\"username\":\"nobody\",\"password\":\"a-long-password\"}' $B/v1/local-accounts/bootstrap" | tr -d '\r')
-    [ "$BOOT" = 403 ] && ok "$u: first account from localhost without the setup code is refused (rootless)" || bad "$u: bootstrap without a code answered $BOOT, want 403"
-    ACC=$(tenanti "$u" "hbt accounts create owner --host-owner --cli-token --json" 2>/dev/null | grep '^{' | tail -1)
+    if ! tenant "$u" 'test -s ~/.hb-owner-setup.json'; then
+      BOOT=$(tenant "$u" "curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{\"username\":\"nobody\",\"password\":\"a-long-password\"}' $B/v1/local-accounts/bootstrap" | tr -d '\r')
+      [ "$BOOT" = 403 ] && ok "$u: first account from localhost without the setup code is refused (rootless)" || bad "$u: bootstrap without a code answered $BOOT, want 403"
+    fi
+    L file push "$REPO/scripts/shared-host-owner.sh" "$VM/home/$u/shared-host-owner.sh" --uid "${UIDOF[$u]}" --gid "${UIDOF[$u]}" --mode 0700 >/dev/null || { bad "$u: could not stage owner setup"; continue; }
+    ACC=$(tenant "$u" "~/shared-host-owner.sh $B") || { bad "$u: owner setup incomplete; retry on the kept VM"; continue; }
+    ACC=$(printf '%s\n' "$ACC" | grep '^{' | tail -1)
     TOKEN[$u]=$(printf %s "$ACC" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log(JSON.parse(s).cliToken||'')}catch{console.log('')}})")
-    [ -n "${TOKEN[$u]}" ] && ok "$u: owner account + CLI token without a browser" || { bad "$u: hbt accounts create — ${ACC:-no output}"; continue; }
+    [ -n "${TOKEN[$u]}" ] && ok "$u: owner account + CLI token without a browser" || { bad "$u: hbt accounts create returned no CLI token"; continue; }
     # The owner's one-time link to choose a password: the console check signs in with it (a browser needs a session cookie).
     CLAIM=$(printf %s "$ACC" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log(new URL(JSON.parse(s).claimUrl).searchParams.get('claim')||'')}catch{console.log('')}})")
-    [ -n "$CLAIM" ] && tenant "$u" "umask 077; printf %s '$CLAIM' > ~/.hb-owner-claim; rm -f ~/.hb-owner-pw" >/dev/null 2>&1
-    tenanti "$u" "hatchabot login --token ${TOKEN[$u]} --url $B" >/dev/null 2>&1
+    [ -n "$CLAIM" ] && tenant "$u" "umask 077; printf %s '$CLAIM' > ~/.hb-owner-claim && rm -f ~/.hb-owner-pw" >/dev/null 2>&1 || { bad "$u: could not keep the owner claim"; continue; }
+    tenanti "$u" "hatchabot login --token ${TOKEN[$u]} --url $B" >/dev/null 2>&1 || { bad "$u: could not save CLI login"; continue; }
+    tenant "$u" 'rm -f ~/.hb-owner-setup.json'
   fi
 
   # One engine per host (S0b): tenant 2+ get a guest key from tenant 1's service (t1 is signed in by now)

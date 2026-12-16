@@ -303,6 +303,43 @@ exit 0
     expect(facts.swap?.fleet ?? 'off').toBe('off');
   }, 90_000);
 
+  // Empty is the default, as the service and the scripts read it (HB-1731): docker refuses an empty name.
+  it('an empty HATCHABOT_IMAGE and HATCHABOT_PREFIX in the .env are the defaults: the image looked at and the containers counted are hatchabot\'s', async () => {
+    const bin = mkdtempSync(join(dir, 'bin-'));
+    const work = mkdtempSync(join(dir, 'work-'));
+    const log = join(dir, 'docker-empty.log');
+    writeFileSync(log, '');
+    writeFileSync(join(bin, 'docker'), `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(log)}
+case "$1" in
+  --version) printf 'Docker version 99.0\\n' ;;
+  version) printf '99.0|arm64\\n' ;;
+  ps) printf 'hatchabot-kitchen-a1b2c3d4|hatchabot-agents|running\\nmade-up-other-garden-e5f6a7b8|bridge|running\\n' ;;
+  volume) printf 'hatchabot-kitchen-1-vol\\n' ;;
+esac
+exit 0
+`, { mode: 0o755 });
+    writeFileSync(join(work, '.env'), [`PORT=${port}`, 'HATCHABOT_BIND=127.0.0.1', 'HATCHABOT_IMAGE=', 'HATCHABOT_PREFIX=', `HATCHABOT_DB=${join(work, 'service.sqlite')}`, ''].join('\n'));
+    // One agent of this machine, whose volume the Docker has under hatchabot's name (the start's test names it the same).
+    const db = new Database(join(work, 'service.sqlite'));
+    db.exec("CREATE TABLE agents (id TEXT, name TEXT, runtime_ref TEXT, state TEXT, state_reason TEXT); INSERT INTO agents VALUES ('kitchen', 'kitchen', 'docker://hatchabot-kitchen-1', 'RUNNING', NULL)");
+    db.close();
+    const code = `const { gatherFacts } = await import(${JSON.stringify(resolve('src/doctor.ts'))}); process.chdir(${JSON.stringify(work)}); console.log('FACTS ' + JSON.stringify(await gatherFacts()));`;
+    const r = await new Promise<{ stdout: string; stderr: string }>((done) => execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
+      cwd: resolve('.'), encoding: 'utf8', timeout: 60_000,
+      env: { HOME: dir, PATH: bin, HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
+    }, (_err, stdout, stderr) => done({ stdout: String(stdout), stderr: String(stderr) })));
+    const line = r.stdout.split('\n').find((l) => l.startsWith('FACTS '));
+    expect(line, r.stderr).toBeDefined();
+    const facts = JSON.parse(line!.slice('FACTS '.length));
+    const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean);
+    expect(calls.filter((c) => c.startsWith('image inspect')).map((c) => c.split(' ').pop()), calls.join('\n')).toEqual(['hatchabot-runtime:latest']);
+    expect(facts.containers).toMatchObject({ running: 1, total: 1 });
+    // It looked for the agent's volume and found it by that name: nothing said of a Docker without the agents.
+    expect(calls).toContain('volume ls --format {{.Name}}');
+    expect(facts.contextUnrecorded).toBeUndefined();
+  }, 90_000);
+
   // The sixth review: the CLI read the .env, then gatherFacts read it again.
   it('the map the CLI read already is used, not the file read again', async () => {
     const bin = mkdtempSync(join(dir, 'bin-'));
@@ -330,7 +367,7 @@ exit 0
   }, 90_000);
 });
 
-describe('the doctor asks the Docker the service pinned at its start, not the docker CLI\'s current context (HB-1728)', () => {
+describe('the doctor asks the Docker the service runs its agents on, as its start wrote it down, not the docker CLI\'s current context (HB-1728)', () => {
   let dir: string; let server: Server; let port = 0;
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), 'hb-doctor-context-'));

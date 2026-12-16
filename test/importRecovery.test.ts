@@ -41,7 +41,7 @@ describe('resumeImport', () => {
     const d = await destination();
     const provision = d.provider.provision.bind(d.provider);
     d.provider.provision = async (spec) => { await provision(spec); throw new SimulatedCrash(); };
-    await expect(importAgent(d.deps, archive(), { ownerId: OWNER })).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(importAgent(d.deps, archive(), { afterStart: () => {}, ownerId: OWNER })).rejects.toBeInstanceOf(SimulatedCrash);
     const agent = d.store.listAllActiveAgents()[0]!;
     expect(agent.runtimeRef).toBeUndefined();
     const ref = d.provider.runtimeRefFor({ agentId: agent.id, slug: agent.slug });
@@ -54,7 +54,7 @@ describe('resumeImport', () => {
   it('a restart before the first provision: nothing was made, and the undo still finishes', async () => {
     const d = await destination();
     d.provider.provision = async () => { throw new SimulatedCrash(); };
-    await expect(importAgent(d.deps, archive(), { ownerId: OWNER })).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(importAgent(d.deps, archive(), { afterStart: () => {}, ownerId: OWNER })).rejects.toBeInstanceOf(SimulatedCrash);
     const agent = d.store.listAllActiveAgents()[0]!;
     const op = d.store.activeOperationFor(agent.id)!;
     await resumeImport(d.deps, op.id);
@@ -67,7 +67,7 @@ describe('resumeImport', () => {
     const start = d.provider.start.bind(d.provider);
     d.provider.start = async (ref) => { await start(ref); throw new SimulatedCrash(); };
     const repo = { kind: 'git', access: 'ro', mountName: 'homework-notes', repoUrl: 'git@example.invalid:household/notes.git', deployKey: 'fixture-deploy-value' };
-    await expect(importAgent(d.deps, archive({ dataSources: [repo] }), { ownerId: OWNER })).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(importAgent(d.deps, archive({ dataSources: [repo] }), { afterStart: () => {}, ownerId: OWNER })).rejects.toBeInstanceOf(SimulatedCrash);
     const agent = d.store.listAllActiveAgents()[0]!;
     const keyRef = d.store.listDataSources(agent.id)[0]!.secretRef!;
     expect(d.secrets.map.get(keyRef)).toBe('fixture-deploy-value');

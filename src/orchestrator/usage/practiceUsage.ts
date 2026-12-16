@@ -59,12 +59,14 @@ export function recordPracticeUsage(store: Store, agent: Agent, skill: string, s
 /** One practice row as a model's token mix at the time it ran. */
 export interface PracticeMix { model: string; at: number; calls: number; mix: TokenMix; profileId?: string }
 
+/** What practiceMixes reads of the store: the practice rows, nothing else. */
+export type PracticeMixStore = Pick<Store, 'practiceUsageFor'>;
 /**
  * Each agent's practice rows that ran after `fromMs` and by `nowMs`, as token
  * mixes: what the cost badges and the "At API prices" chart add to the
  * agent's own hour buckets, which do not hold them (HB-1246).
  */
-export function practiceMixes(store: Store, agentIds: Iterable<string>, fromMs: number, nowMs: number): Map<string, PracticeMix[]> {
+export function practiceMixes(store: PracticeMixStore, agentIds: Iterable<string>, fromMs: number, nowMs: number): Map<string, PracticeMix[]> {
   const out = new Map<string, PracticeMix[]>();
   if (!Number.isFinite(fromMs)) return out;
   for (const r of store.practiceUsageFor(agentIds, new Date(fromMs).toISOString())) {

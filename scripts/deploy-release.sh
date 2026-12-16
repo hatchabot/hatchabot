@@ -64,8 +64,8 @@ CDPATH= cd -- "$PROD"
 # (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port), schema_work_wait (a start busy with the database).
-HELPERS_BLOB=2fbf23edce86bc87f00067a5bc40c53d65e96816
-SERVICE_ENV_BLOB=9892cb7390d0342a9a8b39dcd15c25fa5a577381
+HELPERS_BLOB=4706e01b200f180a0a4e6ae6b736a81c18b6b1b6
+SERVICE_ENV_BLOB=b29487697d4feed52ad370824b3445f5e08a9f36
 # Read once, to the byte (the x keeps the newlines a $(…) drops at its end),
 # and those bytes judged by their id before they are run.
 for lib in "upgrade-helpers.sh $HELPERS_BLOB upgrade_helpers_end" "service-env.sh $SERVICE_ENV_BLOB service_env_end"; do

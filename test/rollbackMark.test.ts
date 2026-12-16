@@ -145,7 +145,7 @@ describe('the rollback note beside the database (HB-0840)', () => {
       expect(['drop', 'keep'], kind).toContain(fate);
       expect(why.length, kind).toBeGreaterThan(10);
     }
-    expect([...ROLLBACK_DROPS].sort()).toEqual(['budget-pause', 'class-detach', 'download-stop', 'knock-door', 'model-apply', 'ops-tools-restart', 'owner-start', 'setup-purged']);
+    expect([...ROLLBACK_DROPS].sort()).toEqual(['budget-pause', 'class-detach', 'download-stop', 'knock-door', 'model-apply', 'ops-tools-listed', 'ops-tools-restart', 'owner-start', 'setup-purged']);
   });
 
   it('no kind a release has kept holds of leaves AgentHoldKind or HOLDS_AFTER_ROLLBACK without a decision, and each new one is added here (HB-1455)', () => {
@@ -161,7 +161,10 @@ describe('the rollback note beside the database (HB-0840)', () => {
       'bot-handover', // 2.199.0 (HB-1481)
       'owner-start', // HB-1709
       'docker-elsewhere', // HB-1733
-      'setup-purged']; // HB-1733 review 1
+      'setup-purged', // HB-1733 review 1
+      'ops-tools-listed', // HB-1721
+      'capability-alerts', 'judged-image', // HB-1772
+      'class-limits']; // HB-1819
     const placed = Object.keys(HOLDS_AFTER_ROLLBACK);
     for (const kind of EVER_KEPT) expect(placed, `${kind} was released: retire it only by deleting its rows, or keep it in HOLDS_AFTER_ROLLBACK (src/store/rollbackMark.ts)`).toContain(kind);
     for (const kind of placed) expect(EVER_KEPT, `${kind} is new: add it to EVER_KEPT here once it is placed`).toContain(kind);

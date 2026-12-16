@@ -1,3 +1,4 @@
+import { adoptionNotice, type AdoptionReport } from '../../domain/localOwner.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { activeValues } from '../../config/envFile.js';
@@ -34,7 +35,7 @@ export const FAMILY_ACCOUNT_EXISTS = 'This machine already has an account, so fa
 export type FamilyCredentials = { username: string; password: string } | { problem: string };
 
 export type FamilySwitch =
-  | { ok: true; answer: { ok: true; username: string; adopted: number; restarting: boolean; recoveryCode: string; ownerId: string } }
+  | { ok: true; answer: { ok: true; username: string; restarting: boolean; recoveryCode: string; ownerId: string } & AdoptionReport }
   /** `machine-owner`: not the machine's owner (the route words it). */
   | { ok: false; why: 'machine-owner' }
   | { ok: false; why: 'refused'; status: 400 | 409; error: string };
@@ -53,7 +54,7 @@ export interface FamilyAccounts {
 
 export interface FamilyAccountsDeps {
   store: Pick<AccountStore, 'assertAccountsModeSupported' | 'listLocalAccounts' | 'countLocalAccounts' | 'deleteLocalAccount' | 'insertLocalAccount' | 'recordAccount' | 'setLocalAccountRecovery'>;
-  support: Pick<Store, 'localAccountNeverUsed' | 'transact' | 'adoptLocalOwnerData'>;
+  support: Pick<Store, 'adoption' | 'localAccountNeverUsed' | 'transact' | 'adoptLocalOwnerData'>;
   /** HATCHABOT_AUTH as the server was started with (undefined: password). */
   authMode: () => 'password' | 'accounts' | 'identity' | undefined;
   /** The .env the service reads (read at each switch). */
@@ -117,45 +118,48 @@ export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
       // account left an install in accounts mode with nobody to sign in as
       // (HB-0063). Checked again in one transaction: another request may have
       // made one while this one hashed.
-      const id = `acct-${randomUUID()}`;
-      const made = support.transact((): boolean => {
-        store.assertAccountsModeSupported();
-        const halfMade = halfMadeFamilyAccount();
-        if (store.countLocalAccounts() > 0 && !halfMade) return false;
-        if (halfMade) {
-          store.deleteLocalAccount(halfMade);
-          deps.warn({ replaced: halfMade }, 'family accounts: replaced the account a crash left half made');
-        }
-        store.insertLocalAccount({
-          id, username, pwHash: hash, pwSalt: salt, hostOwner: true, disabled: false,
-          createdAt: new Date().toISOString(),
+      return await support.adoption.exclusive(async (): Promise<FamilySwitch> => {
+        if (!caller.ownsMachine()) return { ok: false, why: 'machine-owner' };
+        const id = `acct-${randomUUID()}`;
+        const made = support.transact((): boolean => {
+          store.assertAccountsModeSupported();
+          const halfMade = halfMadeFamilyAccount();
+          if (store.countLocalAccounts() > 0 && !halfMade) return false;
+          if (halfMade) {
+            store.deleteLocalAccount(halfMade);
+            deps.warn({ replaced: halfMade }, 'family accounts: replaced the account a crash left half made');
+          }
+          store.insertLocalAccount({
+            id, username, pwHash: hash, pwSalt: salt, hostOwner: true, disabled: false,
+            createdAt: new Date().toISOString(),
+          });
+          store.recordAccount(id, username.includes('@') ? username : undefined);
+          store.setLocalAccountRecovery(id, rc.hash, rc.salt);
+          return true;
         });
-        store.recordAccount(id, username.includes('@') ? username : undefined);
-        store.setLocalAccountRecovery(id, rc.hash, rc.salt);
-        return true;
+        if (!made) return refused(409, FAMILY_ACCOUNT_EXISTS);
+
+        const wrote = await writeEnvVar(envPath, 'HATCHABOT_AUTH', 'accounts', (cur) => cur === 'password',
+          'Written by Hatchabot: one account per person (Settings → You).')
+          .catch((err: unknown) => ({ ok: false, error: String(err) }));
+        if (!wrote.ok) {
+          // Nothing has changed then: the account goes again.
+          store.deleteLocalAccount(id);
+          return refused(409, wrote.error ?? 'Could not write .env');
+        }
+        // Adopted last: in password mode the install's data must stay where the
+        // shared password sees it until the switch is certain. A crash before
+        // this, the first sign-in adopts it (index.ts).
+        const adoption = support.adoptLocalOwnerData(id);
+        trace()('auth.family_accounts_on', { ...adoption });
+
+        // Only a supervised process may exit to restart: under `npm run dev`
+        // nothing would bring it back, so say so instead.
+        const supervised = deps.supervised();
+        if (!stopped && supervised && deps.restartOn()) restartTimer = setTimeout(() => deps.exit(), 1200).unref();
+        // ownerId: whose the code is, the new account's (HB-0500).
+        return { ok: true, answer: { ok: true, username, ...adoption, adoptionNotice: adoptionNotice(adoption), restarting: supervised, recoveryCode, ownerId: id } };
       });
-      if (!made) return refused(409, FAMILY_ACCOUNT_EXISTS);
-
-      const wrote = await writeEnvVar(envPath, 'HATCHABOT_AUTH', 'accounts', (cur) => cur === 'password',
-        'Written by Hatchabot: one account per person (Settings → You).')
-        .catch((err: unknown) => ({ ok: false, error: String(err) }));
-      if (!wrote.ok) {
-        // Nothing has changed then: the account goes again.
-        store.deleteLocalAccount(id);
-        return refused(409, wrote.error ?? 'Could not write .env');
-      }
-      // Adopted last: in password mode the install's data must stay where the
-      // shared password sees it until the switch is certain. A crash before
-      // this, the first sign-in adopts it (index.ts).
-      const adopted = support.adoptLocalOwnerData(id);
-      trace()('auth.family_accounts_on', { adopted });
-
-      // Only a supervised process may exit to restart: under `npm run dev`
-      // nothing would bring it back, so say so instead.
-      const supervised = deps.supervised();
-      if (!stopped && supervised && deps.restartOn()) restartTimer = setTimeout(() => deps.exit(), 1200).unref();
-      // ownerId: whose the code is, the new account's (HB-0500).
-      return { ok: true, answer: { ok: true, username, adopted, restarting: supervised, recoveryCode, ownerId: id } };
     } catch (err) {
       if (err instanceof IdentityOwnedDataError) return refused(409, IdentityOwnedDataError.reason + ' You can keep using the shared password.');
       throw err;

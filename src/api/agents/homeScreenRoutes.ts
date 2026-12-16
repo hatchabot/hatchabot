@@ -1,3 +1,4 @@
+import { ownerReplyFor } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ownerIdOf } from '../principal.js';
@@ -77,6 +78,7 @@ export function registerHomeScreenRoutes(app: FastifyInstance, ctx: RouteContext
       if (b.error.issues.some((i) => i.path[0] === 'exclude')) return reply.code(400).send({ error: 'exclude must be a list of emoji.' });
       return reply.code(400).send({ error: 'want must be a short text.' });
     }
+    ownerReplyFor(req, agent.id);
     const r = await icons.suggest(agent, ownerIdOf(req), b.data, (detail, msg) => req.log.warn(detail, msg));
     if (!r.ok) return reply.code(r.status).send({ error: r.error });
     return r.body;

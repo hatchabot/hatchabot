@@ -22,7 +22,7 @@ async function app(mode: 'password' | 'accounts') {
   const store = new Store(new Database(':memory:'));
   await registerInstallSignIn(f, mode === 'password'
     ? { password: 'the-real-one', secret: SECRET, mode: 'password' }
-    : { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
+    : { secret: SECRET, mode: 'accounts', store, cliToken: (t) => store.resolveCliToken(t) });
   // Stand-ins for the real routes: what each would serve, and to whom.
   f.get('/v1/agents/:id', async (req) => ({ served: 'agent', owner: principalOf(req).ownerId }));
   f.get('/v1/agents/:id/env', async (req) => ({ served: 'env', owner: principalOf(req).ownerId }));

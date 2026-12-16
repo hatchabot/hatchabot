@@ -70,7 +70,7 @@ export function createCoreFileTurns(deps: CoreFileTurnsDeps): CoreFileTurns {
   // A change of core files waits for its turn CORE_FILES_WAIT_MS at most;
   // one that gave up never runs, and the next still waits for the one
   // before it. An AGENTS.md write waits as long as it takes.
-  const agentsMdTurns = keyedLock({ refusal: () => new AgentBusyError('Another change to its files is still running; try again when it ends.') });
+  const agentsMdTurns = keyedLock({ name: 'agentsMdTurns', refusal: () => new AgentBusyError('Another change to its files is still running; try again when it ends.') });
   const withAgentsMdTurn = <T>(agentId: string, fn: () => Promise<T>): Promise<T> => agentsMdTurns.run(agentId, fn);
   const withCoreFilesTurn = <T>(agentId: string, fn: () => Promise<T>, waitMs = CORE_FILES_WAIT_MS): Promise<T> =>
     agentsMdTurns.run(agentId, fn, waitMs);

@@ -1,3 +1,4 @@
+import { LOCAL_OWNER } from '../domain/localOwner.js';
 import type { FastifyRequest } from 'fastify';
 import { randomBytes } from 'node:crypto';
 import { safeEqual } from '../util/safeEqual.js';
@@ -23,8 +24,7 @@ export interface Principal {
 /** Resolve a WebSocket or join request's raw cookie using the installed sign-in mode. */
 export type PrincipalFromCookieHeader = (header: string | undefined, https: boolean) => Principal | undefined;
 
-/** The single owner of a password-mode installation. */
-export const LOCAL_OWNER = 'dev-owner';
+export { LOCAL_OWNER } from '../domain/localOwner.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -80,4 +80,10 @@ export function principalOf(req: FastifyRequest): Principal {
 
 export function ownerIdOf(req: FastifyRequest): string {
   return principalOf(req).ownerId;
+}
+
+/** Only this installation’s CLI token prefixes select its bearer authentication. */
+export function cliTokenFromHeader(header: string | undefined): string | undefined {
+  const token = /^Bearer[ \t]+(.*)$/i.exec(header ?? '')?.[1];
+  return token?.startsWith('hatchabot_') || token?.startsWith('agentclaw_') ? token : undefined;
 }

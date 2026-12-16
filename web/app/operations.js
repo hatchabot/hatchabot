@@ -4,7 +4,7 @@
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: agentAttention, attentionCleared, attentionFingerprint, capBytes, capLabel, embedModeText,
    fillMemoryCapRow, isRechecking, MEMORY_CAP_CHOICES, opNotice, opSpan, recheckNote, SWAP_CHOICES, v2FollowOp,
-   v2LintRead, v2OpGoing, v2OpLine, v2SetAgentPolicy, v2WatchOps */
+   v2LintRead, v2OpGoing, v2OpLine */
 
 // ---- memory cap: a ceiling on the agent's container, its own or its class's or the fleet default ----
 const MEMORY_CAP_CHOICES = ['1g', '2g', '3g', '4g', '6g', '8g', '12g', '16g', '24g', '32g', '48g', '64g'];
@@ -44,7 +44,7 @@ async function saveMemoryCap() {
   const v = $('editMemoryCap').value;
   const f = sheetSave(); // drawn again below, in its own forms: fillMemoryCapRow notes it
   try {
-    const r = await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { memoryCap: v || null } });
+    const r = await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { memoryCap: v || null } });
     // Its container kept its old limits (its machine asleep or gone): saved for its next start, said, not "applied".
     f.say(v ? `Memory cap ${capLabel(v)}${limitsWhere(r)}.` : `Memory cap back to the default${r.limitsKept ? limitsWhere(r) : ''}.`, r.limitsKept ? 12000 : 7000);
     await refresh(false);
@@ -84,7 +84,7 @@ async function saveSwapAllowance() {
   const v = $('editSwapAllowance').value;
   const f = sheetSave(); // drawn again below, in its own forms: fillSwapRow notes it
   try {
-    const r = await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { swapAllowance: v || null } });
+    const r = await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { swapAllowance: v || null } });
     f.say((v === 'off' ? 'Swap off for this agent' : v ? `Swap allowance ${capLabel(v)}` : 'Swap back to the default') + (v && v !== 'off' || r.limitsKept ? limitsWhere(r) : '') + '.', r.limitsKept ? 12000 : 7000);
     await refresh(false);
     // As the cap's: a cap chosen and not saved yet stays.
@@ -93,7 +93,7 @@ async function saveSwapAllowance() {
 }
 /** One step up, and saved at once (saveMemoryCap): it waits for nothing, so it reads the forms' agent here. */
 function bumpMemoryCap() {
-  const a = agents.find(x => x.id === editAgentId); if (!a) return;
+  const a = agents.find(x => x.id === sheetSession?.id); if (!a) return;
   const next = `${Math.floor(capBytes(a.memoryCapEffective || myAccount.memoryCapDefault || '3g') / 1073741824) + 1}g`;
   $('editMemoryCap').value = next;
   if ($('editMemoryCap').value !== next) { const o = document.createElement('option'); o.value = next; o.textContent = capLabel(next); $('editMemoryCap').append(o); $('editMemoryCap').value = next; }
@@ -114,7 +114,7 @@ async function saveEmbedMode() {
   const mode = $('editEmbedMode').value;
   const f = sheetSave('editEmbedMode');
   try {
-    await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { embedMode: mode } });
+    await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { embedMode: mode } });
     f.saved();
     f.say(mode === 'shared' ? 'Will use the shared service from its next rebuild — memory search re-indexes then (a few minutes).' : 'Back on its own engine from its next rebuild.');
     await refresh(false);
@@ -133,16 +133,16 @@ async function saveImagePin() {
   if (pick.loading || (pick.agent && pick.agent !== String(f.id))) { f.fail(new Error('Its list of images is still loading — choose again once it has.')); return; }
   const a = agents.find(x => x.id === f.id);
   try {
-    const r = await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { image: v || null } });
+    const r = await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { image: v || null } });
     f.saved();
     // Whether it runs now is the save's answer, the agent as the server has it: the page's is a poll old, and one it
     // saw asleep that woke since was told "when it next starts" and stayed on the old image (HB-1143).
     const now = r?.state ? r : a;
     if (r.sameImage) f.say(v ? `Pinned to ${v} — it already runs that image, so no rebuild.` : 'Back on the fleet default — it already runs that image, so no rebuild.');
     else if (now?.state === 'RUNNING' && now.runtimeRef) {
-      if (!await confirmRebuild(f.id, v ? `Moving onto ${v}` : 'Returning to the fleet default image', now)) { f.say('Pinned — it moves onto that image at its next rebuild.', 6000); await refresh(false); return; }
+      if (!await confirmRebuild(f.id, v ? `Moving onto ${v}` : 'Returning to the fleet default image', now, f.signal)) { f.say('Pinned — it moves onto that image at its next rebuild.', 6000); await refresh(false); return; }
       // That read is the page's last poll, and the question above takes as long as it takes: stopped by now, it stays so.
-      const r2 = await api(`/v1/agents/${f.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
+      const r2 = await f.request(`/v1/agents/${f.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
       if (r2?.atNextStart) f.say(v ? `Pinned to ${v} — it moves onto it when it next starts.` : 'Back on the fleet default image — it moves onto it when it next starts.');
       else f.say(v ? `Pinned to ${v} — rebuilding onto it now, memory kept (about a minute).` : 'Back on the fleet default — rebuilding, memory kept.');
     } else {
@@ -155,19 +155,23 @@ async function saveImagePin() {
 
 /** The agent's own sleep and file policy (Advanced tab): saved and applied at once. */
 async function v2SetAgentPolicy(id, body) {
-  try { const r = await api(`/v1/agents/${id}`, { method: 'PATCH', body }); r?.filesCapPending ? toast(r.filesCapPending, 8000) : toast('Saved.'); await refresh(false); }
-  catch (e) { toast(e.message, 6000); await refresh(false); }
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
+  try { const r = await session.request(`/v1/agents/${id}`, { method: 'PATCH', body }); r?.filesCapPending ? toast(r.filesCapPending, 8000) : toast('Saved.'); await refresh(false); }
+  catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 6000); await refresh(false); }
 }
 
 /** Download the agent's chat history, every conversation in its transcripts, as one markdown file. */
 async function downloadHistory(id, name) {
+  const signal = sheetSession?.id === id ? sheetSession.lifetime.signal : undefined;
   toast(`Reading "${name}"'s chat history…`, 5000);
   try {
     // Raw fetch (not api()): the body is a markdown file, not JSON. Same-origin,
     // so the session cookie authenticates it.
-    const r = await fetch(`/v1/agents/${id}/transcript`, { credentials: 'same-origin' });
+    const r = await fetch(`/v1/agents/${id}/transcript`, { credentials: 'same-origin', signal });
     if (!r.ok) { let e = ''; try { e = (await r.json()).error; } catch {} throw new Error(e || `HTTP ${r.status}`); }
     const blob = await r.blob();
+    signal?.throwIfAborted();
     const file = (r.headers.get('content-disposition') || '').match(/filename="([^"]+)"/)?.[1] || 'chat-history.md';
     const url = URL.createObjectURL(blob);
     const link = Object.assign(document.createElement('a'), { href: url, download: file });
@@ -175,7 +179,7 @@ async function downloadHistory(id, name) {
     setTimeout(() => URL.revokeObjectURL(url), 30000);
     const n = r.headers.get('x-hatchabot-messages'), c = r.headers.get('x-hatchabot-conversations');
     toast(`Downloaded ${file} — ${n} messages across ${c} conversation${c === '1' ? '' : 's'}.`, 7000);
-  } catch (e) { toast(`Couldn't download the history: ${e.message}`, 9000); }
+  } catch (e) { if (!signal?.aborted) toast(`Couldn't download the history: ${e.message}`, 9000); }
 }
 /**
  * A long operation held for the owner's choice (operations.ts): a move
@@ -294,37 +298,51 @@ async function v2OpTick() {
   if (ended) { void v2LoadActivity(true); await refresh(false); }
 }
 
-async function dismissContextReset(id) {
-  try { await api(`/v1/agents/${id}/context-reset`, { method: 'DELETE' }); await refresh(false); }
-  catch (e) { toast(e.message); }
+/**
+ * Dismiss the offer this page showed: its reset goes with the request
+ * (`resetAt`), so a newer reset recorded since the page read it stays offered;
+ * the server says so (409), and the page shows the newer one (HB-1757).
+ */
+async function dismissContextReset(id, resetAt) {
+  try { await api(`/v1/agents/${id}/context-reset${resetAt ? `?resetAt=${encodeURIComponent(resetAt)}` : ''}`, { method: 'DELETE' }); await refresh(false); }
+  catch (e) { toast(e.message, 9000); if (e?.status === 409) await refresh(false); }
 }
 
-async function recoverContext(id, name) {
+/**
+ * `resetAt`: the reset the page showed, which the recovery takes (a newer one stays offered, HB-1757): the
+ * offer's, or, from the agent sheet's own button, the offer in the agent row the sheet was drawn from (HB-1760).
+ * None when that row had none: the recovery takes the offer made as it begins.
+ */
+async function recoverContext(id, name, resetAt, button) {
+  const session = button?.closest('#v2Pane') ? sheetSession : null;
+  const request = session ? session.request.bind(session) : api;
   // One question with a real Cancel: a second confirm() made Cancel mean "earlier ones only", so Esc still started it (review, 2026-10-09).
   const pick = await askChoice(`Recover "${name}"'s earlier conversations?`,
     "Conversations from before a reset get written into its workspace, and the agent reads them and saves the important parts to memory. Runs in the background (a few minutes, uses tokens); it confirms in its chat when done.\n\nInclude the current conversation too if you just switched this agent's AI source: its current chat is about to be reset on the next message.",
-    [['live', 'Also the current one'], ['earlier', 'Earlier ones only']]);
+    [['live', 'Also the current one'], ['earlier', 'Earlier ones only']], session?.lifetime.signal);
   if (!pick) return;
   try {
     const includeLive = pick === 'live';
-    const r = await api(`/v1/agents/${id}/recover-context`, { method: 'POST', body: { includeLive } });
+    const r = await request(`/v1/agents/${id}/recover-context`, { method: 'POST', body: { includeLive, ...(resetAt ? { resetAt } : {}) } });
     if (!r.started) { toast(r.reason || 'Nothing to recover.', 9000); return; }
     toast(`Recovering ${r.messages} messages from ${r.conversations} earlier conversation${r.conversations > 1 ? 's' : ''} — "${name}" will confirm in its chat when it's saved them.`, 10000);
-  } catch (e) { toast(e.message, 9000); }
+  } catch (e) { if (!session?.lifetime.signal.aborted) toast(e.message, 9000); }
 }
 /**
  * On-demand memory checkpoint: the agent summarises the current conversation
  * into MEMORY.md now. The manual form of the pre-switch checkpoint — for before
  * an archive, before /new, or any reset you see coming. Resets nothing.
  */
-async function checkpointAgent(id, name) {
+async function checkpointAgent(id, name, button) {
+  const session = button?.closest('#v2Pane') ? sheetSession : null;
+  const request = session ? session.request.bind(session) : api;
   toast(`Saving "${name}"'s conversation to memory… (~20s)`, 6000);
   try {
-    const r = await api(`/v1/agents/${id}/checkpoint`, { method: 'POST' });
+    const r = await request(`/v1/agents/${id}/checkpoint`, { method: 'POST' });
     if (r.saved) toast(`Saved "${name}"'s conversation to memory — the agent also confirms in its chat.`);
     else if (r.ok) toast(`"${name}": ${r.note || 'It found nothing new to save.'}`, 9000); // the turn ran; its memory files did not change
     else toast(r.error || `Couldn't save "${name}" to memory — its AI source didn't respond (out of credits?).`, 12000);
-  } catch (e) { toast(e.message); }
+  } catch (e) { if (!session?.lifetime.signal.aborted) toast(e.message); }
 }
 
 /**
@@ -409,6 +427,7 @@ async function v2CheckAllAgents() {
     if (v2CheckRun.stop) break;
     let h;
     try { h = await api(`/v1/agents/${a.id}/health?doctor=1`); } catch (e) { h = { error: e.message }; }
+    if (Array.isArray(h?.capabilityAlerts)) a.capabilityAlerts = h.capabilityAlerts;
     v2Health[a.id] = { at: Date.now(), problems: v2HealthProblems(h || {}), lintUnread: !v2LintRead(h || {}) };
     v2CheckRun.done++; v2CheckRun.ids.push(a.id);
     v2PaintCheckAll(); renderV2();
@@ -431,7 +450,7 @@ function v2PaintCheckAll() {
   if (run) {
     el.innerHTML = html`<span>❤️ Checking your agents' health: ${run.done} of ${run.total}…</span><button type="button" ${onAction('click', 'v2StopCheck')}>Stop</button>`;
   } else if (last) {
-    const bad = last.ids.map(v2Find).filter(a => a && v2HealthBad(a));
+    const bad = last.ids.map(v2Find).filter(a => a && (v2HealthBad(a) || a.capabilityAlerts?.length));
     const n = last.ids.length;
     // Settings never read are not "clean" (HB-1047).
     const unread = last.ids.filter(id => v2Health[id]?.lintUnread).length;
@@ -506,6 +525,7 @@ function agentAttention(a) {
   // late machine is the machine's alert, once). Keyed on that date.
   const recovery = v2Mine(a) && a.state !== 'ARCHIVED' ? v2RecoveryOf(a.id) : null;
   if (recovery?.alert) out.push({ key: recovery.alert.key, icon: '💾', why: recovery.alert.why });
+  for (const why of a.capabilityAlerts || []) out.push({ key: 'capability:' + why, why, icon: '⚠', sev: 70 });
   // Its own web searches keep failing (most of the last day's did: searchUsage.ts searchTroubleOf, HB-1599). Keyed on the
   // day, so one cleared comes back tomorrow if it still fails.
   if (a.searchTrouble) out.push({ key: 'search:' + a.searchTrouble.day, icon: '🔎', sev: 70,
@@ -550,3 +570,16 @@ function agentAttention(a) {
 }
 /** Alerts severity by key: an operation waiting for a choice and a failure first, then a loop, a budget at 100% and a spike (their own sev), then the rest. */
 const V2_ATTN_SEV = { op: 100, failed: 95, 'not-started': 90, pending: 70, opsDrift: 65, nobot: 50, unsynced: 50, template: 45, migrated: 45, rebuild: 42 };
+
+function v2SetSleep(id, value) { return v2SetAgentPolicy(id, { hibernate: value || null }); }
+function v2SetFilesCap(id, value) { return v2SetAgentPolicy(id, { filesMaxMb: value ? Number(value) : null }); }
+
+registerPageHooks('operations', {
+  fleetReceived() { v2WatchOps(); },
+});
+
+registerActions({
+  bumpMemoryCap, checkpointAgent, clearAttention, clearAttentionSection, dismissContextReset,
+  downloadHistory, recoverContext, recoverOp, saveEmbedMode, saveImagePin, saveMemoryCap,
+  saveSwapAllowance, v2CheckAllAgents, v2ClearChecks, v2SetFilesCap, v2SetSleep, v2StopCheck,
+});

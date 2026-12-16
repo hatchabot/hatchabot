@@ -54,7 +54,7 @@ export interface SetupValues {
   /**
    * The checks made before the busy flag, in their order: the fields it
    * declares, running, what was sent. Refused, or the change to run once the
-   * route has found the agent free (`busyNow`).
+   * route has found the agent free (`refuseAgentWork`).
    */
   prepare(agent: Agent, body: SetupValuesAsk): Answer<() => Promise<Answer<SetupValuesApplied>>>;
 }

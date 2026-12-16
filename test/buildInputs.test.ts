@@ -1,3 +1,4 @@
+import { isPublishedRelease } from '../src/openclaw/compatibility.js';
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -6,7 +7,7 @@ import {
   BUILD_INPUTS_LABEL, buildAdvice, builtOn, chainId, formatBuildInputs, inputsDiffer, isDerived, nodeLine, parseBuildInputs, pickStandIn, standsFor, type BuildInputs,
 } from '../src/orchestrator/machines/buildInputs.js';
 import { buildRecipeOn, ensureImageOn, recipeFor, recipeProblem, type ImageRecipe } from '../src/orchestrator/machines/imageRecipe.js';
-import { fitWords } from '../src/orchestrator/machines/buildInputs.js';
+import { fitWords, settingsBuild, imageVersionForMove, runningVersionForMove } from '../src/orchestrator/machines/buildInputs.js';
 import { recipeStamp } from '../src/orchestrator/machines/derivedImage.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { runConfigId, type ImageTagInfo } from '../src/providers/provider.js';
@@ -55,6 +56,39 @@ describe("the runtime Dockerfile's run settings (HB-1330 review)", () => {
 });
 
 describe("the build-inputs label in docker/Dockerfile.runtime (HB-0986)", () => {
+  it('recognizes the recorded build release and the narrower published image tag', () => {
+    for (const [openclaw, recorded, published] of [
+      ['2026.8.0-1', true, true], ['2026.8.0-rc.1', true, false], ['nightly', false, false],
+      ['2026.8.0-rc..1', true, false], ['v2026.9.8', false, false], ['2026.8', false, false], ['2026.8.1000', false, true],
+    ] as const) {
+      expect(parseBuildInputs(label({ openclaw })).ok, openclaw).toBe(recorded);
+      expect(isPublishedRelease(openclaw), openclaw).toBe(published);
+    }
+  });
+
+  it('reads the release in a v1 record independently of rebuild inputs', () => {
+    const record = label({ node: 'registry.example:5000/node:22' });
+    expect(parseBuildInputs(record).ok).toBe(false);
+    const version = (buildInputs: string) => imageVersionForMove({ openclawVersion: 'nightly', buildInputs });
+    expect(version(record)).toBe(B.openclaw);
+    expect(version(record.replace('v1;', 'v2;'))).toBe('nightly');
+    expect(version(record.replace('engine=none', 'openclaw=2026.7.1'))).toBe('nightly');
+  });
+
+  it('keeps the known memory layout when the running image supplies only a month', async () => {
+    const provider = new MockProvider();
+    provider.infoOverride.set('fixture', { openclawVersion: 'nightly', imageId: 'original' });
+    provider.currentImageInfo = async id => ({ openclawVersion: id === 'original' ? '2026.8' : 'nightly' });
+    expect(await runningVersionForMove(provider, 'fixture')).toBe('2026.8');
+    provider.infoOverride.set('fixture', { openclawVersion: '2026.7', imageId: 'unknown' });
+    expect(await runningVersionForMove(provider, 'fixture')).toBe('2026.7');
+  });
+
+  it('predicts the Node pin for the canonical release of a prefixed Dockerfile', () => {
+    const dockerfile = 'ARG OPENCLAW_VERSION=v2026.9.8\nARG NODE_IMAGE=node:24\nARG CHANNEL_PLUGINS=slack';
+    expect(settingsBuild('2026.9.8', dockerfile)).toEqual({ channels: ['slack'], node: 'node:24' });
+  });
+
   it('names every ARG of the build but the pins only a release sets', () => {
     expect([...defaults.keys()].filter((k) => !named.has(k)).sort()).toEqual(RELEASE_ONLY);
     for (const k of named) expect(defaults.has(k), k).toBe(true);

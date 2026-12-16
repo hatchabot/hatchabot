@@ -76,10 +76,10 @@ export function createAppConfig(deps: AppConfigDeps): AppConfig {
       setupCodeRequired: deps.loopbackIsRemote(),
       // Surfaced so the UI can show "N of M agents" instead of only revealing the
       // ceiling as a 429 at create time. 0 = no limit. Archived agents don't count.
-      // The text as Number reads it, as it always was here (a negative cap
-      // reaches the page, which no claim enforces); the claims and the
-      // security check parse it as a positive number.
-      maxAgentsPerAccount: Number(envSettings.maxAgentsPerAccount.raw()),
+      // The cap as the create path enforces it (capacity.ts) and the security
+      // check reads it: a positive number, else no cap. Read as Number, a
+      // negative one reached the page, "at the limit" with nothing enforced (HB-1730).
+      maxAgentsPerAccount: envSettings.maxAgentsPerAccount.read(),
       /** How many rebuilds run at once, so the app can estimate a fleet-wide one. */
       rebuildConcurrency: deps.rebuildsAtOnce(),
       /** The address /app-qr.svg encodes, so the app can name it beside the code. */

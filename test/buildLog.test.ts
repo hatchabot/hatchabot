@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { appendBuildLogLine, buildDerivedImage, openBuildLog, readLogTail } from '../src/orchestrator/machines/derivedImage.js';
 import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
+import { readerHome, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { quietOperations, withQuietOperations } from './helpers/quietOperations.js';
 
@@ -44,7 +44,7 @@ const firstOf = (log: NodeJS.EventEmitter, ms = 2000) => new Promise<string>((r)
 });
 
 let dir: string;
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'hb-build-log-')); });
+beforeEach(() => { dir = readerHome('hb-build-log-'); });
 afterEach(() => {
   for (const k of Object.keys(fsHooks) as Op[]) delete fsHooks[k];
   rmSync(dir, { recursive: true, force: true });
@@ -153,7 +153,7 @@ describe("a build's log let go after its grace (review of HB-1026)", () => {
     // answer must come from its time limit while docker and the log's write both still hang, whatever the
     // machine's load, where a wall-clock budget of 3 s stood for "before docker ends" (HB-1631).
     const go = join(dir, 'go');
-    writeFileSync(docker, `#!/bin/sh\n${CHECKS}\necho "the first line"; i=0; while [ ! -e ${JSON.stringify(go)} ] && [ "$i" -lt 600 ]; do ${tool('sleep')} 0.1; i=$((i + 1)); done\n`);
+    writeFileSync(docker, `#!/bin/sh\n${CHECKS}\necho "the first line"; i=0; while [ ! -e ${shellWord(go)} ] && [ "$i" -lt 600 ]; do ${tool('sleep')} 0.1; i=$((i + 1)); done\n`);
     chmodSync(docker, 0o755);
     let held: (() => void) | undefined;
     let heldFd = -1;
@@ -361,7 +361,7 @@ describe("a derived build's stop and log leftovers (HB-1292)", () => {
     // it BUILDING, and the start after marked a good image failed.
     mkdirSync(join(dir, 'bin'));
     const tagged = join(dir, 'tagged');
-    writeFileSync(join(dir, 'bin', 'docker'), `#!/bin/sh\ncase "$1" in tag) echo "$2 $3" > "${tagged}";; esac\n${CHECKS}\necho "the last line"\n`);
+    writeFileSync(join(dir, 'bin', 'docker'), `#!/bin/sh\ncase "$1" in tag) echo "$2 $3" > ${shellWord(tagged)};; esac\n${CHECKS}\necho "the last line"\n`);
     chmodSync(join(dir, 'bin', 'docker'), 0o755);
     let held: (() => void) | undefined;
     fsHooks.write = (real, args) => {

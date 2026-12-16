@@ -474,6 +474,34 @@ describe('class changes', () => {
     expect(w.provider.memoryUpdates.map((u) => u.cap)).toEqual(['4g', '4g']);
   });
 
+  it('scopes class members both at the write and after their containers answer', async () => {
+    const w = world(), { classes } = w.settings;
+    const a = await w.agent('a1');
+    let cls = fast(w, {});
+    w.store.setAgentClassIf(a.id, null, cls.id);
+    w.store.insertAIProfile({ ...w.store.getAIProfile('p1')!, id: 'p2', shared: true });
+    w.store.insertOperation({ id: 'held', kind: 'move-host', agentId: a.id, params: {}, status: 'held',
+      bootId: 'fixture', requestedAt: 'now', updatedAt: 'now', outcome: 'Fixture recovery.' });
+    const transfer = () => w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('next', a.id);
+    for (const when of ['checked', 'written', 'current']) {
+      w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(when === 'current' ? 'next' : OWNER, a.id);
+      if (when === 'current') {
+        w.store.rawDb().prepare('UPDATE agent_classes SET owner_id = ? WHERE id = ?').run('next', cls.id);
+        cls = w.store.getAgentClass(cls.id)!;
+      }
+      const edit: ClassEdit = { cls, row: JSON.stringify(cls), name: cls.name, aiProfileId: 'p2', b: {} };
+      const checks = await classes.checkEditMembers(edit);
+      if (when === 'checked') transfer();
+      const step = classes.writeClassEdit(edit, checks, false, () => {});
+      if (!('later' in step)) throw new Error('expected a written edit');
+      const result = step.later();
+      if (when === 'written') transfer();
+      expect(await result).toEqual({ class: w.store.getAgentClass(cls.id), applied: 0, needRebuild: 0,
+        skipped: when === 'current' ? ['Kitchen: Fixture recovery. Choose what to do on its page first (Alerts).'] : [], modelPending: [] });
+      if (when !== 'current') expect(await classes.checkEditMembers(edit)).toEqual(new Map());
+    }
+  });
+
   it('an edit whose checks no longer fit asks for them again, and gives up on its last try with nothing written', async () => {
     const w = world(), a = await w.agent('a1'), { classes } = w.settings, { ledger } = ledgerOf();
     const cls = fast(w, {});

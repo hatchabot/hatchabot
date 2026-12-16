@@ -379,6 +379,53 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   // reads it, and its own writes leave it as it was, which a release that
   // compares it reads as no newer choice, as that release itself did.
   { n: 125, additive: true, sql: `ALTER TABLE agents ADD COLUMN model_revision INTEGER NOT NULL DEFAULT 0` },
+  // A restore admitted before an id is pruned cannot write to its replacement.
+  { n: 126, additive: true, sql: `ALTER TABLE move_receipts ADD COLUMN generation TEXT NOT NULL DEFAULT ''`,
+    backfill: `UPDATE move_receipts SET generation = lower(hex(randomblob(16))) WHERE generation = ''` },
+  // A downgraded binary can land a retry. The new reader checks arrivals before closure.
+  { n: 127, additive: true, sql: `ALTER TABLE move_receipts ADD COLUMN closed INTEGER NOT NULL DEFAULT 0` },
+  // Also runs when a downgraded server finishes recovering a secondary import:
+  // its reader follows only op_id, and its age prune uses only created_at.
+  { n: 128, additive: true, sql: `CREATE TRIGGER IF NOT EXISTS move_import_landed AFTER UPDATE OF status ON operations
+    WHEN NEW.kind = 'import' AND NEW.status = 'succeeded' AND OLD.status != 'succeeded'
+    BEGIN
+      UPDATE move_receipts SET op_id = NEW.id, outcome = 'landed', created_at = NEW.updated_at, updated_at = NEW.updated_at
+      WHERE op_id = NEW.id OR (id, generation) IN
+        (SELECT move_id, generation FROM move_request_leases WHERE op_id = NEW.id);
+    END;
+    CREATE TRIGGER IF NOT EXISTS move_import_running AFTER UPDATE OF state ON agents
+    WHEN NEW.state = 'RUNNING' AND OLD.state = 'PROVISIONING'
+    BEGIN
+      UPDATE move_receipts SET op_id = o.id
+      FROM operations o JOIN move_request_leases l ON l.op_id = o.id
+      WHERE o.agent_id = NEW.id AND o.kind = 'import' AND move_receipts.id = l.move_id
+        AND move_receipts.generation = l.generation AND move_receipts.outcome IS NOT 'landed';
+    END` },
+  // Before this release, starting an agent could erase the last evidence of an export.
+  // Pre-upgrade agents therefore have unknown history. New agents start with a known
+  // empty history. Preserve export evidence even when an older binary clears or prunes it.
+  { n: 129, additive: true, sql: `ALTER TABLE agents ADD COLUMN pool_export_uncertain INTEGER NOT NULL DEFAULT 0`,
+    backfill: `UPDATE agents SET pool_export_uncertain = 1` },
+  { n: 130, additive: true, sql: `CREATE TRIGGER IF NOT EXISTS pool_remember_export AFTER UPDATE OF exported_at ON agents
+      WHEN OLD.exported_at IS NOT NULL AND NEW.exported_at IS NULL
+      BEGIN UPDATE agents SET pool_export_uncertain = 1 WHERE id = OLD.id; END;
+    CREATE TRIGGER IF NOT EXISTS pool_remember_export_operation BEFORE DELETE ON operations WHEN OLD.kind = 'export'
+      BEGIN UPDATE agents SET pool_export_uncertain = 1 WHERE id = OLD.agent_id; END` },
+  // Additive: an older release ignores the column and recovers a rebuild cut
+  // off in flight by its own rules (the container by name), as it did before
+  // this step; refusing it would block every rollback after the upgrade.
+  { n: 131, additive: true, sql: `ALTER TABLE operations ADD COLUMN rebuild_predecessor TEXT` },
+  { n: 132, additive: true, sql: `ALTER TABLE agents ADD COLUMN transferred_local_owner INTEGER NOT NULL DEFAULT 0` },
+  // Older rows have no per-agent transfer record. An old owner seat identifies a transfer;
+  // without proof that the agent was born after handover, isolate the legacy key as well.
+  { n: 133, additive: true, sql: `UPDATE agents SET transferred_local_owner = 1
+    WHERE owner_id != 'dev-owner' AND (
+      EXISTS (SELECT 1 FROM memberships WHERE agent_id = agents.id AND user_id = 'dev-owner' AND role = 'owner')
+      OR NOT EXISTS (SELECT 1 FROM first_account WHERE julianday(done_at) < julianday(agents.created_at))
+    )` },
+  { n: 134, additive: true, sql: `CREATE INDEX IF NOT EXISTS agent_classes_owner_id ON agent_classes (owner_id, id)` },
+  // Older writers retained the admission date when closing a failed move.
+  { n: 135, additive: true, sql: `UPDATE move_receipts SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE closed = 1` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];

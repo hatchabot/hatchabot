@@ -90,7 +90,7 @@ describe('every call to a peer uses it by default', () => {
     await w.secrets.put('peer/tok', 'fixture-credential');
     const elsewhere = await serve((_q, r) => json(r, 200, { ok: true, reasons: [] }));
     const peer = await serve((q, r) => { r.writeHead(308, { location: `${elsewhere.url}${q.url}` }).end(); });
-    await expect(migrateAgent({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} }, id,
+    await expect(migrateAgent({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} }, id,
       { id: 'p1', name: 'Desktop', url: peer.url, secretRef: 'peer/tok' })).rejects.toThrow(/Couldn't reach Desktop/);
     expect(elsewhere.hits).toEqual([]);
     expect(w.store.getAgent(id)!.state).toBe('RUNNING'); // refused at preflight: nothing stopped

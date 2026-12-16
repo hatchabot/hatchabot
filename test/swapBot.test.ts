@@ -13,7 +13,8 @@ const H = { 'x-hatchabot-owner': OWNER };
 let n = 0;
 async function world(opts: { spare?: boolean; ownedBot?: boolean; poolOwner?: string | null } = {}) {
   const id = `a${++n}`;
-  const { store, provider, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'tok', delete: async () => {} } });
+  const { secrets, store, provider, f, register } = testWorld();
+  await secrets.put('chan/old', 'tok');
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
   const { runtimeRef } = await provider.provision({ agentId: id, slug: id, workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} } as never);
@@ -36,7 +37,8 @@ async function world(opts: { spare?: boolean; ownedBot?: boolean; poolOwner?: st
       pool: {
         owns: (u: string) => !(opts.ownedBot && u === 'oldbot'),
         ownerOf: (u: string) => (opts.ownedBot && u === 'oldbot' ? undefined : opts.poolOwner === undefined ? OWNER : opts.poolOwner),
-        availableCount: () => (opts.spare === false ? 0 : 2), list: () => [],
+        availableCount: () => (opts.spare === false ? 0 : 2),
+        list: () => opts.ownedBot ? [] : [{ username: 'oldbot', secretRef: 'chan/old', leasedTo: id, ownerId: opts.poolOwner === undefined ? OWNER : opts.poolOwner }],
         addToPool: async (u: string, t: string, o?: string | null) => { parked.push([u, t, o ?? null]); },
       },
       provision: async () => ({ accountId: 'newbot', secretRef: 'pool/newbot', deepLink: 'https://t.me/newbot' }),

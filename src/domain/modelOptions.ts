@@ -1,4 +1,4 @@
-import type { AIProfile } from './types.js';
+import type { AIProfile, Agent } from './types.js';
 
 /**
  * The models an agent can be moved between, with their API prices and one
@@ -57,31 +57,31 @@ const BY_ID = new Map(MODEL_CATALOG.map((m) => [m.id, m]));
 
 /** "anthropic/claude-haiku-4-5-20251001" → "claude-haiku-4-5": the catalog's key. */
 /**
- * Models Anthropic refuses on a Claude SUBSCRIPTION unless OpenClaw presents a
- * newer Claude Code: OpenClaw says 2.1.278 up to 2026.9.6 and 2.1.280 from
- * 2026.9.7, and the refusal reads "request format rejected (HTTP 400)"
- * (`claude_code_version_too_old`). Measured on 2026.9.6 with a Max setup token
- * (2026-10-07): Opus 5.5 refused; Sonnet 5.5, Fable 5.1 and Sonnet 5 answer.
- * An API-key source is not affected.
+ * What a check of a model against SUBSCRIPTION_MIN_OPENCLAW read
+ * (lifecycle/modelRuntime.ts): the running container, or an image (the tag
+ * it asked, null = the fleet default, and the image id that tag named then,
+ * when it was read). A check that asked nothing (not a Claude plan, or a
+ * model with no minimum) read none, and nothing it read can change under it
+ * (HB-1713 review 1).
  */
-export const SUBSCRIPTION_MIN_OPENCLAW: Record<string, string> = { 'claude-opus-5-5': '2026.9.7' };
+export type RuntimeRead = { kind: 'container'; generation?: string } | { kind: 'image'; image: string | null; imageId?: string };
 
-/** OpenClaw versions as numbers: "2026.9.6" < "2026.9.7" < "2026.10.1-beta.1" (a suffix is ignored). */
-export function openclawAtLeast(version: string, min: string): boolean {
-  const parts = (v: string) => (/^(\d+)\.(\d+)\.(\d+)/.exec(v) ?? []).slice(1).map(Number);
-  const a = parts(version), b = parts(min);
-  if (a.length < 3 || b.length < 3) return true; // unknown: never refuse on a guess
-  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
-  return true;
-}
-
-/** Why this model will fail on a subscription agent running this OpenClaw, or undefined. */
-export function subscriptionModelProblem(model: string, openclawVersion: string | undefined): string | undefined {
-  const min = SUBSCRIPTION_MIN_OPENCLAW[model];
-  if (!min || !openclawVersion || openclawAtLeast(openclawVersion, min)) return undefined;
-  return `${model} needs OpenClaw ${min} or newer on a Claude subscription, and this agent runs ${openclawVersion}: `
-    + 'Anthropic would refuse every message ("request format rejected, HTTP 400"). Try a newer runtime image on this agent '
-    + '(Settings → Advanced → Runtime images), or use an API-key source.';
+/**
+ * Where a model chosen for this agent now will run, when that is not the
+ * container it runs now: a rebuild it waits for brings the model, its source
+ * switch's (its new source not yet on its runtime, so a model write waits for
+ * that rebuild) or the one its next start makes (`rebuildOnStart`), on its own
+ * image or the fleet default (`rebuildOn`, null). `runs`: what its check says
+ * of that image (subscriptionModelProblem). Undefined: no rebuild waits, and
+ * the running container is what counts. Before, a model chosen while a switch
+ * waited was judged against the old container, and the rebuild then landed it
+ * on an image that could not run it (HB-1787).
+ */
+export function modelLandsOn(a: Pick<Agent, 'aiProfileId' | 'appliedProfileId' | 'rebuildOnStart' | 'image'>): { rebuildOn: string | null; runs: string } | undefined {
+  const switchWaits = !!a.appliedProfileId && a.appliedProfileId !== a.aiProfileId;
+  if (!switchWaits && !a.rebuildOnStart) return undefined;
+  const rebuild = switchWaits ? 'the rebuild its source switch waits for' : 'the rebuild its next start makes';
+  return { rebuildOn: a.image ?? null, runs: `${rebuild} lands on ${a.image ? `its image ${a.image}` : 'the fleet default image'}, which runs` };
 }
 
 export function modelKey(model: string): string {

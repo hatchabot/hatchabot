@@ -636,7 +636,7 @@ describe('an adopt\'s writes and reads in the files turn (HB-0629)', () => {
     await read.reached;
     const adopting = Promise.resolve(w.f.inject({ method: 'POST', url: '/v1/agents/a1/adopt-workspace', headers: as(), payload: { path: wsTech } }));
     await ticks();
-    await moveAgentToHost({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, 'a1', 'h2');
+    await moveAgentToHost({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {} }, 'a1', 'h2');
     expect(w.store.getAgent('a1')!.hostId).toBe('h2');
     read.release();
     // The snapshot by hand saw the move replace its files, and says so.

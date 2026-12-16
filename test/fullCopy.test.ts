@@ -27,7 +27,7 @@ async function installation(owner: string, sourceId = 'p1') {
   store.insertHost({ id: 'h1', ownerId: owner, kind: 'local', provider: 'mock', name: 'Family box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: sourceId, ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: `ai/${sourceId}`, createdAt: 'now' });
   await secrets.put(`ai/${sourceId}`, 'fixture-value');
-  return { store, secrets, provider, deps: { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as unknown as ChannelProvisioner, sleep: async () => {} } };
+  return { store, secrets, provider, deps: { afterStart: () => {}, store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as unknown as ChannelProvisioner, sleep: async () => {} } };
 }
 
 const APP = parseManifest(JSON.stringify({ app: 'garden-log', name: 'Garden log', tasks: [{ name: 'daily', every: '1d', command: ['garden-log', 'run'] }] }));
@@ -60,7 +60,7 @@ describe('a full copy keeps what manages the agent, not only its volume', () => 
     const src = await source();
     const { data } = await exportAgent(src.deps, 'a1');
     const dst = await installation('owner-dst');
-    const a = await importAgent(dst.deps, data, { ownerId: 'owner-dst' });
+    const a = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'owner-dst' });
     // #005: re-configurable, and re-shareable with its placeholders.
     expect(a.parameters).toEqual([{ key: 'plant', label: 'Plant', type: 'text', required: true, target: 'soul' }]);
     expect(a.paramValues).toEqual({ plant: 'roses' });
@@ -82,7 +82,7 @@ describe('a full copy keeps what manages the agent, not only its volume', () => 
     m.agent.app.manifest.app = 'another-app';                       // the record names another app than its manifest
     m.agent.switches = { browser: 'yes', cronTriggers: true, groupAccess: { mode: 'room' }, filesMaxMb: 5000 };
     const dst = await installation('owner-dst');
-    const a = await importAgent(dst.deps, gzipSync(JSON.stringify(m)), { ownerId: 'owner-dst' });
+    const a = await importAgent(dst.deps, gzipSync(JSON.stringify(m)), { afterStart: () => {}, ownerId: 'owner-dst' });
     expect(a.state).toBe('RUNNING');
     expect(a.parameters).toBeUndefined();
     expect(a.paramFiles).toBeUndefined();
@@ -99,26 +99,26 @@ describe('a full copy keeps what manages the agent, not only its volume', () => 
     const copy = (await exportAgent(src.deps, 'a1')).data;
     // Moved to another Hatchabot: its transcripts came, and they were on that machine's source.
     const there = await installation('owner-dst', 'p-dst');
-    const moved = await importAgent(there.deps, copy, { ownerId: 'owner-dst' });
+    const moved = await importAgent(there.deps, copy, { afterStart: () => {}, ownerId: 'owner-dst' });
     // Was: unmarked, its record starting with the source it runs here.
     expect(moved.appliedProfileId).toBe('p-dst');
     expect(ranOnAnEarlierSource(there.store.getAgent(moved.id)!)).toBe(true);
     // Restored where it was made, onto the source it ran on: nothing to mark.
     const home = await installation('owner-src');
-    const back = await importAgent(home.deps, copy, { ownerId: 'owner-src' });
+    const back = await importAgent(home.deps, copy, { afterStart: () => {}, ownerId: 'owner-src' });
     expect(ranOnAnEarlierSource(home.store.getAgent(back.id)!)).toBe(false);
     // One that ran on an earlier source there before, restored onto the one it runs: marked for the earlier one.
     src.store.insertAIProfile({ id: 'p0', ownerId: 'owner-src', name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', createdAt: 'now' });
     src.store.setAgentApplied('a1', 'p0', 'claude-sonnet-5');
     src.store.setAgentApplied('a1', 'p1', 'claude-opus-4-8');
-    const earlier = await importAgent((await installation('owner-src')).deps, (await exportAgent(src.deps, 'a1')).data, { ownerId: 'owner-src' });
+    const earlier = await importAgent((await installation('owner-src')).deps, (await exportAgent(src.deps, 'a1')).data, { afterStart: () => {}, ownerId: 'owner-src' });
     expect(earlier.appliedProfilePrevId).toBe('p0');
     // An older file, with no mark: as before.
     const m = JSON.parse(gunzipSync(copy).toString());
     expect(m.ai).toMatchObject({ ranOn: 'p1' });
     delete m.ai.ranOn;
     const old = await installation('owner-dst', 'p-dst');
-    const unmarked = await importAgent(old.deps, gzipSync(JSON.stringify(m)), { ownerId: 'owner-dst' });
+    const unmarked = await importAgent(old.deps, gzipSync(JSON.stringify(m)), { afterStart: () => {}, ownerId: 'owner-dst' });
     expect(ranOnAnEarlierSource(old.store.getAgent(unmarked.id)!)).toBe(false);
   });
 });
@@ -126,7 +126,7 @@ describe('a full copy keeps what manages the agent, not only its volume', () => 
 afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) await w.f.close(); });
 
 describe('a downloaded copy keeps its bot when the stopped original is deleted or archived (audit #099)', () => {
-  const deps = (w: World) => ({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
+  const deps = (w: World) => ({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
   /** The real pool behind the world's channel; every call to Telegram is recorded, none is made. */
   function realPool(w: World) {
     const calls: string[] = [];
@@ -150,7 +150,7 @@ describe('a downloaded copy keeps its bot when the stopped original is deleted o
       source.store.insertChannel({ id: 'pooled', agentId: id, kind: 'telegram', accountId: chan.accountId, secretRef: chan.secretRef, deepLink: chan.deepLink, createdAt: 'now' });
     }
     const copy = await exportAgent(deps(source), id);
-    const remote = await importAgent(deps(target), copy.data, { ownerId: target.owner });
+    const remote = await importAgent(deps(target), copy.data, { afterStart: () => {}, ownerId: target.owner });
     expect(remote.state).toBe('RUNNING');
     expect(source.store.getAgent(id)).toMatchObject({ state: 'STOPPED', exportedAt: expect.any(String) });
     calls.length = 0;

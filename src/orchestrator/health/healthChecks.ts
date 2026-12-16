@@ -1,13 +1,16 @@
+import { redactConsoleRecord } from '../../domain/consoleIdentityShape.js';
+import type { SecretStore } from '../../secrets/secretStore.js';
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { writeFile as writeFileAsync } from 'node:fs/promises';
 import { agentMemoryLimits, COMPRESSED_SWAP_FIX, limitsDrift, wantedLimits, type LimitsCheckSummary } from '../../domain/swap.js';
 import type { Agent } from '../../domain/types.js';
 import type { LiveMemoryLimits, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { eventLabel } from './eventLabels.js';
-import { BACKGROUND_KINDS, KIND_LABEL, operationSummary, publicOperation, spanWords, STATUS_EVENT } from '../coordination/operations.js';
+import { BACKGROUND_KINDS, kindLabel, operationSummary, publicOperation, spanWords, STATUS_EVENT } from '../coordination/operations.js';
 import { baselineOf, computePosture, diffRisks, measureAgentDisks, riskKeys } from './posture.js';
+import { checkCapabilities } from './capabilities.js';
 import { agentHealth, aiSourceHealth, doctorLint } from './health.js';
 
 /** One row of the Activity feed, or of an agent's timeline. */
@@ -37,7 +40,7 @@ export type FeedRow = Record<string, unknown> & { at: string };
  */
 export interface HealthChecks {
   /** The live health of a RUNNING agent, and its config lint when `doctor`. */
-  check(agent: Agent, doctor: boolean): Promise<Record<string, unknown>>;
+  check(agent: Agent, doctor: boolean, preview?: boolean): Promise<Record<string, unknown>>;
   /** The posture for an owner: the report, what changed since their last snapshot, and whether there was one. */
   posture(input: { ownerId: string; isHostOwner: boolean; authMode: 'password' | 'accounts' | 'identity' }): {
     report: ReturnType<typeof computePosture>; changes: { added: string[]; removed: string[] }; comparedToPrior: boolean;
@@ -50,6 +53,8 @@ export interface HealthChecks {
   limitsCheck(opts?: { agentIds?: string[] }): Promise<LimitsCheckSummary>;
   /** The last check of all agents, for the doctor's line (and tests). */
   lastLimitsCheck(): LimitsCheckSummary | undefined;
+  /** Check running agents one at a time during the scheduled fleet sweep. */
+  capabilitySweep(): Promise<void>;
   /** Each agent's storage, measured. */
   diskSweep(): Promise<{ measured: number; failed: number }>;
   /** End the limits check's timers: at shutdown. */
@@ -60,6 +65,7 @@ export interface HealthChecks {
 export interface HealthChecksDeps {
   shutdown?: AppShutdown;
   store: Store;
+  secrets: Pick<SecretStore, 'get'>;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
@@ -83,17 +89,18 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
   // RUNNING here yet have a gateway that stopped answering. The gateway
   // answering is not the agent answering: it runs no model turn, so when its
   // AI source last answered (or has refused since) rides along (2026-09-30).
-  const check = async (agent: Agent, doctor: boolean) => {
+  const check = async (agent: Agent, doctor: boolean, preview = false) => {
     const provider = providerFor(agent.hostId);
-    const health = { ...(await agentHealth(provider, agent.runtimeRef!)), aiSource: aiSourceHealth(store, agent) };
-    // ?doctor=1 additionally runs `openclaw doctor --lint` — ~4s of read-only
-    // config checks that catch silent degradations (disabled search provider,
-    // missing memory-search key). The fleet sweep asks for it; the cheap
-    // gateway probe stays the default.
-    if (doctor && health.reachable) {
-      return { ...health, doctor: await doctorLint(provider, agent.runtimeRef!) };
+    if (preview) {
+      const result = await checkCapabilities(store, deps.secrets, provider, agent, 'preview');
+      return { checks: result?.checks, search: result?.search, searchActivationUnreported: result?.searchActivationUnreported };
     }
-    return health;
+    const aiSource = aiSourceHealth(store, agent);
+    if (!doctor) return { ...await agentHealth(provider, agent.runtimeRef!), aiSource };
+    const result = await checkCapabilities(store, deps.secrets, provider, agent, 'doctor');
+    const health = result?.health ?? { reachable: false, status: 'unreachable' };
+    return { ...health, aiSource, capabilityAlerts: result?.capabilityAlerts,
+      doctor: health.reachable ? await doctorLint(provider, agent.runtimeRef!) : undefined };
   };
 
   // ---- security posture (config-risk check, runnable on demand) ------------
@@ -118,14 +125,21 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
     return { report, changes, comparedToPrior: previous !== undefined };
   };
 
+  // Older hooks stored a raw tail. Its credential or field name may already be cut off.
+  const visibleDetail = (e: ReturnType<typeof store.listEvents>[number]) =>
+    /^rebuild_hook\.(ran|failed|error)$/.test(e.event) && e.detail?.redacted !== true
+      ? undefined : e.detail;
+
   /** The agent's own event trail — what Hatchabot did to it and when, in plain words (the Setup log). */
   const timeline = (agent: Agent, limit: number) => {
-    const events = store.listEvents([agent.id], limit).map((e) => ({
-      at: e.at, event: e.event, label: eventLabel(e.event, e.detail),
-      // A little of the detail for the curious; never the whole blob.
-      // A guest's visit names its device and address (console.guest_opened).
-      note: e.detail?.reason ?? e.detail?.error ?? e.detail?.why ?? e.detail?.mountName ?? (e.detail?.device ? [e.detail.device, e.detail.from && e.detail.from !== 'unknown' ? `from ${e.detail.from}` : '', e.detail.tailnetUser ? `(${e.detail.tailnetUser})` : ''].filter(Boolean).join(' ') : undefined),
-    }));
+    const events = store.listEvents([agent.id], limit).map(redactConsoleRecord).map(e => {
+      const detail = visibleDetail(e);
+      return {
+        at: e.at, event: e.event, label: eventLabel(e.event, detail),
+        // A guest's visit names its device and address (console.guest_opened).
+        note: detail?.reason ?? detail?.error ?? detail?.why ?? detail?.mountName ?? (detail?.device ? [detail.device, detail.from && detail.from !== 'unknown' ? `from ${detail.from}` : '', detail.tailnetUser ? `(${detail.tailnetUser})` : ''].filter(Boolean).join(' ') : undefined),
+      };
+    });
     return { agent: agent.name, state: agent.state, events };
   };
 
@@ -144,8 +158,8 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
     // (an event can carry an address or an error text; use-case audit, 2026-09-27).
     const mine = new Set(visible.filter((a) => a.ownerId === callerId).map((a) => a.id));
     const shape = (e: ReturnType<typeof store.listEvents>[number]) => ({
-      ...e,
-      ...(mine.has(e.agentId) ? {} : { detail: undefined }),
+      ...redactConsoleRecord(e),
+      detail: mine.has(e.agentId) ? visibleDetail(redactConsoleRecord(e)) : undefined,
       agentName: names.get(e.agentId),
     });
     // One agent's timeline: every line, an operation's steps among them.
@@ -155,7 +169,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
     // so is what the agent logged while it ran (runtime.started,
     // agent.moved…: the operation's doing, kept in the Setup log). The agent
     // is busy on disk for that time, so nothing else of its own happens then.
-    const agentOps = store.listOperations(ids, limit, { exceptKinds: BACKGROUND_KINDS });
+    const agentOps = store.listOperations(ids, limit, { exceptKinds: BACKGROUND_KINDS }).map(redactConsoleRecord);
     const nowMs = Date.now();
     // Its window: until it ended; while it runs, until now; held or cut off
     // by a restart, a little past its last step (a held one is asked about
@@ -184,7 +198,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
       // Another owner's agent shared with you: what happened, not where to or why.
       const summary = own ? String(pub.summary) : operationSummary(op.kind, String(pub.status), {});
       const steps = own
-        ? store.eventsForOperation(op.agentId!, op.id).filter((e) => e.event !== 'op.started').map((e) => ({ at: e.at, event: e.event, label: eventLabel(e.event, e.detail) }))
+        ? store.eventsForOperation(op.agentId!, op.id).filter((e) => e.event !== 'op.started').map(redactConsoleRecord).map((e) => ({ at: e.at, event: e.event, label: eventLabel(e.event, e.detail) }))
         : [];
       rows.push({
         agentId: op.agentId, at: ended ?? op.updatedAt, event: STATUS_EVENT[String(pub.status)] ?? 'op.done',
@@ -202,21 +216,21 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
     // row each, for that machine's owner only (design, "On the page").
     const hosts = store.listHosts(callerId).filter((h) => store.ownsHost(h, callerId));
     const hostName = new Map(hosts.map((h) => [h.id, h.kind === 'local' ? 'This machine' : h.name]));
-    const machine = store.listMachineOperations([...hostName.keys()], limit).map((op) => {
+    const machine = store.listMachineOperations([...hostName.keys()], limit).map(redactConsoleRecord).map((op) => {
       const pub = publicOperation(op, { recovery: false })!;
       const event = STATUS_EVENT[String(pub.status)] ?? 'op.done';
-      const detail = { op: op.id, kind: op.kind, label: KIND_LABEL[op.kind] ?? op.kind, outcome: op.outcome ?? undefined, hostId: op.hostId };
+      const detail = { op: op.id, kind: op.kind, label: kindLabel(op.kind), outcome: op.outcome ?? undefined, hostId: op.hostId };
       const ms = Math.max(0, Date.parse(op.finishedAt ?? new Date(nowMs).toISOString()) - Date.parse(op.requestedAt));
       return {
         agentId: null, at: op.finishedAt ?? op.requestedAt, event, detail,
         agentName: hostName.get(op.hostId ?? '') ?? 'A machine',
-        label: `${KIND_LABEL[op.kind] ?? op.kind}: ${eventLabel(event, detail)}`,
+        label: `${kindLabel(op.kind)}: ${eventLabel(event, detail)}`,
         // No agent, so no timeline of steps: how it ended is the whole story.
         op: { id: op.id, kind: op.kind, kindLabel: pub.kindLabel, status: pub.status, summary: pub.summary, durationMs: ms,
           startedAt: op.requestedAt, finishedAt: op.finishedAt ?? null, outcome: op.outcome ?? undefined, steps: [] },
       };
     });
-    const inbox = store.inbox.legacyImportOutcomes(callerId, limit).map(row => ({
+    const inbox = store.inbox.legacyImportOutcomes(callerId, limit).map(redactConsoleRecord).map(row => ({
       ...row, agentName: 'Inbox', event: 'inbox.import_rolled_back',
     }));
     return [...rows, ...machine, ...inbox].sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
@@ -255,7 +269,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
     // Its machine says it is not answering (asleep or offline): a state, not a fault.
     const down = async (prov: RuntimeProvider) => !!prov.runner && !(await prov.runner.reachable().catch(() => false));
     const agents = store.listAllActiveAgents().filter((a) => a.runtimeRef && (a.state === 'RUNNING' || a.state === 'STOPPED')
-      && !isBusy(a.id) && !a.migratedTo && !!store.getHost(a.hostId) && (!opts.agentIds || opts.agentIds.includes(a.id)));
+      && !agentWorkRefusal(a.id) && !a.migratedTo && !!store.getHost(a.hostId) && (!opts.agentIds || opts.agentIds.includes(a.id)));
     const byHost = new Map<string, Agent[]>();
     for (const a of agents) byHost.set(a.hostId, [...(byHost.get(a.hostId) ?? []), a]);
     for (const [hostId, list] of byHost) {
@@ -292,7 +306,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
             // No reading for it. Not counted when it changed meanwhile (stopped, moved, rebuilt).
             // A stopped one whose docker says it has no container (pruned) has nothing to check until it starts.
             const n = store.getAgent(a.id);
-            if (n && n.runtimeRef === a.runtimeRef && !isBusy(a.id)) { if (n.state === 'STOPPED' && missing.has(a.runtimeRef!)) sum.noContainer!++; else unread(1); }
+            if (n && n.runtimeRef === a.runtimeRef && !agentWorkRefusal(a.id)) { if (n.state === 'STOPPED' && missing.has(a.runtimeRef!)) sum.noContainer!++; else unread(1); }
             return;
           }
           // The batched reading is only a hint. A PATCH may have applied its
@@ -301,7 +315,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
           let now = store.getAgent(a.id);
           const sameRuntime = (n: Agent | undefined): n is Agent & { runtimeRef: string } =>
             !!n?.runtimeRef && n.runtimeRef === a.runtimeRef && n.hostId === hostId
-            && (n.state === 'RUNNING' || n.state === 'STOPPED') && !n.migratedTo && !isBusy(n.id);
+            && (n.state === 'RUNNING' || n.state === 'STOPPED') && !n.migratedTo && !agentWorkRefusal(n.id);
           if (!sameRuntime(now)) return;
           // An allowance may have been saved while this sweep queued behind
           // PATCH; the original batch then had no reason to inspect swap.
@@ -353,7 +367,7 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
   };
 
   /** Each agent's storage, once a day, before the posture sweep reads it (src/index.ts). */
-  const diskSweep = () => measureAgentDisks({ store, providerFor, isBusy: (id) => isBusy(id) || deps.inFlight(id), log: (e, d) => deps.warn(d, e) });
+  const diskSweep = () => measureAgentDisks({ store, providerFor, isBusy: (id) => !!agentWorkRefusal(id, { isInFlight: deps.inFlight }), log: (e, d) => deps.warn(d, e) });
 
   // The check's first run after the start, and every ten minutes after (HATCHABOT_SWAP_BOOT_MS, HATCHABOT_SWAP_PROBE_MS).
   const firstCheck = deps.limitsTimers
@@ -370,6 +384,15 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
     feed,
     limitsCheck,
     lastLimitsCheck: () => lastLimitsCheck,
+    async capabilitySweep() {
+      for (const { id } of store.listAllActiveAgents()) {
+        if (deps.shutdown?.stopping) break;
+        const agent = store.getAgent(id);
+        if (!agent || agent.state !== 'RUNNING' || !agent.runtimeRef || agent.hibernatedAt || agent.migratedTo || agentWorkRefusal(agent.id, { isInFlight: deps.inFlight })) continue;
+        try { await checkCapabilities(store, deps.secrets, providerFor(agent.hostId), agent); }
+        catch { /* A runner may have gone away. Continue with the next agent. */ }
+      }
+    },
     diskSweep,
     stop: () => { if (firstCheck) clearTimeout(firstCheck); if (everyCheck) clearInterval(everyCheck); },
   };

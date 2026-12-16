@@ -248,7 +248,16 @@ The header holds:
   agent's job, not a form here — then derived images), Backups, Security.
   Every section on every tab is drawn inside its own outlined card.
 - **Check an agent's health on its Overview**: the result appears right
-  there, not in another panel.
+  there, not in another panel. After setup, Rebuild or wake, and during the
+  daily fleet check, Hatchabot compares the running agent with its settings.
+  An alert like **Brave search isn't loaded** names the difference and offers
+  **Rebuild** on Overview. The Setup log records when it appeared and cleared.
+  **Check all** checks again. If the gateway cannot confirm a repair, the
+  last finding stays visible. Search installation and activation have separate alerts.
+  OpenClaw 2026.9.8 can confirm installation while activation is unknown.
+  Replacing a chat account retires its old finding.
+  Sleeping agents wait until they wake. The check
+  sends no messages or search queries and uses no model turns.
 - **Set up browser voice under Advanced → Voice** (agent owners): check the
   running agent's Talk configuration, press Set up Talk to link it to this
   agent and reuse its existing voice credentials, then try its
@@ -1095,8 +1104,11 @@ your phone. The command line keeps its old default: `hatchabot create <name>`
 takes a bot, and `--no-telegram` goes without. Add a bot later from
 its Telegram tab (**Connect**: instant from your pool, or paste a
 BotFather token) when you want to reach it from your phone or invite people.
-**Remove…** on the same row does the reverse. The bot goes back to your pool,
-its Telegram contacts get a goodbye, and you keep talking to it in the app.
+**Remove…** on the same row detaches Telegram. A pool bot returns to its own
+pool, which may be the household's shared pool. Hatchabot tries to save a
+pasted token in the agent owner's pool and tells you if it had to forget it.
+Goodbyes are best effort. Every outstanding invite for that agent expires,
+including web-chat invites. You can keep talking to it in the app.
 Memory is untouched either way. A bot-less agent's backups and shared copies
 work as usual; moving one to *another Hatchabot server* needs a bot, so use
 Download copy and import it there instead.
@@ -1540,7 +1552,10 @@ recovery code works even while an account is paused.
   No password is set: it prints a one-time link (48 hours) where the person
   chooses their own, and an owner gets their recovery code right then.
   `--cli-token` also prints a CLI token (one day, or `--token-days N`), and
-  `--json` answers for a program. As with reset-password, being able to open
+  `--json` answers for a program. Creating the first owner ends personal CLI
+  tokens issued under the shared password. The output reports the count, which the owner also sees on the home screen. Open owner pairing windows close. To receive reset links, confirm your carried-over Telegram or Discord in **Settings → You**.
+  The token printed by `--cli-token` belongs to the new owner. To make
+  another, open **Settings → Security → Access tokens**. As with reset-password, being able to open
   the machine's database is the credential.
 
 **Sign out on every device** (v2.104.0; the account menu) ends every session
@@ -1725,17 +1740,20 @@ tells every member on the old bot where it went (a bot cannot message someone
 who has never opened a chat with it, so that farewell is the only chance),
 parks the old bot back in the pool, and rebuilds. **Remove…** on the same tab
 (or `hatchabot telegram remove <agent>`) takes the bot away without a
-replacement: the agent keeps everything and becomes web-only, the bot goes
-back to the pool, and a bot can be attached again later. Memory, files, settings and
+replacement. A pool bot returns to its own pool. A pasted token is forgotten
+if it cannot be saved. Every outstanding invite for that agent expires,
+including web-chat invites. You can attach a bot again later. Memory, files, settings and
 members all come with it — nobody pairs again — but the Telegram conversation
 does not: scrollback belongs to the bot, so everyone opens the new one on an
 empty screen.
 
 ## Chat apps
 
-Taking a bot or an app off an agent is **Detach** (the agent keeps everything
-it knows; the people who reached it there get a goodbye; the bot goes back to
-your pool or is parked for another agent).
+**Detach** takes a bot or app off an agent. People lose access on that app.
+Goodbyes are best effort. A Telegram bot returns to its own pool, which may
+be shared. Detaching Telegram expires every outstanding invite for that agent,
+including web-chat invites. Discord bots and Slack apps go into the spare list.
+Hatchabot tells you if it could not save a pasted Telegram token or park a spare.
 
 **Chat app** is what Hatchabot calls the places an agent can be talked to:
 Telegram, Discord and Slack. Not "channel" — Slack and Discord both
@@ -1794,7 +1812,11 @@ servers (channels), instead of throwing the tokens away. A parked bot can
 be parked ahead of time too (paste its token there; the machine owner can
 share one with everyone), re-checked with Discord, or deleted. An agent's
 Set up… offers a parked bot before asking for a token, so moving a bot
-between agents is Remove on one and pick it on the other. A bot taken from
+between agents is Remove on one and pick it on the other. An archived
+agent's bot is kept for its Unarchive; if a downloaded copy of it, or its
+container on another Docker, may still answer on that bot, nobody is told
+it stopped answering, and no other agent can take it: it is listed as kept
+for that agent's restore alone, until the agent is restored or deleted. A bot taken from
 the shared pool goes back to the shared pool when removed. The first creation
 of a bot, turning on its intent and adding it to a server stay manual:
 Discord has no API for those.
@@ -2026,6 +2048,28 @@ ticked, and a **⧉** that copies their names (one per line, in the order
 shown). Inside Bulk actions, the current View by's sections are also filter
 chips ("Image: 2026.9.6 (4)"), next to the usual ones (all, running, stopped,
 needs rebuild, needs you, each source, group, class and machine).
+
+Choose **Detach chat app** to remove Telegram, Discord, Slack, or **All chat
+apps** from the ticked agents. Review the confirmation before applying.
+
+- A Telegram pool bot returns to its own pool, which may be the household's
+  shared pool. A pasted token goes into the agent owner's pool if it can be
+  saved, or is forgotten. Detaching Telegram, alone or under **All chat apps**,
+  expires every outstanding invite for that agent, including web-chat invites.
+- Discord bots go to the spare list under **Settings → Messaging** with their
+  names and servers. Slack apps go there with their workspaces and channels.
+  A shared spare stays shared. If parking fails, Hatchabot reports that it could not be saved as a spare.
+- People lose access on the detached app. Goodbyes are best effort. Running
+  agents stop their work and rebuild after each detach, keeping their memory.
+  Stopped and sleeping agents apply the change at their next start.
+
+Bulk actions checks each selected agent's current apps after confirmation.
+It skips an agent with no matching app or a copy that moved to another machine.
+Each agent counts once. A partial detach names the apps removed, those still
+connected and the reason. If a detach reply is lost, Bulk actions checks the
+attachments again. An unconfirmed result means it could not verify the change.
+A warning says if a detached bot could not be saved.
+
 
 ## Groups on the home screen: drag to make one, rename in place
 

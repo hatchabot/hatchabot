@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { Store } from '../src/store/store.js';
@@ -8,24 +8,37 @@ import { routesWorld } from './helpers/routesWorld.js';
 /** Command-line tokens: what a scoped one opens, and the shape of a request for a new one. */
 
 describe('a rehost-scoped token', () => {
-  it('opens the move routes and nothing else', async () => {
-    const store = new Store(new Database(':memory:'));
+  it.each([true, false])('opens the move routes and nothing else with a supplied resolver (%s)', async supplied => {
+    let reads = 0;
+    const db = new Database(':memory:', { verbose(sql) {
+      if (typeof sql === 'string' && /^SELECT\b[\s\S]*\bFROM\s+cli_tokens\b/i.test(sql.trim())) reads++;
+    } });
+    const store = new Store(db);
+    const resolve = vi.spyOn(store.accounts, 'resolveCliToken');
     const f = Fastify();
-    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
+    await registerInstallSignIn(f, { secret: Buffer.alloc(32, 9), mode: 'accounts', store,
+      ...(supplied && { cliToken: store.resolveCliToken.bind(store) }) });
     f.get('/v1/agents', async () => []);
     f.post('/v1/agents/preflight', async () => ({ ok: true }));
     f.get('/v1/cli-tokens', async () => []);
     f.post('/v1/agents', async () => ({}));
     store.insertLocalAccount({ id: 'acct-1', username: 'robin', pwHash: 'x', pwSalt: 'y', hostOwner: true, disabled: false, createdAt: 'now' } as never);
-    const scoped = store.createCliToken('acct-1', 'peer', 90, 'rehost').token;
+    const scoped = store.createCliToken('dev-owner', 'peer', 90, 'rehost').token;
+    store.adoptLocalOwnerData('acct-1');
     const full = store.createCliToken('acct-1', 'cli').token;
     const as = (token: string, method: 'GET' | 'POST', url: string) => f.inject({ method, url, headers: { authorization: `Bearer ${token}` }, payload: method === 'POST' ? {} : undefined });
+    reads = 0;
     expect((await as(scoped, 'GET', '/v1/agents')).statusCode).toBe(200);
+    expect(reads).toBe(1);
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(scoped);
+    expect(resolve.mock.results[0]?.value).toEqual({ owner: 'acct-1', scope: 'rehost' });
     expect((await as(scoped, 'POST', '/v1/agents/preflight')).statusCode).toBe(200);
     expect((await as(scoped, 'GET', '/v1/cli-tokens')).statusCode).toBe(401);  // no reading the owner's tokens
     expect((await as(scoped, 'POST', '/v1/agents')).statusCode).toBe(401);     // no creating agents
     expect((await as(full, 'GET', '/v1/cli-tokens')).statusCode).toBe(200);    // a full token is unchanged
     expect(store.listCliTokens('acct-1').map((t) => t.scope).sort()).toEqual(['rehost', undefined]);
+    await f.close();
+    db.close();
   });
 });
 

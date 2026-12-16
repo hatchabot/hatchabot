@@ -1,3 +1,5 @@
+import { telegramCredentialOwner } from '../../channels/telegramSpare.js';
+import { heldChatSecret, rowNamesChatSecret } from '../../store/chatSecrets.js';
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import type { ChannelConnector, ConnectorKind } from '../../channels/connector.js';
@@ -7,7 +9,7 @@ import type { Agent, Channel } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
-import type { DiscordBotRow } from './discordPool.js';
+import { restoreOnly, type DiscordBotRow } from './discordPool.js';
 import { announceToMembers } from '../members/members.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Store } from '../../store/store.js';
@@ -67,6 +69,7 @@ export interface ChatBots {
   forgetBotName(agentId: string): void;
   /** One re-check of an agent's channels at a time: what lets it go, or undefined when one is under way. */
   startRecheck(agentId: string): (() => void) | undefined;
+  telegramCredential(agent: Agent): { channel: Channel; ownerId: string | null; pooled: boolean } | undefined;
   /** Every bot this server holds a token for, username → where its secret is. */
   botSecretRefs(): Map<string, BotSecret>;
   /** End the name retry timer: at shutdown. */
@@ -207,11 +210,15 @@ export function createChatBots(deps: ChatBotsDeps, connectors = createChatConnec
     const results = await Promise.all(targets.map((id) => conn.dm!(secret, id, text).catch(() => false)));
     return results.filter(Boolean).length;
   };
-  /** A parked Discord bot this caller may take: the one named, or the first of theirs / the house's. */
+  /**
+   * A parked Discord bot this caller may take: the one named, or the first of
+   * theirs / the house's. Never one kept for an archived agent a copy of
+   * which may answer on it (restoreOnly, HB-1766): only its own restore.
+   */
   const parkedBotToTake = (me: string, pooled: string, kind: 'discord' | 'slack' = 'discord'): DiscordBotRow | undefined => {
     if (pooled === 'first') return store.listDiscordBots(me, kind).find((b) => !b.archivedFor); // a bot kept for an archived agent is not offered
     const b = store.getDiscordBot(pooled);
-    return b && (b.kind ?? 'discord') === kind && (b.ownerId === null || b.ownerId === me) ? b : undefined;
+    return b && (b.kind ?? 'discord') === kind && (b.ownerId === null || b.ownerId === me) && !restoreOnly(store, b) ? b : undefined;
   };
 
   /**
@@ -303,6 +310,11 @@ export function createChatBots(deps: ChatBotsDeps, connectors = createChatConnec
   /** One re-check per agent at a time (CodeQL js/missing-rate-limiting #74, 2026-10-24): an `underWay` by agent. */
   const channelRechecks = underWay();
 
+  const telegramCredential = (agent: Agent) => {
+    const channel = store.getChannelForAgent(agent.id);
+    if (channel) return { channel, ownerId: telegramCredentialOwner(agent.ownerId, channel, deps.channel.pool.list?.() ?? []), pooled: deps.channel.pool.owns(channel.accountId) };
+  };
+
   /**
    * Every bot this server holds a token for, username → where its secret is:
    * agents' channels first, then pool rows, then any telegram/bot/* secret
@@ -311,16 +323,21 @@ export function createChatBots(deps: ChatBotsDeps, connectors = createChatConnec
    */
   const botSecretRefs = (): Map<string, { secretRef: string; where: string; agentName?: string; agentState?: string; ownerId?: string | null }> => {
     const rows = new Map<string, { secretRef: string; where: string; agentName?: string; agentState?: string; ownerId?: string | null }>();
+    const poolRows = deps.channel.pool.list?.() ?? [];
     for (const a of store.listAllActiveAgents()) {
       const ch = store.getChannelForAgent(a.id);
-      if (ch) rows.set(ch.accountId.toLowerCase(), { secretRef: ch.secretRef, where: 'agent', agentName: a.name, agentState: a.state, ownerId: a.ownerId });
+      if (ch) rows.set(ch.accountId.toLowerCase(), { secretRef: ch.secretRef, where: 'agent', agentName: a.name, agentState: a.state, ownerId: telegramCredentialOwner(a.ownerId, ch, poolRows) });
     }
-    for (const p of deps.channel.pool.list?.() ?? []) {
+    for (const p of poolRows) {
       const u = p.username.toLowerCase();
       if (!rows.has(u)) rows.set(u, { secretRef: p.secretRef, where: p.leasedTo ? 'pool-leased' : 'pool-free', ownerId: p.ownerId ?? null });
     }
     for (const ref of store.listSecretRefs('telegram/bot/%')) {
-      const u = ref.split('/')[2]!.toLowerCase();
+      // Private versions enter the inventory through their owning row. Only a
+      // legacy handle key with no row is eligible for the orphan inventory.
+      const [, , handle, version] = ref.split('/');
+      if (!handle || version !== undefined || heldChatSecret(store.rawDb(), ref) || rowNamesChatSecret(store.rawDb(), ref)) continue;
+      const u = handle.toLowerCase();
       if (!rows.has(u)) rows.set(u, { secretRef: ref, where: 'orphan-token' });
     }
     return rows;
@@ -333,7 +350,7 @@ export function createChatBots(deps: ChatBotsDeps, connectors = createChatConnec
     rememberBotName: (agentId, value, secretRef) => { botNameCache.set(agentId, { fetchedAt: Date.now(), value, secretRef }); },
     forgetBotName: (agentId) => { botNameCache.delete(agentId); },
     startRecheck: (agentId) => channelRechecks.tryEnter(agentId),
-    botSecretRefs,
+    botSecretRefs, telegramCredential,
     stop: () => { if (nameRetry) clearInterval(nameRetry); },
   };
 }

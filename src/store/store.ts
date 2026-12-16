@@ -1,3 +1,7 @@
+import { forgetClassesOfOwner } from './classMembership.js';
+import { fenceServingWrites } from '../util/servingWriteFence.js';
+import type { SecretStore } from '../secrets/secretStore.js';
+import { heldChatSecret, holdChatSecret, retireChatSecrets, rowNamesChatSecret } from './chatSecrets.js';
 import { InboxStore, shareEmailMatches } from './inboxStore.js';
 import { ModelLedgerStore } from './modelLedgerStore.js';
 import { MemoryProposalStore } from './memoryProposalStore.js';
@@ -5,7 +9,13 @@ import { AgentCallStore } from './agentCallStore.js';
 import { AppPendingStore } from './appPendingStore.js';
 import { ProblemReportStore } from './problemReportStore.js';
 import { CronMarkStore } from './cronMarkStore.js';
+import { PlannedAgentStore } from './plannedAgentStore.js';
+import { AgentEnvStore } from './agentEnvStore.js';
+import { ContextResetStore } from './contextResetStore.js';
+import { MgmtCardStore } from './mgmtCardStore.js';
+import { MoveReceiptStore } from './moveReceiptStore.js';
 import { forgetOwnerRows } from './ownerCleanup.js';
+import { forgetAgentRows, pruneAgentRows } from './agentCleanup.js';
 export type { ProblemReportRow } from './problemReportStore.js';
 import { hashToken } from './tokenHash.js';
 export type { ModelChangeRow } from './modelLedgerStore.js';
@@ -20,12 +30,17 @@ export type { SecondFactorKind, SecondFactorRow } from './accountStore.js';
 import { ConsoleImageDigests } from './consoleImageDigests.js';
 import { PublicCleanupStore } from './publicCleanupStore.js';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { holdInstanceLock, type InstanceLock } from './instanceLock.js';
+import { AdoptionRecovery } from './adoptionRecovery.js';
+import { redactConsoleIdentities, redactTruncatedEventDetail } from '../domain/consoleIdentityShape.js';
+import { adoptionNotice, type OwnerAdoption } from '../domain/localOwner.js';
+import { adoptOwnerColumns, OWNER_COLUMNS } from './adoptOwnerColumns.js';
+import { AdoptionBarrier } from '../util/adoptionBarrier.js';
 import type Database from 'better-sqlite3';
 import type {
   Agent,
   AgentClass,
-  AgentEnvVar,
-  AgentState,
+  AgentState, OpKind,
   AIProfile,
   Channel,
   DataSource,
@@ -54,7 +69,7 @@ export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } f
  * HB-0809; docs/architecture.md, "In-memory state, sorted"):
  *  - `class-detach`: the class (its id) it may leave once that class's edit
  *    is done, decided at the next start when a restart came first
- *    (lifecycle/classChanges.ts, HB-0820);
+ *    (lifecycle/classChanges.ts, HB-0820); `class-limits` queues the container update when account cleanup settled that detach.
  *  - `model-waits-image`: the class's model it runs only once the image
  *    that can run it is on (classChanges.ts);
  *  - `model-apply`: a model stored for it that its runtime has still to be
@@ -93,9 +108,9 @@ export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } f
  *    build writes the door); the value names the ask (channels/knocks.ts
  *    `openDoorWhenFree`, opened again at the next start by
  *    `resumeKnockDoors`, HB-1264);
- *  - `ops-tools-restart`: the manager container and host whose tool-list
- *    refresh owes a start, kept before stopping it and until its applied
- *    tool fingerprint is stored (ops/opsToolsRefresh.ts, HB-1478);
+ *  - `ops-tools-restart`: the manager container and host whose tool-list refresh owes a start, kept before stopping it and
+ *    until its tool fingerprint is stored (ops/opsToolsRefresh.ts, HB-1478); `ops-tools-listed`: when its gateway last asked
+ *    for its tools (ISO, `noteToolsListed`), or, not a time, `restarted <ISO>` then `unheard <ISO>` (`confirmUnheard`, HB-1721);
  *  - `owner-start`: its owner's Start, kept before the runtime is asked to
  *    start and until the Start is recorded, as JSON (when it was asked): a
  *    restart in between left a running agent whose budget pause the next
@@ -104,9 +119,10 @@ export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } f
  *  - `docker-elsewhere`: held while this machine's Docker has none of its
  *    agents, its state then, as JSON (coordination/dockerHold.ts, HB-1733);
  *  - `setup-purged`: its own failed first setup purged its volume, until a
- *    provision makes it or a sweep finds it (dockerHold.ts `SETUP_PURGED`).
+ *    provision makes it or a sweep finds it (dockerHold.ts `SETUP_PURGED`);
+ *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772).
  */
-export type AgentHoldKind = 'class-detach' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged';
+export type AgentHoldKind = 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';
@@ -162,105 +178,11 @@ export interface OwnerPrefs {
   ownBotsOnly: boolean;
 }
 
-/**
- * Every column that holds a person's owner id, and what the first account's
- * adoption of password mode's data (adoptLocalOwnerData) does with it:
- *  - move: the rows become the new account's;
- *  - keep-old: the same, and where the new account already has the row
- *    (one per person), the owner's own from before wins;
- *  - keep-new: the same, and there the new account's row stays;
- *  - keep-new-drop: as keep-new, and the old owner's clashing rows go (one
- *    per person a day: the account's is the one it saw that day);
- *  - own-step: moved by a step of its own;
- *  - stays: not moved, for the reason given.
- * A list kept by hand left out the newer tables, so preferences, problem
- * reports, budgets and alerts stayed with dev-owner (HB-0545):
- * test/ownerAdoption.test.ts fails on an owner column of the schema that is
- * not here. What is unique per owner (an agent's slug, a class's name, a
- * connection's account, the management source) can clash with what the
- * account made while a failed try waited: #settleOwnerClashes settles those
- * first, or every retry rolled back for good.
- * `agent`: the column naming the agent a row is about; such a row moves only
- * with its agent. `usedBy`: where agents use the row (a source, a machine, a
- * Google connection): it moves when any of the account's agents uses it, and
- * stays only when agents left behind alone use it — they are the rare,
- * passing case, and the owner is told to rename and restart.
- * test/ownerAdoption.test.ts checks both against the schema. What deleting
- * an account does to each column: OWNER_CLEANUP (src/store/ownerCleanup.ts).
- */
-export const OWNER_COLUMNS: ReadonlyArray<{
-  table: string; column: string; how: 'move' | 'keep-old' | 'keep-new' | 'keep-new-drop' | 'own-step' | 'stays'; why?: string; agent?: string;
-  usedBy?: { table: string; column: string; agent: string };
-}> = [
-  // keep-new: an agent with the same slug as a live one of the account's
-  // stays behind (a slug names its container and folder, so it is not
-  // renamed); the caller says so.
-  { table: 'agents', column: 'owner_id', how: 'keep-new' },
-  { table: 'ai_profiles', column: 'owner_id', how: 'move', usedBy: { table: 'agents', column: 'ai_profile_id', agent: 'id' } },
-  { table: 'hosts', column: 'owner_id', how: 'move', usedBy: { table: 'agents', column: 'host_id', agent: 'id' } },
-  { table: 'memberships', column: 'user_id', how: 'keep-new', agent: 'agent_id' },
-  { table: 'memberships', column: 'invited_by', how: 'move', agent: 'agent_id' },
-  // Peer servers: else migration targets vanished on first sign-in.
-  { table: 'peers', column: 'owner_id', how: 'move' },
-  { table: 'invites', column: 'created_by', how: 'move', agent: 'agent_id' },
-  { table: 'invites', column: 'redeemed_by', how: 'move', agent: 'agent_id' },
-  // A CLI token left with the old owner returned an EMPTY fleet.
-  { table: 'cli_tokens', column: 'owner_id', how: 'move', agent: 'agent_id' },
-  // Classes became uneditable orphans; the operator identity text read "Not set".
-  { table: 'agent_classes', column: 'owner_id', how: 'move' },
-  { table: 'operator_profile', column: 'owner_id', how: 'keep-old' },
-  { table: 'posture_snapshots', column: 'owner_id', how: 'keep-new-drop' },
-  { table: 'agent_todos', column: 'owner_id', how: 'move' },
-  // Google connections vanished from the vault; parked pool bots could not be leased.
-  { table: 'connections', column: 'owner_id', how: 'move', usedBy: { table: 'agent_connections', column: 'connection_id', agent: 'agent_id' } },
-  // A deleted connection's token still to end: tried in its owner's vault turn, so with the account's own links (HB-0901).
-  { table: 'connection_cleanups', column: 'owner_id', how: 'move' },
-  // Made by the pool module when it first starts.
-  { table: 'telegram_pool', column: 'owner_id', how: 'move', agent: 'leased_to' },
-  { table: 'usage_snapshots', column: 'owner_id', how: 'keep-new-drop' },
-  { table: 'agent_group_order', column: 'owner_id', how: 'keep-old' },
-  { table: 'agent_shares', column: 'from_owner', how: 'move', agent: 'source_agent_id' },
-  { table: 'agent_shares', column: 'to_owner', how: 'move' },
-  { table: 'mgmt_heartbeat', column: 'owner_id', how: 'keep-old' },
-  { table: 'derived_images', column: 'created_by', how: 'move' },
-  // The owner's Slack/Discord links: else left out of their own agents' allowlists.
-  { table: 'member_identities', column: 'user_id', how: 'keep-new', agent: 'agent_id' },
-  { table: 'discord_bots', column: 'owner_id', how: 'move', agent: 'archived_for' },
-  { table: 'mgmt_proposals', column: 'owner_id', how: 'move' },
-  { table: 'model_changes', column: 'owner_id', how: 'move', agent: 'agent_id' },
-  { table: 'agent_seen', column: 'owner_id', how: 'keep-new', agent: 'agent_id' },
-  { table: 'telegram_unlinks', column: 'owner_id', how: 'keep-new' },
-  { table: 'ops_tokens', column: 'owner_id', how: 'move', agent: 'agent_id' },
-  // HB-0545: ownBotsOnly fell back to off, reports and their drafts were
-  // lost, and budget and spending alerts went to nobody.
-  { table: 'owner_prefs', column: 'owner_id', how: 'keep-old' },
-  { table: 'recommendation_dismissals', column: 'owner_id', how: 'keep-old' },
-  { table: 'problem_reports', column: 'owner_id', how: 'move', agent: 'agent_id' },
-  // An agent's budget and alert are keyed by the agent's id (scope).
-  { table: 'budgets', column: 'owner_id', how: 'move', agent: 'scope' },
-  { table: 'spend_alerts', column: 'owner_id', how: 'move', agent: 'scope' },
-  { table: 'usage_alerts', column: 'owner_id', how: 'move', agent: 'agent_id' },
-  { table: 'token_incidents', column: 'owner_id', how: 'move', agent: 'agent_id' },
-  { table: 'token_actions', column: 'owner_id', how: 'move', agent: 'agent_id' },
-  { table: 'operations', column: 'requested_by', how: 'move', agent: 'agent_id' },
-  { table: 'move_receipts', column: 'owner_id', how: 'move' },
-  { table: 'security_log', column: 'owner_id', how: 'move' },
-  { table: 'security_notices', column: 'owner_id', how: 'move' },
-  { table: 'security_notices', column: 'about_owner', how: 'move' },
-  { table: 'accounts', column: 'owner_id', how: 'own-step' },
-  { table: 'known_devices', column: 'owner_id', how: 'stays', why: 'a new account is told of each device it signs in from' },
-  { table: 'session_epochs', column: 'owner_id', how: 'stays', why: 'sessions are each account\'s own' },
-  { table: 'second_factors', column: 'owner_id', how: 'stays', why: 'a second factor is a credential: each account adds its own' },
-  { table: 'second_factor_generations', column: 'owner_id', how: 'stays', why: 'goes with second_factors' },
-  { table: 'local_accounts', column: 'host_owner', how: 'stays', why: 'a flag, not an owner id' },
-  { table: 'budgets', column: 'set_by', how: 'stays', why: 'who set it: owner, agent or default, not an id' },
-  { table: 'spend_alerts', column: 'set_by', how: 'stays', why: 'who set it: owner, agent or default, not an id' },
-  { table: 'budget_pauses', column: 'resumed_by', how: 'stays', why: 'owner or gone, not an id' },
-  { table: 'first_account', column: 'owner_id', how: 'stays', why: 'names the account the hand-over is for' },
-  { table: 'ai_profile_tombstones', column: 'owner_id', how: 'stays', why: 'a deleted source, read by its id alone for its readings, and pruned with them; it counts for no hand-over' },
-];
+export { OWNER_COLUMNS } from './adoptOwnerColumns.js';
 
 interface StoreOpenOptions {
+  /** The service holds this lock through shutdown. An offline adoption must acquire it itself. */
+  instanceLock?: InstanceLock;
   /** Available space for a pre-migration copy, supplied by schema tests. */
   statfs?: FolderRoom;
   /** A service startup check after schema compatibility and before the first migration write. */
@@ -268,6 +190,14 @@ interface StoreOpenOptions {
 }
 
 export class Store {
+  readonly adoption: AdoptionBarrier;
+  #servingLock?: InstanceLock;
+  readonly #instanceLock?: InstanceLock;
+  readonly mgmtCards: MgmtCardStore;
+  readonly moveReceipts: MoveReceiptStore;
+  readonly contextResets: ContextResetStore;
+  readonly agentEnv: AgentEnvStore;
+  readonly plannedAgents: PlannedAgentStore;
   readonly cronMarks: CronMarkStore;
   readonly problemReports: ProblemReportStore;
   readonly appPending: AppPendingStore;
@@ -278,6 +208,7 @@ export class Store {
   readonly aiSources: AiSourceStore;
   readonly members: MemberStore;
   readonly budgets: BudgetStore;
+  readonly adoptionRecovery: AdoptionRecovery;
   readonly accounts: AccountStore;
   readonly connections: ConnectionStore;
   readonly consoleImageDigests: ConsoleImageDigests;
@@ -285,6 +216,15 @@ export class Store {
   readonly usage: UsageStore;
 
   constructor(private readonly db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS, options: StoreOpenOptions = {}) {
+    if (options.instanceLock && !options.instanceLock.holds(db.name)) throw new Error('Instance lock is for another database or has been released.');
+    fenceServingWrites(db);
+    this.#instanceLock = options.instanceLock;
+    this.adoption = options.instanceLock?.adoption ?? new AdoptionBarrier();
+    this.mgmtCards = new MgmtCardStore(db);
+    this.moveReceipts = new MoveReceiptStore(db);
+    this.contextResets = new ContextResetStore(db);
+    this.agentEnv = new AgentEnvStore(db);
+    this.plannedAgents = new PlannedAgentStore(db);
     this.cronMarks = new CronMarkStore(db);
     this.problemReports = new ProblemReportStore(db);
     this.appPending = new AppPendingStore(db);
@@ -295,6 +235,7 @@ export class Store {
     this.aiSources = new AiSourceStore(db, ownerId => this.listAIProfiles(ownerId));
     this.members = new MemberStore(db);
     this.budgets = new BudgetStore(db);
+    this.adoptionRecovery = new AdoptionRecovery(db);
     this.accounts = new AccountStore(db, (ownerId) => forgetOwnerRows(this, ownerId));
     this.connections = new ConnectionStore(db);
     this.consoleImageDigests = new ConsoleImageDigests(db);
@@ -882,6 +823,10 @@ export class Store {
         email TEXT,
         last_seen TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS adoption_recovery (
+        owner_id TEXT NOT NULL, kind TEXT NOT NULL, destination TEXT NOT NULL,
+        PRIMARY KEY (owner_id, kind, destination)
+      );
       CREATE INDEX IF NOT EXISTS accounts_email ON accounts (email);
 
       -- A person's own choices about how the app treats them (not an agent's
@@ -1113,6 +1058,29 @@ export class Store {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS move_offers (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        issued_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS move_offer_age ON move_offers (issued_at);
+      CREATE TABLE IF NOT EXISTS move_cancellations (
+        owner_id TEXT NOT NULL,
+        move_id TEXT NOT NULL,
+        closed_at INTEGER NOT NULL,
+        PRIMARY KEY (owner_id, move_id)
+      );
+      CREATE INDEX IF NOT EXISTS move_cancellation_age ON move_cancellations (closed_at);
+      CREATE TABLE IF NOT EXISTS move_request_leases (
+        id TEXT PRIMARY KEY,
+        move_id TEXT NOT NULL REFERENCES move_receipts(id) ON DELETE CASCADE,
+        generation TEXT NOT NULL,
+        boot_id TEXT NOT NULL,
+        op_id TEXT,
+        landed INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS move_request_op ON move_request_leases (op_id) WHERE op_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS move_request_move ON move_request_leases (move_id, generation);
       -- Hourly limits that must survive a restart (web chat per person,
       -- consults per agent): one row per counted event, pruned after an hour.
       -- They lived in memory and every deploy reset them (2026-09-30).
@@ -1291,18 +1259,8 @@ export class Store {
             AND CASE WHEN json_valid(e.detail) THEN json_extract(e.detail, '$.alreadyStopped') END = 1
             AND e.at >= budget_pauses.paused_at AND julianday(e.at) - julianday(budget_pauses.paused_at) < 10.0 / 1440)`);
     });
-    // Before 2.191.0 the quality guard claimed a worse model change and wrote
-    // its card in two writes, and a process that ended between them left the
-    // change claimed for a card never written: no later pass filed it (HB-0956
-    // made them one write). Such a claim is let go of, for the next pass to
-    // file, where its card cannot have been pruned: a card is written after
-    // the verdict and kept a week after it is answered, so the card of a
-    // verdict less than a week old is still there if it was ever written.
-    // Checked at every start, not once: a rollback to an older release can
-    // leave one again (HB-1178).
-    this.db.prepare(`UPDATE model_changes SET guard_proposal_id = NULL
-      WHERE outcome = 'worse' AND guard_proposal_id LIKE 'c\\_%' ESCAPE '\\' AND outcome_at > ?
-        AND NOT EXISTS (SELECT 1 FROM mgmt_proposals p WHERE p.id = model_changes.guard_proposal_id)`).run(new Date(Date.now() - 7 * 86_400_000).toISOString());
+    // A guard's claim a process ended before its card was written (HB-0956), let go of at every start (HB-1178): the ledger's (modelLedgerStore.ts).
+    this.modelLedger.releaseCardlessGuardClaims(new Date(Date.now() - 7 * 86_400_000).toISOString());
     this.runOnce('2026-09-29-dm-policy-unchanged', () => {
       this.db.exec(`DELETE FROM agent_events WHERE event = 'channel.dm_policy' AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.result') END = 'unchanged'`);
     });
@@ -1364,9 +1322,15 @@ export class Store {
     // check (each waiting on the platform's verify) both inserted, and two
     // containers then polled one token (2026-09-25). The database is the
     // last check; insertChannel turns the refusal into ChannelTakenError.
-    // A deleted agent keeps no bot: remnants from before delete scrubbed its
-    // channel rows would otherwise block the index below for ever.
-    this.db.exec(`DELETE FROM channels WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED')`);
+    // Tombstone hygiene: DELETED agents are kept as rows (slug bookkeeping,
+    // their billing history), but keep no credentials, member PII or words.
+    // Older deletes left gateway tokens and memberships behind (13 tokens / 24
+    // membership rows found in prod, audit 2026-09-02), then grants and call
+    // tokens, and never took their budget, alerts or token actions (HB-1661):
+    // swept here, by the list the delete scrubs from (scrubAgentResidue), with what it keeps pruned (HB-1767). Before
+    // the index below: a deleted agent keeps no bot, and remnants from before
+    // delete scrubbed its channel rows would otherwise block it for ever.
+    this.#sweepDeletedAgents();
     try {
       this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS channels_kind_account ON channels (kind, account_id)`);
     } catch { /* duplicate rows: leave the index off rather than refuse to start */ }
@@ -1435,25 +1399,6 @@ export class Store {
       .prepare(`UPDATE cli_tokens SET expires_at = ? WHERE expires_at IS NULL`)
       .run(new Date(Date.now() + 90 * 86400000).toISOString());
 
-    // Tombstone hygiene: DELETED agents are kept as rows (slug bookkeeping),
-    // but must not retain credential material or member PII. Older deletes
-    // left gateway tokens and memberships behind (13 tokens / 24 membership
-    // rows found in prod, audit 2026-09-02), and grants and call tokens (HB-1661);
-    // scrub them here, and the delete path scrubs going forward (scrubAgentResidue).
-    this.db.exec(`
-      UPDATE agents SET gateway_token = NULL, gateway_port = NULL
-        WHERE state = 'DELETED' AND (gateway_token IS NOT NULL OR gateway_port IS NOT NULL);
-      DELETE FROM memberships WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
-      DELETE FROM invites     WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
-      DELETE FROM data_sources WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
-      DELETE FROM agent_env   WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
-      DELETE FROM agent_seed  WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
-      DELETE FROM agent_proposals WHERE master_agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
-      DELETE FROM agent_peers WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED') OR peer_id IN (SELECT id FROM agents WHERE state = 'DELETED');
-      DELETE FROM cli_tokens WHERE agent_id IN (SELECT id FROM agents WHERE state = 'DELETED');
-      -- An app that never went in kept its values, secrets included, in plain JSON (2026-10-10).
-      DELETE FROM agent_app_pending WHERE agent_id IN (SELECT id FROM agents WHERE state IN ('DELETED', 'ARCHIVED'));
-    `);
     // Older hand-overs missed ancillary rows or stopped when another valid
     // account owned data. Repair only the leftovers present at this upgrade,
     // using an established owner; never infer ownership from sign-in order.
@@ -1476,85 +1421,54 @@ export class Store {
   }
 
   /**
-   * Remove everything a tombstone must not keep: gateway credentials and the
-   * child rows (memberships hold Telegram user IDs = PII; source/env/seed rows
-   * would dangle). Secrets themselves are deleted by the caller first — this
-   * only clears rows and refs. Idempotent. The start's sweep above clears some
-   * of these tables for every tombstone, not all: only those it names.
+   * Remove everything a tombstone must not keep, as AGENT_CLEANUP and
+   * TOMBSTONE (agentCleanup.ts) say: its rows in every table that names it
+   * and is not kept (memberships hold Telegram user IDs = PII; source, env and
+   * seed rows would dangle; its budget, alerts and token actions had no prune),
+   * and on its own row its words and its gateway credentials. Secrets
+   * themselves are deleted by the caller first: this only clears rows and
+   * refs. Idempotent, in one transaction. The start's sweep (#sweepDeletedAgents)
+   * does the same for every tombstone, from the same list (HB-1661).
    */
-  scrubAgentResidue(agentId: string): void {
-    this.db.prepare(`DELETE FROM owner_prefs WHERE key = ?`).run(`voice-network:${agentId}`);
-    this.db
-      .prepare(`UPDATE agents SET gateway_token = NULL, gateway_port = NULL WHERE id = ?`)
-      .run(agentId);
-    for (const t of ['memberships', 'invites', 'data_sources', 'agent_env', 'agent_seed', 'model_call_hours', 'usage_cursor', 'limit_hits', 'agent_app_pending'] as const) {
-      this.db.prepare(`DELETE FROM ${t} WHERE agent_id = ?`).run(agentId);
-    }
-    // Not token_samples: the daily cost counts a deleted agent's readings on
-    // the days it spent (report B38, 2026-10-22); they hold only numbers and
-    // pruneSourceUsage drops them after a week like everyone's.
-    // Night review, 2026-09-27: the five-minute usage slots (a source's chart
-    // kept counting a deleted agent for days), claim windows (they carry an
-    // invitee's @handle) and the lost-context note. Tables that may not exist
-    // yet on an old database are skipped.
-    for (const t of ['model_call_slots', 'pairing_windows', 'agent_context_reset', 'connection_removals', 'connection_removed', 'access_checks', 'data_source_removals', 'applied_source_changes', 'cron_notes', 'agent_holds', 'adopt_carried_tasks'] as const) {
-      try { this.db.prepare(`DELETE FROM ${t} WHERE agent_id = ?`).run(agentId); }
-      catch (err) { if (!/no such table/.test(String(err))) throw err; }
-    }
-    // Proposals addressed TO a deleted master are unreachable (no route can
-    // list or resolve them) and hold up to 20KB of model-written text about
-    // the household — same tombstone-hygiene rule as the rows above. Child-
-    // side rows stay: a live master's owner can still review them.
-    this.db.prepare(`DELETE FROM agent_proposals WHERE master_agent_id = ?`).run(agentId);
-    this.db.prepare(`DELETE FROM agent_connections WHERE agent_id = ?`).run(agentId);
-    // A2A residue: peer grants in BOTH directions, and this agent's call token.
-    this.db.prepare(`DELETE FROM agent_peers WHERE agent_id = ? OR peer_id = ?`).run(agentId, agentId);
-    this.db.prepare(`DELETE FROM cli_tokens WHERE agent_id = ?`).run(agentId);
-    this.db.prepare(`UPDATE agents SET class_id = NULL WHERE id = ?`).run(agentId);
-  }
+  scrubAgentResidue(agentId: string): void { forgetAgentRows(this.db, this, agentId); }
+
+  /** The start's sweep: what AGENT_CLEANUP and TOMBSTONE clear, for every deleted agent, an older release's delete having missed some (HB-1661). */
+  #sweepDeletedAgents(): void { forgetAgentRows(this.db, this, undefined); pruneAgentRows(this.db); }
 
   /**
-   * Delete telegram bot-token secrets no table references anymore. A failed
+   * Delete bot-token secrets no table references anymore. A failed
    * best-effort pool release on agent delete leaks exactly this way (2 live
-   * orphaned tokens found in prod, audit 2026-09-02). Only 'telegram/bot/*'
-   * refs are eligible — fixed-ref secrets (media key) and per-channel/env/
-   * source secrets have their own lifecycles. The referencing tables span
-   * modules (channels here, telegram_pool/peers elsewhere in the same DB), so
-   * call this AFTER all stores are constructed; missing tables abort silently.
+   * orphaned tokens found in prod, audit 2026-09-02). Only bot tokens are
+   * eligible ('telegram/bot/*', 'channel/*', '*-pool/*'): fixed-ref secrets
+   * (media key) and env/source secrets have their own lifecycles. The tables
+   * that name them span modules (channels here, telegram_pool/peers elsewhere
+   * in the same DB): call this AFTER all stores are built; missing tables abort silently.
    */
   sweepOrphanBotSecrets(): string[] {
     try {
-      const rows = this.db
-        .prepare(
-          `SELECT ref FROM secrets
-           WHERE ref LIKE 'telegram/bot/%'
-             AND ref NOT IN (SELECT secret_ref FROM channels)
-             AND ref NOT IN (SELECT secret_ref FROM telegram_pool)
-             AND ref NOT IN (SELECT secret_ref FROM peers)`,
-        )
-        .all() as Array<{ ref: string }>;
-      // Channel tokens too (Discord, Slack, an imported Telegram bot): a
-      // deleted agent's rows purged at boot left theirs behind (2026-09-28).
-      let channelRows: Array<{ ref: string }> = [];
-      try {
-        channelRows = this.db
-          .prepare(
-            `SELECT ref FROM secrets
-             WHERE ref LIKE 'channel/%'
-               AND ref NOT IN (SELECT secret_ref FROM channels)
-               AND ref NOT IN (SELECT secret_ref FROM discord_bots)`,
-          )
-          .all() as Array<{ ref: string }>;
-      } catch { /* no discord_bots yet */ }
-      const all = [...rows, ...channelRows];
-      if (all.length) {
-        const del = this.db.prepare(`DELETE FROM secrets WHERE ref = ?`);
-        for (const { ref } of all) del.run(ref);
-      }
-      return all.map((r) => r.ref);
+      return this.db.transaction(() => {
+        const candidates = this.db.prepare(`SELECT ref FROM secrets WHERE ref LIKE 'telegram/bot/%'
+          OR ref LIKE 'channel/%' OR ref LIKE 'discord-pool/%' OR ref LIKE 'slack-pool/%'`).pluck().all() as string[];
+        const gone = candidates.filter(ref => !heldChatSecret(this.db, ref) && !rowNamesChatSecret(this.db, ref));
+        const del = this.db.prepare('DELETE FROM secrets WHERE ref = ?');
+        for (const ref of gone) del.run(ref);
+        return gone;
+      }).immediate();
     } catch {
       return []; // a table doesn't exist yet (fresh install mid-boot) — skip
     }
+  }
+
+  /** A direct install may remove the waiting row while its values are being read. */
+  async withAppSecretRead<T>(secrets: SecretStore, refs: string[], read: () => Promise<T>): Promise<T> {
+    const holds = refs.map(ref => holdChatSecret(this.db, secrets, ref));
+    try { return await read(); }
+    finally { await Promise.all(holds.map(hold => hold.finish())); }
+  }
+
+  /** Retire released app values through the same owner check as chat credentials. */
+  retireAppSecrets(secrets: SecretStore, refs: string[]): void {
+    if (refs.length) retireChatSecrets(this.db, secrets, () => refs);
   }
 
   /**
@@ -1568,7 +1482,7 @@ export class Store {
    * nothing to delete and settles.
    */
   sweepOrphanAgentSecrets(): string[] {
-    try {
+    const sweep = () => {
       const rows = this.db
         .prepare(
           `SELECT s.ref FROM secrets s
@@ -1579,7 +1493,7 @@ export class Store {
               OR (s.ref LIKE 'telegram/pending/%' AND substr(s.ref, ${'telegram/pending/'.length + 1}) NOT IN (SELECT id FROM agents WHERE state != 'DELETED'))
               -- A waiting app's secret values no waiting row names (a delete that
               -- failed when it went in or was dropped; review, 2026-10-22).
-              OR (s.ref LIKE 'app-pending/%' AND NOT EXISTS (SELECT 1 FROM agent_app_pending p WHERE instr(p.vals, '"' || s.ref || '"') > 0))
+              OR (s.ref LIKE 'app-pending/%')
               -- A deleted Google connection's token that no connection and no
               -- cleanup names: one an older release failed to delete (HB-0901).
               -- Whose grant it was is not known, so it is deleted, not revoked.
@@ -1587,9 +1501,11 @@ export class Store {
         )
         .all() as Array<{ ref: string }>;
       const del = this.db.prepare(`DELETE FROM secrets WHERE ref = ?`);
-      for (const { ref } of rows) del.run(ref);
-      return rows.map((r) => r.ref);
-    } catch {
+      const gone = rows.filter(({ ref }) => !heldChatSecret(this.db, ref) && !rowNamesChatSecret(this.db, ref));
+      for (const { ref } of gone) del.run(ref);
+      return gone.map(r => r.ref);
+    };
+    try { return this.transact(sweep, 'immediate'); } catch {
       return []; // no secrets table here (another secret store) — nothing to sweep
     }
   }
@@ -1692,18 +1608,15 @@ export class Store {
     return (this.db.prepare(`SELECT * FROM agents WHERE class_id = ? AND state != 'DELETED'`).all(classId) as any[]).map(rowToAgent);
   }
 
-  // ---- planned agents (launchpad) --------------------------------------------
-  listAgentTodos(ownerId: string): Array<{ id: string; name: string; note?: string; createdAt: string }> {
-    return (this.db.prepare(`SELECT id, name, note, created_at FROM agent_todos WHERE owner_id = ? ORDER BY created_at`).all(ownerId) as any[])
-      .map((r) => ({ id: r.id, name: r.name, note: r.note ?? undefined, createdAt: r.created_at }));
+  // ---- planned agents (launchpad): PlannedAgentStore's (plannedAgentStore.ts) ----
+  listAgentTodos(...args: Parameters<PlannedAgentStore['listAgentTodos']>) {
+    return this.plannedAgents.listAgentTodos(...args);
   }
-  addAgentTodo(ownerId: string, name: string, note?: string): { id: string; name: string; note?: string; createdAt: string } {
-    const id = randomUUID(); const createdAt = new Date().toISOString();
-    this.db.prepare(`INSERT INTO agent_todos (id, owner_id, name, note, created_at) VALUES (?, ?, ?, ?, ?)`).run(id, ownerId, name, note ?? null, createdAt);
-    return { id, name, note, createdAt };
+  addAgentTodo(...args: Parameters<PlannedAgentStore['addAgentTodo']>) {
+    return this.plannedAgents.addAgentTodo(...args);
   }
-  deleteAgentTodo(ownerId: string, id: string): boolean {
-    return this.db.prepare(`DELETE FROM agent_todos WHERE id = ? AND owner_id = ?`).run(id, ownerId).changes === 1;
+  deleteAgentTodo(...args: Parameters<PlannedAgentStore['deleteAgentTodo']>) {
+    return this.plannedAgents.deleteAgentTodo(...args);
   }
 
   // ---- operator identity profile --------------------------------------------
@@ -2230,10 +2143,13 @@ export class Store {
     ).run(b.applicationId, b.botUserId ?? null, b.botName ?? null, b.secretRef, b.ownerId, JSON.stringify(b.servers), JSON.stringify(b.warnings), b.addToServerUrl ?? null, b.checkedAt ?? null, b.addedAt,
       b.priorChatIds?.length ? JSON.stringify(b.priorChatIds) : null, b.archivedFor ?? null, b.kind ?? 'discord');
   }
+  reserveExistingSpare(accountId: string, kind: ChannelKind, agentId: string): void {
+    this.db.prepare('UPDATE discord_bots SET archived_for = ? WHERE application_id = ? AND kind = ?').run(agentId, accountId, kind);
+  }
   /** The parked bot an archived agent left behind on that app, if nobody took it meanwhile. */
-  discordBotArchivedFor(agentId: string, kind: 'discord' | 'slack' = 'discord'): DiscordBotRow | undefined {
-    const r = this.db.prepare(`SELECT * FROM discord_bots WHERE archived_for = ? AND kind = ?`).get(agentId, kind) as any;
-    return r ? this.#rowToDiscordBot(r) : undefined;
+  discordBotArchivedFor(agentId: string, kind: 'discord' | 'slack' = 'discord'): DiscordBotRow | undefined { return this.discordBotsArchivedFor(agentId, kind)[0]; }
+  discordBotsArchivedFor(agentId: string, kind: 'discord' | 'slack' = 'discord'): DiscordBotRow[] {
+    return (this.db.prepare(`SELECT * FROM discord_bots WHERE archived_for = ? AND kind = ?`).all(agentId, kind) as any[]).map((r) => this.#rowToDiscordBot(r));
   }
   getDiscordBot(applicationId: string): DiscordBotRow | undefined {
     const r = this.db.prepare(`SELECT * FROM discord_bots WHERE application_id = ?`).get(applicationId) as any;
@@ -2353,29 +2269,13 @@ export class Store {
   }
 
   // ---- what is only a deleted account's, gone with it: steps of OWNER_CLEANUP (src/store/ownerCleanup.ts, HB-1742) ----
-  /**
-   * Its classes. An agent still naming one (another account's, a row an older
-   * release left) is left with none, as deleteAgentClass leaves it, but keeps
-   * the class's memory cap and swap allowance as its own where it had none, as
-   * an export does: they are read live, and it would drop to the default
-   * untold (HB-1742 review).
-   */
   forgetAgentClasses(ownerId: string): number {
-    this.db.prepare(
-      `UPDATE agents SET
-         memory_cap = COALESCE(memory_cap, (SELECT c.memory_cap FROM agent_classes c WHERE c.id = agents.class_id)),
-         swap_allowance = COALESCE(swap_allowance, (SELECT c.swap_allowance FROM agent_classes c WHERE c.id = agents.class_id)),
-         class_id = NULL
-       WHERE class_id IN (SELECT id FROM agent_classes WHERE owner_id = ?)`,
-    ).run(ownerId);
-    return this.db.prepare(`DELETE FROM agent_classes WHERE owner_id = ?`).run(ownerId).changes;
+    return forgetClassesOfOwner(this, ownerId);
   }
   forgetOperatorProfile(ownerId: string): number { return this.db.prepare(`DELETE FROM operator_profile WHERE owner_id = ?`).run(ownerId).changes; }
   forgetPostureSnapshots(ownerId: string): number { return this.db.prepare(`DELETE FROM posture_snapshots WHERE owner_id = ?`).run(ownerId).changes; }
-  forgetAgentTodos(ownerId: string): number { return this.db.prepare(`DELETE FROM agent_todos WHERE owner_id = ?`).run(ownerId).changes; }
   forgetGroupOrder(ownerId: string): number { return this.db.prepare(`DELETE FROM agent_group_order WHERE owner_id = ?`).run(ownerId).changes; }
   forgetMgmtHeartbeat(ownerId: string): number { return this.db.prepare(`DELETE FROM mgmt_heartbeat WHERE owner_id = ?`).run(ownerId).changes; }
-  forgetMgmtProposals(ownerId: string): number { return this.db.prepare(`DELETE FROM mgmt_proposals WHERE owner_id = ?`).run(ownerId).changes; }
   forgetSeenMarks(ownerId: string): number { return this.db.prepare(`DELETE FROM agent_seen WHERE owner_id = ?`).run(ownerId).changes; }
   forgetTelegramUnlinks(ownerId: string): number { return this.db.prepare(`DELETE FROM telegram_unlinks WHERE owner_id = ?`).run(ownerId).changes; }
   forgetOwnerPrefs(ownerId: string): number { return this.db.prepare(`DELETE FROM owner_prefs WHERE owner_id = ?`).run(ownerId).changes; }
@@ -2489,7 +2389,7 @@ export class Store {
   addSecurityNotice(n: { id: string; ownerId: string; kind: string; aboutOwner?: string; text: string }): void {
     this.db.prepare(`INSERT INTO security_notices (id, owner_id, at, kind, about_owner, text) VALUES (?, ?, ?, ?, ?, ?)`)
       .run(n.id, n.ownerId, new Date().toISOString(), n.kind, n.aboutOwner ?? null, n.text.slice(0, 1000));
-    this.db.prepare(`DELETE FROM security_notices WHERE owner_id = ? AND id NOT IN (SELECT id FROM security_notices WHERE owner_id = ? ORDER BY at DESC LIMIT 50)`).run(n.ownerId, n.ownerId);
+    this.db.prepare(`DELETE FROM security_notices WHERE owner_id = ? AND id NOT IN (SELECT id FROM security_notices WHERE owner_id = ? ORDER BY (kind = 'owner-adoption' AND seen_at IS NULL) DESC, at DESC LIMIT 50)`).run(n.ownerId, n.ownerId);
   }
   listSecurityNotices(ownerId: string, opts: { unseenOnly?: boolean } = {}): Array<{ id: string; at: string; kind: string; aboutOwner?: string; text: string; seenAt?: string }> {
     return (this.db.prepare(`SELECT * FROM security_notices WHERE owner_id = ?${opts.unseenOnly ? ' AND seen_at IS NULL' : ''} ORDER BY at DESC LIMIT 50`).all(ownerId) as any[])
@@ -2670,9 +2570,22 @@ export class Store {
       .run(ownerId, email.trim()).changes;
   }
 
-  /** Hand the password-mode installation to its first account. Returns the number of rows re-keyed. */
-  adoptLocalOwnerData(newOwnerId: string, localOwner = 'dev-owner', opts: { pinned?: boolean } = {}): number {
-    if (newOwnerId === localOwner) return 0;
+  holdServingLock(): () => void {
+    if (this.#servingLock) throw new Error('This Store already has a serving mount.');
+    if (this.db.memory) return () => {}; // Separate mounts can share this host-owned in-memory database.
+    const lock = this.#instanceLock?.retain(this.db.name) ?? holdInstanceLock(this.db.name, 0, this.adoption);
+    this.#servingLock = lock;
+    return () => {
+      if (this.#servingLock !== lock) return;
+      lock.release();
+      this.#servingLock = undefined;
+    };
+  }
+
+  /** Hand the password-mode installation to its first account. Report the rows re-keyed and personal tokens ended. */
+  adoptLocalOwnerData(newOwnerId: string, localOwner = 'dev-owner', opts: { pinned?: boolean } = {}): OwnerAdoption {
+    const unchanged = { adopted: 0, revokedCliTokens: 0 };
+    if (newOwnerId === localOwner) return unchanged;
     const adopt = this.db.transaction((owner: string) => {
       // Anything owned by someone else means it was adopted already. Except
       // while this account's pinned hand-over is unfinished
@@ -2682,47 +2595,27 @@ export class Store {
       // later (a leftover dev-owner CLI token's agent) goes to nobody.
       const unfinished = !!opts.pinned && !!this.db
         .prepare(`SELECT 1 FROM first_account WHERE id = 1 AND owner_id = ? AND done_at IS NULL`).get(owner);
-      if (!unfinished && this.#adoptedAlready(localOwner)) return 0;
+      if (!unfinished && this.#adoptedAlready(localOwner)) return unchanged;
+      const revokedCliTokens = this.accounts.revokePersonalCliTokens(localOwner);
       this.#settleOwnerClashes(owner, localOwner);
-      let rows = 0;
-      for (const { table, column, how, agent, usedBy } of OWNER_COLUMNS) {
-        if (how === 'stays' || how === 'own-step') continue;
-        const verb = how === 'keep-old' ? 'UPDATE OR REPLACE' : how === 'keep-new' || how === 'keep-new-drop' ? 'UPDATE OR IGNORE' : 'UPDATE';
-        try {
-          // An agent that stayed behind (its slug clashed) keeps what is about
-          // it (budget, members, tokens…), and what only it uses (a source,
-          // a machine, a connection). Run after the agents row, which is first.
-          const users = usedBy && ((who: string) => `SELECT u.${usedBy.column} FROM ${usedBy.table} u JOIN agents a ON a.id = u.${usedBy.agent}
-            WHERE a.owner_id = ${who} AND a.state != 'DELETED' AND u.${usedBy.column} IS NOT NULL`);
-          const keep = agent ? ` AND (${agent} IS NULL OR ${agent} NOT IN (SELECT id FROM agents WHERE owner_id = ?))`
-            : users ? ` AND (id NOT IN (${users('?')}) OR id IN (${users('?')}))` : '';
-          const args = agent ? [owner, localOwner, localOwner] : users ? [owner, localOwner, localOwner, owner] : [owner, localOwner];
-          rows += this.db.prepare(`${verb} ${table} SET ${column} = ? WHERE ${column} = ?${keep}`).run(...args).changes;
-          // What is left of the old owner's clashed with the account's own day.
-          if (how === 'keep-new-drop') this.db.prepare(`DELETE FROM ${table} WHERE ${column} = ?`).run(localOwner);
-        } catch (err) {
-          // telegram_pool is created lazily by the pool module; a store that
-          // never leased a bot has no such table yet.
-          if (!/no such table/.test(String(err))) throw err;
-        }
+      const rows = adoptOwnerColumns(this.db, this.adoptionRecovery, owner, localOwner);
+      const result = { adopted: rows, revokedCliTokens };
+      if (rows || revokedCliTokens || !unfinished) {
+        this.addSecurityNotice({ id: randomUUID(), ownerId: owner, kind: 'owner-adoption', text: adoptionNotice(result) });
       }
-      // The account-level Telegram link: onto the new row if it has none, or
-      // the row itself moves; the old id keeps no link (else "That's me" on
-      // the owner's own Telegram reads as somebody else's).
-      this.db
-        .prepare(`UPDATE accounts SET telegram_user_id = (SELECT a2.telegram_user_id FROM accounts a2 WHERE a2.owner_id = ?)
-                   WHERE owner_id = ? AND telegram_user_id IS NULL`)
-        .run(localOwner, owner);
-      rows += this.db.prepare(`UPDATE OR IGNORE accounts SET owner_id = ? WHERE owner_id = ?`).run(owner, localOwner).changes;
-      this.db.prepare(`UPDATE accounts SET telegram_user_id = NULL WHERE owner_id = ?`).run(localOwner);
       // Handed over whole: done, and the guard above holds from now on. An
       // agent that stayed behind keeps the pin open, for a try after a restart.
       if (unfinished && !this.localOwnerHasData(localOwner)) {
         this.db.prepare(`UPDATE first_account SET done_at = ? WHERE id = 1`).run(new Date().toISOString());
       }
-      return rows;
+      return result;
     });
-    return adopt(newOwnerId);
+    // Every offline connection (including the CLI and a legacy migration on open) uses
+    // the server's OS-backed lock. A second connection cannot adopt behind its request drain.
+    this.adoption.assertWritable();
+    const offline = this.db.memory || this.#servingLock || this.#instanceLock?.holds(this.db.name) ? undefined : holdInstanceLock(this.db.name, 0);
+    try { return adopt(newOwnerId); }
+    finally { offline?.release(); }
   }
 
   /**
@@ -2806,12 +2699,13 @@ export class Store {
   /**
    * Does the old owner still own anything the first account's hand-over
    * moves (adoptLocalOwnerData: every table OWNER_COLUMNS moves, a live
-   * agent's row only)? With its agents deleted, or "This machine" remade
-   * for an account, its Google connections, spare pool bots, peers, CLI
-   * tokens and settings are still the account's to take. Asked before a
+   * agent's row only)? Even after removal of the fleet, connections, spare
+   * bots and settings can still move, and shared CLI tokens still need to
+   * end. Asked before a
    * hand-over; what stayed behind after one is localOwnerHasData.
    */
   localOwnerHasAnything(localOwner = 'dev-owner'): boolean {
+    if (this.accountTelegram(localOwner)) return true;
     for (const { table, column, how } of OWNER_COLUMNS) {
       if (how === 'stays' || how === 'own-step') continue;
       try {
@@ -2990,11 +2884,10 @@ export class Store {
     // (audit 2026-09-04 #7). Unknown agents are refused for the same reason.
     const state = (this.db.prepare(`SELECT state FROM agents WHERE id = ?`).get(agentId) as any)?.state;
     if (!state || state === 'DELETED') return;
-    // Never let a log line become a way to store secrets or unbounded data.
-    // Truncation must stay valid JSON: one raw .slice() mid-string made every
-    // listEvents() call throw until the row aged out — the activity feed
-    // bricking itself exactly when a long docker error was worth reading.
-    let safe = detail ? JSON.stringify(detail) : null;
+    // Mask before a cutoff can split an identity. Wrap long excerpts as valid
+    // JSON so a clipped string never makes listEvents() fail for the whole feed.
+    // Existing databases also need the read-side protection in listEvents().
+    let safe = detail ? redactConsoleIdentities(JSON.stringify(detail)) : null;
     if (safe && safe.length > 2000) {
       // Slice conservatively: wrapping the sliced JSON as a string value
       // re-escapes it (quotes/backslashes ~double), so 900 raw chars keeps
@@ -3088,9 +2981,9 @@ export class Store {
       agentId: r.agent_id,
       at: r.at,
       event: r.event,
-      // Rows written before truncation kept JSON valid may still be torn —
-      // one bad row must not take the whole timeline down with it.
-      detail: r.detail ? safeParse(r.detail) : undefined,
+      // Old excerpts can end inside an identity. Still tolerate torn JSON
+      // from releases before the store wrapped the excerpt in a detail object.
+      detail: r.detail ? redactTruncatedEventDetail(safeParse(r.detail)) : undefined,
     }));
   }
 
@@ -3104,7 +2997,7 @@ export class Store {
              AND (CASE WHEN json_valid(detail) THEN json_extract(detail, '$.op') END) = ? ORDER BY id LIMIT ?`,
         )
         .all(agentId, opId, limit) as any[]
-    ).map((r) => ({ at: r.at, event: r.event, detail: r.detail ? safeParse(r.detail) : undefined }));
+    ).map((r) => ({ at: r.at, event: r.event, detail: r.detail ? redactTruncatedEventDetail(safeParse(r.detail)) : undefined }));
   }
 
   /** The agent's newest timeline line, if any. */
@@ -3120,7 +3013,7 @@ export class Store {
 
   // ---- Operations (orchestrator/coordination/operations.ts) ----------------------------
 
-  insertOperation(op: OperationRow): void {
+  insertOperation(op: OperationRow & { kind: OpKind }): void {
     this.db
       .prepare(
         `INSERT INTO operations (id, agent_id, host_id, kind, requested_by, requested_at, params, step, step_at,
@@ -3136,6 +3029,10 @@ export class Store {
         finishedAt: op.finishedAt ?? null,
       });
     this.pruneOperations(op.agentId ?? null);
+  }
+
+  recordRebuildPredecessor(id: string, ref: string | undefined): void {
+    this.db.prepare('UPDATE operations SET rebuild_predecessor = ? WHERE id = ?').run(ref ?? null, id);
   }
 
   /** Change some columns of an operation; `updated_at` follows. */
@@ -3189,6 +3086,11 @@ export class Store {
     ).map(operationFromRow);
   }
 
+  rebuildsOwingContext(): OperationRow[] {
+    return (this.db.prepare(`SELECT * FROM operations WHERE kind = 'rebuild' AND status = 'succeeded'
+      AND json_valid(params) AND json_extract(params, '$.contextPending') = 1 ORDER BY requested_at, rowid`).all()).map(operationFromRow);
+  }
+
   /** Rows in these statuses, oldest first. */
   operationsWithStatus(statuses: OperationRow['status'][]): OperationRow[] {
     if (!statuses.length) return [];
@@ -3206,11 +3108,16 @@ export class Store {
    * cut off (interrupted) counts here (operations.ts, BACKGROUND_KINDS).
    */
   activeOperationFor(agentId: string): OperationRow | undefined {
+    return this.unsettledOperationFor(agentId, false);
+  }
+
+  /** Reconcile also waits for a running rebuild whose worker may have exited. */
+  unsettledOperationFor(agentId: string, includeRunningRebuild: boolean): OperationRow | undefined {
     const r = this.db
       .prepare(`SELECT * FROM operations WHERE agent_id = ? AND (status IN ('interrupted', 'held')
-          OR (status = 'queued' AND kind = 'provision') OR (status IN ('queued', 'running') AND kind NOT IN ('rebuild', 'provision')))
+          OR (? AND status = 'running' AND kind = 'rebuild') OR (status = 'queued' AND kind = 'provision') OR (status IN ('queued', 'running') AND kind NOT IN ('rebuild', 'provision')))
         ORDER BY requested_at DESC, rowid DESC LIMIT 1`)
-      .get(agentId);
+      .get(agentId, Number(includeRunningRebuild));
     return r ? operationFromRow(r) : undefined;
   }
 
@@ -3231,37 +3138,27 @@ export class Store {
    */
   pruneOperations(agentId: string | null, now = Date.now()): void {
     const cutoff = new Date(now - 90 * 86_400_000).toISOString();
-    const over = `status NOT IN ('queued', 'running', 'interrupted', 'held')`;
+    const over = `status NOT IN ('queued', 'running', 'interrupted', 'held') AND
+      (kind != 'import' OR (NOT EXISTS (SELECT 1 FROM move_receipts WHERE op_id = operations.id)
+        AND NOT EXISTS (SELECT 1 FROM move_request_leases WHERE op_id = operations.id)))`;
     if (agentId === null) {
       this.db.prepare(`DELETE FROM operations WHERE agent_id IS NULL AND ${over} AND requested_at < ? AND id NOT IN (
         SELECT id FROM operations WHERE agent_id IS NULL ORDER BY requested_at DESC LIMIT 50)`).run(cutoff);
       return;
     }
-    this.db.prepare(`DELETE FROM operations WHERE agent_id = ? AND ${over} AND requested_at < ? AND id NOT IN (
+    // Keep a handoff while a live channel wears that bot or startup still needs
+    // to mark its lease. Older pool tables cannot yet prove a mark was saved.
+    const hasMarks = this.db.prepare("SELECT 1 FROM pragma_table_info('telegram_pool') WHERE name = 'left_to_copy'").get();
+    const needsMark = hasMarks ? `EXISTS (SELECT 1 FROM telegram_pool p WHERE p.leased_to IS NOT NULL AND p.left_to_copy IS NULL
+      AND p.username = json_extract(operations.params, '$.accountId') COLLATE NOCASE
+      AND (p.leased_at IS NULL OR p.leased_at <= operations.updated_at))` : '1';
+    this.db.prepare(`DELETE FROM operations WHERE agent_id = ? AND ${over} AND requested_at < ?
+      AND NOT (kind = 'rebuild' AND json_valid(params) AND json_extract(params, '$.contextPending') IS 1)
+      AND NOT (kind = 'archive' AND json_valid(params) AND json_extract(params, '$.leaveToCopy') IS 1
+        AND (${needsMark} OR EXISTS (SELECT 1 FROM channels c WHERE c.kind = 'telegram'
+          AND c.account_id = json_extract(operations.params, '$.accountId') COLLATE NOCASE)))
+      AND id NOT IN (
       SELECT id FROM operations WHERE agent_id = ? ORDER BY requested_at DESC LIMIT 50)`).run(agentId, cutoff, agentId);
-  }
-
-  // ---- Moves another Hatchabot announced (migrate.ts receiveMove) ---------
-
-  /** The first moment of a restore that carried a move id; kept 90 days. A repeat keeps the first: false when the id was taken. */
-  insertMoveReceipt(r: { id: string; ownerId: string; bootId: string }, now = Date.now()): boolean {
-    const at = new Date(now).toISOString();
-    this.db.prepare(`DELETE FROM move_receipts WHERE created_at < ?`).run(new Date(now - 90 * 86_400_000).toISOString());
-    return this.db
-      .prepare(`INSERT OR IGNORE INTO move_receipts (id, owner_id, op_id, outcome, boot_id, created_at, updated_at) VALUES (?, ?, NULL, NULL, ?, ?, ?)`)
-      .run(r.id, r.ownerId, r.bootId, at, at).changes === 1;
-  }
-
-  updateMoveReceipt(id: string, patch: { opId?: string; outcome?: 'landed' | 'failed' }): void {
-    if (patch.opId !== undefined) this.db.prepare(`UPDATE move_receipts SET op_id = ?, updated_at = ? WHERE id = ?`).run(patch.opId, new Date().toISOString(), id);
-    if (patch.outcome !== undefined) this.db.prepare(`UPDATE move_receipts SET outcome = ?, updated_at = ? WHERE id = ?`).run(patch.outcome, new Date().toISOString(), id);
-  }
-
-  getMoveReceipt(id: string): { id: string; ownerId: string; opId: string | null; outcome: 'landed' | 'failed' | null; bootId: string } | undefined {
-    const r = this.db.prepare(`SELECT * FROM move_receipts WHERE id = ?`).get(id) as
-      | { id: string; owner_id: string; op_id: string | null; outcome: 'landed' | 'failed' | null; boot_id: string }
-      | undefined;
-    return r ? { id: r.id, ownerId: r.owner_id, opId: r.op_id, outcome: r.outcome, bootId: r.boot_id } : undefined;
   }
 
   // ---- Peers (other Hatchabot servers) ------------------------------------
@@ -3395,28 +3292,11 @@ export class Store {
       ...(r.prev ? [{ agentId: r.agentId, tokenHash: r.prev, state: r.state, hostId: r.hostId }] : [])]);
   }
 
-  /** A token's scope (see createCliToken), or undefined for a full token. */
-  cliTokenScope(token: string): string | undefined {
-    const row = this.db.prepare(`SELECT scope FROM cli_tokens WHERE token_hash = ?`).get(hashToken(token)) as { scope: string | null } | undefined;
-    return row?.scope ?? undefined;
-  }
-
   ownerForCliToken(token: string): string | undefined {
-    const row = this.db
-      .prepare(
-        // agent_id IS NULL: an agent-scoped A2A call token must NOT authenticate
-        // as a full owner bearer — it only works on the A2A /message endpoint.
-        `SELECT id, owner_id FROM cli_tokens
-         WHERE token_hash = ? AND agent_id IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
-      )
-      .get(hashToken(token), new Date().toISOString()) as
-      | { id: string; owner_id: string }
-      | undefined;
-    if (!row) return undefined;
-    this.db
-      .prepare(`UPDATE cli_tokens SET last_used_at = ? WHERE id = ?`)
-      .run(new Date().toISOString(), row.id);
-    return row.owner_id;
+    return this.resolveCliToken(token)?.owner;
+  }
+  resolveCliToken(...args: Parameters<AccountStore['resolveCliToken']>) {
+    return this.accounts.resolveCliToken(...args);
   }
 
   listCliTokens(
@@ -3448,31 +3328,12 @@ export class Store {
     );
   }
 
-  /** Record that an agent's chat was reset (and how much went with it). */
-  setContextReset(agentId: string, r: { resetAt: string; lostMessages: number }): void {
-    this.db
-      .prepare(
-        `INSERT INTO agent_context_reset (agent_id, reset_at, lost_messages, found_at, dismissed_at)
-         VALUES (?, ?, ?, ?, NULL)
-         ON CONFLICT(agent_id) DO UPDATE SET reset_at = excluded.reset_at,
-           lost_messages = excluded.lost_messages, found_at = excluded.found_at,
-           -- A NEWER reset is news again, even if the last one was dismissed.
-           dismissed_at = CASE WHEN excluded.reset_at > agent_context_reset.reset_at THEN NULL ELSE agent_context_reset.dismissed_at END`,
-      )
-      .run(agentId, r.resetAt, r.lostMessages, new Date().toISOString());
+  // ---- the lost-context offer: ContextResetStore's (contextResetStore.ts) ----
+  setContextReset(...args: Parameters<ContextResetStore['setContextReset']>) {
+    return this.contextResets.setContextReset(...args);
   }
-
-  /** The unresolved reset for this agent, if any. */
-  getContextReset(agentId: string): { resetAt: string; lostMessages: number; foundAt: string } | undefined {
-    const row = this.db
-      .prepare(`SELECT reset_at, lost_messages, found_at FROM agent_context_reset WHERE agent_id = ? AND dismissed_at IS NULL`)
-      .get(agentId) as { reset_at: string; lost_messages: number; found_at: string } | undefined;
-    return row ? { resetAt: row.reset_at, lostMessages: row.lost_messages, foundAt: row.found_at } : undefined;
-  }
-
-  /** The owner has recovered or dismissed it. */
-  clearContextReset(agentId: string): void {
-    this.db.prepare(`UPDATE agent_context_reset SET dismissed_at = ? WHERE agent_id = ?`).run(new Date().toISOString(), agentId);
+  getContextReset(...args: Parameters<ContextResetStore['getContextReset']>) {
+    return this.contextResets.getContextReset(...args);
   }
 
   // ---- Snapshots ---------------------------------------------------------
@@ -3845,40 +3706,15 @@ export class Store {
     );
   }
 
-  // ---- Per-agent environment variables (values live in the SecretStore) ---
-
-  listAgentEnv(agentId: string): AgentEnvVar[] {
-    return (
-      this.db
-        .prepare(`SELECT * FROM agent_env WHERE agent_id = ? ORDER BY name`)
-        .all(agentId) as any[]
-    ).map((r) => ({
-      id: r.id,
-      agentId: r.agent_id,
-      name: r.name,
-      secretRef: r.secret_ref,
-      createdAt: r.created_at,
-    }));
+  // ---- an agent's own environment values: AgentEnvStore's (agentEnvStore.ts) ----
+  listAgentEnv(...args: Parameters<AgentEnvStore['listAgentEnv']>) {
+    return this.agentEnv.listAgentEnv(...args);
   }
-
-  getAgentEnv(agentId: string, id: string): AgentEnvVar | undefined {
-    return this.listAgentEnv(agentId).find((e) => e.id === id);
+  insertAgentEnv(...args: Parameters<AgentEnvStore['insertAgentEnv']>) {
+    return this.agentEnv.insertAgentEnv(...args);
   }
-
-  insertAgentEnv(e: AgentEnvVar): void {
-    this.db
-      .prepare(
-        `INSERT INTO agent_env (id, agent_id, name, secret_ref, created_at)
-         VALUES (@id, @agentId, @name, @secretRef, @createdAt)`,
-      )
-      .run(e);
-  }
-
-  deleteAgentEnv(agentId: string, id: string): boolean {
-    return (
-      this.db.prepare(`DELETE FROM agent_env WHERE agent_id = ? AND id = ?`).run(agentId, id)
-        .changes > 0
-    );
+  deleteAgentEnv(...args: Parameters<AgentEnvStore['deleteAgentEnv']>) {
+    return this.agentEnv.deleteAgentEnv(...args);
   }
 
   // ---- a child's proposals to its master (memory/proposals.ts) -------------
@@ -4101,23 +3937,6 @@ export class Store {
   pruneModelChanges(...args: Parameters<ModelLedgerStore['pruneModelChanges']>) {
     return this.modelLedger.pruneModelChanges(...args);
   }
-  /**
-   * The guard's card for this change filed again (File it again, HB-1053): the ledger names the new card. True when it moved.
-   * The management cards' (orchestrator/ops/mgmtCards.ts), so it stays here while the rest of the ledger is ModelLedgerStore's.
-   */
-  moveModelChangeGuard(id: string, from: string, to: string): boolean {
-    return this.db.prepare(`UPDATE model_changes SET guard_proposal_id = ? WHERE id = ? AND guard_proposal_id = ?`).run(to, id, from).changes === 1;
-  }
-  /** Confirmed set_model cards, for the start-up backfill (a week is all the table keeps); the cards' table, so not ModelLedgerStore's. */
-  confirmedModelProposals(): Array<{ id: string; ownerId: string; record: unknown; outcome?: string; resolvedAtMs?: number }> {
-    const rows = this.db.prepare(`SELECT id, owner_id, record, outcome, resolved_at_ms FROM mgmt_proposals WHERE status = 'confirmed' ORDER BY resolved_at_ms`)
-      .all() as Array<{ id: string; owner_id: string; record: string; outcome: string | null; resolved_at_ms: number | null }>;
-    return rows.flatMap((r) => {
-      const record = safeJson<{ tool?: string } | undefined>(r.record, undefined);
-      return record?.tool === 'set_model' ? [{ id: r.id, ownerId: r.owner_id, record, outcome: r.outcome ?? undefined, resolvedAtMs: r.resolved_at_ms ?? undefined }] : [];
-    });
-  }
-
   /** `afterCopy`: recorded after the copy its volume was last replaced by, and not looked for since (matchManagedCronsToCopy). */
   managedCron(agentId: string, name: string): { jobId?: string; at: string; messageHash?: string; afterCopy?: true } | undefined {
     const r = this.db.prepare(`SELECT job_id, at, message_hash, after_copy FROM managed_crons WHERE agent_id = ? AND name = ?`).get(agentId, name) as { job_id: string | null; at: string; message_hash: string | null; after_copy: number } | undefined;
@@ -4800,85 +4619,12 @@ export class Store {
     return a && a.ops && ['RUNNING', 'PROVISIONING', 'REBUILDING'].includes(a.state) ? a : undefined;
   }
 
-  // ---- management proposals ------------------------------------------------
-  putMgmtProposal(rec: { id: string; ownerId: string; status: string; createdAtMs: number; expiresAtMs: number }): void {
-    this.db.prepare(
-      `INSERT INTO mgmt_proposals (id, owner_id, record, status, created_at_ms, expires_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET record = excluded.record`,
-    ).run(rec.id, rec.ownerId, JSON.stringify(rec), rec.status, rec.createdAtMs, rec.expiresAtMs);
-  }
+  // ---- the management cards: MgmtCardStore's (mgmtCardStore.ts) ----
   getMgmtProposal<T>(id: string): (T & { status: string; outcome?: string }) | undefined {
-    const r = this.db.prepare(`SELECT owner_id, record, status, outcome FROM mgmt_proposals WHERE id = ?`).get(id) as { owner_id: string; record: string; status: string; outcome: string | null } | undefined;
-    if (!r) return undefined;
-    const rec = safeJson<T | undefined>(r.record, undefined);
-    // Ownership can move during first-account adoption. The SQL owner is
-    // authoritative, including for records written before that migration.
-    return rec ? { ...rec, ownerId: r.owner_id, status: r.status, outcome: r.outcome ?? undefined } : undefined;
+    return this.mgmtCards.getMgmtProposal<T>(id);
   }
-  /** pending → status, once. False when someone else already resolved it. */
-  resolveMgmtProposal(id: string, status: string, nowMs: number): boolean {
-    return this.db.prepare(`UPDATE mgmt_proposals SET status = ?, resolved_at_ms = ? WHERE id = ? AND status = 'pending'`).run(status, nowMs, id).changes === 1;
-  }
-  setMgmtProposalOutcome(id: string, outcome: string): void {
-    this.db.prepare(`UPDATE mgmt_proposals SET outcome = ? WHERE id = ?`).run(outcome.slice(0, 2000), id);
-  }
-  /**
-   * Confirmed cards with no outcome get the one given (a confirm a restart cut
-   * off, HB-1053), are marked `interrupted` in their record, and count as
-   * resolved now, so the home screen shows each for its hour from this start,
-   * however long Hatchabot was down. The cards marked.
-   */
-  markInterruptedMgmtProposals(outcomeOf: (rec: { summary?: string; tool?: string }) => string, nowMs = Date.now()): Array<{ id: string; ownerId: string; summary: string; tool?: string }> {
-    return this.transact(() => {
-      const rows = this.db.prepare(`SELECT id, owner_id, record FROM mgmt_proposals WHERE status = 'confirmed' AND outcome IS NULL ORDER BY created_at_ms`).all() as Array<{ id: string; owner_id: string; record: string }>;
-      const set = this.db.prepare(`UPDATE mgmt_proposals SET outcome = ?, record = ?, resolved_at_ms = ? WHERE id = ? AND outcome IS NULL`);
-      return rows.map((r) => {
-        const rec = safeJson<Record<string, unknown>>(r.record, {});
-        const card = { summary: typeof rec.summary === 'string' ? rec.summary : undefined, tool: typeof rec.tool === 'string' ? rec.tool : undefined };
-        set.run(outcomeOf(card).slice(0, 2000), JSON.stringify({ ...rec, interrupted: true }), nowMs, r.id);
-        return { id: r.id, ownerId: r.owner_id, summary: card.summary ?? card.tool ?? 'a change', ...(card.tool ? { tool: card.tool } : {}) };
-      });
-    });
-  }
-  /** An interrupted card filed again as `newId` (HB-1053): once. False when it was already, or is gone. */
-  setMgmtProposalRefiled(id: string, newId: string): boolean {
-    return this.transact(() => {
-      const r = this.db.prepare(`SELECT record FROM mgmt_proposals WHERE id = ?`).get(id) as { record: string } | undefined;
-      const rec = r && safeJson<Record<string, unknown> | undefined>(r.record, undefined);
-      if (!rec || rec.refiledAs) return false;
-      this.db.prepare(`UPDATE mgmt_proposals SET record = ? WHERE id = ?`).run(JSON.stringify({ ...rec, refiledAs: newId }), id);
-      return true;
-    });
-  }
-  /**
-   * Every card still waiting (unexpired), and the last day's resolved ones —
-   * at most 50 of those, newest first. One limit over both let a busy day's
-   * resolved cards push a waiting one out, and with it its confirm and cancel
-   * and its place in the open-card count (audit #080).
-   */
   listMgmtProposals<T>(ownerId: string, nowMs: number): Array<T & { status: string; outcome?: string; resolvedAtMs?: number }> {
-    type Row = { record: string; status: string; outcome: string | null; resolved_at_ms: number | null; created_at_ms: number };
-    const pending = this.db.prepare(
-      `SELECT record, status, outcome, resolved_at_ms, created_at_ms FROM mgmt_proposals
-       WHERE owner_id = ? AND status = 'pending' AND expires_at_ms > ?
-       ORDER BY created_at_ms DESC LIMIT 500`,
-    ).all(ownerId, nowMs) as Row[];
-    const resolved = this.db.prepare(
-      `SELECT record, status, outcome, resolved_at_ms, created_at_ms FROM mgmt_proposals
-       WHERE owner_id = ? AND status != 'pending' AND resolved_at_ms > ?
-       ORDER BY created_at_ms DESC LIMIT 50`,
-    ).all(ownerId, nowMs - 24 * 3600_000) as Row[];
-    const rows = [...pending, ...resolved].sort((a, b) => b.created_at_ms - a.created_at_ms);
-    return rows.flatMap((r) => {
-      const rec = safeJson<T | undefined>(r.record, undefined);
-      return rec ? [{ ...rec, ownerId, status: r.status, outcome: r.outcome ?? undefined, resolvedAtMs: r.resolved_at_ms ?? undefined }] : [];
-    });
-  }
-  /** Expire overdue ones; forget anything resolved more than a week ago. */
-  sweepMgmtProposals(nowMs: number): number {
-    this.db.prepare(`UPDATE mgmt_proposals SET status = 'expired', resolved_at_ms = ? WHERE status = 'pending' AND expires_at_ms <= ?`).run(nowMs, nowMs);
-    return this.db.prepare(`DELETE FROM mgmt_proposals WHERE status != 'pending' AND resolved_at_ms < ?`).run(nowMs - 7 * 24 * 3600_000).changes;
+    return this.mgmtCards.listMgmtProposals<T>(ownerId, nowMs);
   }
 
   setAgentOps(id: string, on: boolean): void {
@@ -5196,11 +4942,11 @@ export class Store {
         skills: a.curatedSkills === undefined ? null : JSON.stringify(a.curatedSkills), owed: a.rebuildOnStart ?? null, id });
   }
 
-  /** Record the current peer grant as installed. ONLY a provision/rebuild may
+  /** Record the rendered peer grant as installed. ONLY a provision/rebuild may
    *  call this — that's what writes the call-agent tool; a live model change
    *  calling it would clear "rebuild needed" without installing anything. */
-  recordAppliedPeers(id: string): void {
-    this.db.prepare(`UPDATE agents SET applied_peers = ? WHERE id = ?`).run(peersCsv(this.listAgentPeers(id)), id);
+  recordAppliedPeers(id: string, peers = this.listAgentPeers(id)): void {
+    this.db.prepare(`UPDATE agents SET applied_peers = ? WHERE id = ?`).run(peersCsv(peers), id);
   }
 
   /** Whose Brave key the container was built with. ONLY a provision/rebuild records it: that is what puts the key in. */
@@ -5851,6 +5597,7 @@ export class Store {
           .all(ownerId) as Array<{ channel_user_id: string }>;
         for (const r of seats) record.run(ownerId, r.channel_user_id, now);
       } else {
+        this.adoptionRecovery.confirm(ownerId, 'telegram', channelUserId);
         this.db.prepare(`DELETE FROM telegram_unlinks WHERE owner_id = ? AND channel_user_id = ?`).run(ownerId, channelUserId);
       }
       this.db
@@ -6035,6 +5782,7 @@ export interface StoredSnapshot {
 
 /** One row of `operations` (orchestrator/coordination/operations.ts has the meaning of each field). */
 export interface OperationRow {
+  rebuildPredecessor?: string;
   id: string;
   agentId: string | null;
   hostId?: string | null;
@@ -6059,6 +5807,7 @@ function operationFromRow(r: any): OperationRow {
   };
   return {
     id: r.id, agentId: r.agent_id ?? null, hostId: r.host_id ?? null, kind: r.kind,
+    ...(r.rebuild_predecessor ? { rebuildPredecessor: r.rebuild_predecessor } : {}),
     requestedBy: r.requested_by ?? null, requestedAt: r.requested_at,
     params: parse(r.params) ?? {}, step: r.step ?? null, stepAt: r.step_at ?? null,
     status: r.status, outcome: r.outcome ?? null, recovery: parse(r.recovery) ?? null,
@@ -6164,6 +5913,7 @@ function rowToAgent(r: any): Agent {
     hostId: r.host_id,
     runtimeRef: r.runtime_ref ?? undefined,
     persona: r.persona,
+    ...(r.transferred_local_owner ? { transferredLocalOwner: true } : {}),
     memberPersona: storedMemberTemplate(r, paramFiles?.persona ?? r.persona, preview),
     templateFileHashes: beforeSetup ? undefined : originalHashes ?? {},
     sharedMemory: !!r.shared_memory,

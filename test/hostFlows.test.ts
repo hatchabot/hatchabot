@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { makeWorld, seedRunningAgent, as } from './support/world.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
+import * as runtimeCaps from '../src/orchestrator/machines/runtimeCaps.js';
 import { formatBuildInputs } from '../src/orchestrator/machines/buildInputs.js';
 
 const RUNNER = 'tcp://127.0.0.1:1';
@@ -233,6 +234,21 @@ describe('Runtime capabilities — GET /v1/runtime/capabilities', () => {
   it('is host-owner only (the probe spins a container)', async () => {
     const w = await makeWorld();
     expect((await w.f.inject({ method: 'GET', url: '/v1/runtime/capabilities', headers: as('intruder') })).statusCode).toBe(403);
+  });
+
+  it('probes the fleet default the image list names, as the service started with it: empty is the default, a later change is not followed (HB-1731)', async () => {
+    const probe = vi.spyOn(runtimeCaps, 'probeImageCapabilities').mockResolvedValue({} as never);
+    try {
+      for (const [atStart, probed] of [['registry.example.org/house/runtime:2026.9.8', 'registry.example.org/house/runtime:2026.9.8'], ['', 'hatchabot-runtime:latest']] as const) {
+        vi.stubEnv('HATCHABOT_IMAGE', atStart);
+        const w = await makeWorld();
+        vi.stubEnv('HATCHABOT_IMAGE', 'registry.example.org/later/runtime:latest');
+        const res = await w.f.inject({ method: 'GET', url: '/v1/runtime/capabilities', headers: as() });
+        expect(res.statusCode, res.body).toBe(200);
+        expect(probe).toHaveBeenLastCalledWith(probed);
+        expect((await w.f.inject({ method: 'GET', url: '/v1/runtime/images', headers: as() })).json().default).toBe(probed);
+      }
+    } finally { probe.mockRestore(); vi.unstubAllEnvs(); }
   });
 });
 

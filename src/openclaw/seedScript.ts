@@ -53,14 +53,14 @@ export const renderSeedScript: ProvisionSpec['renderSeedScript'] = (workspace, s
     );
   }
   const cmds = batchConfigCommands(buildConfigCommands(workspace.configPatch));
-  const labels = describeConfigCommands(cmds);
+  const labels = describeConfigCommands(cmds).map(seedStepLabel);
   // "Already so?" for a step's skipIf: the expression runs against the
   // parsed openclaw.json in ~20 ms, where the openclaw step it spares
   // costs 4–8 s on 2026.9 (2026-09-28). Any doubt (no file, a throw)
   // answers no, and the step runs.
   script.push(`hb_already() { node -e 'let c={};try{c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"))}catch{}let ok=false;try{ok=!!new Function("c","require","return ("+process.argv[1]+")")(c,require)}catch{}process.exit(ok?0:1)' "$1"; }`);
   for (const [i, cmd] of cmds.entries()) {
-    script.push(`__hb_step=${shellQuote(seedStepLabel(labels[i]!))}`);
+    script.push(`__hb_step=${shellQuote(labels[i]!)}`);
     // Secrets reach openclaw through builtins and a private file, never
     // its command line (seedInvocation, 2026-09-30).
     const base = seedInvocation(cmd);
@@ -104,5 +104,5 @@ export const renderSeedScript: ProvisionSpec['renderSeedScript'] = (workspace, s
     if (!cmd.optional) return undefined;
     return cmd.name ?? `openclaw ${cmd.argv.slice(0, 2).filter((v) => !v.startsWith('--')).join(' ')}`;
   });
-  return { script: script.join('\n') + '\n', optionalWarnings };
+  return { script: script.join('\n') + '\n', optionalWarnings, failureSteps: ['setup', ...labels, 'workspace'] };
 };

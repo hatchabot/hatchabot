@@ -1,12 +1,9 @@
   // 2026-10-23 (Chris's list): the Data tab says what each button does and where a repo lands; Test checks a source; Files sort and open in place; the console opens at once; own bots only; Context now.
   Object.assign(T, {
     dataTabSaysWhatItDoes: async () => {
-      const list = await (await fetch('/v1/agents')).json();
-      const a = list.find((x) => x.id === 'a1');
       try {
         openV2Agent('a1', 'knowledge');
         await until(() => document.getElementById('dataList'));
-        editAgentId = 'a1';
         renderDataList([
           { id: 'd1', kind: 'folder', access: 'ro', mountName: 'notes', hostPath: '/home/you/notes' },
           { id: 'g1', kind: 'git', access: 'rw', mountName: 'thing', repoUrl: 'git@github.com:example-owner/thing.git', pubKey: 'ssh-ed25519 AAAAC3made-up-key-for-the-test test' },
@@ -33,9 +30,7 @@
         await until(() => folderRow.querySelector('.ds-check')?.textContent.includes('/data/notes'));
         ok('a tick', folderRow.querySelector('.ds-check').textContent.startsWith('✅'));
       } finally {
-        try { v2Close(); } catch {}
-        renderDataList(a?.dataSources || []);
-        document.getElementById('gitKeyOut').style.display = 'none';
+        v2Close();
       }
     },
     filesSortAndOpenInPlace: async () => {
@@ -81,7 +76,7 @@
           eq('back in the folder, same order', names(), ['zdir/', 'a.txt', 'b.md', 'c.txt']);
         } finally { window.open = opened; }
       } finally {
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents/a1/fs']; delete window.__override['/v1/agents/a1/fs/file'];
         v2FilesSort = { key: 'name', dir: 1 }; try { localStorage.removeItem('hb-files-sort'); } catch {}
       }
@@ -112,24 +107,22 @@
         }
       } finally {
         window.open = realOpen;
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents/a1/fs']; v2FilesPath.delete('a1');
       }
     },
     filesTextPreviewReadsUpToTheCap: async () => {
       // HB-1042: a log listed small that has grown to 3 MB since: the first 2 MB is shown, said so, and the rest is not read.
-      const realFetch = window.fetch, CHUNK = 64 * 1024, TOTAL = 3 * 1024 * 1024;
+      const realFetch = window.__reply, CHUNK = 64 * 1024, TOTAL = 3 * 1024 * 1024;
       let pulled = 0;
       try {
         window.__override['/v1/agents/a1/fs'] = { path: 'logs', entries: [{ name: 'run.log', type: 'file', size: 1, mtime: '' }] };
-        window.fetch = async (input, init = {}) => {
-          const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
-          if (path !== '/v1/agents/a1/fs/file') return realFetch(input, init);
+        window.__intercept('GET /v1/agents/a1/fs/file', async () => {
           pulled = 0;
           const line = new TextEncoder().encode('x'.repeat(CHUNK - 1) + '\n');
-          const body = new ReadableStream({ pull(c) { if (pulled >= TOTAL) return c.close(); pulled += CHUNK; c.enqueue(line); } }, { highWaterMark: 0 });
+          const body = window.__fixtureStream({ pull(c) { if (pulled >= TOTAL) return c.close(); pulled += CHUNK; c.enqueue(line); } }, { highWaterMark: 0 });
           return new Response(body, { status: 200, headers: { 'content-type': 'text/plain' } });
-        };
+        });
         openV2Agent('a1', 'files');
         await v2LoadFiles('a1', 'logs');
         await v2OpenFile('a1', 'logs', 'run.log', 1);
@@ -139,21 +132,22 @@
         ok('the rest is not read: ' + pulled, pulled <= 2 * 1024 * 1024 + CHUNK);
         ok('Open in a tab and ⬇ are still there', !!byText('#v2Files a', 'Open in a tab') && !!document.querySelector('#v2Files a[download]'));
       } finally {
-        window.fetch = realFetch;
-        try { v2Close(); } catch {}
+        window.__reply = realFetch;
+        v2Close();
         delete window.__override['/v1/agents/a1/fs']; v2FilesPath.delete('a1');
       }
     },
     consoleOpensAtOnce: async () => {
+      seenReply('a1');
       const list = await (await fetch('/v1/agents')).json();
       const A = list.find((x) => !x.ops && (x.role ? x.role === 'owner' : true) && x.state === 'RUNNING');
       ok('a running agent of mine', !!A);
       window.__override['/v1/agents/' + A.id + '/console/access'] = { role: 'owner', console: 'identity' };
       window.__override['/v1/agents/' + A.id + '/console/pending'] = { pending: 0 };
       try { localStorage.removeItem('hb-console-tabs'); } catch {}
-      const realFetch = window.fetch;
-      let release; const gate = new Promise((r) => { release = r; });
-      window.fetch = async (input, init) => { const url = String(typeof input === 'string' ? input : input.url); if (url.includes('/console/access')) await gate; return realFetch(input, init); };
+      const realFetch = window.__reply;
+      let release; const gate = window.__heldReply((r) => { release = r; });
+      window.__intercept(`GET /v1/agents/${A.id}/console/access`, async (input, init) => { const url = String(typeof input === 'string' ? input : input.url); await gate; return realFetch(input, init); });
       try {
         const opening = openGateway(A.id, A.slug);
         await until(() => consoleDlg.open);
@@ -164,7 +158,7 @@
         await opening;
         ok('the frame now points at the console', (document.getElementById('consoleFrame').getAttribute('src') || '').includes('/v1/agents/' + A.id + '/console-ui/chat'));
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         if (consoleDlg.open) closeConsole();
         delete window.__override['/v1/agents/' + A.id + '/console/access']; delete window.__override['/v1/agents/' + A.id + '/console/pending'];
         consoleTabs = []; try { localStorage.removeItem('hb-console-tabs'); } catch {}
@@ -249,6 +243,7 @@
       }
     },
     newAgentTelegramOff: async () => {
+      scenarioReply('POST /v1/agents', newAgentView, 202);
       // The owner (2026-11-07): "I found myself unclicking the use telegram selection box a lot" — off until ticked.
       const el = (id) => document.getElementById(id);
       const shown = (id) => getComputedStyle(el(id)).display !== 'none';
@@ -295,6 +290,7 @@
       }
     },
     autoPlacementPassesOverAnOfflineRunner: async () => {
+      scenarioReply('POST /v1/agents', newAgentView, 202);
       // HB-1039: Auto takes the least-loaded runner that answers, not one the hosts list says is offline; with every
       // runner offline it says so and sends nothing. Made-up machines.
       const el = (id) => document.getElementById(id);
@@ -346,7 +342,7 @@
         ok('✕ closes it', !v2AgentDlg.open);
         // The check's Chrome does not always deliver a dialog's close event: sent as a browser would, so the next check starts clean.
         v2AgentDlg.dispatchEvent(new Event('close'));
-      } finally { try { v2Close(); } catch {} }
+      } finally { v2Close(); }
     },
     usageContextNow: async () => {
       window.__override['/v1/token-health'] = { rows: [
@@ -407,15 +403,19 @@
         await until(() => calls('GET', /^\/v1\/token-health$/).length > reads);
         // Taking one off.
         await until(() => capSel('a2'));
+        const pending = '"Garden"\'s cap comes off when it is next running.';
+        window.__answer['PUT /v1/agents/a2/context-cap'] = [{ body: { tokens: null, outcome: 'pending', message: pending } }];
         const askedBefore = window.__confirms.length;
         capSel('a2').value = ''; capSel('a2').dispatchEvent(new Event('change'));
         await until(() => window.__confirms.length > askedBefore);
         ok('taking it off asks too: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes("Take Garden's context cap off"));
         await until(() => puts('a2').length === 1);
         eq('null takes it off', puts('a2')[0].body, { tokens: null });
+        await until(() => $('toastBox').textContent.includes(pending));
       } finally {
         window.__confirmAnswer = was;
         if (window.__answer) delete window.__answer['PUT /v1/agents/a1/context-cap'];
+        if (window.__answer) delete window.__answer['PUT /v1/agents/a2/context-cap'];
         fleetUsageDlg.close();
         delete window.__override['/v1/token-health'];
       }

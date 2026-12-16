@@ -207,12 +207,15 @@ describe('POST /v1/pool: two rows that differ only by case (HB-1744 review 2)', 
         db.prepare('INSERT INTO telegram_pool (username, secret_ref, owner_id) VALUES (?, ?, ?)').run(name, `telegram/pool/${name}`, owner);
         await secrets.put(`telegram/pool/${name}`, `made-up-${owner}`);
       }
-      const rows = () => JSON.stringify(db.prepare('SELECT username, secret_ref, owner_id FROM telegram_pool ORDER BY username').all());
-      const before = rows();
+      const rows = () => pool.list();
       tg.says('ExampleBot');
-      const r = await f.inject({ method: 'POST', url: '/v1/pool', headers: as('user-b'), payload: { token: '5:made-up' } });
-      expect([r.statusCode, r.json()]).toEqual([409, { error: 'That bot is already parked.' }]);
-      expect(rows()).toBe(before);
+      for (const holder of [null, 'pending-agent']) {
+        db.prepare("UPDATE telegram_pool SET leased_to = ? WHERE username = 'examplebot'").run(holder);
+        const before = rows();
+        const r = await f.inject({ method: 'POST', url: '/v1/pool', headers: as('user-b'), payload: { token: '5:made-up' } });
+        expect([r.statusCode, r.json()]).toEqual([409, { error: 'That bot is already parked.' }]);
+        expect(rows()).toEqual(before);
+      }
     } finally { await f.close(); }
   });
 });
@@ -438,5 +441,19 @@ describe('a pool bot leaving with its agent goes in one step (HB-0065)', () => {
     await leaveBotToCopy({ pool, release } as never, 'kitchenpoolbot', 'kitchen', () => {});
     expect(stolen).toBeUndefined();
     expect(pool.list()).toEqual([]);
+  });
+  // HB-1781: the mark is the lease's while it lasts. One let go and leased
+  // again, even to the same agent, is a lease of its own: worn, not retired.
+  it('a lease marked left to a copy and then let go is an ordinary spare: its next lease wears it, the mark gone', async () => {
+    const w = await world();
+    const pool = realPool(w);
+    await pool.addToPool('kitchenpoolbot', 'fixture-pool-bot-value', w.owner);
+    await pool.provision({ agentId: 'kitchen', agentName: 'Kitchen', slug: 'kitchen', ownerId: w.owner });
+    expect(pool.markLeftToCopy('kitchenpoolbot', 'garden')).toBe(false); // not that agent's lease
+    expect(pool.markLeftToCopy('kitchenpoolbot', 'kitchen')).toBe(true);
+    await pool.release('kitchenpoolbot', { agentId: 'kitchen', reason: 'setup-failed' });
+    expect((await pool.provision({ agentId: 'kitchen', agentName: 'Kitchen', slug: 'kitchen', ownerId: w.owner })).accountId).toBe('kitchenpoolbot');
+    expect((await pool.provision({ agentId: 'kitchen', agentName: 'Kitchen', slug: 'kitchen', ownerId: w.owner })).accountId).toBe('kitchenpoolbot');
+    expect(pool.list()).toEqual([expect.objectContaining({ username: 'kitchenpoolbot', leasedTo: 'kitchen' })]);
   });
 });

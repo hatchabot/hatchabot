@@ -46,7 +46,7 @@ export const PURPOSES = [
 export type Purpose = (typeof PURPOSES)[number];
 
 /** The words a take refused because the agent is held says, as the busy flag said them. */
-const BUSY = 'Another operation is already running on this agent.';
+export const BUSY_MESSAGE = 'Another operation is already running on this agent.';
 
 /** A second lifecycle operation arrived while one was still running. */
 export class AgentBusyError extends Error {
@@ -89,7 +89,7 @@ function letGo(agentId: string): void {
  */
 export function reserve(agentId: string, purpose: Purpose | undefined): Reservation {
   const holder = reservations.get(agentId);
-  if (holder) throw new AgentBusyError(BUSY, holder.purpose);
+  if (holder) throw new AgentBusyError(BUSY_MESSAGE, holder.purpose);
   const r: Reservation = {
     agentId,
     purpose,
@@ -127,13 +127,17 @@ export async function whileReserved<T>(
   opts: { reuse?: Reservation } = {},
 ): Promise<T> {
   const { reuse } = opts;
-  if (reuse && reuse.agentId === agentId && reuse.held) return fn(reuse);
+  if (reuse && ownsReservation(agentId, reuse)) return fn(reuse);
   const r = reserve(agentId, purpose);
   try {
     return await fn(r);
   } finally {
     r.release();
   }
+}
+
+export function ownsReservation(agentId: string, reservation: Reservation): boolean {
+  return reservations.get(agentId) === reservation;
 }
 
 export function isReserved(agentId: string): boolean {

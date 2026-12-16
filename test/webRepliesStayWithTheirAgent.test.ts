@@ -13,7 +13,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import vm from 'node:vm';
 import { pageLatest, pageMarkup } from './helpers/pageMarkup.js';
 import { webcrypto } from 'node:crypto';
-import { readPage } from '../scripts/page-source.mjs';
+import { readPage, readPageScripts } from '../scripts/page-source.mjs';
 import { until } from './helpers/until.js';
 
 const html = readPage(new URL('../web/index.html', import.meta.url).pathname); // with its scripts (web/app/, HB-0811)
@@ -23,6 +23,15 @@ function source(name: string): string {
     ?? new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\) \\{.*\\}$`, 'm').exec(js);
   if (!m) throw new Error(`no function ${name} in web/index.html`);
   return m[0];
+}
+/** Install the fetch helper and the sign-in response handler as the page does. */
+function loadPageApi(ctx: vm.Context) {
+  const api = js.match(/^const api = async [\s\S]*?^\};$/m)![0];
+  ctx.latest = pageLatest(); ctx.pagePerson = 'first'; ctx.pagePersonAway = false;
+  const signin = readPageScripts('web/index.html').find(s => s.src === 'signin.js')!.code;
+  const hooks = signin.match(/^registerPageHooks\([\s\S]*?^\}\);/gm) ?? [];
+  vm.runInContext([constant('pageEvents'), source('registerPageHooks'), api, source('pageRequest'), source('requireRequestSession'), source('bindAccountWrite'), source('signInFailure'),
+    ...hooks].join('\n'), ctx);
 }
 /** The page's own markup helpers (html`…`, raw) and onAction (its event-action attributes), with esc as the sandboxes stub it. */
 const markup = pageMarkup((v: unknown) => String(v ?? ''));
@@ -73,6 +82,7 @@ function gate<T = unknown>() {
 
 /** The named page functions (and one-line consts) in a context of their own, with `extra` as its globals. */
 function page(names: string[], extra: Record<string, unknown> = {}, consts: string[] = []) {
+  if (names.includes('faApply')) names = [...names, 'faApplySelection'];
   const nodes = new Map<string, El>();
   // A dialog the test gives as a global is the one $() finds: in a browser an element's id is a property of window too.
   const $ = (id: string): El => { if (/Dlg$/.test(id) && Object.hasOwn(c, id)) return c[id]; if (!nodes.has(id)) nodes.set(id, element(id)); return nodes.get(id)!; };
@@ -80,7 +90,7 @@ function page(names: string[], extra: Record<string, unknown> = {}, consts: stri
   const toasts: string[] = [];
   const noop = () => {};
   const c = vm.createContext({
-    $, console, Intl, encodeURIComponent, Math, Date, Promise, String, JSON, Map, Set, Number, Array, Object, crypto: webcrypto, Uint8Array,
+    pendingQuestions: new WeakMap(), document: { activeElement: null }, faRenderAction: () => {}, $, console, Intl, encodeURIComponent, Math, Date, Promise, String, JSON, Map, Set, Number, Array, Object, crypto: webcrypto, Uint8Array,
     agents: AGENTS.map((a) => ({ ...a })), profiles: [], agentClasses: [], appConfig: {},
     sharingReads: new WeakMap(), pagePerson: 'synthetic-owner', pagePersonAway: false, pageSignedOut: false,
     api: async (url: string, init?: Init) => { calls.push({ url, ...init }); return {}; },
@@ -89,7 +99,7 @@ function page(names: string[], extra: Record<string, unknown> = {}, consts: stri
     askConfirm: async (text: string) => c.confirm(text), askText: async (text: string, o?: { value?: string }) => c.prompt(text, o?.value ?? ''),
     ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction, fmtBytes: String,
     v2SheetSaving: () => noop, v2SheetBaseline: noop, V2_SHEET_FORMS: [], sheetReads: new Map(), onRepoPublic: noop, onParamTypeChange: noop,
-    v2CtlDrawn: (el: { defaultValue?: string }) => el.defaultValue ?? '', editAgentId: 'a1', v2AgentId: null, editParamsFills: 0,
+    v2CtlDrawn: (el: { defaultValue?: string }) => el.defaultValue ?? '', v2AgentId: null, editParamsFills: 0, scheduleSession: null,
     editLoaded: null, peersLoadedFor: null, peersCurrent: null, sharePeopleFor: null, // what the shared buttons' locks ask (SHEET_BUTTONS)
     v2AgentDlg: { open: false }, editDlg: { open: false },
     latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
@@ -100,9 +110,23 @@ function page(names: string[], extra: Record<string, unknown> = {}, consts: stri
   // and the forms' shared buttons, held by a press and given back to its own agent's forms (HB-1484), as shipped.
   for (const n of ['agentPrefix', 'forAgent', 'sheetSave', 'sheetRead', 'sheetFill', 'sheetPress', 'sheetButton', 'sourceAsSaved', 'withBusy']) if (!(n in extra)) vm.runInContext(source(n), c);
   if (!('sharingRead' in extra)) vm.runInContext(source('sharingRead'), c);
-  for (const n of ['v2Find', 'v2Mine', 'sheetPresses', 'sheetListSaves', 'MODEL_WAITS_ON_SOURCE', 'SHEET_BUTTONS', 'SHEET_HINTS']) if (!(n in extra)) vm.runInContext(constant(n), c);
+  for (const n of ['v2Find', 'v2Mine', 'MODEL_WAITS_ON_SOURCE', 'SHEET_BUTTONS', 'SHEET_HINTS']) if (!(n in extra)) vm.runInContext(constant(n), c);
   for (const n of names) vm.runInContext(source(n), c);
   for (const n of consts) vm.runInContext(constant(n), c);
+  c.AbortController = AbortController;
+  vm.runInContext(js.match(/^class AgentSheetSession \{[\s\S]*?^\}/m)![0], c);
+  c.openPane = (id: string, tab = 'personality') => {
+    c.sheetSession?.dispose();
+    c.testRoot = { querySelector: (selector: string) => c.$(selector.slice(1)), closest: () => c.v2AgentDlg.open, remove() {} };
+    c.sheetSession = vm.runInContext('new AgentSheetSession(testId, testRoot)', Object.assign(c, { testId: id }));
+    Object.assign(c.sheetSession, { tab, owner: true, drafts: {} });
+    return c.sheetSession;
+  };
+  c.openPane('a1');
+  for (const key of ['editParams', 'editParamsSaved', 'editParamsFills', 'editData', 'editLoaded', 'peerCandidates', 'peersLoadedFor', 'peersCurrent', 'sharePeopleFor']) {
+    c.sheetSession[key] = c[key];
+    Object.defineProperty(c, key, { configurable: true, get: () => c.sheetSession[key], set: value => { c.sheetSession[key] = value; } });
+  }
   return { c: c as Record<string, any>, $, calls, toasts };
 }
 
@@ -118,9 +142,9 @@ describe('the image picker: A, then B while its list loads, then A again: Pin se
     const A_PIN = 'hatchabot/runtime:trial', B_PIN = 'hatchabot/runtime:candidate';
     const first = c.populateImagePicker(A_PIN);
     lists[0]!.open(`<option value="">Fleet default</option><option value="${A_PIN}" selected>trial</option>`); await first;
-    c.editAgentId = 'a2'; const b = c.populateImagePicker(B_PIN); // B's list still loading
+    c.openPane('a2'); const b = c.populateImagePicker(B_PIN); // B's list still loading
     expect($('editImage').dataset.agent).toBe('a2');
-    c.editAgentId = 'a1'; const again = c.populateImagePicker(A_PIN); // back to A before it came
+    c.openPane('a1'); const again = c.populateImagePicker(A_PIN); // back to A before it came
     expect([$('editImage').innerHTML, $('editImage').value]).toEqual([`<option value="${A_PIN}">Loading images…</option>`, A_PIN]);
     await c.saveImagePin();
     expect(calls).toEqual([]);
@@ -163,7 +187,7 @@ describe('the image picker: a list for the agent opened before lands nowhere (HB
       imageOptionsHtml: (pin: string) => { const g = gate<string>(); lists.set(pin, g); return g.p; },
     });
     const a = c.populateImagePicker('hatchabot/runtime:trial');
-    c.editAgentId = 'a2';
+    c.openPane('a2');
     const b = c.populateImagePicker('');
     expect($('editImage').innerHTML).toBe('<option value="">Loading images…</option>');
     expect($('editImage').value).toBe('');
@@ -184,7 +208,7 @@ describe("the Data tab: a change answered late is the first agent's alone (HB-05
     c.$('pathNew').value = '/home/made-up/notes'; c.$('pathAccess').value = 'ro';
     const pending = c.addDataSource();
     // B's sheet opens: its own two legacy folders.
-    c.editAgentId = 'a2';
+    c.openPane('a2');
     c.editData = [
       { id: 'b-one', legacy: true, hostPath: '/srv/made-up/b-one', mountName: 'b-one', kind: 'folder' },
       { id: 'b-two', legacy: true, hostPath: '/srv/made-up/b-two', mountName: 'b-two', kind: 'folder' },
@@ -192,10 +216,10 @@ describe("the Data tab: a change answered late is the first agent's alone (HB-05
     added.open({ dataSources: [{ id: 'a-one', legacy: true, hostPath: '/srv/made-up/a-one', mountName: 'a-one', kind: 'folder' }] });
     await pending;
     expect(c.editData.map((d: { id: string }) => d.id)).toEqual(['b-one', 'b-two']);
-    expect(toasts.at(-1)).toBe('Homework Helper: Folder added — Rebuild to apply it.');
+    expect(toasts).toEqual([]);
     expect(c.$('pathNew').value).toBe('/home/made-up/notes'); // B's box is not A's to empty
     await c.removeDataSource('b-one');
-    expect(calls.at(-1)).toEqual({ url: '/v1/agents/a2', method: 'PATCH', body: { sharedPaths: ['/srv/made-up/b-two'] } });
+    expect(calls.at(-1)).toMatchObject({ url: '/v1/agents/a2', method: 'PATCH', body: { removeSharedPath: '/srv/made-up/b-one' } });
   });
 
   it('an answer for the agent still shown is drawn, as before', async () => {
@@ -322,26 +346,80 @@ describe("an app update's answer for an agent no longer shown (HB-0587)", () => 
     });
     const btn = { disabled: false, textContent: '' };
     const pending = c.v2AppUpdate('a1', btn);
-    c.v2AgentId = 'a2';
+    c.openPane('a2'); c.v2AgentId = 'a2';
     answered.fail(Object.assign(new Error('It needs a value.'), { data: { needs: [{ key: 'calendar_name', type: 'string' }] } }));
     await pending;
     expect(asked).toEqual([]);
-    expect(toasts.at(-1)).toBe("Homework Helper's app was not updated: it needs a value first. Give it on its Overview, under App, and press Update again.");
-    expect(btn).toEqual({ disabled: false, textContent: '⬆ Update' });
+    expect(toasts).toHaveLength(1); // Only the progress message at the press.
+    expect(btn.disabled).toBe(true); // The disposed button is never touched again.
     // Still shown: asked for under its row, as before.
-    c.v2AgentId = 'a1';
+    c.openPane('a1'); c.v2AgentId = 'a1';
     c.api = async () => { throw Object.assign(new Error('It needs a value.'), { data: { needs: [{ key: 'calendar_name', type: 'string' }] } }); };
     await c.v2AppUpdate('a1', btn);
     expect(asked).toEqual(['a1']);
   });
 });
 
+it('closing Health cancels its handler and its late answer cannot paint a reopened Health panel', async () => {
+  const answer = gate();
+  const drawn: unknown[] = [];
+  let signal: AbortSignal | undefined;
+  const { c } = page(['v2InlineHealth', 'loadHealth'], {
+    v2AgentDlg: { open: true },
+    api: (_url: string, opts: { signal: AbortSignal }) => { signal = opts.signal; return answer.p; },
+    renderHealth: (value: unknown, body: unknown) => drawn.push([value, body]),
+  });
+  const mount = () => {
+    const body = element('healthBody'), pane = c.openPane('a1');
+    pane.root.querySelector = (id: string) => id === '#healthBody' ? body : { hidden: false };
+    return body;
+  };
+  const old = mount();
+  const reading = c.v2InlineHealth('a1');
+  const current = mount();
+  expect(signal?.aborted).toBe(true);
+  c.api = async () => 'new';
+  await c.v2InlineHealth('a1');
+  answer.open('old'); await reading;
+  expect(drawn).toEqual([['new', current]]);
+  expect(old.textContent).toBe('Checking…');
+});
+
+/** Mount the actual Schedule session against an isolated set of controls per opening. */
+function schedulePage(extra: Record<string, unknown> = {}, functions: string[] = []) {
+  const p = page(['prepareCrons', 'addCronJob', 'cronFormOf', 'fillCronForm', 'cancelCronEdit', 'cronModeChanged',
+    'cronNoteFormState', 'showCronEdit', 'runCron', 'deleteCron', ...functions], { AbortController, loadCrons: async () => {}, ...extra });
+  vm.runInContext(js.match(/^class ScheduleSheetSession extends AgentSheetSession \{[\s\S]*?^\}/m)![0], p.c);
+  const mount = (id: string, kept?: unknown) => {
+    const fields = new Map<string, El>();
+    let connected = true;
+    const field = (id: string) => {
+      if (!fields.has(id)) fields.set(id, element(id));
+      return fields.get(id)!;
+    };
+    field('cronMode').value = 'cron';
+    const root = { querySelector: (id: string) => field(id.slice(1)), closest: () => connected, remove: () => { connected = false; } };
+    const template = { content: { firstElementChild: { cloneNode: () => root } } };
+    p.c.$ = (id: string) => id === 'scheduleForm' ? template : field(id);
+    p.c.scheduleSession?.dispose();
+    p.c.scheduleSession = p.c.prepareCrons({ id }, { append() {} }, kept);
+    return p.c.scheduleSession;
+  };
+  p.c.api = async (url: string, opts: Init) => { p.calls.push({ url, method: opts.method, body: opts.body }); return {}; };
+  mount('a1');
+  return { ...p, mount, $: (id: string): El => p.c.scheduleSession.field(id) };
+}
+
 describe('a task made elsewhere that runs more often than every 15 seconds (HB-0588)', () => {
   const job = { id: 'job1', name: 'Reminder', message: 'Water the beds', everyMs: 1500 };
   // Edit filled the box with the task's interval in minutes, to two places: 0.03 (cronFormOf).
-  const cron = (extra: Record<string, unknown> = {}) => page(['addCronJob', 'cronFormOf', 'cronFormDraft', 'clearCronForm'], {
-    cronAgentId: 'a1', cronCache: [job], cronNotes: new Set(), cronEditingId: 'job1', cronEditFilled: null, cancelCronEdit() {}, cronModeChanged() {}, loadCrons: async () => {}, ...extra,
-  });
+  const cron = (extra: { tasks?: typeof job[], editingId?: string | null, baseline?: Record<string, unknown> } = {}) => {
+    const p = schedulePage(), session = p.c.scheduleSession;
+    session.tasks = extra.tasks ?? [job];
+    session.editingId = extra.editingId === undefined ? job.id : extra.editingId;
+    session.baseline = extra.baseline ?? p.c.cronFormOf(session, session.tasks[0]);
+    return p;
+  };
   it('its name and message can be changed; its cadence is not sent', async () => {
     const { c, $, calls } = cron();
     $('cronName').value = 'Water reminder'; $('cronMsg').value = 'Water the beds'; $('cronMode').value = 'every';
@@ -355,7 +433,7 @@ describe('a task made elsewhere that runs more often than every 15 seconds (HB-0
     await changed.c.addCronJob();
     expect(changed.calls).toEqual([]);
     expect(changed.$('cronErr').textContent).toMatch(/0\.25/);
-    const fresh = cron({ cronEditingId: null });
+    const fresh = cron({ editingId: null });
     fresh.$('cronName').value = 'Reminder'; fresh.$('cronMsg').value = 'Water the beds'; fresh.$('cronMode').value = 'every'; fresh.$('cronEvery').value = '0.03';
     await fresh.c.addCronJob();
     expect(fresh.calls).toEqual([]);
@@ -370,7 +448,7 @@ describe('a task made elsewhere that runs more often than every 15 seconds (HB-0
   });
   it('an emptied box is an error, even for a task under a second', async () => {
     const quick = { ...job, everyMs: 600 }; // Edit shows 0.01
-    const emptied = cron({ cronCache: [quick] });
+    const emptied = cron({ tasks: [quick] });
     emptied.$('cronName').value = 'Water reminder'; emptied.$('cronMsg').value = 'Water the beds'; emptied.$('cronMode').value = 'every'; emptied.$('cronEvery').value = '';
     await emptied.c.addCronJob();
     expect(emptied.calls).toEqual([]);
@@ -378,14 +456,14 @@ describe('a task made elsewhere that runs more often than every 15 seconds (HB-0
   });
   it('the number Edit put there, written another way (1.670 for 1.67), is the same interval: not sent', async () => {
     const odd = { ...job, everyMs: 100000 }; // Edit shows 1.67
-    const same = cron({ cronCache: [odd] });
+    const same = cron({ tasks: [odd] });
     same.$('cronName').value = 'Water reminder'; same.$('cronMsg').value = 'Water the beds'; same.$('cronMode').value = 'every'; same.$('cronEvery').value = '1.670';
     await same.c.addCronJob();
     expect(same.calls).toEqual([{ url: '/v1/agents/a1/crons/job1', method: 'PATCH', body: { name: 'Water reminder' } }]);
   });
   it('a longer interval typed again as it was (30.0 for 30) is not sent', async () => {
     const half = { ...job, everyMs: 30 * 60000 };
-    const same = cron({ cronCache: [half] });
+    const same = cron({ tasks: [half] });
     same.$('cronName').value = 'Reminder'; same.$('cronMsg').value = 'Water the beds'; same.$('cronMode').value = 'every'; same.$('cronEvery').value = '30.0';
     await same.c.addCronJob();
     expect(same.calls).toEqual([]);
@@ -394,7 +472,7 @@ describe('a task made elsewhere that runs more often than every 15 seconds (HB-0
   it('Save sends only what was changed from what Edit put in the form: a change made elsewhere since is not undone', async () => {
     // Edit filled the form; then the agent changed the task's message and interval, and the list was read again.
     const changedElsewhere = { ...job, message: 'Water the beds and the pots', everyMs: 30 * 60000, scheduleTz: '' };
-    const { c, $, calls } = cron({ cronCache: [changedElsewhere], cronEditFilled: { name: 'Reminder', message: 'Water the beds', mode: 'every', every: '0.03', cron: '', tz: '', notify: false } });
+    const { c, $, calls } = cron({ tasks: [changedElsewhere], baseline: { name: 'Reminder', message: 'Water the beds', mode: 'every', every: '0.03', cron: '', tz: '', notify: false } });
     $('cronName').value = 'Water reminder'; $('cronMsg').value = 'Water the beds'; $('cronMode').value = 'every'; $('cronEvery').value = '0.03';
     await c.addCronJob();
     expect(calls).toEqual([{ url: '/v1/agents/a1/crons/job1', method: 'PATCH', body: { name: 'Water reminder' } }]);
@@ -486,47 +564,98 @@ describe('Files: a picture, a player or a reader at the public address gets the 
   });
 });
 
+describe('leaving Schedule while a task confirmation is open', () => {
+  it.each(['deleteCron', 'runCron'])('%s sends nothing after leaving its form', async (name) => {
+    const question = gate<boolean>();
+    const { c, calls, mount } = schedulePage();
+    c.scheduleSession.askTask = () => question.p;
+    const pending = c[name]('job1', name === 'runCron' ? true : 'Morning brief');
+    mount('a2');
+    question.open(true);
+    await pending;
+    expect(calls).toEqual([]);
+  });
+  it('a disposed read cannot paint again, even when the same agent is reopened', async () => {
+    const read = gate(), draws: unknown[] = [];
+    const p = schedulePage({ renderCrons: (...args: unknown[]) => draws.push(args) }, ['loadCrons']);
+    let signal: AbortSignal | undefined;
+    p.c.api = (_url: string, opts: RequestInit) => { signal = opts.signal!; return read.p; };
+    const old = p.c.scheduleSession, pending = p.c.loadCrons();
+    p.mount('a1');
+    expect(signal?.aborted).toBe(true);
+    read.open({ crons: [{ name: 'Late task' }] });
+    await pending;
+    expect([draws, old.tasks, p.c.scheduleSession.tasks]).toEqual([[], [], []]);
+  });
+  it('a late save leaves the next save pending and only the current save reloads', async () => {
+    const reads: string[] = [], writes: string[] = [], signals: AbortSignal[] = [];
+    const p = schedulePage({ loadCrons: (s: { id: string }) => reads.push(s.id) });
+    const first = gate(), next = gate();
+    p.c.api = (url: string, init: RequestInit) => {
+      writes.push(url); signals.push(init.signal!);
+      return writes.length === 1 ? first.p : next.p;
+    };
+    const press = (name: string) => {
+      p.$('cronName').value = name; p.$('cronMsg').value = 'Water the beds'; p.$('cronExpr').value = '0 8 * * *';
+      return p.c.addCronJob();
+    };
+    const saving = press('Morning');
+    p.mount('a2');
+    const second = press('Evening');
+    expect(signals.map(signal => signal?.aborted)).toEqual([true, false]);
+    first.open({}); await saving;
+    expect([p.$('cronAddBtn').disabled, p.$('cronName').value, reads, p.toasts]).toEqual([true, 'Evening', [], []]);
+    next.open({}); await second;
+    expect([p.$('cronAddBtn').disabled, p.$('cronName').value, reads, writes]).toEqual([
+      false, '', ['a2'], ['/v1/agents/a1/crons', '/v1/agents/a2/crons'],
+    ]);
+  });
+});
+
 describe('the Schedule form: a task typed for A is not carried to B (HB-0591)', () => {
+  it('Cancel after Edit restores a clean new-task form', () => {
+    const p = schedulePage({}, ['editCronJob']);
+    const s = p.c.scheduleSession;
+    s.tasks = [{ id: 'c1', name: 'Reminder', message: 'Pack the bag', everyMs: 90000 }];
+    s.field('cronEditNote').scrollIntoView = () => {};
+    p.c.editCronJob('c1');
+    expect(s.dirty).toBe(true);
+    p.c.cancelCronEdit();
+    expect(s.draft).toEqual(s.emptyDraft);
+    expect(s.dirty).toBe(false);
+  });
   it("B's form starts empty, and Add there creates nothing; A again keeps what was typed", async () => {
-    const { c, $, calls } = page(['prepareCrons', 'addCronJob', 'cronFormDraft', 'clearCronForm'], {
-      cronAgentId: 'a1', cronCache: [], cronNotes: new Set(), cronEditingId: null, cronEditFilled: null,
-      cancelCronEdit() {}, cronModeChanged() {}, loadCrons: async () => {},
-    });
-    c.api = async (url: string, init: Init) => { calls.push({ url, ...init }); return {}; };
+    const { c, $, calls, mount } = schedulePage();
     const boxes = () => ['cronName', 'cronMsg', 'cronExpr', 'cronEvery', 'cronTz', 'cronMode'].map((id) => $(id).value);
     $('cronName').value = 'Water reminder'; $('cronMsg').value = 'Water the beds'; $('cronMode').value = 'every'; $('cronEvery').value = '30';
-    c.prepareCrons('a1', 'Homework Helper');
+    mount('a1', c.scheduleSession.snapshot());
     expect(boxes()).toEqual(['Water reminder', 'Water the beds', '', '30', '', 'every']);
-    c.prepareCrons('a2', 'Soccer Schedule');
+    mount('a2', c.scheduleSession.snapshot());
     expect(boxes()).toEqual(['', '', '', '', '', 'cron']);
     await c.addCronJob();
     expect(calls).toEqual([]);
     expect($('cronErr').textContent).toMatch(/are all needed/);
   });
-  it('a task added: the form is empty after, its interval and time zone too, and the kind back to a schedule (clearCronForm)', async () => {
-    const boxes = (p: ReturnType<typeof page>) => ['cronName', 'cronMsg', 'cronExpr', 'cronEvery', 'cronTz', 'cronMode'].map((id) => p.$(id).value);
-    const every = page(['addCronJob', 'cronFormOf', 'cronFormDraft', 'clearCronForm'], {
-      cronAgentId: 'a1', cronCache: [], cronNotes: new Set(), cronEditingId: null, cronEditFilled: null, cancelCronEdit() {}, cronModeChanged() {}, loadCrons: async () => {},
-    });
+  it('a task added: the form is empty after, its interval and time zone too, and the kind back to a schedule', async () => {
+    const boxes = (p: ReturnType<typeof schedulePage>) => ['cronName', 'cronMsg', 'cronExpr', 'cronEvery', 'cronTz', 'cronMode'].map((id) => p.$(id).value);
+    const every = schedulePage();
     every.$('cronName').value = 'Water reminder'; every.$('cronMsg').value = 'Water the beds'; every.$('cronMode').value = 'every'; every.$('cronEvery').value = '30';
     await every.c.addCronJob();
     expect(every.calls.map((x) => x.url)).toEqual(['/v1/agents/a1/crons']);
     expect(boxes(every)).toEqual(['', '', '', '', '', 'cron']);
-    const zoned = page(['addCronJob', 'cronFormOf', 'cronFormDraft', 'clearCronForm'], {
-      cronAgentId: 'a1', cronCache: [], cronNotes: new Set(), cronEditingId: null, cronEditFilled: null, cancelCronEdit() {}, cronModeChanged() {}, loadCrons: async () => {},
-    });
+    const zoned = schedulePage();
     zoned.$('cronName').value = 'Morning brief'; zoned.$('cronMsg').value = 'Good morning'; zoned.$('cronMode').value = 'cron'; zoned.$('cronExpr').value = '0 8 * * *'; zoned.$('cronTz').value = 'Pacific/Chatham';
     await zoned.c.addCronJob();
     expect(zoned.calls.map((x) => (x.body as { tz?: string }).tz)).toEqual(['Pacific/Chatham']);
     expect(boxes(zoned)).toEqual(['', '', '', '', '', 'cron']);
   });
   it('an Edit under way stays one when the same agent\'s Schedule tab is drawn again; another agent ends it', () => {
-    let ended = 0;
-    const { c } = page(['prepareCrons', 'clearCronForm'], { cronAgentId: 'a1', cronEditingId: 'job1', cancelCronEdit() { ended++; c.cronEditingId = null; }, cronModeChanged() {} });
-    c.prepareCrons('a1', 'Homework Helper'); // Overview and back
-    expect([c.cronEditingId, ended]).toEqual(['job1', 0]);
-    c.prepareCrons('a2', 'Soccer Schedule');
-    expect([c.cronEditingId, ended]).toEqual([null, 1]);
+    const { c, mount } = schedulePage();
+    c.scheduleSession.editingId = 'job1';
+    mount('a1', c.scheduleSession.snapshot());
+    expect(c.scheduleSession.editingId).toBe('job1');
+    mount('a2', c.scheduleSession.snapshot());
+    expect(c.scheduleSession.editingId).toBeNull();
   });
 });
 
@@ -542,14 +671,14 @@ describe("a folder's Test, answered after B's forms opened, is said for A (check
     const { c, out, toasts, calls } = rowed();
     c.api = (url: string, init: Init) => { calls.push({ url, ...init }); return checked.p; };
     const pending = c.checkDataSource('ds-a');
-    c.editAgentId = 'a2'; out.isConnected = false; // B's list drawn over A's rows
+    c.openPane('a2'); out.isConnected = false; // B's list drawn over A's rows
     checked.open({ ok: true, message: 'The folder is there and readable.' }); await pending;
     expect(calls.map((x) => x.url)).toEqual(['/v1/agents/a1/data-sources/ds-a/check']);
-    expect(toasts).toEqual(['Homework Helper: ✅ The folder is there and readable.']);
+    expect(toasts).toEqual([]);
   });
   it('its own row in sight: under it, and no toast', async () => {
     const { c, $, out, toasts } = rowed();
-    c.v2AgentDlg.open = true; c.v2AgentId = 'a1'; $('v2Pane').contains = () => true;
+    c.v2AgentDlg.open = true; c.openPane('a1'); c.v2AgentId = 'a1'; $('v2Pane').contains = () => true;
     c.api = async () => ({ ok: false, message: 'Not readable by the service.' });
     await c.checkDataSource('ds-a');
     expect([out.textContent, out.style.color, toasts]).toEqual(['⚠️ Not readable by the service.', 'var(--warn)', []]);
@@ -565,24 +694,43 @@ describe("an app update needing a value, answered with A's sheet on another tab 
     c.api = async () => { throw Object.assign(new Error('Needs a value for: mailbox.'), { data: { needs: [{ key: 'mailbox', label: 'its address' }], unchanged: true } }); };
     await c.v2AppUpdate('a1', element('btn'));
     expect(asked).toEqual([]);
-    expect(toasts.at(-1)).toBe("Homework Helper's app was not updated: it needs a value first. Give it on its Overview, under App, and press Update again.");
+    expect(toasts.at(-1)).toContain("Homework Helper's app was not updated");
   });
 });
 
 describe("a class set for A, answered after B's sheet opened (HB-0590)", () => {
-  it("leaves B's model menu, and says A's name", async () => {
+  it("leaves the submitting control and toast alone once the sheet opening changes", async () => {
+    const set = gate();
+    const { c, $, toasts } = page(['assignClass'], { v2AgentId: 'a1', v2AgentDlg: { open: true }, api: () => set.p });
+    const submitting = $('editClass');
+    const pending = c.assignClass();
+    expect(submitting.disabled).toBe(true);
+    c.latest('agentSheet');
+    c.v2AgentId = 'a2';
+    set.open({ classId: null });
+    await pending;
+    expect(submitting.disabled).toBe(true);
+    expect(toasts).toEqual([]);
+  });
+
+  it("leaves B's model menu and refreshes the household after the class is saved", async () => {
     const set = gate(), painted: string[] = [];
     const { c, $, toasts } = page(['assignClass'], { v2AgentId: 'a1', v2AgentDlg: { open: true }, api: () => set.p, renderModelPickerForAgent: (a: { id: string }) => painted.push(a.id) });
     $('editClass').value = 'class-school';
+    let refreshes = 0;
+    c.refresh = async () => { refreshes++; };
     const pending = c.assignClass();
-    c.v2AgentId = 'a2'; c.editAgentId = 'a2';
+    c.openPane('a2'); c.v2AgentId = 'a2';
     set.open({ classId: 'class-school', rebuild: false }); await pending;
     expect(painted).toEqual([]);
-    expect(toasts.at(-1)).toBe('Homework Helper: Class set — model applied.');
-    // Still A's: its menu is drawn again, as before.
-    c.v2AgentId = 'a1'; c.editAgentId = 'a1'; c.api = async () => ({ classId: 'class-school', rebuild: false });
+    expect(toasts).toEqual([]);
+    expect(refreshes).toBe(1);
+    c.openPane('a1'); c.v2AgentId = 'a1'; c.api = async () => ({ classId: 'class-school', rebuild: false });
     await c.assignClass();
-    expect(painted).toEqual(['a1']);
+    expect(refreshes).toBe(2);
+    c.api = async () => ({ rebuild: true, rebuildReason: 'Its current container cannot apply this model.' });
+    await c.assignClass();
+    expect(toasts.at(-1)).toContain('Class set. Its current container cannot apply this model.');
   });
 });
 
@@ -592,15 +740,16 @@ describe('the AI tab: a model or source answered after another agent opened is s
     const { c, $, toasts } = page(['switchModel'], { v2AgentId: 'a1', v2AgentDlg: { open: true }, api: () => answered.p });
     $('editModel').value = 'claude-sonnet-5';
     const pending = c.switchModel();
-    c.v2AgentId = 'a2'; c.editAgentId = 'a2';
+    c.openPane('a2'); c.v2AgentId = 'a2';
     answered.open({ model: 'claude-sonnet-5', live: true }); await pending;
-    expect(toasts).toEqual(['Homework Helper: Now running claude-sonnet-5 — effective on the next message, no rebuild.']);
+    expect(toasts).toEqual([]);
     const refused = gate();
-    c.api = () => refused.p; c.v2AgentId = 'a1'; c.editAgentId = 'a1';
+    c.api = () => refused.p; c.openPane('a1'); c.v2AgentId = 'a1';
     const failing = c.switchModel();
-    c.v2AgentId = 'a2'; c.editAgentId = 'a2';
+    c.openPane('a2'); c.v2AgentId = 'a2';
+    refused.p.catch(() => {});
     refused.fail(new Error('That model is not on its source.')); await failing;
-    expect(toasts.at(-1)).toBe('Homework Helper: That model is not on its source.');
+    expect(toasts).toEqual([]);
     expect($('editErr').textContent).toBe('');
   });
   it("A's source switch failing after B opened: named in a toast, not in B's form", async () => {
@@ -611,22 +760,11 @@ describe('the AI tab: a model or source answered after another agent opened is s
     });
     $('editProfile').value = 'p2';
     const pending = c.switchProfile();
-    c.v2AgentId = 'a2'; c.editAgentId = 'a2';
+    c.openPane('a2'); c.v2AgentId = 'a2';
+    refused.p.catch(() => {});
     refused.fail(new Error('That source is not shared with you.')); await pending;
-    expect(toasts.at(-1)).toBe('Homework Helper: That source is not shared with you.');
+    expect(toasts).toEqual([]);
     expect($('editErr').textContent).toBe('');
-  });
-});
-
-describe('the sheet\'s notes do not build up (v2SheetUnsaved)', () => {
-  it('a control drawn over since (no longer in the page) loses its note when the sheet is next checked, and only then', () => {
-    const gone = { isConnected: false, value: 'changed' }, kept = { isConnected: true, value: 'kept' }, filled = { isConnected: true, value: 'new' };
-    const notes = new Map<unknown, string>([[gone, 'old'], [kept, 'kept']]);
-    const { c } = page(['v2SheetBaseline', 'v2SheetUnsaved'], { v2SheetNotes: notes, v2SheetFills: new WeakMap(), v2SheetControlsOf: () => [filled], v2CtlValue: (el: { value: string }) => el.value, cronEditingId: null, v2EditFor: null });
-    c.v2SheetBaseline(filled); // a fill notes what it filled, and nothing else
-    expect([...notes.keys()]).toEqual([gone, kept, filled]);
-    expect(c.v2SheetUnsaved()).toBe(false); // the one drawn over is not an edit; its note goes
-    expect([...notes.keys()]).toEqual([kept, filled]);
   });
 });
 
@@ -637,20 +775,21 @@ describe("an edit form's answer goes by what is on screen (forAgent)", () => {
     const { c, calls, toasts } = page(['removeEnvVar'], { renderEnvList: (v: unknown) => drawn.push(v) });
     c.api = (url: string, init: Init) => { calls.push({ url, ...init }); return removed.p; };
     const pending = c.removeEnvVar('env-a', 'MADE_UP_A');
-    c.editAgentId = 'a2'; c.v2AgentId = 'a2'; c.v2AgentDlg.open = true;
+    while (!calls.length) await Promise.resolve();
+    c.openPane('a2'); c.v2AgentId = 'a2'; c.v2AgentDlg.open = true;
     removed.open({ envVars: [] }); await pending;
     expect(calls.map((x) => [x.method, x.url])).toEqual([['DELETE', '/v1/agents/a1/env/env-a']]);
     expect(drawn).toEqual([]);
-    expect(toasts).toEqual(['Homework Helper: MADE_UP_A removed — Rebuild to apply it.']);
+    expect(toasts).toEqual([]);
   });
   it("A's failure with B's Overview shown (the forms still A's, out of sight): a toast with A's name", async () => {
     const refused = gate();
     const { c, $, toasts } = page(['saveImagePin'], { v2AgentId: 'a1', v2AgentDlg: { open: true }, api: () => refused.p, confirmRebuild: () => true });
     $('editImage').value = 'hatchabot/runtime:trial';
     const pending = c.saveImagePin();
-    c.v2AgentId = 'a2'; // B's Overview: no prepareEdit, so editAgentId stays a1
+    c.openPane('a2'); c.v2AgentId = 'a2'; // B's Overview: no prepareEdit, so editAgentId stays a1
     refused.fail(new Error('No such image here.')); await pending;
-    expect(toasts).toEqual(['Homework Helper: No such image here.']);
+    expect(toasts).toEqual([]);
     expect($('editErr').textContent).toBe('');
   });
   it("A's own forms in sight: under them, as before; A's Overview: a toast without a name", async () => {
@@ -659,7 +798,7 @@ describe("an edit form's answer goes by what is on screen (forAgent)", () => {
     $('v2Pane').contains = () => true;
     await c.resetSetupValues();
     expect($('editErr').textContent).toBe('No setup fields to reset.');
-    $('editErr').textContent = ''; $('v2Pane').contains = () => false;
+    $('editErr').textContent = ''; c.sheetSession.root.querySelector = () => null;
     await c.resetSetupValues();
     expect([$('editErr').textContent, toasts]).toEqual(['', ['No setup fields to reset.']]);
   });
@@ -667,7 +806,7 @@ describe("an edit form's answer goes by what is on screen (forAgent)", () => {
     const saved = gate();
     const { c } = page(['saveSetupFields'], { editParams: [{ key: 'mailbox' }], editParamsSaved: '[]', api: () => saved.p });
     const pending = c.saveSetupFields();
-    c.editAgentId = 'a2'; c.editParams = [{ key: 'team' }]; c.editParamsSaved = '[]';
+    c.openPane('a2'); c.editParams = [{ key: 'team' }]; c.editParamsSaved = '[]';
     saved.open({}); await pending;
     expect(c.editParamsSaved).toBe('[]');
   });
@@ -689,15 +828,15 @@ describe("an edit form's answer goes by what is on screen (forAgent)", () => {
     const add = (shown: boolean) => {
       const p = page(['addGitSource'], { api: async () => stopped, renderDataList() {}, showDeployKeyForSource() {}, v2SheetSaving: () => () => {} });
       p.$('repoUrl').value = 'https://example.com/made-up/notes.git'; p.$('repoPublic').checked = true;
-      if (!shown) p.c.editAgentId = 'a1', Object.assign(p.c, { v2AgentDlg: { open: true }, v2AgentId: 'a2' });
+      if (!shown) Object.assign(p.c, { v2AgentDlg: { open: true }, v2AgentId: 'a2' });
       return p;
     };
     const away = add(false);
-    const sent = away.c.addGitSource(); away.c.editAgentId = 'a2'; await sent;
-    expect(away.toasts).toEqual(['Homework Helper: Public repo added — it is cloned on the next Rebuild.']);
+    const sent = away.c.addGitSource(); away.c.openPane('a2'); await sent;
+    expect(away.toasts).toEqual([]);
     expect(away.$('repoUrl').value).toBe('https://example.com/made-up/notes.git'); // B's forms are not touched
     const here = add(true);
-    here.c.editDlg = { open: true };
+    here.c.v2AgentDlg.open = true; here.c.v2AgentId = 'a1';
     await here.c.addGitSource();
     expect(here.toasts).toEqual(['Public repo added — it is cloned on the next Rebuild.']);
     expect([here.$('repoUrl').value, here.$('repoPublic').checked]).toEqual(['', false]);
@@ -710,68 +849,17 @@ describe('"Its name: " is decided once, from the agent shown (agentPrefix)', () 
     const { c, $, toasts } = page(['assignClass'], { v2AgentId: 'a1', v2AgentDlg: { open: true }, api: () => set.p, renderModelPickerForAgent() {} });
     $('editClass').value = 'class-school';
     const classed = c.assignClass();
-    c.v2AgentDlg.open = false; c.v2AgentId = null; // closed: editAgentId stays a1, but nothing shows it
+    c.sheetSession.dispose(); c.v2AgentDlg.open = false; c.v2AgentId = null; // closed: editAgentId stays a1, but nothing shows it
     set.open({ classId: 'class-school' }); await classed;
-    expect(toasts).toEqual(['Homework Helper: Class set — model applied.']);
+    expect(toasts).toEqual([]);
   });
   it('the sheet decides, then the classic edit dialog; nothing open names every agent', () => {
     const { c } = page([], { v2AgentId: 'a1', editAgentId: 'a2' });
     expect([c.agentPrefix('a1'), c.agentPrefix('a2')]).toEqual(['Homework Helper: ', 'Soccer Schedule: ']);
     c.v2AgentDlg.open = true;
     expect([c.agentPrefix('a1'), c.agentPrefix('a2')]).toEqual(['', 'Soccer Schedule: ']);
-    c.v2AgentDlg.open = false; c.editDlg.open = true;
-    expect([c.agentPrefix('a1'), c.agentPrefix('a2'), c.agentPrefix('gone')]).toEqual(['Homework Helper: ', '', 'The agent: ']);
-  });
-});
-
-describe('a value typed for one agent and not added does not carry to the next (HB-0591)', () => {
-  it("the environment variable, folder and repo boxes empty when the agent changes, and stay for the same agent", () => {
-    const noop = () => {};
-    const { c, $ } = page(['prepareEdit', 'onRepoPublic'], {
-      showEditTab: noop, renderModelPickerForAgent: noop, populateImagePicker: async () => {}, renderSetupValues: noop, renderBotWho: noop,
-      renderEditMembers: async () => {}, renderParamList: noop, renderDataList: noop, renderEnvList: noop, embedModeText: () => '', sourceOptionLabel: () => '',
-    });
-    const fill = () => { $('envName').value = 'MADE_UP_KEY'; $('envValue').value = 'made-up-value'; $('pathNew').value = '/srv/made-up'; $('repoUrl').value = 'https://example.com/made-up.git'; };
-    fill();
-    c.prepareEdit('a1', 'Homework Helper');
-    expect($('envValue').value).toBe('made-up-value'); // the same agent: its own draft
-    c.prepareEdit('a2', 'Soccer Schedule');
-    expect([$('envName').value, $('envValue').value, $('pathNew').value, $('repoUrl').value]).toEqual(['', '', '', '']);
-  });
-  it('and the choices beside them go back to read-only, not public', () => {
-    const noop = () => {};
-    const { c, $ } = page(['prepareEdit', 'onRepoPublic'], {
-      showEditTab: noop, renderModelPickerForAgent: noop, populateImagePicker: async () => {}, renderSetupValues: noop, renderBotWho: noop,
-      renderEditMembers: async () => {}, renderParamList: noop, renderDataList: noop, renderEnvList: noop, embedModeText: () => '', sourceOptionLabel: () => '',
-    });
-    $('pathAccess').value = 'rw'; $('repoAccess').value = 'rw'; $('repoPublic').checked = true; $('repoAccess').disabled = true;
-    c.prepareEdit('a1', 'Homework Helper');
-    expect([$('pathAccess').value, $('repoAccess').value, $('repoPublic').checked]).toEqual(['rw', 'rw', true]); // the same agent: as chosen
-    c.prepareEdit('a2', 'Soccer Schedule');
-    expect([$('pathAccess').value, $('repoAccess').value, $('repoPublic').checked, $('repoAccess').disabled]).toEqual(['ro', 'ro', false, false]);
-  });
-  it('and a setup field being declared: its key, label, type, target, default and options as drawn', () => {
-    const noop = () => {}, shown: string[] = [];
-    const { c, $ } = page(['prepareEdit', 'onRepoPublic'], {
-      showEditTab: noop, renderModelPickerForAgent: noop, populateImagePicker: async () => {}, renderSetupValues: noop, renderBotWho: noop,
-      renderEditMembers: async () => {}, renderParamList: noop, renderDataList: noop, renderEnvList: noop, embedModeText: () => '', sourceOptionLabel: () => '',
-      onParamTypeChange: () => shown.push($('paramType').value),
-    }, ['v2CtlDrawn']);
-    const select = (id: string, values: string[]) => Object.assign($(id), { tagName: 'SELECT', options: values.map((value, i) => ({ value, defaultSelected: i === 0 })) });
-    select('paramType', ['text', 'choice', 'boolean']); select('paramTarget', ['soul', 'agents', 'env']);
-    for (const f of ['paramKey', 'paramLabel', 'paramDefault', 'paramOptions']) Object.assign($(f), { defaultValue: '' });
-    Object.assign($('paramRequired'), { type: 'checkbox', defaultChecked: false });
-    const typed = () => {
-      $('paramKey').value = 'city'; $('paramLabel').value = 'Your city'; $('paramDefault').value = 'Springfield'; $('paramOptions').value = 'north, south';
-      $('paramRequired').checked = true; $('paramType').value = 'choice'; $('paramTarget').value = 'env';
-    };
-    const boxes = () => ['paramKey', 'paramLabel', 'paramDefault', 'paramOptions', 'paramType', 'paramTarget'].map((f) => $(f).value).concat(String($('paramRequired').checked));
-    typed();
-    c.prepareEdit('a1', 'Homework Helper');
-    expect(boxes()).toEqual(['city', 'Your city', 'Springfield', 'north, south', 'choice', 'env', 'true']); // the same agent: its draft
-    c.prepareEdit('a2', 'Soccer Schedule');
-    expect(boxes()).toEqual(['', '', '', '', 'text', 'soul', 'false']);
-    expect(shown).toEqual(['text']); // the options box hidden again with its type
+    c.v2AgentDlg.open = false;
+    expect([c.agentPrefix('a1'), c.agentPrefix('a2'), c.agentPrefix('gone')]).toEqual(['Homework Helper: ', 'Soccer Schedule: ', 'The agent: ']);
   });
 });
 
@@ -792,6 +880,278 @@ describe("Bulk actions' result line, part by part (faResultLine)", () => {
   it('every agent saved but not applied, with its own reason, its full stop dropped', () => {
     expect(line({ ok: 0, notApplied: [{ name: 'Homework Helper', why: 'Its runtime refused the model.' }, { name: 'Garden Planner', why: 'Its memory limit waits.' }] }))
       .toBe('✓ 0 done · <span style="color:var(--warn)">2 saved, but not applied: Homework Helper: Its runtime refused the model; Garden Planner: Its memory limit waits</span>.');
+  });
+});
+
+describe('Bulk Detach chat app (HB-1802)', () => {
+  const setup = (agents: Record<string, unknown>[] = [AGENTS[0]!]) => {
+    const p = page(['faApply', 'faRenderAction', 'faResultLine', 'faDetachApps', 'faDetachNote', 'chatDetachConsequences', 'v2ChannelKinds', 'poll', 'reasonFor', 'reasonsSaid'], {
+      agents, faSelected: () => agents.map(a => ({ dataset: { id: a.id } })), renderClassList() {},
+      V2_MARK_SVG: { discord: 'mark', slack: 'mark' }, setTimeout: (fn: () => void) => setTimeout(fn, 0), clearTimeout,
+    }, ['V2_CHAN_LABEL']);
+    p.$('faAction').value = 'detach'; p.$('faChatApp').value = 'all';
+    return p;
+  };
+
+  it.each(['telegram', 'discord', 'slack', 'all'])('%s has a short picker note and its full consequences before any request', async (kind) => {
+    const { c, $, calls } = setup();
+    $('faChatApp').value = kind; c.faRenderAction();
+    const note = $('faActionNote').textContent;
+    expect(note.length).toBeLessThan(250);
+    expect(note).toMatch(/running agents stop work and rebuild after each detach/i);
+    expect(note).toMatch(/stopped and sleeping agents.*next start/i);
+    if (kind === 'telegram' || kind === 'all') expect(note).toMatch(/Telegram.*pool/i);
+    if (kind !== 'telegram') expect(note).toMatch(/spare list/i);
+    expect(note.toLowerCase()).toContain(kind === 'all' ? 'apps' : kind);
+    let question = '';
+    c.confirm = (q: string) => { question = q; return false; };
+    await c.faApply();
+    expect(calls).toEqual([]);
+    expect(question).toContain('1 agent?');
+    expect(question).toMatch(/goodbye.*best effort/i);
+    expect(question).toMatch(/running agents rebuild.*work stops/i);
+    expect(question).toMatch(/stopped and sleeping agents.*next start/i);
+    if (kind === 'all' || kind === 'telegram') {
+      expect(question).toMatch(/own pool.*shared pool/i);
+      expect(question).toMatch(/pasted token.*forgotten/i);
+      expect(question).toMatch(/every outstanding invite.*web-chat invites/i);
+      expect(note).toMatch(/invite/i);
+    } else expect(question).not.toMatch(/invite/i);
+    if (kind === 'all' || kind === 'discord') expect(question).toMatch(/Discord bot.*spare list.*name and servers/i);
+    if (kind === 'all' || kind === 'slack') expect(question).toMatch(/Slack app.*spare list.*workspace and channels/i);
+    if (kind !== 'telegram') expect(question).toContain('could not be saved as a spare');
+  });
+
+  it('skips a moved-away source and names its destination without touching its bots', async () => {
+    const { c, $, calls } = setup([{ ...AGENTS[0], state: 'STOPPED', botUsername: 'HomeworkHelperBot', movedAway: true, migratedTo: 'Kitchen machine' }]);
+    await c.faApply();
+    expect(calls).toEqual([]);
+    expect($('faResults').innerHTML).toBe('✓ 0 done · 1 skipped (not applicable).');
+    expect($('faErr').textContent).toContain('Homework Helper: Moved to Kitchen machine');
+  });
+
+  it('holds Apply through Stop, selection changes and a second Apply, then uses the current selection', async () => {
+    const { c, $, calls } = setup(AGENTS.slice(0, 2));
+    const stop = gate(), refreshing = gate();
+    let refreshStarted = false;
+    c.refresh = () => { if (refreshStarted) return; refreshStarted = true; return refreshing.p; };
+    c.faSelected = () => [{ dataset: { id: 'a1' } }];
+    c.api = async (url: string, init?: Init) => {
+      calls.push({ url, ...init });
+      return url.endsWith('/stop') ? stop.p : { channels: [] };
+    };
+    $('faAction').value = 'stop';
+    const stopping = c.faApply();
+    $('faAction').value = 'detach';
+    c.faSelected = () => [{ dataset: { id: 'a2' } }];
+    c.faRenderAction();
+    expect($('faApplyBtn').disabled).toBe(true);
+    await c.faApply();
+    expect(calls.map(r => r.url)).toEqual(['/v1/agents/a1/stop']);
+    stop.open({});
+    await until('Stop is refreshing the fleet', () => refreshStarted);
+    c.faRenderAction();
+    await c.faApply();
+    expect(calls.map(r => r.url)).toEqual(['/v1/agents/a1/stop']);
+    c.faSelected = () => [];
+    refreshing.open({}); await stopping;
+    expect($('faApplyBtn').disabled).toBe(true);
+    c.faSelected = () => [{ dataset: { id: 'a1' } }]; c.faRenderAction();
+    expect($('faApplyBtn').disabled).toBe(false);
+  });
+
+  it('returns keyboard focus to Apply after cancelling a rebuild', async () => {
+    const { c, $, calls } = setup();
+    const apply = $('faApplyBtn');
+    c.document.activeElement = apply;
+    apply.focus = () => { if (!apply.disabled) c.document.activeElement = apply; };
+    Object.assign($('fleetActionsDlg'), { open: true });
+    c.confirm = () => { c.document.activeElement = null; return false; };
+    $('faAction').value = 'rebuild';
+    await c.faApply();
+    expect(calls).toEqual([]);
+    expect(c.document.activeElement).toBe(apply);
+  });
+
+  it('keeps All when ticking agents but resets to Telegram after leaving Detach', () => {
+    const { c, $ } = setup();
+    c.faRenderAction();
+    c.faSelected = () => []; c.faRenderAction();
+    expect($('faChatApp').value).toBe('all');
+    $('faAction').value = 'stop'; c.faRenderAction();
+    $('faAction').value = 'detach'; c.faRenderAction();
+    expect($('faChatApp').value).toBe('telegram');
+  });
+
+  it('reads current attachments after confirmation on each run, using the choice that was confirmed', async () => {
+    const { c, $, calls } = setup(); // The last home poll showed no apps.
+    const attached = new Set(['slack', 'discord']);
+    c.api = async (url: string, init?: Init) => {
+      calls.push({ url, ...init });
+      if (url === '/v1/agents/a1/channels') return { channels: [...attached].map(kind => ({ kind })) };
+      const kind = url.split('/').pop()!;
+      attached.delete(kind);
+      return { atNextStart: true, parked: true };
+    };
+    c.confirm = () => { $('faChatApp').value = 'telegram'; return true; };
+    // Discord alone leaves Slack for the second run.
+    $('faChatApp').value = 'discord'; await c.faApply();
+    $('faChatApp').value = 'all'; await c.faApply();
+    $('faChatApp').value = 'all'; await c.faApply();
+    expect(calls.map(r => [r.method ?? 'GET', r.url])).toEqual([
+      ['GET', '/v1/agents/a1/channels'], ['DELETE', '/v1/agents/a1/channels/discord'],
+      ['GET', '/v1/agents/a1/channels'], ['DELETE', '/v1/agents/a1/channels/slack'], ['GET', '/v1/agents/a1/channels'],
+    ]);
+    expect($('faResults').innerHTML).toBe('✓ 0 done · 1 skipped (not applicable).');
+  });
+
+  it('finishes the first agent before reading the next and leaves Apply available for another run', async () => {
+    const { c, $, calls } = setup(AGENTS.slice(0, 2));
+    const held = gate();
+    c.api = async (url: string, init?: Init) => {
+      calls.push({ url, ...init });
+      if (!init) return { channels: [{ kind: 'telegram' }] };
+      if (url === '/v1/agents/a1/telegram') return held.p;
+      return { parked: true };
+    };
+    const applying = c.faApply();
+    await until('the first Telegram DELETE', () => calls.some(r => r.method === 'DELETE'));
+    expect(calls.map(r => r.url)).toEqual(['/v1/agents/a1/channels', '/v1/agents/a1/telegram']);
+    held.open({ parked: true }); await applying;
+    expect(calls.map(r => r.url)).toEqual(['/v1/agents/a1/channels', '/v1/agents/a1/telegram', '/v1/agents/a2/channels', '/v1/agents/a2/telegram']);
+    expect($('faApplyBtn').disabled).toBe(false);
+  });
+
+  it.each([
+    ['Wait until it is running (it is provisioning).', {}],
+    ['The move stopped half-way. Choose what to do.', { operation: { kind: 'move', status: 'held' } }],
+  ])('stops All as busy and retains the refusal "%s"', async (reason, data) => {
+    const { c, $, calls } = setup();
+    c.api = async (url: string, init?: Init) => {
+      calls.push({ url, ...init });
+      if (!init) return { channels: [{ kind: 'telegram' }, { kind: 'discord' }] };
+      throw Object.assign(new Error(reason), { status: 409, data });
+    };
+    await c.faApply();
+    expect(calls.filter(r => r.method).map(r => r.url)).toEqual(['/v1/agents/a1/telegram']);
+    expect($('faResults').innerHTML).toBe('✓ 0 done · 1 skipped (busy or already changing).');
+    expect($('faErr').textContent).toBe('Homework Helper: Telegram: ' + reason.slice(0, -1));
+  });
+
+  it.each([true, false])('names what detached and what remains after a second-app refusal (busy %s)', async busy => {
+    const { c, $, calls } = setup([AGENTS[2]!]);
+    const why = busy ? 'It is busy with another change.' : 'Its Discord bot changed meanwhile.';
+    c.api = async (url: string, init?: Init) => {
+      calls.push({ url, ...init });
+      if (!init) return { channels: ['telegram', 'discord', 'slack'].map(kind => ({ kind })) };
+      if (url.endsWith('/discord')) throw Object.assign(new Error(why), { status: 409 });
+      return { atNextStart: true, parked: false };
+    };
+    await c.faApply();
+    expect(calls.filter(r => r.method).map(r => r.url)).toEqual((busy ? ['telegram', 'channels/discord'] : ['telegram', 'channels/discord', 'channels/slack']).map(path => '/v1/agents/a3/' + path));
+    expect($('faResults').innerHTML).toBe('✓ 0 done · <span style="color:var(--warn)">1 partially detached</span>.');
+    const progress = busy ? 'Telegram detached. Still connected: Discord, Slack.' : 'Telegram, Slack detached. Still connected: Discord.';
+    const warnings = 'Telegram token could not be saved in its pool. Discord: ' + why.slice(0, -1);
+    expect($('faErr').textContent).toBe('Garden Planner: ' + progress + ' ' + warnings + (busy ? '' : '. Slack could not be saved as a spare'));
+  });
+
+  it.each(['gone', 'connected', 'unreadable'])('checks attachments after a lost DELETE reply (%s)', async state => {
+    const { c, $ } = setup();
+    const attached = new Set(['telegram', 'discord']);
+    let reads = 0;
+    c.api = async (url: string, init?: Init) => {
+      if (url === '/v1/agents/a1/channels' && !init) {
+        if (++reads === 2 && state === 'unreadable') throw new Error('Offline');
+        return { channels: [...attached].map(kind => ({ kind })) };
+      }
+      if (url.endsWith('/telegram')) { attached.delete('telegram'); return { parked: true, atNextStart: true }; }
+      if (url.endsWith('/discord') && init?.method === 'DELETE') {
+        if (state !== 'connected') attached.delete('discord');
+        throw new Error('Connection lost');
+      }
+      throw new Error('Unexpected request ' + url);
+    };
+    await c.faApply();
+    expect(reads).toBe(2);
+    const result = $('faResults').innerHTML, detail = $('faErr').textContent;
+    if (state === 'connected') {
+      expect(result).toContain('1 partially detached');
+      expect(detail).toContain('Still connected: Discord');
+    } else if (state === 'gone') {
+      expect(result).toBe('✓ 1 done.');
+      expect(detail).toContain('Telegram, Discord detached');
+      expect(detail).toMatch(/Discord.*spare.*unconfirmed/i);
+    } else {
+      expect(result).toContain('1 unconfirmed');
+      expect(detail).toMatch(/Telegram detached.*Discord.*unconfirmed.*Offline/i);
+      expect(detail).not.toContain('Still connected');
+    }
+  });
+
+  it.each(['telegram', 'slack'])('names the failed save after a successful single %s detach', async kind => {
+    const { c, $ } = setup();
+    $('faChatApp').value = kind;
+    c.api = async (_url: string, init?: Init) => init ? { parked: false } : { channels: [{ kind }] };
+    await c.faApply();
+    expect($('faResults').innerHTML).toBe('✓ 1 done.');
+    expect($('faErr').textContent).toBe(kind === 'telegram'
+      ? 'Homework Helper: Telegram detached. Telegram token could not be saved in its pool'
+      : 'Homework Helper: Slack detached. Slack could not be saved as a spare');
+  });
+
+  it.each(['discord', 'slack'])('the individual %s sheet reports failed parking', async kind => {
+    const { c, toasts } = page(['chanRemove', 'chatDetachConsequences'], {
+      chanApplyNote: () => '', api: async () => ({ parked: false }),
+    }, ['V2_CHAN_LABEL']);
+    await c.chanRemove('a1', kind);
+    expect(toasts[0]).toBe((kind === 'discord' ? 'Discord' : 'Slack') + ' detached. It could not be saved as a spare.');
+  });
+
+  it('waits through queued and running rebuilds on this agent before the second DELETE', async () => {
+    const { c, $, calls } = setup([AGENTS[1]!]);
+    const queued = gate(), running = gate(), complete = gate();
+    const answers = [queued, running, complete];
+    const detail = '/v1/agents/a2';
+    c.api = async (url: string, init?: Init) => {
+      calls.push({ url, ...init });
+      if (url === detail + '/channels' && !init) return { channels: [{ kind: 'telegram' }, { kind: 'discord' }] };
+      if (init?.method === 'DELETE') return { parked: true };
+      if (url === detail && answers.length) return answers.shift()!.p;
+      throw new Error('Unexpected GET ' + url);
+    };
+    const applying = c.faApply();
+    const deletes = () => calls.filter(call => call.method === 'DELETE').map(call => call.url);
+    for (const [i, [g, status]] of ([[queued, 'queued'], [running, 'running'], [complete, 'done']] as const).entries()) {
+      await until('the next rebuild check or a premature end', () => calls.filter(r => r.url === detail).length === i + 1 || !$('faAction').disabled);
+      expect(deletes()).toEqual([detail + '/telegram']);
+      expect(calls.at(-1)?.url).toBe(detail);
+      g.open(status === 'done' ? {} : { operation: { kind: 'rebuild', status } });
+    }
+    await applying;
+    expect(deletes()).toEqual([detail + '/telegram', detail + '/channels/discord']);
+    expect($('faResults').innerHTML).toBe('✓ 1 done.');
+  });
+
+  it('a rebuild timeout counts the changed agent once and names the remaining app', async () => {
+    const { c, $, calls } = setup();
+    c.poll = () => ({ ended: Promise.resolve(false) });
+    c.api = async (url: string, init?: Init) => {
+      calls.push({ url, ...init });
+      return init ? { parked: true } : { channels: [{ kind: 'telegram' }, { kind: 'slack' }] };
+    };
+    await c.faApply();
+    expect(calls.filter(r => r.method).map(r => r.url)).toEqual(['/v1/agents/a1/telegram']);
+    expect($('faResults').innerHTML).toContain('1 partially detached');
+    expect($('faErr').textContent).toBe('Homework Helper: Telegram detached. Still connected: Slack. Still rebuilding. Try the remaining apps again once it finishes');
+  });
+
+  it.each([true, false, undefined])('the Telegram sheet reports the confirmed recycling outcome (parked %s, HB-1806)', async parked => {
+    const { c, toasts } = page(['v2RemoveTelegram', 'chatDetachConsequences'], { chanApplyNote: () => '', api: async () => ({ released: parked === undefined ? undefined : 'CurrentBot', parked, atNextStart: true }) });
+    await c.v2RemoveTelegram('a1', 'Homework Helper', 'HomeworkHelperBot');
+    expect(toasts[0]).toContain(parked === true ? 'back in its pool' : parked === false ? 'token could not be saved in its pool' : '@HomeworkHelperBot detached.');
+    expect(toasts[0]).toMatch(parked === undefined ? /^@HomeworkHelperBot / : /^@CurrentBot /);
+    expect(toasts[0]).toContain('next starts');
+    if (!parked) expect(toasts[0]).not.toMatch(/back in .*pool/);
   });
 });
 
@@ -953,7 +1313,7 @@ describe('the Telegram tab: people who use another agent, and a search test, are
     const reading = gate();
     const { c, $ } = page(['loadAccessMap'], { api: () => reading.p, accessRowsHTML: () => '' });
     const pending = c.loadAccessMap();
-    if (change === 'unrelated sheet closes') c.latest('sharingView');
+    if (change === 'unrelated sheet closes') c.openPane('a1');
     else if (change === 'session ends') c.latest('sharing');
     else c.pagePerson = 'other-synthetic-owner';
     reading.open({ agents: [{ agentId: 'a1', name: 'Current account access', summary: { mismatches: 0, missing: 0, pending: 0 }, groups: [] }] });
@@ -968,7 +1328,7 @@ describe('the Telegram tab: people who use another agent, and a search test, are
     if (change === 'newer read') {
       c.api = async () => [{ userId: 'current-person', name: 'Current person' }];
       await c.renderKnownPeople();
-    } else if (change === 'reopened sheet') c.latest('sharingView');
+    } else if (change === 'reopened sheet') c.openPane('a1');
     else if (change === 'ended session') c.latest('sharing');
     else if (change === 'different person') c.pagePerson = 'other-synthetic-owner';
     else c.agents[0].role = 'user';
@@ -980,35 +1340,35 @@ describe('the Telegram tab: people who use another agent, and a search test, are
     const listed = gate();
     const { c, $, calls } = page(['renderKnownPeople', 'addKnownPerson'], { api: () => listed.p, renderEditMembers: async () => {} });
     const pending = c.renderKnownPeople();
-    c.editAgentId = 'a2';
+    c.openPane('a2');
     listed.open([{ userId: 'u-made-up', name: 'Sam' }]); await pending;
     expect($('tgKnownPeople').innerHTML).toBe('');
-    c.editAgentId = 'a1';
-    c.api = async (url: string, init?: Init) => { calls.push({ url, ...init }); return init ? {} : [{ userId: 'u-made-up', name: 'Sam' }]; };
+    c.openPane('a1');
+    c.api = async (url: string, init?: Init) => { calls.push({ url, ...init }); return init?.method ? {} : [{ userId: 'u-made-up', name: 'Sam' }]; };
     await c.renderKnownPeople();
     expect($('tgKnownPeople').innerHTML).toContain('data-on-click="addKnownPerson" data-on-click-args="["a1","u-made-up","Sam"]"');
-    c.editAgentId = 'a2'; // B's forms opened; the Add drawn for A is pressed
+    // The visible Add belongs to A.
     await c.addKnownPerson('a1', 'u-made-up', 'Sam');
-    expect(calls.at(-1)).toEqual({ url: '/v1/agents/a1/members/known', method: 'POST', body: { userId: 'u-made-up' } });
+    expect(calls.at(-1)).toMatchObject({ url: '/v1/agents/a1/members/known', method: 'POST', body: { userId: 'u-made-up' } });
   });
   it("A's search test, answered after B's forms opened: not under B's button, said with A's name", async () => {
     const tested = gate();
     const { c, $, toasts, calls } = page(['testAgentSearch'], { api: (url: string, init: Init) => { calls.push({ url, ...init }); return tested.p; } });
     const pending = c.testAgentSearch();
     // B's forms: renderEnvList empties the line, and prepareEdit sets the button for B's own test (none running).
-    c.editAgentId = 'a2'; $('agentSearchTestOut').textContent = ''; c.sheetButton('agentSearchTestBtn', 'a2');
+    c.openPane('a2'); $('agentSearchTestOut').textContent = ''; c.sheetButton('agentSearchTestBtn', 'a2');
     expect($('agentSearchTestBtn').disabled).toBe(false);
     tested.open({ ok: true, detail: 'Search works: DuckDuckGo answered.' }); await pending;
     expect(calls.map((x) => x.url)).toEqual(['/v1/agents/a1/search-test']);
     expect($('agentSearchTestOut').textContent).toBe('');
-    expect(toasts).toEqual(['Homework Helper: ✓ Search works: DuckDuckGo answered.']);
-    expect([$('agentSearchTestBtn').disabled, c.sheetPresses.size]).toEqual([false, 0]);
+    expect(toasts).toEqual([]);
+    expect([$('agentSearchTestBtn').disabled, c.sheetSession.presses.size]).toEqual([false, 0]);
   });
   it("A's search test ending while B's runs leaves B's button waiting; B's own end frees it", async () => {
     const forA = gate(), forB = gate();
     const { c, $ } = page(['testAgentSearch'], { api: (url: string) => (url.includes('/a1/') ? forA.p : forB.p) });
     const a = c.testAgentSearch();
-    c.editAgentId = 'a2'; c.sheetButton('agentSearchTestBtn', 'a2');
+    c.openPane('a2'); c.sheetButton('agentSearchTestBtn', 'a2');
     const b = c.testAgentSearch();
     forA.open({ ok: true, detail: 'Search works.' }); await a;
     expect($('agentSearchTestBtn').disabled).toBe(true);
@@ -1079,6 +1439,67 @@ describe('the AI sources: the poll reads the Costs charts again (HB-0474)', () =
   });
 });
 
+it('keeps Close mounted while a poll updates the operation time and gives each opening new controls (HB-1833)', () => {
+  const bar = element(), identity = element(), status = element(), actions = element();
+  let drawings = 0, header = '';
+  Object.defineProperty(bar, 'innerHTML', { set(value) { header = String(value); drawings++; }, get() { return header; } });
+  const nodes = { v2AgentBar: bar, v2BarIdentity: identity, v2BarStatus: status, v2BarActions: actions,
+    v2AgentDlg: { setAttribute() {} }, v2AgentSwitch: {} };
+  let label = 'Rebuilding · 4 s';
+  const { c } = page(['v2RenderSheetBar'], {
+    $: (id: keyof typeof nodes) => nodes[id], v2AgentId: 'a1', skillsOpening: null,
+    v2Status: () => ({ cls: 'working', label, why: [] }), v2CanChat: () => false, V2_BACK_SVG: '',
+    v2IconHTML: () => '', v2PillCls: () => '', v2ChannelKinds: () => [],
+  });
+  c.sheetSession = null;
+  c.v2RenderSheetBar();
+  expect(header).toContain('aria-label="Close"');
+  c.openPane('a1');
+  c.v2RenderSheetBar();
+  expect(drawings).toBe(1);
+  label = 'Rebuilding · 8 s';
+  c.v2RenderSheetBar();
+  expect(drawings).toBe(1);
+  expect(status.innerHTML).toContain(label);
+  c.agents[0].name = 'Garden Planner';
+  c.v2RenderSheetBar();
+  expect(identity.innerHTML).toContain('Garden Planner');
+  expect(drawings).toBe(1);
+  c.v2AgentId = 'a2';
+  c.v2RenderSheetBar();
+  expect(drawings).toBe(2);
+  c.sheetSession = null;
+  c.v2RenderSheetBar();
+  expect(drawings).toBe(3);
+});
+
+it('a refreshed Overview keeps the tab buttons through a press (HB-1827)', () => {
+  const pane = {
+    cloneNode: () => ({ ...pane }), replaceWith() {}, remove() {}, setAttribute() {}, querySelector: () => null,
+  };
+  let drawings = 0, markup = '';
+  const tabs = { set innerHTML(value: string) { drawings++; markup = String(value); } };
+  const nodes = { v2Tabs: tabs, v2Pane: pane, v2AgentDlg: { open: true, contains: () => false } };
+  const { c } = page(['v2RenderSheet'], {
+    $: (id: keyof typeof nodes) => nodes[id], v2AgentId: 'a1', v2Tab: 'overview',
+    runPageHooks() {}, v2RenderSheetBar() {}, leaveSchedule() {}, rememberPaneDraft() {}, renderV2Pane: () => '', mountSheetForms() {},
+    v2SheetSigOf: (a: { name: string }) => a.name, sheetControlSignature() {}, untrustedTexts: () => ({ fill() {} }),
+  }, ['V2_TABS']);
+  c.v2RenderSheet();
+  expect(markup).toContain('v2tab-personality');
+  c.agents[0].name = 'Garden Planner';
+  c.v2RenderSheet();
+  expect(c.sheetSession.signature).toBe('Garden Planner');
+  expect(drawings, 'replacing the row detaches the pressed button').toBe(1);
+  c.v2Tab = 'personality';
+  c.v2RenderSheet();
+  expect(markup).toContain('id="v2tab-personality" aria-selected="true"');
+  c.agents[0].state = 'ARCHIVED';
+  c.v2RenderSheet();
+  expect(markup).not.toContain('v2tab-personality');
+  expect(c.v2Tab).toBe('overview');
+});
+
 describe('the sheet: only an unsaved edit holds back the redraw after Start or Stop (HB-0475)', () => {
   type Ctl = { id: string; type: string; value: string; checked: boolean; multiple: boolean; isConnected: boolean; matches(): boolean; closest(): null; hasAttribute(name: string): boolean };
   const ctl = (id: string, value: string, attrs: string[] = []): Ctl => ({ id, type: 'text', value, checked: false, multiple: false, isConnected: true, matches: () => true, closest: () => null, hasAttribute: (name: string) => attrs.includes(name) });
@@ -1086,17 +1507,19 @@ describe('the sheet: only an unsaved edit holds back the redraw after Start or S
     let redraws = 0;
     const pane = Object.assign(element('v2Pane'), { contains: (_el: unknown): boolean => false, scrollTop: 0, querySelector: () => null });
     const ctls: Record<string, Ctl> = { editName: ctl('editName', 'Soccer Schedule'), editDesc: ctl('editDesc', 'Helps with soccer.'), pathNew: ctl('pathNew', '') };
-    const cronBody = element('cronBody');
     const p = page(['v2RefreshSheet', 'v2SheetUnsaved', 'v2SheetSaving', 'v2SheetBaseline'], {
-      v2AgentDlg: { open: true }, v2AgentId: 'a2', editAgentId: 'a2', v2Tab: 'personality', v2SheetDrawnState: 'RUNNING', v2SheetSig: '', v2EditFor: 'a2',
-      v2Find: () => ({ id: 'a2', state: 'STOPPED' }), v2Mine: () => true, v2SheetSigOf: () => '',
+      v2AgentDlg: { open: true }, v2AgentId: 'a2', v2Tab: 'personality', v2SheetDrawnState: 'RUNNING', v2SheetSig: '', v2EditFor: 'a2',
+      v2Find: () => ({ id: 'a2', state: 'STOPPED' }), v2Mine: () => true, v2SheetSigOf: () => 'stopped',
       V2_EMBED: { personality: [] }, V2_SELF_LOADING: {}, v2RenderSheet: () => { redraws++; }, v2RenderSheetBar() {},
-      document: { activeElement: null }, v2SheetNotes: new Map(), v2SheetFills: new WeakMap(), cronEditingId: null, editParams: [], editParamsSaved: '[]',
-    }, ['V2_CONTROLS', 'v2CtlValue', 'v2SheetEdits', 'v2SheetControlsOf', 'v2SheetCounts']);
-    p.c.$ = (id: string) => id === 'v2Pane' ? pane : id === 'cronBody' ? cronBody : id === 'v2AgentDlg' ? p.$(id) : ctls[id] ?? element(id);
+      document: { activeElement: null }, v2SheetNotes: new Map(), v2SheetFills: new WeakMap(), editParams: [], editParamsSaved: '[]',
+    }, ['V2_CONTROLS', 'v2CtlValue', 'v2SheetEdits', 'v2SheetControlsOf']);
+    p.c.$ = (id: string) => id === 'v2Pane' ? pane : id === 'v2AgentDlg' ? p.$(id) : ctls[id] ?? element(id);
+    Object.assign(pane, { matches: () => false, querySelectorAll: () => Object.values(ctls).filter(el => el.isConnected) });
+    Object.assign(p.c.openPane('a2'), { root: pane });
+    p.c.restorePaneFields = () => {};
     p.c.v2SheetBaseline('editName', 'editDesc', 'pathNew'); // as prepareEdit fills them
     const type = (id: string, value: string) => { ctls[id]!.value = value; };
-    return { ...p, ctls, type, pane, cronBody, redraws: () => redraws };
+    return { ...p, ctls, type, pane, redraws: () => redraws };
   };
   it('a change not saved holds it; saved for this agent, it does not', async () => {
     const s = sheet();
@@ -1133,9 +1556,9 @@ describe('the sheet: only an unsaved edit holds back the redraw after Start or S
   });
   it('an edit made by a press holds it: a task armed by Edit, a setup field added or removed', () => {
     const s = sheet();
-    s.c.cronEditingId = 'job1'; s.pane.contains = (el: unknown) => el === s.cronBody; // the task form in the sheet
+    s.c.scheduleSession = { dirty: true }; // the task form in the sheet
     s.c.v2RefreshSheet();
-    s.c.cronEditingId = null; s.c.editParams = [{ key: 'city' }];
+    s.c.scheduleSession = null; s.c.editParams = [{ key: 'city' }];
     s.c.v2RefreshSheet();
     expect(s.redraws()).toBe(0);
     s.c.editParamsSaved = JSON.stringify(s.c.editParams); // Save fields
@@ -1147,8 +1570,8 @@ describe('the sheet: only an unsaved edit holds back the redraw after Start or S
     const saver = ctl('v2Browser', 'on', ['data-saves']); // Browser: its change saves it
     s.ctls.v2Browser = saver;
     s.c.v2SheetBaseline('v2Browser');
-    expect([s.c.v2SheetNotes.has(saver), s.c.v2SheetCounts(saver)]).toEqual([false, false]);
-    expect([s.c.v2SheetNotes.has(s.ctls.editName), s.c.v2SheetCounts(s.ctls.editName)]).toEqual([true, true]);
+    expect([s.c.sheetSession.baselines.has(saver), s.c.v2SheetEdits(saver)]).toEqual([false, false]);
+    expect([s.c.sheetSession.baselines.has(s.ctls.editName), s.c.v2SheetEdits(s.ctls.editName)]).toEqual([true, true]);
   });
   it('a control code fills again (a model menu drawn for a class, a row refilled) is noted as filled: no edit', () => {
     const s = sheet();
@@ -1161,8 +1584,8 @@ describe('the sheet: only an unsaved edit holds back the redraw after Start or S
   });
   it("one left from before (the task form not in the sheet, the fields filled for another agent) holds nothing", () => {
     const s = sheet();
-    s.c.cronEditingId = 'job1'; // armed, then the sheet closed; reopened on a stopped agent's Schedule tab
-    s.c.editParams = [{ key: 'city' }]; s.c.v2EditFor = null;
+    s.c.scheduleSession = null; // the previous opening was disposed
+    s.c.editParams = [{ key: 'city' }]; s.c.sheetSession.tab = 'overview';
     s.c.v2RefreshSheet();
     expect(s.redraws()).toBe(1);
   });
@@ -1170,7 +1593,7 @@ describe('the sheet: only an unsaved edit holds back the redraw after Start or S
 
 describe('a file that would not load: the file chosen is noted with its empty editor (HB-0475)', () => {
   const failing = (noted: string[][], shown: boolean) => page(['loadEditFile'], {
-    editLoaded: null, editReverting: new Set(), EDIT_REVERTING: 'Reverting…', editDlg: { open: shown },
+    editLoaded: null, editReverting: new Set(), EDIT_REVERTING: 'Reverting…', v2AgentDlg: { open: shown },
     v2SheetBaseline: (...ids: string[]) => noted.push(ids), api: async () => { throw new Error('MEMORY.md is over the size limit.'); },
   });
   it('the failure baselines the file picker as well as the editor', async () => {
@@ -1344,6 +1767,136 @@ describe('web chat: only what was said after the log was read is counted (HB-049
     blind.c.webChatOfferUnsure('a1', { messages: [...said(3, 0), { role: 'user', text: 'ok', at: server(500) }] });
     expect(blind.offered).toEqual(['ok']);
   });
+  it.each(['success', 'sign in', 'second factor'])('api() handles %s with a live signal lacking throwIfAborted', async phase => {
+    const signal = new AbortController().signal;
+    Object.defineProperty(signal, 'throwIfAborted', { value: undefined });
+    const calls: string[] = [];
+    const ctx = vm.createContext({
+      fetch: async () => {
+        calls.push('request');
+        if (phase === 'sign in') return new Response('{}', { status: 401 });
+        if (phase === 'second factor' && calls.length === 1) return new Response('{"secondFactor":"step-up"}', { status: 401 });
+        return new Response('{"saved":true}');
+      },
+      showLogin: () => calls.push('login'), askSecondFactor: () => calls.push('question'),
+      pageHold: (retry: () => Promise<unknown>) => retry(),
+    });
+    loadPageApi(ctx);
+    const result = vm.runInContext('api', ctx)('/v1/agents/a1/crons', { signal });
+    if (phase === 'sign in') await expect(result).rejects.toMatchObject({ status: 401 });
+    else await expect(result).resolves.toEqual({ saved: true });
+    expect(calls).toEqual(phase === 'success' ? ['request'] : phase === 'sign in' ? ['request', 'login'] : ['request', 'question', 'request']);
+  });
+  it.each([
+    ['api', 'before the challenge'], ['api', 'during the prompt'],
+    ['sfFetch', 'before the challenge'], ['sfFetch', 'during the prompt'],
+  ])('%s cancels the original request on an account change %s', async (helper, phase) => {
+    const reply = gate<Response>(), prompt = gate<void>(), opened = gate<void>();
+    const requests: [string, RequestInit][] = [];
+    let prompts = 0;
+    const ctx = vm.createContext({
+      fetch(path: string, init: RequestInit) {
+        requests.push([path, init]); return requests.length === 1 ? reply.p : Promise.resolve(new Response('{}'));
+      },
+      pageHold: (retry: () => unknown) => retry(),
+      askSecondFactor: () => { prompts++; opened.open(); return prompt.p; },
+    });
+    loadPageApi(ctx);
+    vm.runInContext(source('sfFetch'), ctx);
+    const file = new Blob(['made-up contents']);
+    const result = helper === 'sfFetch'
+      ? ctx.sfFetch('/v1/agents/a1/fs/file', { method: 'PUT', body: file })
+      : vm.runInContext('api', ctx)('/v1/agents/a1/crons', { method: 'POST' });
+    if (phase === 'before the challenge') ctx.latest('pageSession');
+    reply.open(new Response('{"secondFactor":"step-up"}', { status: 401 }));
+    if (phase === 'during the prompt') { await opened.p; ctx.latest('pageSession'); }
+    prompt.open();
+    await expect(result).rejects.toMatchObject({ status: 401 });
+    expect(requests).toHaveLength(1);
+    if (helper === 'sfFetch') expect(requests[0]).toEqual(['/v1/agents/a1/fs/file', { method: 'PUT', body: file }]);
+    expect(prompts).toBe(phase === 'during the prompt' ? 1 : 0);
+  });
+  it.each(['api', 'sfFetch'])('%s waits for a known account before sending a fresh page’s write', async helper => {
+    const identity = gate<Response>(), challenge = gate<Response>(), sent = gate<void>();
+    const calls: string[] = [];
+    const ctx = vm.createContext({
+      fetch(path: string) {
+        calls.push(path);
+        if (path === '/v1/account') return identity.p;
+        sent.open(); return challenge.p;
+      },
+      askSecondFactor() { throw new Error('unexpected prompt'); },
+    });
+    loadPageApi(ctx); ctx.pagePerson = null;
+    vm.runInContext(source('sfFetch'), ctx);
+    const path = helper === 'api' ? '/v1/ai-profiles' : '/v1/agents/a1/fs/file';
+    const writing = vm.runInContext(helper, ctx)(path, { method: 'POST' });
+    expect(calls).toEqual(['/v1/account']);
+    identity.open(new Response(JSON.stringify({ ownerId: 'first' })));
+    await sent.p;
+    ctx.pagePerson = 'second'; // the first identity displayed does not advance the session generation
+    challenge.open(new Response('{"secondFactor":"step-up"}', { status: 401 }));
+    await expect(writing).rejects.toMatchObject({ status: 401 });
+    expect(calls).toEqual(['/v1/account', path]);
+  });
+  it.each([true, false])('a first-factor enrolment write needs the account named by its link: %s', async linked => {
+    const calls: string[] = [];
+    const ctx = vm.createContext({
+      window: { __sfEnrolShown: true },
+      fetch: async (path: string) => {
+        calls.push(path);
+        return path === '/v1/account' ? new Response(JSON.stringify(linked
+          ? { secondFactor: 'enrol', ownerId: 'first' } : { secondFactor: 'enrol-link' }), { status: 403 }) : new Response('{}');
+      },
+      sfShowBlock() {},
+    });
+    loadPageApi(ctx); ctx.pagePerson = null;
+    const path = '/v1/second-factor/totp';
+    const writing = vm.runInContext('api', ctx)(path, { method: 'POST' });
+    if (linked) await expect(writing).resolves.toEqual({});
+    else await expect(writing).rejects.toMatchObject({ status: 403 });
+    expect(calls).toEqual(linked ? ['/v1/account', path] : ['/v1/account']);
+  });
+  it('api() reports AbortError when a cancelled body read has no signal reason', async () => {
+    const controller = new AbortController();
+    Object.defineProperty(controller.signal, 'reason', { value: undefined });
+    const reading = gate<boolean>();
+    let close!: () => void;
+    const response = new Response(new ReadableStream({
+      start(body) { close = () => body.close(); },
+      pull() { reading.open(response.bodyUsed); },
+    }, { highWaterMark: 0 }), { status: 401 });
+    const ctx = vm.createContext({ fetch: async () => response, DOMException });
+    loadPageApi(ctx);
+    const result = vm.runInContext('api', ctx)('/v1/agents/a1/crons', { signal: controller.signal });
+    const consuming = await reading.p;
+    controller.abort(); close();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(consuming).toBe(true);
+  });
+  it.each(['body', 'second factor'])('api() stops after cancellation during the %s', async phase => {
+    const controller = new AbortController(), reading = gate(), challenge = gate();
+    const started = gate<void>(), calls: string[] = [];
+    const ctx = vm.createContext({
+      fetch: async () => {
+        calls.push('request');
+        return { status: 401, json: () => {
+          if (phase === 'second factor') return Promise.resolve({ secondFactor: 'step-up' });
+          started.open(); return reading.p;
+        } };
+      },
+      askSecondFactor: () => { calls.push('question'); started.open(); return challenge.p; },
+      showLogin: () => calls.push('login'), pageHold: () => calls.push('retry'),
+    });
+    loadPageApi(ctx);
+    const result = vm.runInContext('api', ctx)('/v1/agents/a1/crons', { signal: controller.signal });
+    await started.p;
+    controller.abort();
+    if (phase === 'body') reading.fail(controller.signal.reason);
+    else challenge.open({});
+    await expect(result).rejects.toBe(controller.signal.reason);
+    expect(calls).toEqual(phase === 'body' ? ['request'] : ['request', 'question']);
+  });
   it("api() notes the server's clock from a quick answer's Date header, as its headers come; a slow answer, or one without the header, leaves it", async () => {
     const src = /^const api = async \(path, opts = \{\}\) => \{\n[\s\S]*?^\};$/m.exec(js)![0].replace(/^const /, 'var ');
     // This browser's clock, moved on by the trip and by the body's download; the server's 20 s behind it (whole seconds).
@@ -1353,8 +1906,8 @@ describe('web chat: only what was said after the log was read is counted (HB-049
       const date = behind === null ? null : new Date(clock - behind).toUTCString();
       return { status: 200, ok: true, headers: { get: (k: string) => (k === 'date' ? date : null) }, json: async () => { clock += body; return {}; } };
     };
-    const ctx = vm.createContext({ serverAheadMs: null, SERVER_CLOCK_TRIP_MS: 1000, Date: { now: () => clock, parse: Date.parse }, fetch: answer(200, 2500) });
-    vm.runInContext(src, ctx);
+    const ctx = vm.createContext({ latest: pageLatest(), serverAheadMs: null, SERVER_CLOCK_TRIP_MS: 1000, Date: { now: () => clock, parse: Date.parse }, fetch: answer(200, 2500) });
+    vm.runInContext([source('pageRequest'), source('requireRequestSession'), src].join('\n'), ctx);
     await ctx.api('/v1/agents'); // a 2.5 s download on a slow link: not the server's
     expect(ctx.serverAheadMs).toBeGreaterThan(-21000);
     expect(ctx.serverAheadMs).toBeLessThanOrEqual(-20000);

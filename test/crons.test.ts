@@ -42,8 +42,8 @@ async function seedRuntime(p: MockProvider, slug = 'kitchen', agentId = 'a1') {
   return runtimeRef;
 }
 
-/** A made-up Telegram id, built at run time so no id-shaped literal sits in the file. */
-const TG_ID = ['55', '50', '0', '01'].join('');
+/** A short synthetic Telegram ID. */
+const TG_ID = '501';
 
 describe('crons helpers', () => {
   it('a cron expression a gateway could run passes the shape check, one it could not is caught (HB-1018)', () => {

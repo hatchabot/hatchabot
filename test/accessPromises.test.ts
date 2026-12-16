@@ -32,19 +32,20 @@ const tgId = (n: number) => String(40_000 + n);
 const discordId = (n: number) => '1' + String(n).padStart(17, '0');
 
 /** A provider whose door writes answer as the script does on a volume that has this bot ("set"). */
-function doorProvider(): MockProvider {
+function doorProvider(beforeWrite?: (script: string) => Promise<void>): MockProvider {
   const provider = new MockProvider();
   // The mock alone answers nothing, which is a write that failed.
   const onVolume = provider.execShellOnVolume.bind(provider);
   provider.execShellOnVolume = (async (ref: string, script: string, o?: { readOnly?: boolean }) => {
+    await beforeWrite?.(script);
     const r = await onVolume(ref, script, o);
     return /"policy":"(allowlist|pairing)"/.test(script) && r.code === 0 && !r.stdout ? { ...r, stdout: 'set' } : r;
   }) as never;
   return provider;
 }
 
-async function world(opts: { ops?: boolean; secondHost?: MockProvider; closeDatabase?: boolean } = {}) {
-  const provider = doorProvider();
+async function world(opts: { ops?: boolean; secondHost?: MockProvider; closeDatabase?: boolean; beforeWrite?: (script: string) => Promise<void> } = {}) {
+  const provider = doorProvider(opts.beforeWrite);
   const { db, store, f, providers, register } = testWorld({ provider, secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
   if (opts.secondHost) providers.set('mock-there', opts.secondHost);
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
@@ -71,7 +72,7 @@ async function world(opts: { ops?: boolean; secondHost?: MockProvider; closeData
     .filter((c) => c[0] === 'sh-volume')
     .map((c) => /"policy":"(allowlist|pairing)"/.exec(c[1] ?? '')?.[1])
     .filter(Boolean);
-  return { db, store, provider, f, routes, knocks, policies };
+  return { db, store, provider, f, routes, knocks, policies, shutdown };
 }
 
 describe('the Telegram invite opens a knock window when sent (finding 1)', () => {
@@ -302,6 +303,33 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
       const r = await w.f.inject({ method: 'POST', url, headers: H, payload: { code: 'DSC1' } });
       expect([r.statusCode, r.json().error]).toEqual([502, "Couldn't read the requests waiting at the agent's door just now — try again in a moment."]);
     }
+  });
+
+  it('a one-shot pairing close retries after a handover timeout and holds a reader through its door write', async () => {
+    const block = gate(), writing = gate();
+    const w = await world({ beforeWrite: async script => {
+      if (script.includes('"policy":"allowlist"')) { writing.reach(); await writing.held; }
+    } });
+    const barrier = w.store.adoption, work = w.shutdown;
+    let fire!: () => unknown;
+    vi.spyOn(work, 'later').mockImplementation(fn => { fire = fn; });
+    await work.request(() => holdDoorForKnocks({ store: w.store, provider: w.provider }, {
+      agentId: 'a1', runtimeRef: w.store.getAgent('a1')!.runtimeRef!, accountId: 'TaxBot', key: 'inv-1', timeoutMs: 0,
+    }));
+    const active = work.request(() => block.held);
+    try {
+      const refused = expect(barrier.exclusive(() => true, 10)).rejects.toThrow();
+      const close = fire();
+      await refused;
+      block.open(); await active;
+      await writing.reached;
+      let changed = false;
+      const retry = barrier.exclusive(() => { changed = true; });
+      expect(changed).toBe(false);
+      writing.open(); await close; await retry;
+      expect(w.store.pairingWindows('a1', new Date(0))).toEqual([]);
+      expect(w.policies()).toEqual(['pairing', 'allowlist']);
+    } finally { block.open(); writing.open(); await w.routes.stop(); w.db.close(); }
   });
 
   it('closes itself on time and puts the door back to silence', async () => {
@@ -932,7 +960,7 @@ describe('a handle in one comparable shape (normalizeHandle, HB-1439 review)', (
     for (const v of ['@Maria_K', 'maria_k', ' https://t.me/Maria_K ', 'http://t.me/maria_k', 't.me/@maria_k', 'T.ME/maria_k', 'https://telegram.me/maria_k', 'telegram.me/maria_k', 'https://www.t.me/maria_k']) {
       expect(normalizeHandle(v), v).toBe('maria_k');
     }
-    expect(normalizeHandle('123456789')).toBe('123456789');
+    expect(normalizeHandle('42')).toBe('42');
     for (const v of ['', '  ', '@', 't.me/', 'https://t.me/@', undefined, null]) expect(normalizeHandle(v), String(v)).toBeUndefined();
     // Only a link at the start: a name with t.me in it is kept as it is.
     expect(normalizeHandle('maria.t.me/x')).toBe('maria.t.me/x');

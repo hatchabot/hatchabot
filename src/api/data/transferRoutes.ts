@@ -1,10 +1,10 @@
+import { ownerReplyFor } from '../ownerReplies.js';
 import { ShareNoLongerPending } from '../../orchestrator/transfer/inbox.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
-import { MigrateError, MOVE_HEADER, moveIdFrom } from '../../orchestrator/transfer/migrate.js';
-import { publicOperation } from '../../orchestrator/coordination/operations.js';
-import { ImageDecisionNeeded, ImportCleanupPending, TransferError } from '../../orchestrator/transfer/transfer.js';
+import { ClosedMoveError, MigrateError, MOVE_HEADER, MOVE_OWNER_HEADER, moveIdFrom } from '../../orchestrator/transfer/migrate.js';
+import { ImageDecisionNeeded, ImportCleanupPending, TransferImageSchema, TransferError } from '../../orchestrator/transfer/transfer.js';
 import { SourceGoneError } from '../../store/store.js';
 import { ownerIdOf, principalOf } from '../principal.js';
 import { HOST_GOING, IMPORT_HEAD_MAX_BYTES, IMPORT_WITH_VALUES, NO_COMPRESS, takesAFile, zodMessage, type RouteContext } from '../routeContext.js';
@@ -23,6 +23,7 @@ const NewPeer = z
 /** POST /v1/agents/preflight: what another server tells us before it sends an agent here. */
 const MovePreflight = z
   .object({
+    offerMove: z.boolean().optional(),
     slug: z.string().min(1).max(64),
     accountId: z.string().min(1).max(64),
     vendor: z.string().max(32).optional(),
@@ -33,6 +34,8 @@ const MovePreflight = z
     // The source's runtime-image OpenClaw version, so we can refuse a
     // DOWNGRADE (our image older than the volume's config schema).
     openclawVersion: z.string().max(64).optional(),
+    image: TransferImageSchema,
+    imageChoice: z.enum(['build', 'drop']).optional(),
     // A source here the owner chose for it (a refusal's sourceChoice).
     aiProfileId: z.string().min(1).max(64).optional(),
   });
@@ -91,7 +94,7 @@ class BodyRefused extends Error {}
  * instance's, in routes.ts.
  */
 export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { deps, store, runInBackground, trace, ownedAgent, movedAway, busyNow, capProblem, capRowMade, publicAgent, kickProvision, waitAsked, accepted, backgroundError, hostBeingRemoved } = ctx;
+  const { deps, store, runInBackground, trace, ownedAgent, movedAway, refuseAgentWork, capProblem, capRowMade, publicAgent, kickProvision, waitAsked, accepted, backgroundError, hostBeingRemoved } = ctx;
   const { moves, copies, inbox } = ctx.transfers;
 
   const imageDecisionBody = (e: ImageDecisionNeeded) => ({
@@ -137,7 +140,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
     return { deleted: true };
   });
 
-  /** Asked BY another server before it sends us an agent. Changes nothing. */
+  /** Preview acceptance. A sender starting a move also asks for an id. */
   app.post(
     '/v1/agents/preflight',
     async (req, reply) => {
@@ -158,11 +161,12 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       if (agent.ops) return reply.code(409).send({ error: OPS_STAYS_HERE });
+      ownerReplyFor(req, agent.id);
       if (movedAway(agent, reply)) return reply;
       // A move or import interrupted by a restart, or held for a choice, first.
       // Then anything under way, an archive's checkpoint turn among them: the
       // move's stop would cut it off and defeat the archive (HB-0417).
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       const body = MoveHost.safeParse(req.body);
       if (!body.success) return reply.code(400).send({ error: zodMessage(body.error) });
       const targetId = z.string().min(1).safeParse(body.data?.hostId);
@@ -178,6 +182,9 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       // mount: said before anything is stopped (moves.ts).
       const folders = moves.foldersStayHere(agent, host);
       if (folders) return reply.code(409).send(folders);
+      const preflightRefusal = moves.preflightRefusal(agent, host, () => ownedAgent(req, agent.id));
+      const refusal = preflightRefusal();
+      if (refusal) return reply.code(409).send({ error: refusal });
       // A pinned image lives on the daemon that built it. A runner without it
       // failed deep inside the seed with docker's "pull access denied", after
       // the agent had already been stopped (2026-09-22). Say so up front, and
@@ -196,11 +203,11 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
           // those minutes used to proceed underneath it.
           trace(agent.id)('image.ensure', { image: agent.image, on: host.id });
           // Not over another operation: its flag, one on disk, or an
-          // archive's checkpoint (busyNow). The build then marks the agent
+          // archive's checkpoint (refuseAgentWork). The build then marks the agent
           // busy for itself and lets go only its own mark (HB-1385); its
           // clear used to let go a running rebuild's or move's too (use-case
           // audit, 2026-09-27).
-          if (busyNow(agent, reply)) return reply;
+          if (refuseAgentWork(agent, reply)) return reply;
           const got = await moves.ensurePinnedImage(agent, agent.image, host);
           if (!got.ok) {
             // Another image of that name there is not replaced under whoever runs it (HB-1325). The problem is
@@ -244,7 +251,6 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       // Preflight waits for machines and sometimes an image build. The
       // settings it checked must still describe the move that will run.
       // Checked once here and once under the move's lock after daemon probes.
-      const preflightRefusal = moves.preflightRefusal(agent, host, () => ownedAgent(req, agent.id));
       const changed = preflightRefusal();
       if (changed) return reply.code(409).send({ error: changed });
       // Every check has passed; a busy agent is the one refusal left, judged again
@@ -252,7 +258,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       // pressed meanwhile has begun its checkpoint turn, and moveHost.ts does not
       // look at that (HB-0417). The pin itself is dropped by the move, on its
       // record (moveHost.ts).
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       // The runner may have been removed during the awaits above: refused as
       // that, not as a server error from its provider (HB-0275). From here to
       // the move's operation is one tick, so a removal still running sees it.
@@ -286,11 +292,12 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       if (agent.ops) return reply.code(409).send({ error: OPS_STAYS_HERE });
+      ownerReplyFor(req, agent.id);
       // A tombstoned copy still holds the live bot token — migrating it again
       // ships that token to a third server and mints a second poller, the
       // exact thing the tombstone exists to prevent.
       if (movedAway(agent, reply)) return reply;
-      if (busyNow(agent, reply)) return reply; // the same as a move to another machine (HB-0417)
+      if (refuseAgentWork(agent, reply)) return reply; // the same as a move to another machine (HB-0417)
       const body = Rehost.safeParse(req.body);
       if (!body.success) return reply.code(400).send({ error: zodMessage(body.error) });
       const peerId = body.data?.peerId;
@@ -309,7 +316,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const run = (onOperation?: (id: string) => void) => moves.rehost(
         agent,
         peer,
-        { allowDroppedPin, ...(aiProfileId ? { aiProfileId } : {}), requestedBy: ownerIdOf(req), onOperation: (id) => { operation = id; onOperation?.(id); } },
+        { machineOwner: ctx.ownsLocalHost(req), allowDroppedPin, ...(aiProfileId ? { aiProfileId } : {}), requestedBy: ownerIdOf(req), onOperation: (id) => { operation = id; onOperation?.(id); } },
       );
       try {
         if (waitAsked(req)) return await run();
@@ -337,10 +344,12 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     // A moved-away copy's archive carries the live bot token — refuse it.
     if (movedAway(agent, reply)) return reply;
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     try {
       // Under the busy flag for the whole export (copies.ts download).
-      const { filename, data, dropped } = await copies.download(agent);
+      ownerReplyFor(req, agent.id);
+      const { filename, data, dropped } = await copies.download(agent, ctx.ownsLocalHost(req));
+      if (!ownedAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
       // The channels the archive leaves behind, for a client that can read headers (the CLI).
       if (dropped.length) reply.header('x-hatchabot-dropped', dropped.join(','));
       return reply
@@ -361,48 +370,81 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
   // too, so the background is the opt-in, never the default.
   app.post<{ Querystring: { aiProfileId?: string; hostId?: string; image?: string; async?: string } }>(
     '/v1/agents/restore',
-    takesAFile(ctx.files.fileMaxBytes),
+    {
+      ...takesAFile(ctx.files.fileMaxBytes),
+      errorHandler(err, _req, reply) {
+        if (err instanceof ClosedMoveError) return reply.code(409).send({ error: err.message });
+        throw err;
+      },
+    },
     async (req, reply) => {
-      { const capErr = capProblem(req); if (capErr) return reply.code(429).send({ error: capErr }); }
+      const ownerId = ownerIdOf(req);
+      const expectedOwner = req.headers[MOVE_OWNER_HEADER];
+      if (expectedOwner !== undefined && expectedOwner !== ownerId) {
+        return reply.code(409).send({ error: 'The destination account changed after the move was checked. Check the peer token before trying again.' });
+      }
+      // Admission is synchronous. Record even a refusal before the import gets a row.
+      const receive = () => copies.receiveMove(req.headers[MOVE_HEADER], ownerId);
+      const refuse = async (status: number, error: string) => {
+        await receive().finished('failed');
+        return reply.code(status).send({ error });
+      };
+      const capErr = capProblem(req);
+      if (capErr) return refuse(429, capErr);
       const body = req.body;
       if (!Buffer.isBuffer(body) || body.length === 0) {
-        return reply.code(400).send({ error: 'Send the .hatchabot file as the request body.' });
+        return refuse(400, 'Send the .hatchabot file as the request body.');
       }
-      const ownerId = ownerIdOf(req);
       // Resolve the host up front so the right provider handles the restore.
       const hosts = store.listHosts(ownerId);
       const host = req.query.hostId
         ? hosts.find((h) => h.id === req.query.hostId)
         : (hosts.find((h) => h.kind === 'local') ?? hosts[0]);
-      if (!host) return reply.code(400).send({ error: 'No host available to import onto.' });
-      if (hostBeingRemoved(host.id)) return reply.code(409).send({ error: HOST_GOING });
+      if (!host) return refuse(400, 'No host available to import onto.');
+      if (hostBeingRemoved(host.id)) return refuse(409, HOST_GOING);
       if (req.query.aiProfileId) {
         const p = store.getAIProfile(req.query.aiProfileId);
         if (!p || (p.ownerId !== ownerId && !p.shared)) {
-          return reply.code(400).send({ error: 'Unknown AI profile' });
+          return refuse(400, 'Unknown AI profile');
         }
       }
       let operation: string | undefined;
-      // A move from another Hatchabot names itself: recorded now, before the
-      // import awaits anything, so GET /v1/moves/:id can answer for it while
-      // it has no agent row yet (issue #19, 2026-10-09).
-      const receipt = copies.receiveMove(req.headers[MOVE_HEADER], ownerId);
+      const receipt = receive();
       // Not held while it runs (minutes for a large one, and the source's
       // delete would be refused as long): one deleted meanwhile is refused where the
       // agent is written, before its operation begins, so it is this
       // request's own answer (409), as is one gone by the look above (HB-0570).
       // Variables the file carries that are left out (HB-1727), named in every answer, as a clone's envNotCopied.
       let envNotImported: string[] | undefined;
-      const run = (onOperation?: (id: string) => void) => copies.importCopy(
-        host,
-        body,
-        { ownerId, aiProfileId: req.query.aiProfileId, image: req.query.image,
-          onOperation: (id) => { capRowMade(req); operation = id; receipt.operation(id); onOperation?.(id); },
-          onEnvLeftOut: (names) => { envNotImported = names; } },
-      ).then(
-        (agent) => { receipt.finished('landed'); return agent; },
-        (err: unknown) => { if (!(err instanceof ImportCleanupPending)) receipt.finished('failed'); throw err; },
-      );
+      // Async, so a throw as the import is called (its machine's provider,
+      // the embedder) ends the receipt too: its outcome written, the move's
+      // id let go of (HB-1775).
+      // A runner can reject the handoff before the callback owns the receipt.
+      let entered = false;
+      const run = async (onOperation?: (id: string) => void) => {
+        entered = true;
+        let agent: Awaited<ReturnType<typeof copies.importCopy>>;
+        try {
+          agent = await copies.importCopy(
+            host,
+            body,
+            { ownerId, aiProfileId: req.query.aiProfileId, image: req.query.image,
+              recordMoveOperation: receipt.recordOperation,
+              onOperation: (id, agentId) => {
+                ownerReplyFor(req, agentId);
+                capRowMade(req); operation = id; receipt.operation(id); onOperation?.(id);
+              },
+              onEnvLeftOut: (names) => { envNotImported = names; } },
+          );
+        } catch (err) {
+          // A clean-up held writes no outcome (its row is still there, and
+          // its operation answers), but the request is no longer on its way.
+          await receipt.finished(err instanceof ImportCleanupPending ? undefined : 'failed');
+          throw err;
+        }
+        await receipt.finished('landed');
+        return agent;
+      };
       try {
         if (req.query.async === '1') {
           const bg = await runInBackground(run, { onError: backgroundError });
@@ -412,6 +454,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         const agent = await run();
         return reply.code(201).send({ ...publicAgent(agent, ownerIdOf(req)), operation, ...(envNotImported ? { envNotImported } : {}) });
       } catch (err) {
+        if (!entered) await receipt.finished('failed');
         if (err instanceof ImageDecisionNeeded) return reply.code(409).send(imageDecisionBody(err));
         if (err instanceof ImportCleanupPending) return reply.code(503).send({ error: err.message, operation });
         if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage, operation });
@@ -422,12 +465,24 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
   );
 
   // The other Hatchabot's question after a move's restore gave no answer:
-  // what became of THAT import (moveState). Read-only, and every id gets an
+  // what became of THAT import (moveState). A definitive failure closes it. Every id gets an
   // answer — `unknown` for one never received — so a 404 means a server
   // older than this route (the mover then reads the agent list instead).
-  app.get<{ Params: { id: string } }>('/v1/moves/:id', async (req) => {
+  // @mutates
+  app.get<{ Params: { id: string } }>('/v1/moves/:id', { exposeHeadRoute: false }, async (req, reply) => {
+    reply.header('cache-control', 'no-store');
     const id = moveIdFrom(req.params.id);
-    return { move: id ?? null, state: id ? moves.moveState(id, ownerIdOf(req)) : 'unknown' };
+    const ownerId = ownerIdOf(req);
+    return { move: id ?? null, ownerId, ...(id ? moves.moveStatus(id, ownerId) : { state: 'unknown' }) };
+  });
+
+  // The restore can still arrive after the mover last checked. Only the
+  // account identified at preflight may promise to refuse its late delivery.
+  app.delete<{ Params: { id: string } }>('/v1/moves/:id', async (req) => {
+    const id = moveIdFrom(req.params.id);
+    const ownerId = ownerIdOf(req);
+    const sameOwner = req.headers[MOVE_OWNER_HEADER] === ownerId;
+    return { move: id ?? null, ownerId, ...(id && sameOwner ? moves.moveStatus(id, ownerId, true) : { state: 'unknown' }) };
   });
 
   // ---- shareable template (Export / Import) -------------------------------
@@ -444,7 +499,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       if (agent.ops) return reply.code(409).send({ error: OPS_STAYS_HERE });
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       try {
         const { filename, data, personal, edited } = await copies.template(agent, req.query.excludeMemory === undefined);
         // Header-sized: the first 20 places, the rest counted. `edited`: the
@@ -473,7 +528,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       if (agent.ops) return reply.code(409).send({ error: OPS_STAYS_HERE });
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       try {
         const { personal, edited } = await copies.scan(agent, req.query.excludeMemory === undefined);
         return { ...personal, edited };
@@ -498,7 +553,8 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       if (agent.ops) return reply.code(409).send({ error: OPS_STAYS_HERE });
-      if (busyNow(agent, reply)) return reply;
+      ownerReplyFor(req, agent.id);
+      if (refuseAgentWork(agent, reply)) return reply;
       const body = SendShare.safeParse(req.body);
       if (!body.success) return reply.code(400).send({ error: zodMessage(body.error) });
       const toEmail = body.data?.toEmail?.trim();
@@ -573,6 +629,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       if (body.hostId && hostBeingRemoved(body.hostId)) return reply.code(409).send({ error: HOST_GOING });
       try {
         const { agent, needs } = await inbox.accept(req.params.id, share, me, { ...body, values: vals.data, onRow: () => capRowMade(req) });
+        ownerReplyFor(req, agent.id);
         return reply.code(201).send({ ...publicAgent(agent, ownerIdOf(req)), needs });
       } catch (err) {
         if (err instanceof ShareNoLongerPending) return reply.code(409).send({ error: 'That share is no longer pending in your inbox.' });
@@ -603,7 +660,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       if (agent.ops) return reply.code(409).send({ error: 'The management agent is not a template: its files name tools only it has.' });
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       try {
         // The body is read once its template is made, where the request was always read.
         const ask = () => {
@@ -612,6 +669,8 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
           return parsed.data;
         };
         const { clone, notCopied, envNotCopied, modelNotCopied, carried } = await copies.clone(agent, { owner: ownerIdOf(req), current: () => ownedAgent(req, agent.id), ask, onRow: () => capRowMade(req) });
+        if (!ownedAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
+        ownerReplyFor(req, clone.id);
         return reply.code(201).send({
           ...publicAgent(clone, ownerIdOf(req)), notCopied, envNotCopied,
           // Its owner's model, which the copy's source does not offer (HB-1165).
@@ -641,7 +700,8 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const agent = ownedAgent(req, req.params.id);
       if (!agent) return reply.code(404).send({ error: 'Not found' });
       if (agent.ops) return reply.code(409).send({ error: OPS_STAYS_HERE });
-      if (busyNow(agent, reply)) return reply;
+      ownerReplyFor(req, agent.id);
+      if (refuseAgentWork(agent, reply)) return reply;
       const body = DeriveBody.safeParse(req.body);
       if (!body.success) return reply.code(400).send({ error: zodMessage(body.error) });
       const name = body.data?.name?.trim();
@@ -653,7 +713,9 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       if (!vals.success) return reply.code(400).send({ error: 'Malformed setup values.' });
       try {
         const child = await copies.derive(agent, { ownerId: ownerIdOf(req), name, values: vals.data, onRow: () => capRowMade(req) });
-        return reply.code(201).send(publicAgent(store.getAgent(child.id)!, ownerIdOf(req)));
+        const current = ownedAgent(req, child.id);
+        if (!current) return reply.code(404).send({ error: 'Not found' });
+        return reply.code(201).send(publicAgent(current, ownerIdOf(req)));
       } catch (err) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
         if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage });
@@ -671,6 +733,9 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
     takesAFile(ctx.files.fileMaxBytes),
     async (req, reply) => {
       { const capErr = capProblem(req); if (capErr) return reply.code(429).send({ error: capErr }); }
+      if (req.headers[MOVE_HEADER] !== undefined || req.headers[MOVE_OWNER_HEADER] !== undefined) {
+        return reply.code(409).send({ error: 'A server move must use the restore endpoint.' });
+      }
       /** A full copy's import operation (operations.ts), returned either way. */
       let operation: string | undefined;
       if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
@@ -725,6 +790,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         if (await copies.isTemplate(body)) {
           // ?telegram=0: web-only, as create's telegram: false — no pool bot taken.
           const { agent, needs } = await copies.importTemplateFile(host, body, { ownerId, aiProfileId: req.query.aiProfileId, name: req.query.name, values, onRow: () => capRowMade(req), webOnly: req.query.telegram === '0' });
+          ownerReplyFor(req, agent.id);
           // Fresh agent → its own bot from the pool; none free → web-only, told in Alerts.
           kickProvision(agent.id, { webOnlyIfNoBot: true });
           return reply.code(201).send({ ...publicAgent(agent, ownerIdOf(req)), kind: 'template', needs });
@@ -744,18 +810,20 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
           host,
           body,
           { ownerId, aiProfileId: req.query.aiProfileId, image: req.query.image,
-            onOperation: (id) => { capRowMade(req); operation = id; onOperation?.(id); },
+            onOperation: (id, agentId) => {
+              ownerReplyFor(req, agentId);
+              capRowMade(req); operation = id; onOperation?.(id);
+            },
             onEnvLeftOut: (names) => { envNotImported = names; } },
         );
-        if (waitAsked(req)) { const agent = await run(); return reply.code(201).send({ ...publicAgent(agent, ownerIdOf(req)), kind: 'agent', operation, ...left() }); }
+        if (waitAsked(req)) {
+          const agent = await run();
+          return reply.code(201).send({ ...publicAgent(agent, ownerIdOf(req)), kind: 'agent', operation, ...left() });
+        }
         // A full copy runs in the background once its record exists (phase
         // 3): minutes for a large one. The file's refusals come first.
         const bg = await runInBackground(run, { onError: backgroundError });
-        if (bg.started) {
-          const op = store.getOperation(bg.opId);
-          const made = op?.agentId ? store.getAgent(op.agentId) : undefined;
-          return reply.code(202).send({ operation: publicOperation(op), kind: 'agent', ...(made ? { agent: publicAgent(made, ownerIdOf(req)) } : {}), ...left() });
-        }
+        if (bg.started) return accepted(reply, bg.opId, { kind: 'agent', ...left() });
         return reply.code(201).send({ ...publicAgent(bg.value, ownerIdOf(req)), kind: 'agent', operation, ...left() });
       } catch (err) {
         if (err instanceof ImageDecisionNeeded) return reply.code(409).send(imageDecisionBody(err));

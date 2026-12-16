@@ -1,8 +1,9 @@
+import { constants, deflateRawSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { Duplex } from 'node:stream';
 import {
   FrameReader, GUEST_METHODS, GuestReplies, LOCAL_BROWSER_ADDRESS, encodeFrame, forwardedClientAddress, guestHttpAllowed, guestHttpPath,
-  guestRequestVerdict, scrubForGuest, spliceGuest, stripClientIdentity, withConsoleIdentity,
+  guestRequestVerdict, ownerGatewayFrames, scrubForGuest, spliceGuest, stripClientIdentity, withConsoleIdentity,
 } from '../src/api/console/consoleProxy.js';
 
 /**
@@ -114,19 +115,24 @@ describe('what a guest may ask the gateway', () => {
 });
 
 describe('other people are taken out of what the gateway tells a guest', () => {
-  const me = { mode: 'webchat', user: { email: GUEST.toUpperCase(), name: 'me' }, ip: '192.0.2.1' };
+  const me = { mode: 'webchat', host: 'chat', ts: 7, user: { email: GUEST.toUpperCase(), name: 'me' }, ip: '192.0.2.1' };
   const them = { mode: 'webchat', user: { email: OWNER, name: 'Owner' }, ip: '192.0.2.2' };
-  const gw = { mode: 'gateway', reason: 'self', host: 'x' };
+  const gw = { mode: 'gateway', reason: 'self', host: 'x', extra: { peer: GUEST } };
+  const guestDisplay = { mode: 'webchat', host: 'chat', ts: 7, user: { id: 'self', name: 'me' } };
+  const gatewayDisplay = { mode: 'gateway', reason: 'self', host: 'x' };
   const health = { ok: true, agents: [{ agentId: 'recipe', sessions: { count: 3, recent: [{ key: 'agent:recipe:main' }] } }] };
 
   it('the hello: presence down to the gateway and themselves, no recent sessions', () => {
     const out = scrubForGuest({ type: 'res', id: 'c', ok: true, payload: { type: 'hello-ok', snapshot: { presence: [gw, me, them], health } } }, GUEST, new GuestReplies()) as any;
-    expect(out.payload.snapshot.presence).toEqual([gw, me]);
+    expect(out.payload.snapshot.presence).toEqual([gatewayDisplay, guestDisplay]);
     expect(out.payload.snapshot.health.agents[0].sessions.recent).toEqual([]);
     expect(JSON.stringify(out)).not.toContain('agent:recipe:main');
   });
   it('presence and health events, and the reply to their own health call', () => {
-    expect((scrubForGuest({ type: 'event', event: 'presence', payload: { presence: [them, me] } }, GUEST, new GuestReplies()) as any).payload.presence).toEqual([me]);
+    const presence = (payload: unknown) => (scrubForGuest({ type: 'event', event: 'presence', payload }, GUEST, new GuestReplies()) as any).payload;
+    expect(presence([them, me])).toEqual([guestDisplay]);
+    expect(presence({ presence: [them, me], debug: OWNER })).toEqual({ presence: [guestDisplay] });
+    expect(presence({ presence: { email: GUEST } })).toEqual({ presence: [] });
     expect(JSON.stringify(scrubForGuest({ type: 'event', event: 'health', payload: health }, GUEST, new GuestReplies()))).not.toContain('agent:recipe:main');
     const ids = new GuestReplies();
     const sent = ids.track('h9', 'health');
@@ -142,6 +148,70 @@ describe('other people are taken out of what the gateway tells a guest', () => {
 });
 
 describe('WebSocket frames', () => {
+  it('streams owner data across chunk boundaries and replaces only the gateway close', async () => {
+    const data = encodeFrame(0x2, Buffer.alloc(70_000, 0x88), false);
+    const ping = encodeFrame(0x9, Buffer.from('alive'), false);
+    const reason = Buffer.from('  refused ' + OWNER);
+    reason.writeUInt16BE(1008);
+    const close = encodeFrame(0x8, reason, false);
+    async function* gateway() {
+      yield data.subarray(0, 1);
+      yield data.subarray(1, 65_536);
+      yield Buffer.concat([data.subarray(65_536), ping, close.subarray(0, 3)]);
+      yield Buffer.concat([close.subarray(3), ping]);
+    }
+    const stream = ownerGatewayFrames(gateway());
+    const first = (await stream.next()).value as Buffer;
+    expect(first).toEqual(data.subarray(0, 10));
+    const payload = (await stream.next()).value as Buffer;
+    expect(payload.buffer).toBe(data.buffer);
+    expect(payload.byteOffset).toBe(data.byteOffset + 10);
+    expect(payload.length).toBe(65_536 - 10);
+    const rest: Buffer[] = [];
+    for await (const part of stream) rest.push(part);
+    const frames = new FrameReader(1 << 20).push(Buffer.concat([first, payload, ...rest]));
+    expect(frames.map(f => f.opcode)).toEqual([2, 9, 8]);
+    expect(frames[0]!.raw.equals(data)).toBe(true);
+    expect(frames[1]!.raw).toEqual(ping);
+    expect(frames[2]!.payload.readUInt16BE()).toBe(1008);
+    expect(frames[2]!.payload.subarray(2).toString()).toBe('Gateway closed the connection');
+  });
+
+  it.each([false, true])('masks owner text across messages and reconnects (compression %s)', async compressed => {
+    const row = { mode: 'webchat', user: { email: OWNER, id: 'profile-id', name: 'Pat' } };
+    const roster = [{ mode: 'gateway' }, row, { user: { email: GUEST, name: 'Robin' } }];
+    const messages = [
+      { type: 'res', id: 'connect', ok: true, payload: { type: 'hello-ok', snapshot: { presence: roster } } },
+      { type: 'event', event: 'presence', seq: 2, stateVersion: { presence: 4, health: 1 }, payload: { presence: roster } },
+      { type: 'event', event: 'presence', seq: 3, stateVersion: { presence: 5, health: 1 }, payload: { debug: OWNER } },
+      { type: 'res', id: 'admin', ok: true, payload: { allowUsers: [OWNER, GUEST], identityScopes: { [OWNER]: ['operator.admin'] } } },
+    ];
+    for (const code of [4001, undefined]) {
+      async function* gateway() {
+        let dictionary = Buffer.alloc(0);
+        for (const message of messages) {
+          const data = Buffer.from(JSON.stringify(message));
+          const encoded = compressed ? deflateRawSync(data, { dictionary, finishFlush: constants.Z_SYNC_FLUSH }).subarray(0, -4) : data;
+          dictionary = Buffer.concat([dictionary, data]);
+          const split = Math.floor(encoded.length / 2);
+          const first = encodeFrame(1, encoded.subarray(0, split), false);
+          first[0] = compressed ? 0x41 : 0x01;
+          yield first.subarray(0, 1);
+          yield Buffer.concat([first.subarray(1), encodeFrame(0, encoded.subarray(split), false)]);
+        }
+        const reason = Buffer.from('  ' + GUEST);
+        if (code) reason.writeUInt16BE(code);
+        yield encodeFrame(8, code ? reason : Buffer.alloc(0), false);
+      }
+      const chunks = [];
+      for await (const chunk of ownerGatewayFrames(gateway(), compressed ? 'permessage-deflate' : undefined)) chunks.push(chunk);
+      const frames = new FrameReader(8192).push(Buffer.concat(chunks));
+      expect(frames.slice(0, -1).map(f => JSON.parse(f.payload.toString()))).toEqual(
+        messages.map(m => m.id === 'admin' ? m : JSON.parse(JSON.stringify(m).replaceAll(OWNER, '<redacted>').replaceAll(GUEST, '<redacted>'))));
+      expect(frames.at(-1)!.payload).toEqual(code ? Buffer.concat([Buffer.from([15, 161]), Buffer.from('Gateway closed the connection')]) : Buffer.alloc(0));
+    }
+  });
+
   it('round-trips masked and unmasked frames of every length form, split anywhere', () => {
     for (const len of [0, 5, 125, 126, 1000, 65535, 65536, 200_000]) {
       for (const mask of [true, false]) {
@@ -209,6 +279,79 @@ describe('a guest socket, spliced', () => {
     expect(got.payload.snapshot.presence).toEqual([]);
     expect(JSON.stringify(got)).not.toContain(OWNER);
     expect(JSON.stringify(got)).not.toContain('agent:t:main');
+  });
+
+  it('masks the live presence envelope and keeps sequenced updates through an unfamiliar payload', async () => {
+    const browser = fakeSocket(), gateway = fakeSocket();
+    spliceGuest(browser.s, gateway.s, { identity: GUEST });
+    const instanceId = 'fixture-browser';
+    browser.feed(encodeFrame(1, Buffer.from(JSON.stringify({ type: 'req', id: 'c', method: 'connect',
+      params: { role: 'operator', client: { instanceId } } })), true));
+    await tick();
+    const client = texts(gateway.sent)[0].params.client;
+    const row = { mode: 'webchat', instanceId, host: 'chat ' + OWNER, user: { email: GUEST, name: 'Pat' } };
+    const display = { mode: 'webchat', instanceId, host: 'chat <redacted>', user: { id: 'self', name: 'Pat' } };
+    const stateVersion = { presence: 3, health: 1 };
+    const chat = { type: 'event', seq: 12, event: 'chat', payload: { text: 'still open' } };
+    for (const frame of [
+      { type: 'res', id: 'c', ok: true, payload: { type: 'hello-ok', snapshot: { label: OWNER.toUpperCase(), presence: [row] } } },
+      { type: 'event', event: 'presence', seq: 10, stateVersion: { presence: 2, health: 1 }, source: GUEST, payload: { presence: [row] } },
+      { type: 'event', event: 'presence', seq: 11, stateVersion, payload: { debug: GUEST } },
+      chat,
+    ]) gateway.feed(encodeFrame(1, Buffer.from(JSON.stringify(frame)), false));
+    await tick();
+    const received = texts(browser.sent);
+    for (const rows of [received[0].payload.snapshot.presence, received[1].payload.presence]) {
+      expect(rows.find((r: { instanceId?: string }) => r.instanceId === client.instanceId)?.user.name).toBe('Pat');
+    }
+    expect(received).toEqual([
+      { type: 'res', id: 'c', ok: true, payload: { type: 'hello-ok', snapshot: { label: '<redacted>', presence: [display] } } },
+      { type: 'event', event: 'presence', seq: 10, stateVersion: { presence: 2, health: 1 }, source: '<redacted>', payload: { presence: [display] } },
+      { type: 'event', event: 'presence', seq: 11, stateVersion, payload: { presence: [] } },
+      chat,
+    ]);
+  });
+
+  it('keeps the startup retry flag and delay in a guest connect refusal', async () => {
+    const browser = fakeSocket(), gateway = fakeSocket();
+    spliceGuest(browser.s, gateway.s, { identity: GUEST });
+    const error = { code: 'UNAVAILABLE', message: 'gateway starting for ' + GUEST, retryable: true, retryAfterMs: 1500, details: { reason: 'startup-sidecars' } };
+    const reply = { type: 'res', id: 'connect', ok: false, error };
+    gateway.feed(encodeFrame(1, Buffer.from(JSON.stringify(reply)), false));
+    await tick();
+    expect(texts(browser.sent)).toEqual([{ ...reply, error: { ...error, message: 'gateway starting for <redacted>' } }]);
+  });
+
+  it('preserves a guest connect refusal, its close, and the self profile after reconnect', async () => {
+    const connect = () => {
+      const browser = fakeSocket(), gateway = fakeSocket();
+      spliceGuest(browser.s, gateway.s, { identity: GUEST });
+      return { browser, gateway, send: (frame: unknown) => gateway.feed(encodeFrame(1, Buffer.from(JSON.stringify(frame)), false)) };
+    };
+    const first = connect();
+    const details = { code: 'PAIRING_REQUIRED', requestId: 'fixture-pair' };
+    first.send({ type: 'res', id: 'connect-1', ok: false, error: { code: 'UNAVAILABLE', message: 'pair ' + GUEST, details } });
+    const reason = Buffer.from('  refused ' + GUEST);
+    reason.writeUInt16BE(4001);
+    first.gateway.feed(encodeFrame(8, reason, false));
+    await tick();
+    expect(texts(first.browser.sent)).toEqual([{ type: 'res', id: 'connect-1', ok: false,
+      error: { code: 'UNAVAILABLE', message: 'pair <redacted>', details } }]);
+    const close = new FrameReader(4096).push(Buffer.concat(first.browser.sent)).at(-1)!;
+    expect([close.opcode, close.payload.readUInt16BE(), close.payload.subarray(2).toString()]).toEqual([8, 4001, 'Gateway closed the connection']);
+    const next = connect();
+    for (const [id, method] of [['connect-2', 'connect'], ['profile', 'users.self']]) {
+      next.browser.feed(encodeFrame(1, Buffer.from(JSON.stringify({ type: 'req', id, method, params: {} })), true));
+    }
+    await tick();
+    expect(texts(next.gateway.sent).map(m => m.id)).toEqual(['connect-2', 'profile']);
+    next.send({ type: 'res', id: 'connect-2', ok: true, payload: { type: 'hello-ok' } });
+    next.send({ type: 'res', id: 'profile', ok: true, payload: { profile: { name: 'Pat', emails: [GUEST] } } });
+    await tick();
+    expect(texts(next.browser.sent)).toEqual([
+      { type: 'res', id: 'connect-2', ok: true, payload: { type: 'hello-ok' } },
+      { type: 'res', id: 'profile', ok: true, payload: { profile: { name: 'Pat', emails: ['<redacted>'] } } },
+    ]);
   });
 
   it('ends the connection on anything but masked JSON text from the browser', async () => {

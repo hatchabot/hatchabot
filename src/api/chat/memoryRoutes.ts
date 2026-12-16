@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { CompactMode } from '../../orchestrator/memory/compaction.js';
@@ -10,7 +11,19 @@ import { publicReplayHeaders } from '../trust.js';
  * under way is recovered too. Anything but `true` is no, as before: this
  * body never refused anything.
  */
-const RecoverContext = z.object({ includeLive: z.unknown().optional() });
+const RecoverContext = z.object({ includeLive: z.unknown().optional(), resetAt: z.unknown().optional() });
+/**
+ * The reset the page's offer showed (`contextReset.resetAt` in the agent
+ * list), which Dismiss and Recover context take, with any older one, and no
+ * newer one (HB-1757). A time as Hatchabot records one: a date that parses,
+ * year first (the store compares them as text, so `z` would have taken every
+ * reset and `0` none; `Date.parse('0')` alone is the year 2000). Recover
+ * context's body never refused anything: there one that is not such a time
+ * is as none given.
+ */
+const ShownReset = z.string().min(1).max(64).refine((s) => /^\d{4}-\d\d-\d\d/.test(s) && Number.isFinite(Date.parse(s)));
+/** DELETE /v1/agents/:id/context-reset?resetAt=… (HB-1757): the reset the page showed, or none (its last one, as before). */
+const DismissReset = z.object({ resetAt: ShownReset.optional() });
 /** POST /v1/agents/:id/compact (HB-0814): the mode and the lines to keep, each checked in its own words. */
 const Compact = z.object({ mode: z.unknown().optional(), lines: z.unknown().optional() });
 /** PUT /v1/agents/:id/context-cap (HB-0814): the cap, checked in its own words (a body without it is no cap given). */
@@ -31,7 +44,9 @@ const Resolve = z.object({ action: z.enum(['merge', 'dismiss']), push: z.unknown
  * the memory service's (`ctx.memory`, src/orchestrator/memory/). No hook.
  */
 export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, ownedAgent, runningAgent, busyNow, ledgerMeta } = ctx;
+  const { refuseAgentWork, ledgerMeta } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
+  const runningAgent = ownerReplyLookup(ctx.runningAgent);
   const { turns, history, steward, proposals } = ctx.memory;
 
   /**
@@ -42,7 +57,7 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
   app.post<{ Params: { id: string } }>('/v1/agents/:id/checkpoint', async (req, reply) => {
     const agent = runningAgent(req, req.params.id, reply, 'save its conversation to memory');
     if (!agent) return reply;
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     const r = await turns.checkpoint(agent);
     if (!r.ok) return reply.code(r.status).send({ error: r.error });
     return r.body;
@@ -55,6 +70,7 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
     const r = await history.transcript(agent);
+    if (!ownedAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
     if (!r.ok) return reply.code(r.status).send({ error: r.error });
     const { t, file } = r.body;
     return reply
@@ -66,11 +82,16 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
       .send(t.text);
   });
 
-  /** "I have seen it" — stop offering to recover this reset. */
-  app.delete<{ Params: { id: string } }>('/v1/agents/:id/context-reset', async (req, reply) => {
+  /** "I have seen it" — stop offering to recover this reset (the one the page showed, `resetAt`). */
+  app.delete<{ Params: { id: string }; Querystring: { resetAt?: string } }>('/v1/agents/:id/context-reset', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
-    store.clearContextReset(agent.id);
+    const shown = DismissReset.safeParse(req.query ?? {});
+    if (!shown.success) return reply.code(400).send({ error: 'resetAt: the time of the reset the page showed.' });
+    // A newer reset than the one the page showed stays offered, and is said (HB-1757).
+    if (!history.dismiss(agent.id, shown.data.resetAt)) {
+      return reply.code(409).send({ error: 'Its chat started fresh again after the one you dismissed: that newer reset is still offered.' });
+    }
     return { cleared: true };
   });
 
@@ -80,9 +101,11 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
   app.post<{ Params: { id: string }; Body: { includeLive?: boolean } }>('/v1/agents/:id/recover-context', async (req, reply) => {
     const agent = runningAgent(req, req.params.id, reply, 'recover its earlier conversations');
     if (!agent) return reply;
-    if (busyNow(agent, reply)) return reply;
-    const includeLive = RecoverContext.safeParse(req.body).data?.includeLive === true;
-    const r = await history.recover(agent, includeLive);
+    if (refuseAgentWork(agent, reply)) return reply;
+    const body = RecoverContext.safeParse(req.body).data;
+    const includeLive = body?.includeLive === true;
+    const shown = ShownReset.safeParse(body?.resetAt);
+    const r = await history.recover(agent, includeLive, shown.success ? shown.data : undefined);
     if (!r.ok) return reply.code(r.status).send({ error: r.error });
     if (!r.body.started) return r.body;
     return reply.code(202).send(r.body);
@@ -174,13 +197,16 @@ export function registerMemoryRoutes(app: FastifyInstance, ctx: RouteContext): v
       const proposal = proposals.list(master).find((p) => p.id === req.params.pid);
       if (!proposal) return reply.code(404).send({ error: 'No such pending proposal.' });
       if (body.action === 'dismiss') {
-        proposals.dismiss(master, req.params.pid);
+        // Its write is conditional: a merge that claimed it, or a dismissal, since the look above wins (HB-1719).
+        if (!proposals.dismiss(master, req.params.pid)) {
+          return reply.code(409).send({ error: 'That proposal is no longer waiting: a merge took it, or it was dismissed.' });
+        }
         return { dismissed: true };
       }
       if (master.state !== 'RUNNING' || !master.runtimeRef) {
         return reply.code(409).send({ error: 'Start the master to merge into its playbook.' });
       }
-      if (busyNow(master, reply)) return reply;
+      if (refuseAgentWork(master, reply)) return reply;
       const merged = await proposals.merge(master, proposal);
       if (!merged.ok) return reply.code(merged.status).send({ error: merged.error });
       let pushed = 0;

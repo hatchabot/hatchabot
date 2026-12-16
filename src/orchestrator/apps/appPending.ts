@@ -1,4 +1,8 @@
+import { pendingSecretRefs, pendingSecretRef } from '../../domain/pendingSecretRefs.js';
+export { pendingSecretRefs, pendingSecretRef } from '../../domain/pendingSecretRefs.js';
+import { randomUUID } from 'node:crypto';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import type { Store } from '../../store/store.js';
 import type { AppPendingStore } from '../../store/appPendingStore.js';
 import { keyedLock } from '../../util/queues.js';
 import { AppError, fieldsToAsk, type AppManifest } from './apps.js';
@@ -9,75 +13,84 @@ import { AppError, fieldsToAsk, type AppManifest } from './apps.js';
  * password, an API key) is kept in the secret store, and the row holds only
  * where: the row is plain JSON in the database, and a failed install kept it,
  * and the secret with it, for as long as the agent existed.
+ *
+ * Each request keeps its secrets in a place of its own (HB-1735): written
+ * once, before its row, and deleted only once its row is gone, so no other
+ * request's save, drop, boot move or run reads, overwrites or deletes them,
+ * whatever process it runs in. They were at one place per agent and key that
+ * every request shared, which a lock in one process could order but a second
+ * writer could not: a drop deleted a newer request's secret, the boot move
+ * wrote an older password over it, and a run read the newer one's.
  */
 const REF = '$secretRef';
 
-/** Where one waiting secret value is kept. */
-export const pendingSecretRef = (agentId: string, key: string): string => `app-pending/${agentId}/${key}`;
+/**
+ * Where a waiting row keeps the owner's yes to a second copy of its app on
+ * one account (the route's `allowShared`), beside its values; the run reads
+ * it there. A key starting with `__` is Hatchabot's own (appOwnValues).
+ */
+export const ALLOW_SHARED = '__allowShared';
+/**
+ * The values a request was given, less every key starting with `__`:
+ * Hatchabot's own (ALLOW_SHARED), never the app's. Kept, a request whose
+ * values held `__allowShared: true` was installed as if its owner had said
+ * yes to a second copy on one account, the question never asked (HB-1755).
+ */
+export function appOwnValues(values: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(values).filter(([k]) => !k.startsWith('__')));
+}
 
 /** What a stash stored, and how to take it back. */
 export interface StashedSecrets {
   /** What the row keeps: the plain values, and a reference for each secret one. */
   values: Record<string, unknown>;
   /**
-   * Each ref it wrote back as it was: what it held put back, or deleted when it
-   * held nothing. `keep` false for a ref deletes it whatever it held (no row
-   * names it any more). A delete that fails is swept at the next start.
+   * Each ref it wrote deleted: they are this request's own, and no row
+   * names them until its row is written. A delete that fails is swept at
+   * the next start (sweepOrphanAgentSecrets).
    */
-  undo: (keep?: (ref: string) => boolean) => Promise<void>;
+  undo: () => Promise<void>;
 }
 
 /**
- * Secret values of `values` moved to the secret store; what the row keeps.
- * JSON-encoded, so a number or a list comes back as it went in.
+ * Secret values of `values` moved to the secret store, in a place of this
+ * request's own; what the row keeps. JSON-encoded, so a number or a list
+ * comes back as it went in.
  */
 export async function stashPendingSecrets(
   secrets: SecretStore, agentId: string, m: AppManifest, values: Record<string, unknown>,
 ): Promise<StashedSecrets> {
   const secret = new Set(fieldsToAsk(m).filter((f) => f.secret).map((f) => f.key));
+  const id = randomUUID();
   const out: Record<string, unknown> = {};
-  // Each ref written, with what it held before: an install waiting already
-  // (being replaced) keeps its row when this fails, and names the same refs.
-  const written: Array<{ ref: string; was: string | undefined }> = [];
-  const undo = async (keep: (ref: string) => boolean = () => true): Promise<void> => {
-    for (const { ref, was } of written) {
-      await (was === undefined || !keep(ref) ? secrets.delete(ref) : secrets.put(ref, was)).catch(() => {});
-    }
+  // Each ref written. Nothing held them before (they are this request's
+  // own), so nothing is put back: an install waiting already keeps its own.
+  const written: string[] = [];
+  const undo = async (): Promise<void> => {
+    for (const ref of written) await secrets.delete(ref).catch(() => {});
   };
   try {
     for (const [k, v] of Object.entries(values)) {
       if (!secret.has(k) || v === undefined || v === '') { out[k] = v; continue; }
-      const ref = pendingSecretRef(agentId, k);
-      let was: string | undefined;
-      try { was = await secrets.get(ref); } catch { /* none (or unreadable): deleted on failure, as before */ }
+      const ref = pendingSecretRef(agentId, id, k);
+      written.push(ref);
       await secrets.put(ref, JSON.stringify(v));
-      written.push({ ref, was });
       out[k] = { [REF]: ref };
     }
   } catch (e) {
     // All or none: a second value that would not store left the first one
-    // with no row to name it (review, 2026-10-22). One the waiting install
-    // still names is put back as it was, not deleted (final audit,
-    // 2026-10-22). A delete that fails here is swept at the next start
-    // (sweepOrphanAgentSecrets).
+    // with no row to name it (review, 2026-10-22). A delete that fails here
+    // is swept at the next start (sweepOrphanAgentSecrets).
     await undo();
     throw e;
   }
   return { values: out, undo };
 }
 
-/** The secret refs a row names: only this agent's own, one per key, whatever else the row says. */
-export function pendingSecretRefs(agentId: string, values: Record<string, unknown>): string[] {
-  return Object.entries(values).flatMap(([k, v]) => {
-    const ref = v && typeof v === 'object' ? (v as Record<string, unknown>)[REF] : undefined;
-    return ref === pendingSecretRef(agentId, k) ? [ref] : [];
-  });
-}
-
 /**
  * The row's values with its secrets read back. A marker is honoured only at
- * this agent's own ref for that key: a value typed in to look like one could
- * otherwise read any secret into the app's config.
+ * this agent's own place for that key: a value typed in to look like one
+ * could otherwise read any secret into the app's config.
  */
 export async function resolvePendingValues(
   secrets: SecretStore, agentId: string, values: Record<string, unknown>,
@@ -99,32 +112,35 @@ export async function resolvePendingValues(
  * What forgetting a waiting install reads and writes of the store: the
  * waiting row (AppPendingStore, on the Store's connection), and nothing else.
  */
-export type PendingDropStore = { appPending: Pick<AppPendingStore, 'getAppPending' | 'deleteAppPending'> };
+export type PendingDropStore = Pick<Store, 'retireAppSecrets' | 'transact'> & { appPending: Pick<AppPendingStore, 'getAppPending' | 'deleteAppPending'> };
 
 /**
  * What moving old rows' secrets reads and writes of the store: every waiting
- * row as stored, its values rewritten while it is still that row, and whether
- * it is there at all; nothing else.
+ * row as stored, and its values rewritten while it is still that row;
+ * nothing else.
  */
-export type OldPendingStore = { appPending: Pick<AppPendingStore, 'listAppPendingRows' | 'replaceAppPendingValues' | 'getAppPending'> };
+export type OldPendingStore = { appPending: Pick<AppPendingStore, 'listAppPendingRows' | 'replaceAppPendingValues'> };
 
 /**
- * Changes to one agent's waiting install, one at a time: saving a new request
- * (its secrets, then its row) and forgetting one (its secrets, then its row).
- * The secret refs are per agent and key, so a run that finished and forgot its
- * request while a newer one was being saved deleted the newer one's secrets
- * (HB-0256).
+ * Changes to one agent's waiting install, one at a time in this process:
+ * saving a new request (its secrets, then its row), forgetting one (its row,
+ * then its secrets) and a run's read of its secrets. Each request's secrets
+ * are its own (HB-1735), so this is no longer what keeps one request's from
+ * another's; it keeps a run from reading a request a save is replacing (its
+ * secrets go as the newer row is written, and the run would fail for want of
+ * them) and orders an archive's ARCHIVED before the next save looks (HB-0627).
  */
-const rowLocks = keyedLock();
+const rowLocks = keyedLock({ name: 'rowLocks' });
 export function onePendingChange<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
   return rowLocks.run(agentId, fn);
 }
 
 /**
- * Forget a waiting install: its secrets first, then its row. A secret that
- * would not delete is not forgotten: no row names it once the row is gone,
- * and sweepOrphanAgentSecrets removes it at the next start (review,
- * 2026-10-22). The row cannot wait for it: kept, the install would run again.
+ * Forget a waiting install: its row, then its secrets. Only the request read:
+ * one saved meanwhile, by this process or another, keeps its row, and its
+ * secrets with it (they are its own: HB-1735). Deleted before the row, they
+ * went from under a newer request whose row came between this read and this
+ * delete. SQLite rolls the row and its unshared values back together if a delete fails.
  *
  * `gen`: only that request (getAppPending's `gen`). An install that
  * finished forgot the request saved while it ran, and that App never went in
@@ -139,13 +155,12 @@ export function onePendingChange<T>(agentId: string, fn: () => Promise<T>): Prom
 export async function dropAppPending(store: PendingDropStore, secrets: SecretStore, agentId: string, gen?: string | null, inTurn?: () => void): Promise<boolean> {
   const waiting = store.appPending;
   return onePendingChange(agentId, async () => {
-    const dropped = await (async () => {
-      const p = waiting.getAppPending(agentId);
-      if (!p || (gen !== undefined && p.gen !== gen)) return false;
-      for (const ref of pendingSecretRefs(agentId, p.values)) await secrets.delete(ref).catch(() => {});
-      // Only the request read: one saved while its secrets went stays.
-      return waiting.deleteAppPending(agentId, p.gen);
-    })();
+    const p = waiting.getAppPending(agentId);
+    const dropped = !!p && (gen === undefined || p.gen === gen) && store.transact(() => {
+      if (!waiting.deleteAppPending(agentId, p.gen)) return false;
+      store.retireAppSecrets(secrets, pendingSecretRefs(agentId, p.values));
+      return true;
+    });
     inTurn?.();
     return dropped;
   });
@@ -159,8 +174,10 @@ export async function dropAppPending(store: PendingDropStore, secrets: SecretSto
  * install (source and ref), on this machine only. A row whose manifest can't
  * be read now is left as it is and named in `unknown`, for the next boot.
  *
- * Run before anything else touches waiting installs (the refs are per agent
- * and key, so a row rewritten alongside would share them).
+ * Each row's secrets go to a place of their own (stashPendingSecrets), so a
+ * newer request saved alongside, here or by another process, keeps its own:
+ * at the place every request shared, the move wrote the old password over
+ * the newer request's (HB-1735).
  */
 export async function stashOldPendingSecrets(
   store: OldPendingStore, secrets: SecretStore, manifestFor: (source: string, ref: string) => Promise<AppManifest | undefined>,
@@ -172,16 +189,16 @@ export async function stashOldPendingSecrets(
     try { values = JSON.parse(row.vals) as Record<string, unknown>; } catch { unknown.push(row.agentId); continue; }
     // Values still in the row itself (a marker is already a reference).
     const plain = Object.fromEntries(Object.entries(values).filter(([k, v]) =>
-      k !== '__allowShared' && v !== undefined && v !== '' && !(v && typeof v === 'object' && REF in (v as Record<string, unknown>))));
+      k !== ALLOW_SHARED && v !== undefined && v !== '' && !(v && typeof v === 'object' && REF in (v as Record<string, unknown>))));
     if (!Object.keys(plain).length) continue;
     const m = await manifestFor(row.source, row.ref).catch(() => undefined);
     if (!m) { unknown.push(row.agentId); continue; }
-    const { values: kept } = await stashPendingSecrets(secrets, row.agentId, m, plain);
+    const { values: kept, undo } = await stashPendingSecrets(secrets, row.agentId, m, plain);
     if (!pendingSecretRefs(row.agentId, kept).length) continue; // none of them secret
     // Only over the row read: a newer request saved meanwhile keeps its values.
     if (waiting.replaceAppPendingValues(row.agentId, row.vals, { ...values, ...kept })) { moved.push(row.agentId); continue; }
-    // The row went while its secrets were being stored: they would be left behind.
-    if (!waiting.getAppPending(row.agentId)) for (const ref of pendingSecretRefs(row.agentId, kept)) await secrets.delete(ref).catch(() => {});
+    // The row changed or went while its secrets were being stored: they are this move's own, and no row names them.
+    await undo();
   }
   return { moved, unknown };
 }

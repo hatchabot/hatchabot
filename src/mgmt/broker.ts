@@ -1,9 +1,10 @@
+import { buildRelease } from '../openclaw/releaseLabel.mjs';
 import { REST_BY_NAME, type RestCtx, type RestTool } from './restTools.js';
 import { z } from 'zod';
 import { toolDef } from './tools.js';
 import { TemplateParamSchema } from '../domain/templateParams.js';
 import { derivedNameProblem } from '../domain/derivedImageName.js';
-import { PendingStore, type AuthorSpec, type PendingConfirm, type Resolved } from './pendingStore.js';
+import { FilingRefused, PendingStore, type AuthorSpec, type PendingConfirm, type Resolved } from './pendingStore.js';
 
 /**
  * The deterministic layer between a management client (slash commands now, an
@@ -170,7 +171,7 @@ export type ErrCode =
   | 'READ_ONLY_MODE'
   | 'FORBIDDEN_ROLE'
   | 'RATE_LIMITED'
-  /** The owner's list of cards is full (BrokerOptions `admit`): its message is the whole answer. */
+  /** The owner's list of cards is full (BrokerOptions `admit`, or the store as it files: `full`): its message is the whole answer. */
   | 'TOO_MANY_OPEN'
   | 'FORBIDDEN_TOOL'
   | 'UPSTREAM_ERROR';
@@ -208,15 +209,26 @@ export interface BrokerOptions {
    * Asked as a card is filed, with nothing awaited between it and the filing:
    * why this one may not be (a refusal, said to the proposer), or undefined.
    * A check made before the card's references were resolved let two calls
-   * that each saw room both file one (HB-0942).
+   * that each saw room both file one (HB-0942). A filing the store refuses
+   * after it (FilingRefused: another process filed meanwhile, HB-1762) is
+   * refused in `full`'s words, not asked again.
    */
   admit?: (who: Proposer) => string | undefined;
+  /**
+   * The words a filing the store turned away as full (FilingRefused) is
+   * refused in: the door's (TOO_MANY_OPEN, src/api/ops/mgmtChat.ts), never
+   * the error's own. `admit`, asked again, could find room by then (a card
+   * answered meanwhile) and give none (HB-1762 review). LIST_FULL without it.
+   */
+  full?: string;
 }
 
 /** Tools whose confirmation carries a full spec: longer TTL (the owner is
  *  reading a document, not a verb) and a working notice while they execute. */
 export const AUTHORING_TOOLS = new Set(['create_agent', 'update_definition', 'build_image']);
 const AUTHORING_TTL_MS = 600_000;
+/** A filing the store turned away as full, in the door's phrasing, when the broker was given no `full`. */
+const LIST_FULL = 'There are already too many proposals waiting for the owner. Ask them to confirm or cancel some first.';
 /** start_agent's answer when a change was waiting for its start, and it could not be followed. */
 const REBUILT_AT_START = 'It is being rebuilt as it starts (a change was waiting for its start).';
 
@@ -237,6 +249,7 @@ export class Broker {
   #pollIntervalMs: number;
   #pollTimeoutMs: number;
   #admit?: (who: Proposer) => string | undefined;
+  #full: string;
 
   constructor(
     private readonly api: ApiClient,
@@ -250,6 +263,7 @@ export class Broker {
     this.#pollIntervalMs = opts.pollIntervalMs ?? 3000;
     this.#pollTimeoutMs = opts.pollTimeoutMs ?? 150_000;
     this.#admit = opts.admit;
+    this.#full = opts.full ?? LIST_FULL;
   }
 
   get readWrite(): boolean {
@@ -297,11 +311,20 @@ export class Broker {
         this.#freeSlot(slot); // nothing was filed: it is no change in the window
         throw new BrokerError('TOO_MANY_OPEN', refused);
       }
-      const rec = this.pending.create(
-        { ownerId: who.ownerId, chatId: who.chatId, fromUserId: who.fromUserId, tool: name, resolved, summary,
-          source: who.source, note: who.note?.trim().slice(0, 400) || undefined, risk: riskOf(name) },
-        AUTHORING_TOOLS.has(name) ? AUTHORING_TTL_MS : undefined,
-      );
+      let rec: PendingConfirm;
+      try {
+        rec = this.pending.create(
+          { ownerId: who.ownerId, chatId: who.chatId, fromUserId: who.fromUserId, tool: name, resolved, summary,
+            source: who.source, note: who.note?.trim().slice(0, 400) || undefined, risk: riskOf(name) },
+          AUTHORING_TOOLS.has(name) ? AUTHORING_TTL_MS : undefined,
+        );
+      } catch (e) {
+        if (!(e instanceof FilingRefused)) throw e;
+        // The store counted the list full in the filing's own statement (another
+        // process filed one after `admit` counted): the same refusal, in the door's words (HB-1762).
+        this.#freeSlot(slot);
+        throw new BrokerError('TOO_MANY_OPEN', this.#full);
+      }
       this.#audit('mgmt.propose', { tool: name, confirmId: rec.id, resolved, ...who });
       const warnings = resolved.check?.warnings;
       return { ok: true, tool: name, pending: { confirmId: rec.id, summary, ...(warnings?.length ? { warnings } : {}) } };
@@ -659,8 +682,10 @@ export class Broker {
     }
     if (name === 'build_base_candidate') {
       const rt = await this.api.getRuntime();
-      const version = typeof args.version === 'string' && args.version.trim() ? args.version.trim() : rt.npmLatest;
-      if (!version || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(version) || version === 'latest' || version.startsWith('derived-')) {
+      const requested = typeof args.version === 'string' ? args.version.trim() : args.version;
+      const label = requested == null || requested === '' ? rt.npmLatest : requested;
+      const version = typeof label === 'string' ? buildRelease(label) : undefined;
+      if (!version) {
         throw new BrokerError('INVALID_INPUT', 'Give a specific OpenClaw version, e.g. 2026.9.1.');
       }
       const running = await this.#need(this.api.baseBuild).call(this.api);

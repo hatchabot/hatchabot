@@ -1,5 +1,5 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
-import type { SecretStore } from '../secrets/secretStore.js';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { ChatCredentialError, type SecretStore } from '../secrets/secretStore.js';
 import { ChannelSetupRequired } from './channel.js';
 import { revisions } from '../util/queues.js';
 import type {
@@ -8,6 +8,8 @@ import type {
   ProvisionedChannel,
   ReleaseOptions,
 } from './channel.js';
+
+type Submission = { username: string; token: string; submission?: string };
 
 const BOTFATHER_STEPS = `Open Telegram and message @BotFather:
 1. Send /newbot
@@ -32,7 +34,7 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
    * and what loadHeld() read from the store at boot. The only place a look
    * asks; the store is written alongside, for the next boot.
    */
-  readonly #pending = new Map<string, { username: string; token: string }>();
+  readonly #pending = new Map<string, Submission>();
   /** The boot read (loadHeld); every look waits for it. */
   #loaded: Promise<void> = Promise.resolve();
   /**
@@ -67,11 +69,11 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
           [id, await this.secrets.get(TelegramManualProvisioner.pendingRef(id)).catch(() => undefined)] as const));
         for (const [id, raw] of read) {
           try {
-            const p = raw ? JSON.parse(raw) as { username?: unknown; token?: unknown } : undefined;
+            const p = raw ? JSON.parse(raw) as { username?: unknown; token?: unknown; submission?: unknown } : undefined;
             // Held, let go or taken meanwhile (a discard does not wait for this
             // read): what the read found is out of date.
             if (p && typeof p.username === 'string' && typeof p.token === 'string' && !this.#pending.has(id) && !since(id)) {
-              this.#pending.set(id, { username: p.username, token: p.token });
+              this.#pending.set(id, { username: p.username, token: p.token, ...(typeof p.submission === 'string' && { submission: p.submission }) });
             }
           } catch { /* not a held token: nothing held */ }
         }
@@ -88,14 +90,15 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
    */
   static pendingRef(agentId: string): string { return `telegram/pending/${agentId}`; }
 
-  async #hold(agentId: string, pending: { username: string; token: string }): Promise<void> {
+  async #hold(agentId: string, pending: Submission): Promise<void> {
     this.#pending.set(agentId, pending);
     this.#changed(agentId);
-    await this.secrets.put(TelegramManualProvisioner.pendingRef(agentId), JSON.stringify(pending));
+    try { await this.secrets.put(TelegramManualProvisioner.pendingRef(agentId), JSON.stringify(pending)); }
+    catch { throw new ChatCredentialError('PENDING_WRITE_FAILED', 'Could not store the pending Telegram credential.'); }
   }
 
   /** The token waiting for this agent: in memory (after a restart, as loadHeld read it). No store read. */
-  async #waiting(agentId: string): Promise<{ username: string; token: string } | undefined> {
+  async #waiting(agentId: string): Promise<Submission | undefined> {
     await this.#loaded;
     return this.#pending.get(agentId);
   }
@@ -117,10 +120,21 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
    * rather than three steps later inside a container. `checked`: the bot's
    * name, when the caller asked Telegram already (one getMe per paste).
    */
-  async submitToken(agentId: string, botToken: string, checked?: string): Promise<{ username: string }> {
+  async submitToken(agentId: string, botToken: string, checked?: string): Promise<{ username: string; submission: string }> {
     const username = checked ?? await verifyBotToken(botToken);
-    await this.#hold(agentId, { username, token: botToken });
-    return { username };
+    const submission = randomUUID();
+    const previous = this.#pending.get(agentId);
+    const pending = { username, token: botToken, submission };
+    try { await this.#hold(agentId, pending); }
+    catch (error) {
+      if (this.#pending.get(agentId) === pending) {
+        if (previous) this.#pending.set(agentId, previous);
+        else this.#pending.delete(agentId);
+        this.#changed(agentId);
+      }
+      throw error;
+    }
+    return { username, submission };
   }
 
   /**
@@ -135,17 +149,45 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
     return this.secrets.delete(TelegramManualProvisioner.pendingRef(agentId)).catch(() => {});
   }
 
+  async consumeSubmission(agentId: string, submission: string): Promise<void> {
+    const pending = await this.#waiting(agentId);
+    if (!pending || this.#submissionId(pending) !== submission) return;
+    try { await this.secrets.deleteIfValue!(TelegramManualProvisioner.pendingRef(agentId), JSON.stringify(pending)); }
+    catch { throw new ChatCredentialError('PENDING_CLEAR_FAILED', 'Could not clear the pending Telegram credential.'); }
+    if (this.#pending.get(agentId) === pending) {
+      this.#pending.delete(agentId);
+      this.#changed(agentId);
+    }
+  }
+
+  #submissionId(pending: Submission): string {
+    return pending.submission ?? createHash('sha256').update(JSON.stringify(pending)).digest('hex');
+  }
+
   async provision(req: ChannelProvisionRequest): Promise<ProvisionedChannel> {
     const pending = await this.#waiting(req.agentId);
     if (!pending) {
       throw new ChannelSetupRequired(BOTFATHER_STEPS, req.agentId);
     }
-    const secretRef = `telegram/bot/${pending.username}`;
-    await this.secrets.put(secretRef, pending.token);
-    this.#pending.delete(req.agentId);
-    this.#changed(req.agentId);
-    await this.secrets.delete(TelegramManualProvisioner.pendingRef(req.agentId)).catch(() => {});
+    // Unique versions let setup, a pasted Add and Settings finish independently,
+    // without choosing the same key while their claims are being checked.
+    const base = `telegram/bot/${pending.username}`;
+    const staged = await req.stageSecret?.(base, pending.token);
+    const secretRef = staged?.ref ?? base;
+    if (!staged) {
+      try { await this.secrets.put(secretRef, pending.token); }
+      catch { throw new ChatCredentialError('CHAT_WRITE_FAILED', 'Could not store the chat credential.'); }
+    }
+    const submission = this.#submissionId(pending);
+    const consume = () => this.consumeSubmission(req.agentId, submission);
+    if (!staged || !req.keepPasteUntilCommit) {
+      try { await consume(); }
+      catch (err) { await staged?.finish(); throw err; }
+    }
     return {
+      ...(staged && { manualWrite: { ...staged, submission, consume, holdForRetry: async () => {
+        if (!this.#pending.has(req.agentId)) await this.#hold(req.agentId, pending);
+      } } }),
       accountId: pending.username,
       secretRef,
       deepLink: `https://t.me/${pending.username}`,
@@ -153,11 +195,12 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
   }
 
   async release(accountId: string, opts?: ReleaseOptions): Promise<void> {
+    const ref = opts?.rowSecretRef ?? `telegram/bot/${accountId}`;
     // A setup that failed: the token goes back to waiting for its Retry, or the
     // owner would have to paste it again (HB-0414). As when first pasted, it
     // waits in memory and on disk, so a restart before the Retry keeps it.
     if (opts?.reason === 'setup-failed' && opts.agentId && !this.#pending.has(opts.agentId)) {
-      const token = await this.secrets.get(`telegram/bot/${accountId}`).catch(() => undefined);
+      const token = await this.secrets.get(ref).catch(() => undefined);
       if (token) await this.#hold(opts.agentId, { username: accountId, token }).catch(() => {});
     }
     // The user owns this bot. We drop our copy of the token and leave the bot
@@ -165,7 +208,7 @@ export class TelegramManualProvisioner implements ChannelProvisioner {
     // is sent from here: without the token there is nothing to send it with,
     // and callers who want one park the bot in the pool first (which is also
     // what keeps the token reusable), so the pool's release does the talking.
-    await this.secrets.delete(`telegram/bot/${accountId}`).catch(() => {});
+    if (!opts?.rowSecretRef) await this.secrets.delete(ref).catch(() => {});
   }
 }
 

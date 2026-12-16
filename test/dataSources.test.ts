@@ -289,6 +289,15 @@ describe('public git repos (https, no deploy key)', () => {
 });
 
 describe('legacy sharedPaths vs data sources', () => {
+  it('removes only the named legacy folder when two openings saw the same list', async () => {
+    const { f, store } = await world();
+    store.setAgentSharedPaths('a1', ['/srv/example/one', '/srv/example/two', '/srv/example/three']);
+    const remove = (removeSharedPath: string) => f.inject({ method: 'PATCH', url: '/v1/agents/a1', headers: as, payload: { removeSharedPath } });
+    const removed = await Promise.all([remove('/srv/example/one'), remove('/srv/example/two')]);
+    expect(removed.map(r => r.statusCode)).toEqual([200, 200]);
+    expect(store.getAgent('a1')?.sharedPaths).toEqual(['/srv/example/three']);
+  });
+
   it('PATCH sharedPaths refuses a folder that would shadow an existing data source', async () => {
     const { f } = await world();
     const dir = tmp();

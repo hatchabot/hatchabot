@@ -1,3 +1,4 @@
+import { LOCAL_OWNER } from '../../domain/localOwner.js';
 import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { ExecResult, RuntimeProvider } from '../../providers/provider.js';
@@ -33,9 +34,12 @@ import type { ExecResult, RuntimeProvider } from '../../providers/provider.js';
  * it is for every other way in.
  */
 
-/** The bare session key for one person on one agent: `web:` + 16 hex of sha256(userId). */
-export function webChatSessionKey(userId: string): string {
-  return `web:${createHash('sha256').update(userId, 'utf8').digest('hex').slice(0, 16)}`;
+/** The bare session key uses the first 16 hex digits of the conversation identity’s SHA-256 hash. */
+export function webChatSessionKey(userId: string, rights?: WebChatRights, transferred = false): string {
+  // OpenClaw can finish a timed-out owner turn even after Hatchabot restarts.
+  // A retained member seat for the shared-password identity gets its own transcript.
+  const identity = transferred && userId === LOCAL_OWNER && rights === 'member' ? '\0member\0' + userId : userId;
+  return `web:${createHash('sha256').update(identity, 'utf8').digest('hex').slice(0, 16)}`;
 }
 
 /**
@@ -43,8 +47,8 @@ export function webChatSessionKey(userId: string): string {
  * to that agent (dist/session-key: toAgentStoreSessionKey), verified against
  * 2026.9.6 and 2026.7.1's `openclaw agent --help`: "agent:<id>:<key>".
  */
-export function webChatStoreKey(slug: string, userId: string): string {
-  return `agent:${slug}:${webChatSessionKey(userId)}`;
+export function webChatStoreKey(slug: string, userId: string, rights?: WebChatRights, transferred = false): string {
+  return `agent:${slug}:${webChatSessionKey(userId, rights, transferred)}`;
 }
 
 /** What the agent is told about who writes: a short first line, stripped again in the history. */
@@ -213,12 +217,12 @@ export function turnScript(req: { agentId: string; sessionKey: string; message: 
  */
 export async function runWebChatTurn(
   provider: RuntimeProvider,
-  agent: Pick<Agent, 'slug' | 'runtimeRef'>,
+  agent: Pick<Agent, 'slug' | 'transferredLocalOwner' | 'runtimeRef'>,
   turn: { userId: string; displayName: string; text: string; messageId?: string; rights: WebChatRights },
   timeoutMs: number,
 ): Promise<WebChatTurnResult> {
   const message = `${webChatPrefix(turn.displayName, turn.messageId)}\n${turn.text}`;
-  const script = turnScript({ agentId: agent.slug, sessionKey: webChatSessionKey(turn.userId), message, messageId: turn.messageId, rights: turn.rights, timeoutMs });
+  const script = turnScript({ agentId: agent.slug, sessionKey: webChatSessionKey(turn.userId, turn.rights, agent.transferredLocalOwner), message, messageId: turn.messageId, rights: turn.rights, timeoutMs });
   // The client stops itself at timeoutMs; the exec gets a little longer so it can say so.
   const res: ExecResult = await provider.execShell(agent.runtimeRef!, script, { timeoutMs: timeoutMs + 15_000 });
   const detail = (res.stderr || res.stdout || '').slice(-300);
@@ -573,12 +577,12 @@ export function historyScript(slug: string, storeKey: string, cap = 100, pending
  * delivery evidence from the entire readable transcript, before the cap. */
 export async function webChatHistory(
   provider: RuntimeProvider,
-  agent: Pick<Agent, 'slug' | 'runtimeRef' | 'state'>,
+  agent: Pick<Agent, 'slug' | 'transferredLocalOwner' | 'runtimeRef' | 'state' | 'ownerId'>,
   userId: string,
   cap = 100,
   pending: readonly string[] = [],
 ): Promise<{ messages: WebChatMessage[]; delivery?: { checked: string[]; received: string[] } }> {
-  const s = historyScript(agent.slug, webChatStoreKey(agent.slug, userId), cap, pending);
+  const s = historyScript(agent.slug, webChatStoreKey(agent.slug, userId, agent.ownerId === userId ? 'owner' : 'member', agent.transferredLocalOwner), cap, pending);
   const res = agent.state === 'RUNNING'
     ? await provider.execShell(agent.runtimeRef!, s)
     : await provider.execShellOnVolume(agent.runtimeRef!, s, { readOnly: true });

@@ -1,5 +1,8 @@
+import { retireChatSecrets } from '../store/chatSecrets.js';
 import type Database from 'better-sqlite3';
 import type { SecretStore } from '../secrets/secretStore.js';
+import { leaseRecoveryErrorCode, markTelegramCopyLeases, returnUnusedTelegramLeases, telegramLeaseHandedOff } from './telegramLeaseRecovery.js';
+import { parkTelegramSpare, type TelegramParkOptions } from './telegramSpare.js';
 import { setTelegramDisplayName } from './telegramName.js';
 import { keyedLock, underWay } from '../util/queues.js';
 import type {
@@ -64,6 +67,12 @@ const ROW_GONE_POLL_MS = 50;
 export function permanentTelegramFailure(error: unknown): boolean {
   return /unauthorized|bot was deleted|not found|invalid token/i.test(String(error ?? ''));
 }
+
+// Legacy databases may hold two spellings of the same Telegram identity.
+const noOtherLease = `NOT EXISTS (SELECT 1 FROM telegram_pool twin
+  WHERE twin.username = telegram_pool.username COLLATE NOCASE AND twin.username != telegram_pool.username
+    AND (twin.left_to_copy IS NOT NULL OR twin.leased_to IS NOT NULL AND twin.leased_to IS NOT telegram_pool.leased_to))`;
+const freeLease = `leased_to IS NULL AND left_to_copy IS NULL AND ${noOtherLease}`;
 
 export class TelegramPoolProvisioner implements ChannelProvisioner {
   readonly kind = 'telegram' as const;
@@ -154,6 +163,17 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
     } catch (err) {
       if (!/duplicate column/i.test(String(err))) throw err;
     }
+    // The agent a lease was left to a downloaded copy (or its other Docker)
+    // by, when the retire meant to take the bot out of the pool failed and
+    // left it leased to that agent (markLeftToCopy, archive.ts
+    // leaveBotToCopy): never worn by that agent here again (provision,
+    // HB-1781). Its restore leased the same bot back and answered on it
+    // beside the copy. Read only while it is still that agent's lease.
+    try {
+      this.db.exec(`ALTER TABLE telegram_pool ADD COLUMN left_to_copy TEXT`);
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err))) throw err;
+    }
   }
 
   /**
@@ -161,22 +181,11 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
    * = shared house bot (the admin script's default, and an explicit checkbox
    * in the app).
    */
-  async addToPool(username: string, botToken: string, ownerId?: string | null): Promise<void> {
-    const asGiven = username;
-    username = username.toLowerCase(); // Telegram @handles are case-insensitive
-    const secretRef = `telegram/bot/${username}`;
-    await this.secrets.put(secretRef, botToken);
-    // A pasted bot's token was stored under the case getMe gave (@MyBot);
-    // parked here under the lower-case ref, that first copy outlived every
-    // removal and showed up as an orphan anyone on the box could reveal
-    // (night review, 2026-09-27). One copy only.
-    if (asGiven !== username) await this.secrets.delete(`telegram/bot/${asGiven}`).catch(() => {});
-    this.db
-      .prepare(
-        `INSERT INTO telegram_pool (username, secret_ref, owner_id) VALUES (?, ?, ?)
-         ON CONFLICT(username) DO UPDATE SET secret_ref = excluded.secret_ref, owner_id = excluded.owner_id`,
-      )
-      .run(username, secretRef, ownerId ?? null);
+  async addToPool(
+    username: string, botToken: string, ownerId?: string | null,
+    options: TelegramParkOptions = {},
+  ): Promise<void> {
+    await parkTelegramSpare(this.db, this.secrets, username, botToken, ownerId ?? null, () => this.#connectedTo() !== 'NULL', options);
     this.#aSpareFreed();
   }
 
@@ -225,13 +234,13 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
   availableCount(ownerId?: string, ownOnly = false): number {
     const connected = this.#connectedTo();
     const rows = (ownerId === undefined
-      ? this.db.prepare(`SELECT username, ${connected} AS connected_to FROM telegram_pool WHERE leased_to IS NULL`).all()
+      ? this.db.prepare(`SELECT username, ${connected} AS connected_to FROM telegram_pool WHERE ${freeLease}`).all()
       : ownOnly
-        ? this.db.prepare(`SELECT username, ${connected} AS connected_to FROM telegram_pool WHERE leased_to IS NULL AND owner_id = ?`).all(ownerId)
+        ? this.db.prepare(`SELECT username, ${connected} AS connected_to FROM telegram_pool WHERE ${freeLease} AND owner_id = ?`).all(ownerId)
         : this.db
           .prepare(
             `SELECT username, ${connected} AS connected_to FROM telegram_pool
-             WHERE leased_to IS NULL AND (owner_id IS NULL OR owner_id = ?)`,
+             WHERE ${freeLease} AND (owner_id IS NULL OR owner_id = ?)`,
           )
           .all(ownerId)) as Array<{ username: string; connected_to: string | null }>;
     return rows.filter((r) => this.#spareState(r) !== 'connected').length;
@@ -339,22 +348,32 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
    * statement, where a release and then a remove let a lease take it between
    * the two (HB-0065).
    */
-  async removeFromPool(username: string, opts: { leasedTo?: string } = {}): Promise<void> {
-    const row = this.db
-      .prepare(`SELECT username, secret_ref, leased_to FROM telegram_pool WHERE username = ? COLLATE NOCASE`)
-      .get(username) as { username: string; secret_ref: string; leased_to: string | null } | undefined;
-    if (!row) throw new Error(`@${username} is not in the pool.`);
-    if (row.leased_to && row.leased_to !== opts.leasedTo) throw new Error(`@${username} is leased to an agent — delete that agent first.`);
-    // Free in the pool, but a live agent's bot still (a detach or a delete a
-    // restart cut off): its token is the one that agent runs on.
-    const on = (this.db.prepare(`SELECT ${this.#connectedTo()} AS connected_to FROM telegram_pool WHERE username = ?`).get(row.username) as { connected_to: string | null }).connected_to;
-    if (on && on !== opts.leasedTo) throw new Error(`@${username} is still connected to an agent — detach it on that agent's card first.`);
-    // The row goes first, and only while still unleased: a lease taken while the
-    // secret store answered would have lost its bot (review R14, 2026-10-23).
-    const gone = this.db.prepare(`DELETE FROM telegram_pool WHERE username = ? AND (leased_to IS NULL OR leased_to = ?)`).run(row.username, opts.leasedTo ?? null);
-    if (gone.changes === 0) throw new Error(`@${username} was leased to an agent just now — delete that agent first.`);
-    this.#releasedFrom.delete(row.username.toLowerCase());
-    await this.secrets.delete(row.secret_ref).catch(() => {});
+  async removeFromPool(username: string, opts: { leasedTo?: string; authorized?: { ownerId?: string; secretRef: string } } = {}): Promise<void> {
+    retireChatSecrets(this.db, this.secrets, () => {
+      const row = this.db
+        .prepare(`SELECT username, secret_ref, leased_to, owner_id FROM telegram_pool WHERE username = ? COLLATE NOCASE
+          ORDER BY (username = ?) DESC LIMIT 1`)
+        .get(username, username) as { username: string; secret_ref: string; leased_to: string | null; owner_id: string | null } | undefined;
+      if (!row) throw new Error(`@${username} is not in the pool.`);
+      if (opts.authorized && (row.username !== username || row.owner_id !== (opts.authorized.ownerId ?? null) || row.secret_ref !== opts.authorized.secretRef)) {
+        throw new Error('That spare changed. Refresh the pool and try again.');
+      }
+      if (row.leased_to && row.leased_to !== opts.leasedTo) throw new Error(`@${username} is leased to an agent — delete that agent first.`);
+      // Free in the pool, but a live agent's bot still (a detach or a delete a
+      // restart cut off): its token is the one that agent runs on.
+      const on = (this.db.prepare(`SELECT ${this.#connectedTo()} AS connected_to FROM telegram_pool WHERE username = ?`).get(row.username) as { connected_to: string | null }).connected_to;
+      if (on && on !== opts.leasedTo) throw new Error(`@${username} is still connected to an agent — detach it on that agent's card first.`);
+      // The row goes first, and only while still unleased: a lease taken while the
+      // secret store answered would have lost its bot (review R14, 2026-10-23).
+      const gone = this.db.prepare(`DELETE FROM telegram_pool WHERE username = ? AND (leased_to IS NULL OR leased_to = ?)`).run(row.username, opts.leasedTo ?? null);
+      if (gone.changes === 0) throw new Error(`@${username} was leased to an agent just now — delete that agent first.`);
+      this.#releasedFrom.delete(row.username.toLowerCase());
+      if (row.owner_id === null && this.#connectedTo() !== 'NULL') {
+        this.db.prepare(`UPDATE channels SET settings = json_set(COALESCE(settings, '{}'), '$.pooledShared', json('true'))
+          WHERE kind = 'telegram' AND (secret_ref = ? OR account_id = ? COLLATE NOCASE)`).run(row.secret_ref, row.username);
+      }
+      return [row.secret_ref];
+    });
   }
 
   /** Every pool bot with its lease state and token ref — for the bot audit. */
@@ -371,18 +390,67 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
     }));
   }
 
-  provision(req: ChannelProvisionRequest): Promise<ProvisionedChannel> {
+  /**
+   * A lease about to be left to a downloaded copy or the agent's other
+   * Docker (archive.ts leaveBotToCopy, before its retire), marked while it is
+   * still this agent's: a retire that then fails leaves it leased to the
+   * agent, and its own restore must not wear it again beside the copy
+   * (HB-1781). True when it was marked.
+   */
+  markLeftToCopy(username: string, agentId: string): boolean {
+    const unnamed = this.#connectedTo() === 'NULL' ? '1' : `NOT EXISTS (SELECT 1 FROM channels c
+      WHERE c.agent_id = telegram_pool.leased_to AND c.kind = 'telegram' AND c.account_id = telegram_pool.username COLLATE NOCASE)`;
+    return this.db.prepare(`UPDATE telegram_pool SET left_to_copy = ? WHERE username = ? COLLATE NOCASE AND leased_to = ? AND ${unnamed}`)
+      .run(agentId, username, agentId).changes > 0;
+  }
+
+  leaseHandedOff(username: string, agentId: string): boolean {
+    return telegramLeaseHandedOff(this.db, username, agentId);
+  }
+
+  #archiveMarkFailed = false;
+
+  restoreLeaseBlocked(agentId: string): boolean {
+    return this.#archiveMarkFailed && !!this.db.prepare('SELECT 1 FROM telegram_pool WHERE leased_to = ?').get(agentId);
+  }
+
+  async provision(req: ChannelProvisionRequest): Promise<ProvisionedChannel> {
+    await this.#retireLeftLeases(req.agentId);
     return this.#lease(req, Date.now() + (this.opts.goodbyeWaitMs ?? GOODBYE_WAIT_MS));
+  }
+
+  /**
+   * The agent's leases left to a copy (markLeftToCopy) whose retire failed:
+   * retired now, as their leaving meant (removeFromPool, its token too), or
+   * left leased and said when the pool refuses again. Never handed back to
+   * the agent either way (#lease): its restore leased the bot it had left to
+   * a downloaded copy and polled it beside the copy (HB-1781). Never throws.
+   */
+  async #retireLeftLeases(agentId: string): Promise<void> {
+    let left: Array<{ username: string }>;
+    try {
+      left = this.db.prepare(`SELECT username FROM telegram_pool WHERE leased_to = ? AND left_to_copy = leased_to AND ${this.#connectedTo()} IS NULL`).all(agentId) as typeof left;
+    } catch { return; } // #lease reads the pool next, and says what the database says
+    for (const r of left) {
+      try {
+        await this.removeFromPool(r.username, { leasedTo: agentId });
+        this.opts.log?.('pool.left_lease_retired', { agentId, username: r.username });
+      } catch (err) {
+        this.opts.log?.('pool.left_lease_kept', { agentId, username: r.username, error: String((err as Error)?.message ?? err).slice(0, 200) });
+      }
+    }
   }
 
   /** provision(), waiting until `waitUntil` at most for a bot saying goodbye. */
   async #lease(req: ChannelProvisionRequest, waitUntil: number): Promise<ProvisionedChannel> {
     // Idempotent: a retry after a partial failure finds the existing lease.
+    // Not one left to a copy (left_to_copy, HB-1781): that bot is the copy's.
     const existing = this.db
-      .prepare(`SELECT username, secret_ref FROM telegram_pool WHERE leased_to = ?`)
+      .prepare(`SELECT username, secret_ref FROM telegram_pool WHERE leased_to = ? AND left_to_copy IS NULL AND ${noOtherLease}`)
       .all(req.agentId) as Array<{ username: string; secret_ref: string }>;
     const excluded = new Set((req.exclude ?? []).map((u) => u.toLowerCase()));
     const kept = existing.find((r) => !excluded.has(r.username.toLowerCase()));
+    if (kept && this.#archiveMarkFailed) throw new PoolExhaustedError();
     if (kept) return this.#toChannel(kept.username, kept.secret_ref);
 
     // Ownership scoping: a user leases only their OWN bots plus shared house
@@ -402,7 +470,7 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
       this.db
         .prepare(
           `SELECT username, secret_ref, ${this.#connectedTo()} AS connected_to FROM telegram_pool
-           WHERE leased_to IS NULL AND (${req.ownBotsOnly ? 'owner_id = ?' : 'owner_id IS NULL OR owner_id = ?'})
+           WHERE ${freeLease} AND (${req.ownBotsOnly ? 'owner_id = ?' : 'owner_id IS NULL OR owner_id = ?'})
            ORDER BY (rename_after IS NOT NULL AND rename_after > ?) ASC,
                     (owner_id IS NULL) ASC, username`,
         )
@@ -440,8 +508,8 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
     // A new life: whom the last one's farewell told is its own no more.
     const claimed = this.db
       .prepare(
-        `UPDATE telegram_pool SET leased_to = ?, leased_at = ?, farewell_told = NULL
-         WHERE username = ? AND leased_to IS NULL`,
+        `UPDATE telegram_pool SET leased_to = ?, leased_at = ?, farewell_told = NULL, left_to_copy = NULL
+         WHERE username = ? AND ${freeLease}`,
       )
       .run(req.agentId, new Date().toISOString(), free.username);
     if (claimed.changes === 0) {
@@ -488,11 +556,11 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
    * goes next): the idle name queued on a live agent's bot renamed it
    * "unassigned" (#connectedTo).
    */
-  #park(username: string, name: string, delayMs: number, onlyIf?: string, whileFree?: { except?: string }): void {
+  #park(username: string, name: string, delayMs: number, onlyIf?: string, whileFree?: { except?: string; exactRef?: string }): void {
     const connected = whileFree ? this.#connectedTo() : 'NULL';
     this.db
-      .prepare(`UPDATE telegram_pool SET desired_name = ?, rename_after = ? WHERE username = ? COLLATE NOCASE AND (? IS NULL OR desired_name IS ?)${whileFree ? ` AND leased_to IS NULL AND (${connected} IS NULL OR ${connected} IS ?)` : ''}`)
-      .run(name, new Date(Date.now() + delayMs).toISOString(), username, onlyIf ?? null, onlyIf ?? null, ...(whileFree ? [whileFree.except ?? null] : []));
+      .prepare(`UPDATE telegram_pool SET desired_name = ?, rename_after = ? WHERE username = ? COLLATE NOCASE AND (? IS NULL OR desired_name IS ?)${whileFree?.exactRef !== undefined ? " AND username = ? COLLATE BINARY AND secret_ref = ?" : ""}${whileFree ? ` AND leased_to IS NULL AND (${connected} IS NULL OR ${connected} IS ?)` : ''}`)
+      .run(name, new Date(Date.now() + delayMs).toISOString(), username, onlyIf ?? null, onlyIf ?? null, ...(whileFree?.exactRef !== undefined ? [username, whileFree.exactRef] : []), ...(whileFree ? [whileFree.except ?? null] : []));
   }
 
   /**
@@ -502,7 +570,7 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
    * "unassigned" with nothing queued to put it right (HB-1035). Keyed by the
    * lower-cased @handle; an entry goes once its last write ends.
    */
-  readonly #nameTurns = keyedLock();
+  readonly #nameTurns = keyedLock({ name: '#nameTurns' });
 
   #applyDisplayName(secretRef: string, username: string, name: string, fromSweep = false): Promise<void> {
     return this.#nameTurns.run(username.toLowerCase(), () => this.#writeDisplayName(secretRef, username, name, fromSweep));
@@ -808,7 +876,7 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
     // The bot goes back in the pool. We do NOT delete the token — the bot still
     // exists on Telegram's side and can serve the next agent.
     this.db
-      .prepare(`UPDATE telegram_pool SET leased_to = NULL, leased_at = NULL${told ? ', farewell_told = ?' : ''} WHERE username = ? COLLATE NOCASE`)
+      .prepare(`UPDATE telegram_pool SET leased_to = NULL, leased_at = NULL, left_to_copy = NULL${told ? ', farewell_told = ?' : ''} WHERE username = ? COLLATE NOCASE`)
       .run(...(told ? [JSON.stringify({ agent: departing, reason, ids: told })] : []), accountId);
     // Let go from this agent, whose row its caller removes next (#releasedFrom).
     if (row && departing) this.#releasedFrom.set(accountId.toLowerCase(), { agent: departing, at: Date.now() });
@@ -861,16 +929,102 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
    * the bot's own chats, that it had changed hands (HB-1131 review). Only
    * while the lease is that agent's, or nobody's.
    */
-  returnUnused(username: string, agentId: string): void {
+  returnUnused(username: string, agentId: string, secretRef?: string): void {
     const freed = this.db
-      .prepare(`UPDATE telegram_pool SET leased_to = NULL, leased_at = NULL WHERE username = ? COLLATE NOCASE AND (leased_to IS NULL OR leased_to = ?)`)
-      .run(username, agentId);
+      .prepare(`UPDATE telegram_pool SET leased_to = NULL, leased_at = NULL, left_to_copy = NULL WHERE username = ? COLLATE NOCASE AND (leased_to IS NULL OR leased_to = ?)
+        AND (? IS NULL OR (username = ? COLLATE BINARY AND leased_to = ? AND secret_ref = ?))`)
+      .run(username, agentId, secretRef ?? null, username, agentId, secretRef ?? null);
     // Not on a live agent's bot: a lease that found the bot taken by a row
     // meanwhile gives it back here, and the idle name renamed that agent's
     // bot "unassigned" (#connectedTo).
     if (freed.changes) {
-      this.#park(username, TelegramPoolProvisioner.IDLE_NAME, IDLE_RENAME_DELAY_MS, undefined, {});
+      this.#park(username, TelegramPoolProvisioner.IDLE_NAME, IDLE_RENAME_DELAY_MS, undefined, { exactRef: secretRef });
       this.#aSpareFreed();
+    }
+  }
+
+  /**
+   * Leases on deleted agents (HB-1767). A delete never leaves one but where a
+   * retire meant for it could not be done (archive.ts leaveBotToCopy, while a
+   * downloaded copy, a move or its other Docker may answer on the bot), or an
+   * older release left it: a slot used up for good. At the start
+   * (src/index.ts, before the sweep of orphaned bot tokens), one whose agent
+   * had a copy downloaded or moved to another Hatchabot (its row's
+   * exported_at, migrated_to) is retired as its delete meant: taken out of
+   * the pool, its token here too (removeFromPool). One the pool cannot take
+   * out (another live agent's row names it) is `left`, said, and tried again
+   * at the next start. Any other is never freed: the hold that said its
+   * other Docker may answer on it went with the delete's scrub, and a free
+   * would also skip the farewell's record of its people (`prior_chat_ids`)
+   * that turns off the next lease's first-contact claim (review 1 #1). Those
+   * are not taken, and do not count in the `limit`; `kept` says how many,
+   * with a few for the owner to look at. At most `limit` retired a start.
+   * A lease marked left to a copy (markLeftToCopy: the archive or delete
+   * meant to retire it) is retired too, whatever the tombstone says now: a
+   * restored agent that ran had its `exported_at` cleared, and the delete's
+   * scrub took a hold, but the mark is the delete's or archive's own record
+   * that a copy or its other Docker may answer on the bot, and a retire frees
+   * nothing for another agent (HB-1781 review 1 #1). First, the leases on
+   * archived agents that their archive left are marked so
+   * (#markArchivedLeases). Never throws.
+   */
+  async settleDeletedLeases(limit = 100): Promise<{ settled: Array<{ username: string; agentId: string; outcome: 'retired' | 'left'; error?: string }>; kept: { count: number; some: Array<{ username: string; agentId: string }> } }> {
+    const none = { settled: [], kept: { count: 0, some: [] } };
+    if (this.#connectedTo() === 'NULL') return none; // no agents table (a harness of the pool alone)
+    this.#archiveMarkFailed = !this.#markArchivedLeases();
+    if (!this.#archiveMarkFailed) this.#returnUnusedLeases();
+    const onTombstone = `FROM telegram_pool p JOIN agents a ON a.id = p.leased_to WHERE a.state = 'DELETED'`;
+    const elsewhere = `(a.exported_at IS NOT NULL OR a.migrated_to IS NOT NULL OR p.left_to_copy IS p.leased_to)`;
+    let rows: Array<{ username: string; agent_id: string }>;
+    let kept: { count: number; some: Array<{ username: string; agentId: string }> };
+    try {
+      rows = this.db.prepare(`SELECT p.username, p.leased_to AS agent_id ${onTombstone} AND ${elsewhere} ORDER BY p.username LIMIT ?`).all(limit) as typeof rows;
+      const count = this.db.prepare(`SELECT COUNT(*) ${onTombstone} AND NOT ${elsewhere}`).pluck().get() as number;
+      const some = this.db.prepare(`SELECT p.username, p.leased_to AS agentId ${onTombstone} AND NOT ${elsewhere} ORDER BY p.username LIMIT 2`).all() as Array<{ username: string; agentId: string }>;
+      kept = { count, some };
+    } catch (err) {
+      return { ...none, settled: [{ username: '', agentId: '', outcome: 'left', error: String((err as Error)?.message ?? err).slice(0, 200) }] };
+    }
+    const settled: Array<{ username: string; agentId: string; outcome: 'retired' | 'left'; error?: string }> = [];
+    for (const r of rows) {
+      try {
+        await this.removeFromPool(r.username, { leasedTo: r.agent_id });
+        settled.push({ username: r.username, agentId: r.agent_id, outcome: 'retired' });
+      } catch (err) {
+        settled.push({ username: r.username, agentId: r.agent_id, outcome: 'left', error: String((err as Error)?.message ?? err).slice(0, 200) });
+      }
+    }
+    return { settled, kept };
+  }
+
+  /** A restart between the lease and the channel insert (Add or Change bot). Return only
+   * unused leases: a delete has its own policy, and a copy or unfinished archive may still
+   * need its bot. The token and prior chats stay with the bot. */
+  #returnUnusedLeases(): void {
+    try {
+      const count = returnUnusedTelegramLeases(this.db, this.#connectedTo(), TelegramPoolProvisioner.IDLE_NAME,
+        new Date(Date.now() + IDLE_RENAME_DELAY_MS).toISOString());
+      if (count) this.opts.log?.('pool.unused_leases_returned', { count });
+    } catch (err) {
+      this.opts.log?.('pool.unused_leases_unsettled', { code: leaseRecoveryErrorCode(err) });
+    }
+  }
+
+  /**
+   * Recover the lease named by an archive, or every unnamed lease of a legacy
+   * archive with no operation. A recorded handoff also protects a restored
+   * agent’s lease. A channel still wearing the bot keeps its credential until
+   * replacement. If marking fails, Restore must preserve the archived state
+   * that a later start will need to identify the lease.
+   */
+  #markArchivedLeases(): boolean {
+    try {
+      const count = markTelegramCopyLeases(this.db);
+      if (count) this.opts.log?.('pool.archived_leases_marked', { count });
+      return true;
+    } catch (err) {
+      this.opts.log?.('pool.archived_leases_unmarked', { code: leaseRecoveryErrorCode(err) });
+      return false;
     }
   }
 
@@ -968,6 +1122,7 @@ export class TelegramPoolProvisioner implements ChannelProvisioner {
   #toChannel(username: string, secretRef: string): ProvisionedChannel {
     return {
       accountId: username,
+      poolLease: true,
       secretRef,
       deepLink: `https://t.me/${username}`,
     };

@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import { Transform, pipeline } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -29,7 +30,8 @@ const SaveCoreFile = z.object({ content: z.string() });
  * HATCHABOT_FILE_MAX_MB).
  */
 export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { ownedAgent, busyNow } = ctx;
+  const { refuseAgentWork } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
   const { core, home, fileMaxBytes: FILE_MAX_BYTES } = ctx.files;
   const refusal = (reply: FastifyReply, r: FileRefusal) => reply.code(r.status).send({ error: r.error });
 
@@ -80,6 +82,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
   };
   const fsStream = async (req: FastifyRequest, reply: FastifyReply, id: string, path: unknown, kind: 'file' | 'archive', inline = false) => {
     const t = await fsReadable(req, reply, id, path, kind); if (!t) return reply;
+    if (!ownedAgent(req, id)) return reply.code(404).send({ error: 'Not found' });
     const size = t.size;
     const name = downloadName(t.rel, t.agent.slug) + (kind === 'archive' ? '.tar.gz' : '');
     const stream = t.streamFrom(t.agent.runtimeRef!, kind === 'file' ? catArgv(t.rel, size) : tarArgv(t.rel));
@@ -132,7 +135,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
     if (!Buffer.isBuffer(body)) return reply.code(400).send({ error: 'Send the file as the request body (application/octet-stream).' });
     if (body.length > FILE_MAX_BYTES) return reply.code(413).send({ error: `Too big (${Math.round(body.length / 1048576)} MB; the limit is ${FILE_MAX_BYTES / 1048576} MB — HATCHABOT_FILE_MAX_MB).` });
     // The busy guard: an export or restore must not interleave with a write.
-    if (busyNow(t.agent, reply)) return reply;
+    if (refuseAgentWork(t.agent, reply)) return reply;
     const r = await home.upload(t.agent, t.rel, name, body, { overwrite: req.query.overwrite === '1', owned: (agentId) => ownedAgent(req, agentId) });
     return r.ok ? r.body : refusal(reply, r);
   });
@@ -155,7 +158,7 @@ export function registerFileRoutes(app: FastifyInstance, ctx: RouteContext): voi
       }
       // Hold the busy guard for the write: an export/migrate/restore that tars
       // or replaces this same volume must not interleave a torn edit.
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       const r = await core.save(agent, req.params.name, content);
       return r.ok ? r.body : refusal(reply, r);
     },

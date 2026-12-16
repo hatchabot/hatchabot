@@ -1,10 +1,11 @@
-import { readerHome, readerOptions } from './helpers/scriptEnv.js';
-import { describe, expect, it, vi } from 'vitest';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { fixtureBin, fixtureToolPath, readerHome, readerOptions, scriptEnv } from './helpers/scriptEnv.js';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { RENDER_SCRIPT, recoveryCheckScript } from '../src/orchestrator/memory/transcript.js';
+import { recoverContext, RENDER_SCRIPT, recoveryCheckScript } from '../src/orchestrator/memory/transcript.js';
+import { makeWorld, seedRunningAgent } from './support/world.js';
 import { testWorld } from './helpers/testWorld.js';
 
 // ---- the real in-container renderer, run against fixture transcripts --------
@@ -368,28 +369,50 @@ describe('every current conversation is current, wherever it is kept', () => {
 const OWNER = 'user-o';
 const H = { 'x-hatchabot-owner': OWNER };
 describe('the look at a recovery turn\'s process (in-container shell, HB-0887)', () => {
-  // Only /proc is read: nothing on the machine is changed.
-  const env = { PATH: '/usr/bin:/bin' };
-  const look = (proc: { pid: string; start: string }) => execFileSync('/bin/sh', ['-c', recoveryCheckScript(proc)], { env }).toString().trim();
-  const startOf = (pid: string) => execFileSync('/bin/sh', ['-c', `s=$(cat /proc/${pid}/stat); set -- \${s##*") "}; shift 19; echo $1`], { env }).toString().trim();
+  /**
+   * The container, made up: a private home it runs in, and on its PATH only a
+   * `cat` that serves the test's /proc/<pid>/stat records from it. The machine's
+   * own /proc, its processes and the checkout are never read: a busy runner
+   * missed a real child's running state, and a first process that does not reap
+   * kept its zombie past the test (HB-1706).
+   */
+  function container() {
+    const home = readerHome('hb-recovery-');
+    onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+    const bin = join(home, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'cat'), [
+      '#!/bin/sh',
+      'case "$1" in /proc/*/stat) f="$HOME/proc${1#/proc}" ;; *) echo "cat: only /proc/<pid>/stat here" >&2; exit 2 ;; esac',
+      '[ -f "$f" ] || { echo "cat: $1: No such file or directory" >&2; exit 1; }',
+      'IFS= read -r line < "$f"; printf \'%s\\n\' "$line"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+    /** A process's stat record: its name holds ") " as a name may, and its start time is field 22. */
+    const stat = (pid: string, state: string, start: string) => {
+      mkdirSync(join(home, 'proc', pid), { recursive: true });
+      writeFileSync(join(home, 'proc', pid, 'stat'), `${pid} (node (a) b) ${state} 1 ${pid} ${pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${start} 0 0\n`);
+    };
+    const look = (proc: { pid: string; start: string }) =>
+      execFileSync('/bin/sh', ['-c', recoveryCheckScript(proc)], { cwd: home, env: scriptEnv(home, bin, { TMPDIR: home }) }).toString().trim();
+    return { home, stat, look };
+  }
 
-  it.runIf(process.platform === 'linux')('says running while it runs; gone once it is a zombie, another process has its PID, or it is not there', async () => {
-    // A parent that never reaps its child, as a container's first process
-    // may not: the ended child is a zombie, which kill -0 still answers for.
-    const parent = spawn('/bin/sh', ['-c', 'sleep 0.3 & echo $!; exec sleep 5'], { env });
-    const exited = new Promise((r) => parent.once('exit', r));
-    try {
-      const pid = await new Promise<string>((r) => parent.stdout.once('data', (d) => r(String(d).trim())));
-      const proc = { pid, start: startOf(pid) };
-      expect(look(proc)).toBe('running');
-      expect(look({ pid, start: String(Number(proc.start) + 1) })).toBe('gone'); // its PID, another process's start
-      await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/stat`, 'utf8')).toMatch(/\) Z /), { timeout: 3000 });
+  it('says running while it runs; gone once it is a zombie, another process has its PID, or it is not there', () => {
+    const { home, stat, look } = container();
+    const proc = { pid: '4242', start: '7731' };
+    stat('4242', 'S', '7731');
+    expect(look(proc)).toBe('running');
+    stat('4242', 'R', '7731');
+    expect(look(proc)).toBe('running');
+    expect(look({ pid: '4242', start: '7732' })).toBe('gone'); // its PID, another process's start
+    for (const ended of ['Z', 'X', 'x']) { // a zombie (ended, not reaped: kill -0 still answers for it), or dead
+      stat('4242', ended, '7731');
       expect(look(proc)).toBe('gone');
-      parent.kill();
-      await exited;
-      await vi.waitFor(() => expect(existsSync(`/proc/${pid}`)).toBe(false), { timeout: 3000 });
-      expect(look(proc)).toBe('gone');
-    } finally { parent.kill(); }
+    }
+    rmSync(join(home, 'proc', '4242'), { recursive: true });
+    expect(look(proc)).toBe('gone'); // not there
+    expect(look({ pid: '4343', start: '7731' })).toBe('gone');
   });
 
   it('is only ever given numbers', () => {
@@ -406,7 +429,7 @@ async function world(state = 'RUNNING') {
   await provider.start(runtimeRef);
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Kitchen', slug: 'kitchen', state: state as any, aiProfileId: 'p1', hostId: 'h1', runtimeRef, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as any);
   const routes = await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
-  return { provider, f, routes };
+  return { provider, f, routes, store };
 }
 
 describe('GET /v1/agents/:id/transcript', () => {
@@ -445,11 +468,15 @@ describe('GET /v1/agents/:id/transcript', () => {
 });
 
 describe('POST /v1/agents/:id/recover-context', () => {
-  it('stages the lost conversations and starts a DETACHED, delivered recovery turn', async () => {
-    const { provider, f } = await world();
+  it('stages the lost conversations and starts a DETACHED, delivered recovery turn, taking the offer the page showed (resetAt): a newer reset recorded after the page read it stays offered (HB-1757)', async () => {
+    const { provider, f, store } = await world();
+    store.setContextReset('a1', { resetAt: '2026-09-20T09:00:00.000Z', lostMessages: 57 });
+    store.setContextReset('a1', { resetAt: '2026-09-21T18:00:00.000Z', lostMessages: 4 }); // after the page read the list
     provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 57 }) });
-    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/recover-context', headers: H });
+    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/recover-context', headers: H, payload: { resetAt: '2026-09-20T09:00:00.000Z' } });
     expect(res.statusCode).toBe(202);
+    // Was: taken with the one shown.
+    expect(store.getContextReset('a1')).toMatchObject({ resetAt: '2026-09-21T18:00:00.000Z', lostMessages: 4 });
     expect(res.json()).toMatchObject({ started: true, conversations: 1, messages: 57, file: expect.stringMatching(/^recovered\/chat-history-/) });
     const turn = provider.execLog.find((c) => c[0] === 'sh' && String(c[1]).includes('openclaw agent'));
     expect(turn?.[1]).toMatch(/nohup/);          // no exec timeout applies
@@ -490,13 +517,16 @@ describe('POST /v1/agents/:id/recover-context', () => {
     expect(asleep.json()).toMatchObject({ state: 'STOPPED' });
   });
 
-  it('includeLive is passed through to the renderer and named in the prompt', async () => {
-    const { provider, f } = await world();
+  it('includeLive is passed through to the renderer and named in the prompt; a resetAt that is no time is as none given, so the offer made as it began is taken (HB-1757, review 1)', async () => {
+    const { provider, f, store } = await world();
+    store.setContextReset('a1', { resetAt: '2026-09-21T18:00:00.000Z', lostMessages: 9 });
     provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 2, messages: 9 }) });
-    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/recover-context', headers: H, payload: { includeLive: true } });
+    // `0` compared as text is older than every reset: taken as given, it took none.
+    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/recover-context', headers: H, payload: { includeLive: true, resetAt: '0' } });
     expect(res.statusCode).toBe(202);
     const stage = provider.execLog.find((c) => c[0] === 'sh' && String(c[1]).includes("MODE='recover'"));
     expect(String(stage?.[1])).toContain("INCLUDE_LIVE='1'");
+    expect(store.getContextReset('a1')).toBeUndefined();
   });
 
   it('says so when the agent cannot be asked to read the staged file', async () => {
@@ -530,4 +560,23 @@ describe('POST /v1/agents/:id/recover-context', () => {
     expect(res.json()).toMatchObject({ started: false });
     expect(provider.execLog.some((c) => String(c[1]).includes('openclaw agent'))).toBe(false); // no turn started
   });
+});
+
+it('another history launcher reads the receipt after the first reply was lost', async () => {
+  const home = readerHome('history-launch-'), bin = fixtureBin(home, []);
+  const path = fixtureToolPath(bin, ['mkdir', 'nohup', 'sh', 'mktemp', 'cat', 'ln', 'rm', 'base64', 'sleep']);
+  writeFileSync(join(bin, 'openclaw'), '#!/bin/sh\necho delivered >> "$HOME/deliveries"\n', { mode: 0o700 });
+  const w = await makeWorld();
+  try {
+    const id = await seedRunningAgent(w);
+    w.provider.execShell = async (_ref, script) => {
+      if (script.includes("MODE='recover'")) return { code: 0, stdout: '{"messages":5}', stderr: '' };
+      return { code: 0, stdout: execFileSync('/bin/sh', ['-c', script], { cwd: home, env: scriptEnv(home, path, { TMPDIR: home }), encoding: 'utf8' }), stderr: '' };
+    };
+    const recover = () => recoverContext(w.provider, w.store.getAgent(id)!, { operationId: 'fixture-build' });
+    const first = await recover(), second = await recover();
+    expect(first.proc?.pid).toMatch(/^\d+$/);
+    expect(second.proc).toEqual(first.proc);
+    await vi.waitFor(() => expect(readFileSync(join(home, 'deliveries'), 'utf8')).toBe('delivered\n'));
+  } finally { await w.f.close(); rmSync(home, { recursive: true, force: true }); }
 });

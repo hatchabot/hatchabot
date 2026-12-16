@@ -1,3 +1,5 @@
+import { copyCoreLiveHelpers } from './helpers/runtimePinsFixture.js';
+import { pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -23,6 +25,16 @@ const healthy = () => ({
   ],
 });
 const IMAGE = { engine: 'none', baked: ['slack', 'discord', 'duckduckgo', 'brave'] };
+
+it('imports the candidate search helper in an isolated checkout without a linked source tree', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'hb-core-helper-'));
+  try {
+    mkdirSync(join(root, 'scripts'));
+    copyCoreLiveHelpers(root);
+    const isolated = await import(pathToFileURL(join(root, 'scripts/core-live-helpers.mjs')).href);
+    expect(isolated.judgePlugins(healthy(), RELIED_PLUGINS, { ...IMAGE, braveKey: true })).toEqual([]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 describe('which provider an agent should search with', () => {
   it('is the one its config names, else Brave with a key, else DuckDuckGo', () => {

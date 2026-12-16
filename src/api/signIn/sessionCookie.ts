@@ -1,4 +1,5 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { envSettings } from '../../config/envCatalog.js';
 import { isPublic } from '../trust.js';
 import { publicUrlWritten } from '../../orchestrator/reach/appAddress.js';
 
@@ -72,7 +73,7 @@ export function requestIsHttps(req: RequestLike, env: NodeJS.ProcessEnv = proces
   return false;
 }
 
-const managed = (env: NodeJS.ProcessEnv) => !!env.HATCHABOT_MANAGED_BY?.trim();
+const managed = (env: NodeJS.ProcessEnv) => !!envSettings.managedBy.read(env);
 
 /** One cookie's value from a raw `Cookie:` header (the first of that name). */
 export function cookieFromHeader(header: string | undefined, name: string): string | undefined {

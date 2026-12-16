@@ -139,6 +139,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.168.0`
 - **Code:** `src/orchestrator/lifecycle/reconcile.ts` — `applyReconcileRule`
 
+### A rebuild hook stops after about one minute
+
+- **Check:** The hook normally takes between one and five minutes. Look in the agent’s Setup log for a hook error reporting that the runtime lost the outcome.
+- **Cause:** The Docker client stopped waiting after 60 seconds. The hook’s own deadline was five minutes.
+- **Fix:** Upgrade so the client waits for the hook’s result. If Docker confirms the hook never started, the tracked rebuild retries once the runner is reachable. If it loses the result of an attempt, recovery skips that hook and records the interruption in Activity. Check which changes the hook made before requesting another rebuild.
+- **Fixed in:** — pending release (HB-1838).
+- **Code:** `src/orchestrator/provisioning/readiness.ts` — `runRebuildHook`. `src/orchestrator/provisioning/rebuild.ts` — `finishRebuild`.
+
+### A rebuild finishes, then a restart asks for another rebuild or reports a budget stop
+
+- **Check:** Open the agent’s **Alerts**. A held result write shows its outcome and **Try again**. The service journal shows the operation’s result-write error. A runtime.rebuilt event in the setup log says the runtime steps finished.
+- **Cause:** Recovery could queue the same rebuild again after the healthy state was saved. A late runtime reply could describe a later Stop as a budget pause. A rebuild could also clear work owed for a change accepted during its render.
+- **Fix:** For a held rebuild, resolve the reported write problem and choose **Try again**. Hatchabot keeps a recorded hook completion even if the final result write failed. If the hook's reply was lost, its client was signalled or its completion could not be saved, recovery skips the attempted hook. The agent's Activity records the unknown outcome. Check the hook’s effects before choosing **Rebuild** to run it again. A reinstated budget pause stops the replacement and leaves a rebuild owed for its next Start. If the container matches neither the predecessor nor the replacement, Activity records a failed rebuild. **Try again** rebuilds the agent on its saved volume. A release with this fix keeps the verified result, preserves a later Stop and applies settings accepted after the render on the next Start. For an agent built on an older release that missed a setting, use **Rebuild** when you want it running.
+- **Fixed in:** — pending release (HB-1665).
+- **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`. `src/orchestrator/provisioning/rebuild.ts` — `markRebuilt`. `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`.
+
 ### An agent restarts on its own: "its OpenClaw process quit on its own — killed for memory (exit 137)"
 - **Check:** the ↻ note on the agent and `runtime.self_restarted` in its Setup log; Resources shows cap hits for its container.
 - **Cause:** the container reached its memory cap. An OpenClaw 2026.9 gateway idles near 1 GB and peaks well above.
@@ -343,6 +359,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/orchestrator/apps/dataSourceLimits.ts` — `MAX_MOUNT_NAME`; `src/api/data/appRoutes.ts` — `'/v1/agents/:id/data-sources'`; `src/orchestrator/apps/dataSources.ts` — `MAX_MOUNT_NAME`; `src/api/agents/agentSecretRoutes.ts` — `'/v1/agents/:id/env'`; `src/orchestrator/transfer/template.ts` — `parseTemplate`
 
+### Adding a variable under Advanced → Extra credentials fails with an error (a 500) instead of "is already set", or an agent has 65 variables
+- **Symptom:** with a second writer on the same database (a second Hatchabot process on the data folder, or a script writing to it), adding a variable of a name the other writer had just added fails with an internal error, an agent ends with one variable over 64, or a Remove answers ok for a variable the other writer had already removed.
+- **Check:** Advanced → Extra credentials lists 65 variables, or the server log shows `UNIQUE constraint failed: agent_env.agent_id, agent_env.name` for the add. One Hatchabot process alone never runs anything between the add's last look and its insert, so with one process this is not the problem.
+- **Cause:** the add's last look at the name and the limit and its insert were two statements, and a Remove ignored what its delete found (HB-1754).
+- **Fix:** upgrade. Remove the extra variable (its template cannot be imported with 65), and add again any that failed. Since the fix the look and the insert are one statement: a name another writer added first answers 409 "is already set", the 65th is refused, and a Remove of a variable already gone answers "No such variable."
+- **Fixed in:** — (HB-1754, unreleased)
+- **Code:** `src/orchestrator/agentSecrets/envValues.ts` — `createEnvValues`; `src/store/agentEnvStore.ts` — `addAgentEnv`, `deleteAgentEnv`
+
 ### Two private repos with the same name are both data sources of one agent, and each sync swaps which one it holds
 - **Check:** Settings → Data lists two git sources with the same name (the last part of their addresses), and the agent's `~/.openclaw/<name>` holds whichever synced last.
 - **Cause:** both were added at almost the same moment (two tabs): the name check ran before each saved its deploy key, and neither saw the other.
@@ -398,3 +422,27 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade: such a value is refused when it is set, and an archive carrying one is refused on import with the variable's name. Remove that variable (Environment tab) and set it again without the NUL, then rebuild.
 - **Fixed in:** `v2.160.0` (#142)
 - **Code:** `src/domain/envPolicy.ts` — `envValueProblem`; `src/api/agents/agentSecretRoutes.ts` — `'/v1/agents/:id/env'`
+
+### The rebuild hook printed a credential in the agent's timeline
+
+- **Check:** look for a rebuild hook event at the time the hook printed its diagnostics. The same output went to the service log. Keep any exposed value private.
+- **Cause:** Hatchabot recorded the tail of the hook's output verbatim.
+- **Fix:** remove the credential dump from the hook and rotate the exposed credential. Upgrade to mask credentials in hook output and provider errors, including when an interrupted rebuild resumes. Long progress output can retain its final diagnostic. The service omits oversized records and hides older hook details in Activity.
+- **Fixed in:** — pending release (HB-1834).
+- **Code:** `src/orchestrator/provisioning/readiness.ts` — `runRebuildHook`; `src/orchestrator/provisioning/hookDiagnostics.ts` — `redactHookDetail`.
+
+### A rebuild or browser approval exposed a console identity
+
+- **Check:** On an older install, a hook that printed the gateway’s allow-list or a failed browser approval could put an owner or guest identity in Activity and the service journal. An interrupted setup could also leave a private `hatchabot-seed-*` directory containing `seed.sh` in the service account’s temporary directory.
+- **Cause:** The diagnostics kept identity-shaped text, and the service staged the seed on disk before starting Docker. A service kill could prevent cleanup.
+- **Fix:** Upgrade to mask identities and overlapping credential values before shortening new diagnostics and to stream the seed to the one-shot container. A device approval whose Docker output was cut short records “OpenClaw output was incomplete.” If the runner loses its connection during setup, a retry waits for Docker to confirm the earlier writer stopped. Restore the runner connection and retry. Once the old setup has stopped, remove its leftover staging directory. If someone could read an exposed identity, stop the affected agent and follow the [console identity disclosure steps](console-and-web-chat.md#console-membership-sync-exposes-owner-and-guest-identities-in-process-arguments). Existing journal entries and copies may still contain the old value.
+- **Fixed in:** — pending release (HB-1840).
+- **Code:** `src/orchestrator/provisioning/hookDiagnostics.ts` — `redactHookDetail`. `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`. `src/providers/localDockerProvider.ts` — `LocalDockerProvider`.
+
+### The gateway refuses its credential after a build
+
+- **Check:** on an agent using gateway token authentication, check the type of `gateway.auth.token` in its OpenClaw config without displaying the value. An affected config holds a JSON number. If initial setup failed before writing the config, look in the service log at the `error` field of `provision.failed` for the validator saying `gateway.auth.token` expected a string and received a number. The Setup log shows “Setting up the agent workspace failed.”
+- **Cause:** batching parsed a digits-only token as a number. Long values could also lose digits to rounding.
+- **Fix:** upgrade, then choose **Retry** in the agent’s settings if initial setup failed. For an existing agent, choose **Rebuild**. Both rerun the seed and write the credential as a string.
+- **Fixed in:** — pending release (HB-1835).
+- **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`, `batchConfigCommands`.

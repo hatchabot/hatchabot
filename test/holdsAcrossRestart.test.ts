@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { AppShutdown } from '../src/util/appShutdown.js';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -26,6 +27,7 @@ import { createAiSources } from '../src/orchestrator/sources/aiSources.js';
 import { rollbackMarkPath, takeRollbackMark } from '../src/store/rollbackMark.js';
 import { startCutOffDownloads } from '../src/orchestrator/transfer/transfer.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
+import { resumeBootOperations } from '../src/orchestrator/lifecycle/bootRecovery.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { forgetDmPolicy } from '../src/orchestrator/coordination/dmPolicyMemo.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -86,7 +88,7 @@ afterEach(async () => {
   for (const c of closers.splice(0)) await c();
 });
 
-function house(db = new Database(':memory:')): House {
+function house(db = new Database(':memory:'), shutdown?: AppShutdown): House {
   const provider = new MockProvider();
   const events: House['events'] = [];
   const boot = (): Life => {
@@ -94,7 +96,7 @@ function house(db = new Database(':memory:')): House {
     h.atStart?.(store);
     const flights = new Map<string, Promise<void>>();
     const settings = createAgentSettings({
-      store,
+      store, shutdown,
       providerFor: (hostId) => { if (hostId !== 'h1') throw new Error(`no host ${hostId}`); return provider; },
       trace: (agentId) => (event, detail) => { events.push({ agentId, event, detail }); },
       warn: () => {},
@@ -542,7 +544,7 @@ describe("a source's new default applied to the ticked agents, cut off by a rest
 });
 
 describe('a class edit', () => {
-  const fast = (store: Store, extra: { model?: string; memoryCap?: string } = { model: OTHER }) => {
+  const fast = (store: Store, extra: { model?: string; memoryCap?: string; swapAllowance?: string } = { model: OTHER }) => {
     store.upsertAgentClass({ id: 'c1', ownerId: OWNER, name: 'Fast', ...extra });
     return store.getAgentClass('c1')!;
   };
@@ -622,6 +624,231 @@ describe('a class edit', () => {
     expect(h.provider.memoryUpdates[0]).toMatchObject({ runtimeRef: a.ref });
     // And its own model, stored just before the restart, is on its runtime.
     expect(modelsSet(h.provider)).toEqual([`anthropic/${DEFAULT}`]);
+  });
+
+  it('applies an account cleanup’s committed limits while the original live class edit still waits (HB-1819)', async () => {
+    const h = house(), a = await h.agent('a1', 'Pond', 'user-pond'), { store, settings } = h.now;
+    const cls = fast(store, { model: OTHER, memoryCap: '8g' });
+    store.setAgentClassIf(a.id, null, cls.id);
+    await settings.resume();
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    settings.classes.classEditBegun(cls.id);
+    try {
+      expect(store.transact(() => settings.classes.detachClassIfDrifted(a.id))).toEqual({ detached: 'pending' });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(store.getAgent(a.id)?.classId).toBe(cls.id);
+      store.deleteLocalAccount(OWNER);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.provider.memoryUpdates.map(update => update.runtimeRef)).toEqual([a.ref]);
+      expect(store.agentHold(a.id, 'class-limits')).toBeUndefined();
+    } finally { settings.classes.classEditEnded(cls.id); }
+    await tick();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.provider.memoryUpdates).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retries a refused live decision after its class edit ends (HB-1819)', async () => {
+    const h = house(), a = await h.agent('a1'), { store, settings } = h.now;
+    const cls = fast(store, { model: OTHER, memoryCap: '4g' });
+    store.setAgentClassIf(a.id, null, cls.id);
+    await settings.resume();
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    settings.classes.classEditBegun(cls.id);
+    expect(store.transact(() => settings.classes.detachClassIfDrifted(a.id))).toEqual({ detached: 'pending' });
+    vi.spyOn(store, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    settings.classes.classEditEnded(cls.id);
+    await tick();
+    expect(store.agentHold(a.id, 'class-detach')).toBe(cls.id);
+    expect(settings.classes.classEditRefusal(cls)?.status).toBe(409);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.getAgent(a.id)?.classId).toBeUndefined();
+    expect(store.agentHold(a.id, 'class-detach')).toBeUndefined();
+    expect(settings.classes.classEditRefusal(cls)).toBeUndefined();
+    expect(h.provider.memoryUpdates.map(update => update.runtimeRef)).toEqual([a.ref]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['before', 'after'])('applies the new limits when a refused detach succeeds %s settings resume (HB-1819)', async when => {
+    const h = house(), { store } = h.now, agent = await h.agent('a1');
+    fast(store, { model: OTHER, memoryCap: '4g', swapAllowance: '3g' });
+    store.setAgentClassIf(agent.id, null, 'c1');
+    store.setAgentHold(agent.id, 'class-detach', 'c1');
+    h.atStart = fresh => { vi.spyOn(fresh, 'setAgentClassIf').mockImplementationOnce(() => { throw new Error('fixture disk full'); }); };
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const next = h.restart();
+    next.store.setAgentMemoryCap(agent.id, '6g');
+    vi.stubEnv('HATCHABOT_AGENT_SWAP', '1g');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const update = vi.spyOn(h.provider, 'updateMemory');
+    if (when === 'after') await next.settings.resume();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(next.store.getAgent(agent.id)?.classId).toBeUndefined();
+    if (when === 'before') {
+      expect(h.provider.memoryUpdates).toHaveLength(0);
+      await next.settings.resume();
+    }
+    expect(update.mock.calls).toEqual([[agent.ref, '6g', '1g']]);
+  });
+
+  it('stops retrying a cleared detach and a deleted agent, keeping the class busy until the last hold goes (HB-1819)', async () => {
+    const h = house(), { store } = h.now;
+    fast(store);
+    for (const [id, name] of [['a1', 'Kitchen'], ['a2', 'Garden']] as const) {
+      await h.agent(id, name);
+      store.setAgentClassIf(id, null, 'c1');
+      store.setAgentHold(id, 'class-detach', 'c1');
+    }
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const refused = vi.fn(() => { throw new Error('fixture disk full'); });
+    h.atStart = fresh => { vi.spyOn(fresh, 'setAgentClassIf').mockImplementation(refused); };
+    const next = h.restart();
+    await next.settings.resume();
+    expect(refused).toHaveBeenCalledTimes(2);
+    next.store.clearAgentHold('a1', 'class-detach');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(refused.mock.calls.slice(2)).toEqual([['a2', 'c1', null]]);
+    expect(next.store.getAgent('a1')?.classId).toBe('c1');
+    const cls = next.store.getAgentClass('c1')!;
+    const edit: ClassEdit = { cls, row: JSON.stringify(cls), name: 'Renamed', b: {} };
+    const apply = async () => next.settings.classes.writeClassEdit(edit, await next.settings.classes.checkEditMembers(edit), false, () => {});
+    expect(await apply()).toMatchObject({ status: 409 });
+    next.store.setAgentState('a2', 'DELETING');
+    next.store.setAgentState('a2', 'DELETED');
+    // A tombstone can still have its hold while the deletion cleanup finishes.
+    expect(next.store.agentHold('a2', 'class-detach')).toBe('c1');
+    const holds = vi.spyOn(next.store, 'agentHold');
+    await vi.advanceTimersByTimeAsync(10_000);
+    holds.mockClear();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(holds).not.toHaveBeenCalled();
+    expect(refused).toHaveBeenCalledTimes(3);
+    vi.mocked(next.store.setAgentClassIf).mockRestore();
+    expect(await apply()).toHaveProperty('later');
+    expect(next.store.getAgentClass('c1')?.name).toBe('Renamed');
+  });
+
+  it.each(['clear', 'delete', 'stop'] as const)('cancels the retry interval on %s (HB-1819)', async how => {
+    const h = house(), { store } = h.now;
+    await h.agent('a1');
+    fast(store);
+    store.setAgentClassIf('a1', null, 'c1');
+    store.setAgentHold('a1', 'class-detach', 'c1');
+    h.atStart = fresh => { vi.spyOn(fresh, 'setAgentClassIf').mockImplementation(() => { throw Error('fixture disk full'); }); };
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const next = h.restart();
+    expect(vi.getTimerCount()).toBe(1);
+    if (how === 'stop') next.settings.stop();
+    if (how === 'clear') next.store.clearAgentHold('a1', 'class-detach');
+    if (how === 'delete') { next.store.setAgentState('a1', 'DELETING'); next.store.setAgentState('a1', 'DELETED'); }
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(vi.getTimerCount()).toBe(0);
+    if (how === 'stop') expect(next.store.agentHold('a1', 'class-detach')).toBe('c1');
+  });
+
+  it.each(['match', 'foreign', 'moved'])('rechecks a refused %s member on retry (HB-1819)', async change => {
+    const h = house(), { store } = h.now;
+    await h.agent('a1', 'Garden', change === 'foreign' ? 'user-pond' : OWNER);
+    fast(store);
+    store.setAgentClassIf('a1', null, 'c1');
+    store.setAgentHold('a1', 'class-detach', 'c1');
+    h.atStart = fresh => { vi.spyOn(fresh, 'clearAgentHold').mockImplementationOnce(() => { throw Error('fixture disk full'); }); };
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const next = h.restart();
+    if (change === 'moved') next.store.setAgentClassIf('a1', 'c1', 'c2');
+    if (change === 'match') next.store.setAgentModel('a1', OTHER);
+    const refusal = next.settings.classes.classEditRefusal(next.store.getAgentClass('c1'));
+    if (change === 'match') expect(refusal?.status).toBe(409);
+    else expect(refusal).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(next.store.agentHold('a1', 'class-detach')).toBeUndefined();
+    expect(next.store.getAgent('a1')?.classId).toBe(change === 'match' ? 'c1' : change === 'moved' ? 'c2' : undefined);
+  });
+
+  it.each(['slow provider', 'resume during pass', 'shutdown during update', 'stop during rebuild', 'stop in limits queue'])('keeps one recovery pass during %s (HB-1819)', async scenario => {
+    const report = vi.fn();
+    const shutdown = new AppShutdown(report);
+    const h = house(undefined, shutdown), { store } = h.now;
+    fast(store, { model: OTHER, memoryCap: '4g' });
+    for (const [id, name] of [['a1', 'Garden'], ['a2', 'Pond']] as const) {
+      await h.agent(id, name);
+      store.setAgentClassIf(id, null, 'c1');
+      store.setAgentHold(id, 'class-detach', 'c1');
+    }
+    let allowFirst = false;
+    const attempts: string[] = [];
+    h.atStart = fresh => {
+      const set = fresh.setAgentClassIf.bind(fresh);
+      vi.spyOn(fresh, 'setAgentClassIf').mockImplementation((id, from, to) => {
+        attempts.push(id);
+        if (allowFirst && id === 'a1') return set(id, from, to);
+        throw Error('fixture disk full');
+      });
+    };
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const next = h.restart();
+    shutdown.stopServices({ settings: next.settings });
+    if (scenario !== 'resume during pass') await next.settings.resume();
+    allowFirst = true;
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const update = vi.spyOn(h.provider, 'updateMemory').mockImplementation(async () => wait);
+    if (scenario === 'stop during rebuild') next.flights.set('a1', wait);
+    const turn = scenario === 'stop in limits queue' ? next.settings.limits.inLimitsTurn('a1', async () => wait) : undefined;
+    let resumed: Promise<void> | undefined, draining: Promise<void> | undefined;
+    try {
+      await vi.advanceTimersByTimeAsync(10_000);
+      if (scenario === 'resume during pass') resumed = next.settings.resume();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(attempts).toEqual(['a1', 'a2', 'a1', 'a2']);
+      if (scenario === 'shutdown during update') {
+        expect(update).toHaveBeenCalledOnce();
+        let drained = false;
+        draining = shutdown.stop().then(() => { drained = true; });
+        await tick();
+        expect(drained).toBe(false);
+      } else if (turn || scenario === 'stop during rebuild') next.settings.stop();
+    } finally { next.flights.delete('a1'); release(); await turn; await resumed; await draining; }
+    await tick();
+    if (scenario === 'slow provider' || scenario === 'resume during pass') {
+      expect(update).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(attempts).toEqual(['a1', 'a2', 'a1', 'a2', 'a2']);
+    } else if (scenario === 'shutdown during update') expect(report).not.toHaveBeenCalled();
+    else expect(update).not.toHaveBeenCalled();
+  });
+
+  it('a retry awaiting a rebuild leaves the limits slot free for another recovered member (HB-1819)', async () => {
+    const h = house(), { store } = h.now;
+    fast(store, { model: OTHER, memoryCap: '4g' });
+    const agents = [await h.agent('a1'), await h.agent('a2', 'Pond')];
+    for (const { id } of agents) {
+      store.setAgentClassIf(id, null, 'c1');
+      store.setAgentHold(id, 'class-detach', 'c1');
+    }
+    h.atStart = fresh => {
+      const refuse = () => { throw Error('fixture disk full'); };
+      vi.spyOn(fresh, 'setAgentClassIf').mockImplementationOnce(refuse).mockImplementationOnce(refuse);
+    };
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const next = h.restart();
+    await next.settings.resume();
+    let release!: () => void;
+    next.flights.set('a1', new Promise<void>(resolve => { release = resolve; }));
+    try {
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.provider.memoryUpdates.map(update => update.runtimeRef)).toEqual([agents[1]!.ref]);
+    } finally { next.flights.delete('a1'); release(); }
+    await tick();
+    expect(h.provider.memoryUpdates.map(update => update.runtimeRef)).toEqual([agents[1]!.ref, agents[0]!.ref]);
   });
 
   it("HB-0839 review: the limits of the agents a restart took out of their class go on one at a time, as before", async () => {
@@ -1138,7 +1365,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     closers.push(() => w.f.close());
     clearBusy(id); // the first process's hold on it went with it
     // What src/index.ts does first: the record judged by its container.
-    await reconcileAgents(w.store, w.providers, () => {});
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
     expect(w.store.getAgent(id)?.state).toBe('STOPPED');
     // A budget pass (one runs at once when a budget changes).
     const pass = await send(w, 'PUT', `/v1/agents/${id}/budget`, { usd: null });
@@ -1167,7 +1394,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     w = await crashWorld(w);
     closers.push(() => w.f.close());
     clearBusy(id); // the first process's hold on it went with it
-    await reconcileAgents(w.store, w.providers, () => {});
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
     expect(w.store.getAgent(id)?.state).toBe('STOPPED');
     const pass = await send(w, 'PUT', `/v1/agents/${id}/budget`, { usd: null });
     expect(pass.statusCode, pass.body).toBe(200);
@@ -1241,7 +1468,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect(w.store.listEvents([id], 50).filter((e) => e.event === 'op.start_failed')).toEqual([]);
   });
 
-  it('HB-1445: a bulk switch with "recover after", cut off once its rebuild had made the new container: the boot finishes the rebuild, then the recovery runs, on the new source', async () => {
+  it.each(['started', 'verified', 'succeeded'])('HB-1445: a bulk switch cut off at %s recovers its conversation once on the new source', async step => {
     let w = await makeWorld();
     closers.push(() => w.f.close());
     w.store.insertAIProfile({ id: 'p2', ownerId: OWNER, name: 'Other key', vendor: 'anthropic', kind: 'api_key', model: DEFAULT, secretRef: 'ai/p2', createdAt: 'now' });
@@ -1252,18 +1479,71 @@ describe('through the routes, as src/index.ts starts them', () => {
     w.store.setAgentState(id, 'REBUILDING');
     recordApplied(w.store, id);
     expect(w.store.getAgent(id)).toMatchObject({ aiProfileId: 'p2', appliedProfileId: 'p2' });
-    const op = beginOperation(quietOperations(w.store), 'rebuild', id, { checkpoint: false, was: {}, recoverOn: 'p2' });
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, { buildRevision: 'replacement', checkpoint: false, was: {}, recoverOn: 'p2' });
+    const runtime = w.provider.runtimes.get(w.store.getAgent(id)!.runtimeRef!)!;
+    runtime.spec.buildRevision = 'replacement';
+    op.step('replacing', { replacementRef: runtime.instanceRef });
+    if (step !== 'started') {
+      w.store.setAgentState(id, 'RUNNING');
+      op.step('rebuilt', { rebuildOutcome: 'Rebuilt.', contextPending: true });
+      if (step === 'succeeded') op.done('Rebuilt.');
+    }
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     w = await restartWorld(w);
     closers.push(() => w.f.close());
     w.provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
+    w.provider.shellAnswers.set('launchRecordedRecovery', { code: 0, stderr: '', stdout: 'hatchabot-recovery 41 99' });
     await w.routes!.resumeOperations();
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'succeeded' });
     const recovered = () => w.provider.execLog.find((c) => c[0] === 'sh' && String(c[1]).includes("MODE='recover'"));
     await settle(() => recovered() !== undefined);
     // Was: the rebuild was finished, and the recovery its switch asked for never came.
     expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', aiProfileId: 'p2', appliedProfileId: 'p2' });
+    expect(w.store.getOperation(op.id)?.params.contextTaken).toBe(true);
+    await w.routes!.resumeOperations();
+    expect(w.provider.execLog.filter(c => c[0] === 'sh' && String(c[1]).includes("MODE='recover'"))).toHaveLength(1);
     expect(String(recovered()?.[1])).toContain("INCLUDE_LIVE='1'");
+  });
+
+  it('reopens SQLite after the history claim and before staging makes its first provider call', async () => {
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    recordApplied(w.store, id);
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, { recoverOn: 'p1' });
+    op.step('rebuilt', { rebuildOutcome: 'Rebuilt.', contextPending: true });
+    op.done('Rebuilt.');
+    w.store.updateOperation(op.id, { bootId: 'older' });
+    const dir = mkdtempSync(join(tmpdir(), 'history-claim-'));
+    const file = join(dir, 'cut.sqlite');
+    const shell = w.provider.execShell.bind(w.provider);
+    let cut = false;
+    const staging = vi.spyOn(w.provider, 'execShell').mockImplementation(async (...args) => {
+      if (args[1].includes("MODE='recover'")) {
+        await w.db!.backup(file);
+        cut = true;
+        throw new Error('fixture worker ended before staging');
+      }
+      return shell(...args);
+    });
+    try {
+      await w.routes!.resumeOperations();
+      await vi.waitFor(() => expect(cut).toBe(true));
+      staging.mockRestore();
+      const db = new Database(file);
+      const app = testWorld({ store: new Store(db), machine: w });
+      const routes = await app.register();
+      try {
+        w.provider.execResponses.set('sh', { code: 0, stderr: '', stdout: '{"messages":5}' });
+        await routes.resumeOperations();
+        await vi.waitFor(() => expect(w.provider.execLog.filter(c => c[1]?.includes('openclaw agent --agent') && c[1]?.includes('--deliver'))).toHaveLength(1));
+        expect(app.store.getOperation(op.id)?.params.contextPending).toBe(true);
+        w.provider.shellAnswers.set('launchRecordedRecovery', { code: 0, stderr: '', stdout: 'hatchabot-recovery 41 99' });
+        await routes.resumeOperations();
+        await vi.waitFor(() => expect(app.store.getOperation(op.id)?.params.contextTaken).toBe(true));
+        expect(app.store.getOperation(op.id)?.params).toMatchObject({ contextPending: false, contextTaken: true });
+      } finally { await routes.stop(); await app.f.close(); db.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('HB-1445: switched again since, or a rebuild that did not finish: no recovery', async () => {
@@ -1274,7 +1554,10 @@ describe('through the routes, as src/index.ts starts them', () => {
     // Switched back to p1 after its rebuild for p2 began.
     const back = await seedRunningAgent(w);
     w.store.setAgentState(back, 'REBUILDING');
-    const op = beginOperation(quietOperations(w.store), 'rebuild', back, { checkpoint: false, was: {}, recoverOn: 'p2' });
+    const op = beginOperation(quietOperations(w.store), 'rebuild', back, { buildRevision: 'replacement', checkpoint: false, was: {}, recoverOn: 'p2' });
+    const runtime = w.provider.runtimes.get(w.store.getAgent(back)!.runtimeRef!)!;
+    runtime.spec.buildRevision = 'replacement';
+    op.step('replacing', { replacementRef: runtime.instanceRef });
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     // Its container not up: the rebuild is not finished here.
     const down = await seedRunningAgent(w, { id: 'a2', name: 'Garden', slug: 'garden', accountId: 'gardenbot' });
@@ -1331,6 +1614,247 @@ describe('through the routes, as src/index.ts starts them', () => {
     // Was: the rebuild ran again, and the recovery chained to it in the first process's memory never came.
     expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', aiProfileId: 'p2', appliedProfileId: 'p2' });
     expect(String(recovered()?.[1])).toContain("INCLUDE_LIVE='1'");
+  });
+
+  // HB-1763 (2): a bulk switch onto a Claude plan, for a model with an OpenClaw
+  // minimum, judges the image its rebuild lands on (the fleet default here) and
+  // hands the id it read to the rebuild, kept on its operation. The fleet
+  // default tag moved after the switch was written and before the rebuild ran
+  // (it waited its turn, or Hatchabot restarted first): the rebuild judges the
+  // image it would land on again, and one that cannot run the model is
+  // refused as at render, the old container left running. One that can is
+  // rebuilt. Before, the rebuild was built on the moved image, which no check
+  // had judged.
+  it.each([
+    ['cannot run it', 'waited its turn'], ['can run it', 'waited its turn'], ['cannot run it', 'a restart came first'],
+  ] as const)('HB-1763: a switch onto a Claude plan whose fleet default image moved before its rebuild ran, to one that %s (%s)', async (moved, how) => {
+    let w = await makeWorld();
+    closers.push(() => w.f.close());
+    w.store.insertAIProfile({ id: 'p2', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: OPUS55, secretRef: 'ai/p2', createdAt: 'now' });
+    await w.secrets.put('ai/p2', 'made-up-setup-token');
+    w.provider.tags = [{ tag: w.provider.image, imageId: 'image-judged', openclawVersion: '2026.9.8' }];
+    // Its own id: a refusal at render is kept in this process by agent id (renderRefusals.ts), and
+    // another test's 'a1' must not start from this one's.
+    const tag = `${moved === 'can run it' ? 'can' : 'cannot'}-${how === 'a restart came first' ? 'restart' : 'turn'}`;
+    const id = await seedRunningAgent(w, { id: `pantry-${tag}`, name: 'Pantry', slug: `pantry-${tag}`, accountId: `pantrybot-${tag}` });
+    w.store.setAgentApplied(id, 'p1', DEFAULT); // what its container was made with
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    // Telegram as the rebuild asks it: nothing reaches the real one.
+    vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (URL.canParse(u) && new URL(u).hostname === 'api.telegram.org') return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: 'Kitchen', username: 'kitchenbot' } }), { status: 200 });
+      throw new Error(`no network in tests: ${u}`);
+    });
+    closers.push(async () => { vi.unstubAllGlobals(); });
+    const first = w.routes!.services.lifecycle.queue;
+    const atOnce = first.atOnce();
+    first.setAtOnce(0);
+    // The first process's queue, once it is gone, is never let go: its rebuild waiting there would
+    // run in this test process beside the next one's (the agents' busy flags are process-wide).
+    let restarted = false;
+    try {
+      const res = await send(w, 'POST', '/v1/ai-profiles/p2/adopt-agents', { apply: [id], rebuild: true });
+      expect(res.json()).toMatchObject({ switched: 1, rebuilding: 1 });
+      const [op] = w.store.listOperations([id]);
+      expect(op).toMatchObject({ kind: 'rebuild', status: 'queued', params: { judgedImage: { image: null, imageId: 'image-judged' } } });
+      w.provider.tags = [{ tag: w.provider.image, imageId: 'image-moved', openclawVersion: moved === 'can run it' ? '2026.9.9' : '2026.9.6' }];
+      const provisions = vi.spyOn(w.provider, 'provision');
+      if (how === 'a restart came first') {
+        w.store.updateOperation(op!.id, { bootId: 'an-earlier-boot' }); // its process ended
+        restarted = true;
+        w = await crashWorld(w);
+        closers.push(() => w.f.close());
+        await w.routes!.resumeOperations();
+      } else first.setAtOnce(atOnce);
+      await w.routes!.services.lifecycle.queue.inFlight(id);
+      if (moved === 'can run it') {
+        expect(provisions).toHaveBeenCalledTimes(1);
+        expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', aiProfileId: 'p2', appliedProfileId: 'p2' });
+        expect(w.store.getOperation(op!.id)).toMatchObject({ status: 'succeeded' });
+        return;
+      }
+      // Was: rebuilt on the moved image, where Anthropic refuses every message.
+      expect(provisions).not.toHaveBeenCalled();
+      expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', runtimeRef: ref, aiProfileId: 'p2', appliedProfileId: 'p1' });
+      expect((await w.provider.status(ref)).phase).toBe('running');
+      expect(w.store.getOperation(op!.id)).toMatchObject({ status: 'failed', outcome: expect.stringMatching(/changed after its source switch was checked: claude-opus-5-5 needs OpenClaw 2026\.9\.7 or newer.*It keeps running as it was/) });
+      // The moved image's version, said as the image's: the agent still runs its old container (review 1, #6).
+      expect(w.store.getOperation(op!.id)?.outcome).toMatch(/and the image it would be rebuilt on runs 2026\.9\.6/);
+      expect(w.store.getOperation(op!.id)?.outcome).not.toMatch(/this agent runs/);
+      const failed = w.store.listEvents([id], 50).find((e) => e.event === 'rebuild.failed');
+      expect(failed?.detail).toMatchObject({ imageMoved: true, keptAs: 'RUNNING' });
+    } finally { if (!restarted) first.setAtOnce(atOnce); }
+  });
+
+  // HB-1763 review 1: the end of a budget resume's rebuild is judged in the
+  // process by a check that does not outlive it. A restart once the rebuilt
+  // container answered (in its steps after health), or while its end was
+  // stopping it again, left it to the boot: marked RUNNING over its budget
+  // until the next pass, or FAILED ("tap Retry") with its pause in force and
+  // Retry there to run it. The boot judges it again: its pause in force, it
+  // ends STOPPED with the pause open; its budget still raised, it runs.
+  it.each([
+    ['in its steps after health', 'lowered again'], ['in its steps after health', 'still raised'], ['in its stop again', 'lowered again'],
+  ] as const)("HB-1763: a budget resume's rebuild cut off by a restart %s, its budget %s", async (when, budget) => {
+    let w = await makeWorld();
+    closers.push(() => w.f.close());
+    const tag = `${when === 'in its stop again' ? 'stop' : 'steps'}-${budget === 'still raised' ? 'raised' : 'lowered'}`;
+    const id = await seedRunningAgent(w, { id: `larder-${tag}`, name: 'Larder', slug: `larder-${tag}`, accountId: `larderbot-${tag}` });
+    const owner = w.store.getAgent(id)!.ownerId;
+    const tz = machineTz(), month = monthKey(Date.now(), tz), at = new Date().toISOString();
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (URL.canParse(u) && new URL(u).hostname === 'api.telegram.org') return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: 'Larder', username: 'larderbot' } }), { status: 200 });
+      throw new Error(`no network in tests: ${u}`);
+    });
+    closers.push(async () => { vi.unstubAllGlobals(); });
+    // Paused by its budget, a rebuild owed; its budget raised: the pass resumes it by that rebuild.
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.setAgentWebOnly(id, true); // rebuilt with no chat app
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), tz), 25]]));
+    w.store.setBudget(id, owner, 20, 'pause', at);
+    w.store.addBudgetPause(id, month, id, at);
+    w.store.setRebuildOnStart(id, at);
+    w.store.setBudget(id, owner, 100, 'pause', at);
+    const start = w.provider.start.bind(w.provider), stop = w.provider.stop.bind(w.provider);
+    const started: string[] = [];
+    const reached = gate();
+    // The rebuild's new container starts and answers; its budget is lowered then (or not).
+    w.provider.start = async (r) => {
+      await start(r);
+      started.push(r.split('#')[0]!);
+      if (budget === 'lowered again') w.store.setBudget(id, owner, 20, 'pause', new Date(Date.now() + 1_000).toISOString());
+      // The process ends here, in its steps after health; or later, in its end's stop of it.
+      if (when === 'in its steps after health') { reached.open(); await new Promise(() => {}); }
+    };
+    w.provider.stop = async (r) => {
+      await stop(r);
+      if (started.includes(r.split('#')[0]!)) { reached.open(); await new Promise(() => {}); }
+    };
+    const pass = w.routes!.services.usage.budgets.runPass({ record: false });
+    void pass.catch(() => undefined);
+    await reached.held;
+    w.provider.start = start;
+    w.provider.stop = stop;
+    const [op] = w.store.listOperations([id]).filter((o) => o.kind === 'rebuild');
+    expect(op).toMatchObject({ status: 'running', params: { was: { state: 'STOPPED' }, budgetResume: true } });
+    expect(w.store.getAgent(id)?.state).toBe('REBUILDING');
+    const rebuiltRef = started[0]!;
+    expect((await w.provider.status(rebuiltRef)).phase).toBe(when === 'in its stop again' ? 'stopped' : 'running');
+    w.store.updateOperation(op!.id, { bootId: 'an-earlier-boot' }); // its process ended
+    w = await crashWorld(w);
+    closers.push(() => w.f.close());
+    clearBusy(id); // the first process's hold on it went with it
+    await w.routes!.resumeOperations();
+    await settle(() => w.store.getOperation(op!.id)?.status !== 'running');
+    const after = w.store.getAgent(id)!;
+    const called = w.store.listEvents([id], 50).find((e) => e.event === 'budget.resume_called_off');
+    if (budget === 'still raised') {
+      expect(after).toMatchObject({ state: 'RUNNING', runtimeRef: rebuiltRef });
+      expect(w.store.getOperation(op!.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringMatching(/and it is running/) });
+      expect(called).toBeUndefined();
+      return;
+    }
+    // Was: RUNNING over its budget until the next pass (its steps), or FAILED, "tap Retry" (its stop).
+    expect(after).toMatchObject({ state: 'STOPPED', runtimeRef: rebuiltRef });
+    expect((await w.provider.status(rebuiltRef)).phase).toBe('stopped');
+    expect(w.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', pausedAt: at });
+    expect(w.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    expect(called?.detail).toMatchObject({ stopped: true, rebuilt: true, afterRestart: true });
+    expect(eventLabel('budget.resume_called_off', called!.detail)).toMatch(/as its rebuild ended, and it was stopped again: its budget pause is in force again/);
+    expect(w.store.listEvents([id], 50).map((e) => e.event)).not.toContain('budget.resumed');
+    if (when === 'in its steps after health') {
+      expect(w.store.getOperation(op!.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringMatching(/rest of its rebuild ran again, and it was stopped again: its budget pause is in force again/) });
+      expect(after.rebuildOnStart).toBeUndefined();
+    } else {
+      // Its steps after health may not all have run: its next start is the rebuild again.
+      expect(w.store.getOperation(op!.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringMatching(/its budget pause is in force again, so it stays stopped, and it is rebuilt at its next start/) });
+      expect(after.rebuildOnStart).toBeDefined();
+    }
+  });
+
+  // HB-1763 review 2: the boot judges only a budget resume's rebuild, as
+  // its operation records it (`budgetResume`). An owner's Rebuild of an agent
+  // its budget paused is not one: cut off by a restart in its steps, it ends
+  // RUNNING, as it would have in the process, and the next pass pauses it
+  // again; nothing says its pause is "in force again" or a start was "called
+  // off". Before, any stopped agent's rebuild was judged and worded as a
+  // resume. And a pause recorded over an agent stopped by hand stays out of
+  // the judgment, which keeps an owner's own Start running: shown on an
+  // operation as an older release wrote it, with no `budgetResume` (this
+  // release writes false for an owner's Start), where only the agent's state
+  // when it was asked tells a resume apart.
+  it.each([
+    ["an owner's Rebuild of an agent its budget paused", 'rebuild'],
+    ["an owner's Start, its operation an older release's, over a pause recorded after a hand stop", 'start'],
+  ] as const)('HB-1763: %s, cut off by a restart in its steps after health, runs on for the next pass', async (_said, how) => {
+    let w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w, { id: `scullery-${how}`, name: 'Scullery', slug: `scullery-${how}`, accountId: `scullerybot-${how}` });
+    const owner = w.store.getAgent(id)!.ownerId;
+    const tz = machineTz(), month = monthKey(Date.now(), tz), at = new Date().toISOString();
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+      const u = String(url instanceof Request ? url.url : url);
+      if (URL.canParse(u) && new URL(u).hostname === 'api.telegram.org') return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true, first_name: 'Scullery', username: 'scullerybot' } }), { status: 200 });
+      throw new Error(`no network in tests: ${u}`);
+    });
+    closers.push(async () => { vi.unstubAllGlobals(); });
+    // Stopped, its budget reached and staying so.
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.setAgentWebOnly(id, true); // rebuilt with no chat app
+    w.store.setCostDays(id, new Map([[dayKey(Date.now(), tz), 25]]));
+    w.store.setBudget(id, owner, 20, 'pause', at);
+    const start = w.provider.start.bind(w.provider);
+    const started: string[] = [];
+    const reached = gate();
+    // The rebuild's new container starts and answers; the process ends in its steps after health.
+    w.provider.start = async (r) => { await start(r); started.push(r.split('#')[0]!); reached.open(); await new Promise(() => {}); };
+    const queue = w.routes!.services.lifecycle.queue;
+    const atOnce = queue.atOnce();
+    let restarted = false;
+    try {
+      if (how === 'rebuild') {
+        w.store.addBudgetPause(id, month, id, at); // paused by its budget; a Rebuild does not end that
+        expect((await send(w, 'POST', `/v1/agents/${id}/rebuild`, {})).statusCode).toBe(202);
+      } else {
+        // Stopped by hand, a rebuild owed; its owner's Start queues it. While it waits, a pass records
+        // the budget's pause over the agent stopped by hand (alreadyStopped).
+        w.store.setRebuildOnStart(id, at);
+        queue.setAtOnce(0);
+        const res = await send(w, 'POST', `/v1/agents/${id}/start`);
+        expect(res.json(), res.body).toMatchObject({ rebuilding: true });
+        w.store.addBudgetPause(id, month, id, new Date(Date.now() + 1_000).toISOString(), undefined, { alreadyStopped: true });
+        queue.setAtOnce(atOnce);
+      }
+      await reached.held;
+      w.provider.start = start;
+      const [op] = w.store.listOperations([id]).filter((o) => o.kind === 'rebuild');
+      expect(op).toMatchObject({ status: 'running', params: { was: { state: 'STOPPED' }, budgetResume: false } });
+      if (how === 'start') {
+        const { budgetResume: _b, ...older } = op!.params as Record<string, unknown>;
+        w.store.updateOperation(op!.id, { params: older }); // as an older release wrote it
+      }
+      expect(w.store.getAgent(id)?.state).toBe('REBUILDING');
+      const rebuiltRef = started[0]!;
+      w.store.updateOperation(op!.id, { bootId: 'an-earlier-boot' }); // its process ended
+      restarted = true;
+      w = await crashWorld(w);
+      closers.push(() => w.f.close());
+      clearBusy(id); // the first process's hold on it went with it
+      await w.routes!.resumeOperations();
+      await settle(() => w.store.getOperation(op!.id)?.status !== 'running');
+      // Was: STOPPED, its operation saying its budget pause is in force again and a start called off.
+      expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', runtimeRef: rebuiltRef });
+      expect(w.store.getOperation(op!.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringMatching(/rest of its rebuild ran again, and it is running/) });
+      expect(w.store.listEvents([id], 50).map((e) => e.event)).not.toContain('budget.resume_called_off');
+      // The pause is the next pass's to judge, as it was.
+      expect(w.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', ...(how === 'start' ? { alreadyStopped: true } : {}) });
+      expect(w.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    } finally { if (!restarted) queue.setAtOnce(atOnce); }
   });
 
   it('HB-0833: a start cut off after it recorded RUNNING: the next process does what follows a start for what is owed on the record', async () => {
@@ -1789,7 +2313,7 @@ describe('through the routes, as src/index.ts starts them', () => {
   // next process's reconcile finds it running with its pause still open;
   // the next pass stopped it again. Its Start is kept before the runtime is
   // asked, and that pass settles it against the runtime first.
-  it.each(['running', 'not seen'] as const)('keeps an owner Start whose container started before the process ended, its runtime %s at the next pass', async seen => {
+  it.each(['running', 'not seen'] as const)('keeps an owner Start whose container started before the process ended, its runtime %s at the boot and the next pass', async seen => {
     vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-14T12:00:00Z') });
     onTestFinished(() => { vi.useRealTimers(); });
     const w = await makeWorld();
@@ -1814,11 +2338,12 @@ describe('through the routes, as src/index.ts starts them', () => {
     closers.push(() => next.f.close());
     expect(next.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
     expect(next.store.agentHold(id, 'owner-start')).toBeDefined();
-    await reconcileAgents(next.store, next.providers, () => {});
+    await reconcileAgents(next.store, next.providers, () => {}, { markedRunning: () => {} });
     expect(next.store.getAgent(id)?.state).toBe('RUNNING');
+    // Seen at the boot, it is settled there (HB-1717); not seen, it is kept for the pass.
+    if (seen === 'not seen') vi.spyOn(next.provider, 'status').mockResolvedValue({ phase: 'unknown' });
     await next.routes!.resumeOperations();
     const stop = vi.spyOn(next.provider, 'stop');
-    if (seen === 'not seen') vi.spyOn(next.provider, 'status').mockResolvedValue({ phase: 'unknown' });
     await next.routes!.services.usage.budgets.runPass({ record: false });
     expect(stop).not.toHaveBeenCalled();
     if (seen === 'running') {
@@ -1861,8 +2386,11 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect((await w.provider.status(ref)).phase).toBe('running');
     const next = await crashWorld(w);
     closers.push(() => next.f.close());
-    await reconcileAgents(next.store, next.providers, () => {});
+    await reconcileAgents(next.store, next.providers, () => {}, { markedRunning: () => {} });
+    // Its runtime not seen at the boot: the hold is kept for the pass (HB-1717).
+    const status = vi.spyOn(next.provider, 'status').mockResolvedValue({ phase: 'unknown' });
     await next.routes!.resumeOperations();
+    status.mockRestore();
     // Its owner restores a snapshot into the running container (as snapshots.ts records one).
     const op = beginOperation(createOperationRecorder(next.store, () => {}), 'restore-snapshot', id, { snapshotId: 'snap-1', label: 'Before the trip' });
     op.done('Restored the snapshot.');
@@ -1900,7 +2428,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     const next = await crashWorld(w);
     closers.push(() => next.f.close());
     expect(next.store.getAgent(id)?.state).toBe('STOPPED');
-    await reconcileAgents(next.store, next.providers, () => {});
+    await reconcileAgents(next.store, next.providers, () => {}, { markedRunning: () => {} });
     await next.routes!.resumeOperations();
     const stop = vi.spyOn(next.provider, 'stop');
     await next.routes!.services.usage.budgets.runPass({ record: false });
@@ -1956,6 +2484,118 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect(stop).toHaveBeenCalledWith(ref);
     expect(w.store.getBudgetPause(id, month)?.resumedBy).toBeUndefined();
     expect(w.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause' });
+  });
+
+  /**
+   * The boot's pass with every step a stub (HB-1717 review 1): the settle of
+   * the owners' Starts as `settle` says, `running` the agents listed, each
+   * owing what follows a start (`owed`, every one unless it says), `marked`
+   * the agents a reconcile marked running before the pass, `pending` those
+   * with an app install waiting; what the pass did, in order.
+   */
+  function bootPass(settle: () => Promise<string[]>, agents: Agent[], opts: { marked?: string[]; owed?: (a: Agent) => boolean; pending?: string[] } = {}) {
+    const did: string[] = [];
+    const byId = new Map(agents.map((a) => [a.id, a]));
+    const run = resumeBootOperations({
+      store: { listAllActiveAgents: () => [...byId.values()], agentHolds: () => [], listAppPendingAgents: () => opts.pending ?? [], getAgent: (id: string) => byId.get(id) } as never,
+      bootUpWait: { tries: 1, everyMs: 0, sleep: async () => {}, stopped: () => false },
+      logError: (_detail, message) => { did.push(`error: ${message}`); },
+      settleOwnerStarts: async () => { did.push('settle'); return settle(); },
+      recordCutOffPauses: () => { did.push('cut-off pauses'); },
+      resumePendingJoins: () => {}, resumeContacts: () => {},
+      startOperations: () => { did.push('operations'); return { all: Promise.resolve(), settledFor: async () => {} }; },
+      resumeSettings: async () => {}, resumeKnockDoors: () => {}, handoversCutOff: () => {},
+      afterStart: {
+        owedAfterStart: opts.owed ?? (() => true),
+        resumeOwedStart: async (a) => { did.push(`after start ${a.id}`); },
+        resumeMarkedStart: async (a) => { did.push(`all after start ${a.id}`); },
+        holdForPass: () => () => {},
+        runWaitingAppWhenUp: async (a) => { did.push(`waiting app when up ${a.id}`); },
+      },
+      resumeDocs: async () => {}, resumeAnsweredSteps: async () => {}, runPendingApp: async (id) => { did.push(`waiting app ${id}`); },
+    }, opts.marked);
+    return { did, byId, run };
+  }
+  const bootAgent = (id: string, state: Agent['state']): Agent => ({ id, ownerId: OWNER, name: id, slug: id, state, aiProfileId: 'p1', hostId: 'h1', runtimeRef: `ref-${id}`, persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as Agent);
+
+  // A settle that fails (a store error) is logged, and the rest of the boot's
+  // pass runs: the cut-off pauses and the operations a restart cut off.
+  // Before, it rejected the pass at its first line, and nothing was resumed.
+  it('runs the rest of the boot when settling the owners\' Starts fails (HB-1717 review 1 #3b)', async () => {
+    const { did, run } = bootPass(async () => { throw new Error('made-up store error'); }, []);
+    await run;
+    expect(did).toEqual(['settle', "error: owners' Starts cut off could not be settled", 'cut-off pauses', 'operations']);
+  });
+
+  // Which running agents owe what follows a start is read before the
+  // settle's wait (index.ts hands a reconcile's later marks on itself); an
+  // agent the settle marked running, stopped when that was read, is added.
+  it('owes what follows a start to an agent the boot\'s settle marked running, read before the settle waits (HB-1717 review 1 #2)', async () => {
+    let read!: () => void;
+    const reading = new Promise<void>((resolve) => { read = resolve; });
+    const agents = [bootAgent('found-running', 'RUNNING'), bootAgent('started-by-hand', 'STOPPED'), bootAgent('marked-meanwhile', 'STOPPED')];
+    let pass!: ReturnType<typeof bootPass>;
+    pass = bootPass(async () => {
+      await reading;
+      // A reconcile marks one running while the settle waits; the settle marks another.
+      pass.byId.set('marked-meanwhile', { ...pass.byId.get('marked-meanwhile')!, state: 'RUNNING' });
+      pass.byId.set('started-by-hand', { ...pass.byId.get('started-by-hand')!, state: 'RUNNING' });
+      return ['started-by-hand'];
+    }, agents);
+    read();
+    await pass.run;
+    // The one the settle marked has all of it, as its Start would have (HB-1756).
+    expect(pass.did.filter((d) => d.includes('after start')).sort()).toEqual(['after start found-running', 'all after start started-by-hand']);
+  });
+
+  // HB-1717 (3): the same Start cut off by the restart is settled by the
+  // boot, after the first reconcile and before the starts operations still
+  // owe, against the runtime as it is then: up, recorded as its owner's (the
+  // pause ended as theirs, the hold gone) with no budget pass; stopped, only
+  // the hold goes and the pause holds; not seen, kept for the first pass.
+  // Before, the first pass settled it, a minute and a half after the boot,
+  // and until then the agent ran with its pause open and no budget could
+  // stop it.
+  it.each(['running', 'stopped', 'not seen'] as const)('settles at the boot an owner Start a restart cut off, its runtime %s', async seen => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-10-14T12:00:00Z') });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const now = Date.now(), tz = machineTz(), month = monthKey(now, tz), at = new Date(now).toISOString();
+    w.store.setBudget(id, OWNER, 1, 'pause', at);
+    w.store.setCostDays(id, new Map([[dayKey(now, tz), 2]]));
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.addBudgetPause(id, month, id, at);
+    const start = w.provider.start.bind(w.provider);
+    vi.spyOn(w.provider, 'start').mockImplementationOnce(async (r) => {
+      if (seen !== 'stopped') await start(r);
+      throw new Error('the process ended here');
+    });
+    await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() });
+    const next = await crashWorld(w);
+    closers.push(() => next.f.close());
+    expect(next.store.agentHold(id, 'owner-start')).toBeDefined();
+    await reconcileAgents(next.store, next.providers, () => {}, { markedRunning: () => {} });
+    if (seen === 'not seen') vi.spyOn(next.provider, 'status').mockResolvedValue({ phase: 'unknown' });
+    const stop = vi.spyOn(next.provider, 'stop');
+    await next.routes!.resumeOperations();
+    expect(stop).not.toHaveBeenCalled();
+    if (seen === 'running') {
+      expect(next.store.agentHold(id, 'owner-start')).toBeUndefined();
+      expect(next.store.getBudgetPause(id, month)).toMatchObject({ kind: 'pause', resumedBy: 'owner' });
+      expect(next.store.getAgent(id)?.state).toBe('RUNNING');
+      expect(next.store.listEvents([id], 50).map((e) => e.event)).toContain('budget.started_by_hand');
+    } else if (seen === 'stopped') {
+      expect(next.store.agentHold(id, 'owner-start')).toBeUndefined();
+      expect(next.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+      expect(next.store.getAgent(id)?.state).toBe('STOPPED');
+    } else {
+      expect(next.store.agentHold(id, 'owner-start')).toBeDefined();
+      expect(next.store.getBudgetPause(id, month)?.resumedAt).toBeUndefined();
+    }
   });
 
   it('lets go of an owner Start whose container did not stay up, and the pause holds', async () => {
@@ -2414,6 +3054,7 @@ describe("a budget's pause cut off between the agent's stop and the pause's reco
 
   /** The budgets service as the boot and the usage passes use it, on a machine of mock runtimes. */
   const service = (store: Store, provider: MockProvider, started: string[]) => createMonthlyBudgets({
+    afterStart: () => {},
     store, providerFor: () => provider, trace: () => () => {}, tell: async () => true, chatReaches: () => false,
     secretOf: async () => '', inFlight: () => false,
     startStopped: async (a) => { started.push(a.id); store.setAgentState(a.id, 'RUNNING'); return { ok: true }; },
@@ -2624,6 +3265,7 @@ describe("a budget's pause cut off between the agent's stop and the pause's reco
     store = new Store(db);
     // The owner presses Stop (the Stop route's disownPauseOnStop), before the next pass.
     const budgets = createMonthlyBudgets({
+      afterStart: () => {},
       store, providerFor: () => { throw new Error('no machine here'); }, trace: () => () => {}, tell: async () => true, chatReaches: () => false,
       secretOf: async () => '', inFlight: () => false, startStopped: async () => ({ ok: true }), applyModelToRuntime: async () => 'none',
       subscriptionRuntimeProblem: async () => undefined, warn: () => {}, pausedReplyEveryMs: 0,
@@ -2775,6 +3417,7 @@ describe("a budget's switch to a cheaper model cut off before its runtime answer
   };
   /** The budgets service of a process, over its own store and settings, as routes.ts builds it. */
   const budgetsOf = (h: House, life: Life) => createMonthlyBudgets({
+    afterStart: () => {},
     store: life.store, providerFor: () => h.provider,
     trace: (agentId) => (event, detail) => { h.events.push({ agentId, event, detail }); },
     tell: async () => true, chatReaches: () => false, secretOf: async () => '', inFlight: () => false,
@@ -3408,7 +4051,7 @@ describe('agents held while this machine\'s Docker has none of them (HB-1733)', 
     const refs = [kitchen, porch].map((id) => w.store.getAgent(id)!.runtimeRef!);
     // The Docker this Hatchabot runs on has none of them (Docker Desktop opened on Linux).
     for (const ref of refs) await w.provider.destroy(ref, { purge: true });
-    await reconcileAgents(w.store, w.providers, () => {}, { dockerContext: () => 'desktop-linux' });
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {}, dockerContext: () => 'desktop-linux' });
     const words = w.store.getAgent(kitchen)!.stateReason!;
     expect(words).toMatch(/^Held: Hatchabot's Docker \(the docker context "desktop-linux"\)/);
     // Hatchabot restarts (the auto-upgrade timer, a reboot) before anything else changes.
@@ -3417,7 +4060,7 @@ describe('agents held while this machine\'s Docker has none of them (HB-1733)', 
     expect(w.store.agentHold(kitchen, 'docker-elsewhere')).toBeDefined();
     const made = vi.spyOn(w.provider, 'provision');
     // The next process's boot: its reconcile, before it serves a request, then its resumed work.
-    await reconcileAgents(w.store, w.providers, () => {});
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
     await w.routes!.resumeOperations();
     expect(w.store.getAgent(kitchen)).toMatchObject({ state: 'STOPPED', stateReason: words });
     expect(w.store.getAgent(porch)).toMatchObject({ state: 'FAILED', stateReason: words });
@@ -3432,7 +4075,7 @@ describe('agents held while this machine\'s Docker has none of them (HB-1733)', 
     // The move, or the volumes restored: the next sweep lets them go, and Retry brings each back on its memory.
     await w.provider.importState(refs[0]!, Buffer.from('pancakes on sundays'));
     await w.provider.importState(refs[1]!, Buffer.from('the porch light'));
-    await reconcileAgents(w.store, w.providers, () => {});
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
     expect(w.store.agentHold(kitchen, 'docker-elsewhere')).toBeUndefined();
     expect(w.store.getAgent(kitchen)?.state).toBe('FAILED');
     expect(w.store.getAgent(porch)).toMatchObject({ state: 'FAILED', stateReason: 'The agent runtime is missing — tap Retry to rebuild it.' });

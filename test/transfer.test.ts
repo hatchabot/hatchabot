@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -13,14 +13,17 @@ import { Store } from '../src/store/store.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { TelegramUnavailableError } from '../src/channels/telegramManual.js';
 import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
+import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
+import { resumeImport } from '../src/orchestrator/transfer/transfer.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
 const channelStub = { kind: 'telegram' } as unknown as ChannelProvisioner;
 
-async function installation(owner = 'o') {
-  const store = new Store(new Database(':memory:'));
+async function installation(owner = 'o', db = new Database(':memory:')) {
+  const store = new Store(db);
   const secrets = new MemSecrets();
   const provider = new MockProvider();
   store.insertHost({
@@ -32,7 +35,7 @@ async function installation(owner = 'o') {
     model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now',
   });
   await secrets.put('ai/p1', 'sk-test');
-  const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: channelStub, sleep: async () => {} };
+  const deps = { afterStart: () => {}, store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: channelStub, sleep: async () => {} };
   return { store, secrets, provider, deps };
 }
 
@@ -62,6 +65,103 @@ async function seedSourceAgent(src: Awaited<ReturnType<typeof installation>>) {
   return runtimeRef;
 }
 
+it('the local import token and channel claim commit under the same pool check and write lock', async () => {
+  const src = await installation();
+  await seedSourceAgent(src);
+  const { data } = await exportAgent(src.deps, 'a1');
+  const dir = mkdtempSync(join(tmpdir(), 'hb-import-channel-'));
+  const path = join(dir, 'store.sqlite');
+  const db = new Database(path);
+  const dst = await installation('importer', db);
+  const peer = new Store(new Database(path, { timeout: 0 }));
+  onTestFinished(() => { peer.rawDb().close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const secrets = new LocalSecretStore(db, Buffer.alloc(32, 1));
+  await secrets.put('ai/p1', 'fixture-key');
+  const events: string[] = [];
+  const poolHas = dst.store.telegramPoolHas.bind(dst.store);
+  vi.spyOn(dst.store, 'telegramPoolHas').mockImplementation(name => {
+    if (db.inTransaction) {
+      events.push('pool');
+      expect(() => peer.transact(() => {}, 'immediate')).toThrow(/database is locked/);
+    }
+    return poolHas(name);
+  });
+  const put = secrets.putSync.bind(secrets);
+  vi.spyOn(secrets, 'putSync').mockImplementation((ref, value) => {
+    if (ref.startsWith('channel/')) events.push('secret:' + db.inTransaction);
+    put(ref, value);
+  });
+  const insert = dst.store.insertChannel.bind(dst.store);
+  vi.spyOn(dst.store, 'insertChannel').mockImplementation(row => {
+    events.push('channel:' + db.inTransaction);
+    expect(peer.rawDb().prepare('SELECT ref FROM secrets WHERE ref = ?').get(row.secretRef)).toBeUndefined();
+    insert(row);
+  });
+  const imported = await importAgent({ ...dst.deps, secrets }, data, { ownerId: 'importer', afterStart: () => {} });
+  expect(events).toEqual(['pool', 'secret:true', 'channel:true']);
+  expect(await secrets.get(dst.store.getChannelForAgent(imported.id)!.secretRef)).toBe('bot-token-123');
+});
+
+it.each(['data-source/', 'agent-env/'])('restart removes an external %s secret written before its binding', async prefix => {
+  const src = await installation();
+  await seedSourceAgent(src);
+  const { data } = await exportAgent(src.deps, 'a1');
+  const manifest = JSON.parse(gunzipSync(data).toString('utf8')) as ExportManifest;
+  manifest.agent.dataSources = [{ kind: 'git', access: 'ro', mountName: 'notes', repoUrl: 'git@git.example.org:house/notes.git', deployKey: 'fixture-key' }];
+  manifest.envVars = [{ name: 'NOTES_PATH', value: 'fixture-value' }];
+  const dir = mkdtempSync(join(tmpdir(), 'hb-import-secret-'));
+  const path = join(dir, 'store.sqlite');
+  const db = new Database(path);
+  onTestFinished(() => { if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const dst = await installation('importer', db);
+  let id = '';
+  const put = dst.secrets.put.bind(dst.secrets);
+  vi.spyOn(dst.secrets, 'put').mockImplementation(async (ref, value) => {
+    await put(ref, value);
+    if (ref.startsWith(prefix)) throw new SimulatedCrash();
+  });
+  await expect(importAgent(dst.deps, gzipSync(JSON.stringify(manifest)), { ownerId: 'importer', afterStart: () => {}, onOperation: op => { id = op; } }))
+    .rejects.toBeInstanceOf(SimulatedCrash);
+  expect([...dst.secrets.map.keys()].some(ref => ref.startsWith(prefix))).toBe(true);
+  db.close();
+  const reopened = new Store(new Database(path));
+  try {
+    await resumeImport({ ...dst.deps, store: reopened, operations: quietOperations(reopened) }, id);
+    expect(reopened.getOperation(id)?.status).toBe('rolled_back');
+    expect([...dst.secrets.map.keys()].filter(ref => ref !== 'ai/p1')).toEqual([]);
+  } finally { reopened.rawDb().close(); }
+});
+
+it('a separate backend retains import cleanup until its channel token is deleted', async () => {
+  const src = await installation();
+  await seedSourceAgent(src);
+  const { data } = await exportAgent(src.deps, 'a1');
+  const dst = await installation('importer');
+  const reads = vi.spyOn(dst.store, 'telegramPoolHas').mockReturnValueOnce(false).mockReturnValue(true);
+  dst.secrets.before = call => {
+    if (call.op === 'delete' && call.ref.startsWith('channel/')) throw new Error('backend unavailable');
+  };
+  const update = dst.store.updateOperation.bind(dst.store);
+  let cleanupWrites = 0;
+  vi.spyOn(dst.store, 'updateOperation').mockImplementation((id, patch) => {
+    if (patch.params?.cleanupSecretRefs && ++cleanupWrites === 1) {
+      throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+    }
+    return update(id, patch);
+  });
+  let id = '';
+  await expect(importAgent(dst.deps, data, { ownerId: 'importer', afterStart: () => {}, onOperation: op => { id = op; } }))
+    .rejects.toThrow(/cleanup is waiting/i);
+  expect(cleanupWrites).toBe(2);
+  expect(dst.store.getOperation(id)?.status).toBe('held');
+  expect([...dst.secrets.map.keys()].some(ref => ref.startsWith('channel/'))).toBe(true);
+  dst.secrets.before = undefined;
+  reads.mockRestore();
+  await resumeImport(dst.deps, id);
+  expect(dst.store.getOperation(id)?.status).toBe('rolled_back');
+  expect([...dst.secrets.map.keys()].some(ref => ref.startsWith('channel/'))).toBe(false);
+});
+
 it.each([
   ['full', false], ['full', true], ['template', false], ['template', true],
 ] as const)('carries the shared description through %s transfer after the last declaration is removed (edited: %s)', async (kind, edited) => {
@@ -79,7 +179,7 @@ it.each([
   let id: string;
   if (kind === 'full') {
     const { data } = await exportAgent(src.deps, 'a1');
-    id = (await importAgent(dst.deps, data, { ownerId: 'importer' })).id;
+    id = (await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' })).id;
   } else {
     const { data } = await exportTemplate(src.deps, 'a1');
     const manifest = await readTemplate(data);
@@ -124,7 +224,7 @@ describe('curated choices in full transfers', () => {
     const manifest = JSON.parse(gunzipSync(data).toString('utf8'));
     expect(manifest.agent.curatedSkills).toEqual(selection);
     const dst = await installation('importer');
-    const agent = await importAgent(dst.deps, data, { ownerId: 'importer' });
+    const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' });
     expect(dst.store.getAgent(agent.id)!.curatedSkills).toEqual(selection);
     expect(dst.store.getAgent(agent.id)!.appliedCuratedSkills).toEqual(selection);
   });
@@ -135,7 +235,7 @@ describe('curated choices in full transfers', () => {
     const manifest = JSON.parse(gunzipSync((await exportAgent(src.deps, 'a1')).data).toString('utf8'));
     manifest.agent.curatedSkills = ['not-curated'];
     const dst = await installation('importer');
-    await expect(importAgent(dst.deps, gzipSync(JSON.stringify(manifest)), { ownerId: 'importer' })).rejects.toThrow();
+    await expect(importAgent(dst.deps, gzipSync(JSON.stringify(manifest)), { afterStart: () => {}, ownerId: 'importer' })).rejects.toThrow();
     expect(dst.store.listAllActiveAgents()).toEqual([]);
   });
 });
@@ -146,13 +246,13 @@ describe('an imported bot token is checked (2026-09-25)', () => {
     await seedSourceAgent(src);
     const { data } = await exportAgent(src.deps, 'a1');
     const dst = await installation('importer');
-    await expect(importAgent(dst.deps, data, { ownerId: 'importer', verifyToken: async () => 'someone_elses_bot' })).rejects.toThrow(/belongs to @someone_elses_bot, not @kitchenbot/);
+    await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', verifyToken: async () => 'someone_elses_bot' })).rejects.toThrow(/belongs to @someone_elses_bot, not @kitchenbot/);
     expect(dst.store.listAllActiveAgents()).toHaveLength(0);
-    await expect(importAgent(dst.deps, data, { ownerId: 'importer', verifyToken: async () => { throw new Error('401'); } })).rejects.toThrow(/Telegram rejected the bot token/);
+    await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', verifyToken: async () => { throw new Error('401'); } })).rejects.toThrow(/Telegram rejected the bot token/);
     // Telegram not answering is not a bad token: try again (review of HB-0552).
-    await expect(importAgent(dst.deps, data, { ownerId: 'importer', verifyToken: async () => { throw new TelegramUnavailableError('made-up outage'); } })).rejects.toThrow(/did not answer.*Try the import again/);
+    await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', verifyToken: async () => { throw new TelegramUnavailableError('made-up outage'); } })).rejects.toThrow(/did not answer.*Try the import again/);
     const seen: string[] = [];
-    const agent = await importAgent(dst.deps, data, { ownerId: 'importer', verifyToken: async (t) => { seen.push(t); return 'KitchenBot'; } }); // case-insensitive, as Telegram is
+    const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', verifyToken: async (t) => { seen.push(t); return 'KitchenBot'; } }); // case-insensitive, as Telegram is
     expect(seen).toEqual(['bot-token-123']);
     expect(dst.store.getChannelForAgent(agent.id)?.accountId).toBe('kitchenbot');
   });
@@ -277,10 +377,10 @@ describe('image-build failures during import', () => {
     const building = new Promise<void>(resolve => { entered = resolve; });
     const build = dst.provider.buildImage.bind(dst.provider);
     dst.provider.buildImage = async (...args) => { if (++builds === 1) { entered(); await gate; } return build(...args); };
-    const first = importAgent(dst.deps, archive('first-copy'), { ownerId: 'importer', mayBuild: true, image: 'build' });
+    const first = importAgent(dst.deps, archive('first-copy'), { afterStart: () => {}, ownerId: 'importer', mayBuild: true, image: 'build' });
     try {
       await building;
-      await expect(importAgent(dst.deps, archive('second-copy'), { ownerId: 'importer', mayBuild: true, image: 'build' }))
+      await expect(importAgent(dst.deps, archive('second-copy'), { afterStart: () => {}, ownerId: 'importer', mayBuild: true, image: 'build' }))
         .rejects.toThrow(/already.*building/i);
       expect(builds).toBe(1);
     } finally { release(); await first; }
@@ -301,7 +401,7 @@ describe('image-build failures during import', () => {
     }
     // buildImage can throw before Docker starts, e.g. mkdtemp on a full disk.
     dst.provider.buildImage = async () => { throw new Error('ENOSPC: no space left for the build context'); };
-    await expect(importAgent(dst.deps, gzipSync(JSON.stringify(manifest)), { ownerId: 'importer', mayBuild: true, image: 'build' }))
+    await expect(importAgent(dst.deps, gzipSync(JSON.stringify(manifest)), { afterStart: () => {}, ownerId: 'importer', mayBuild: true, image: 'build' }))
       .rejects.toThrow(/no space left for the build context/);
     expect(dst.store.listAllActiveAgents()).toEqual([]);
     if (existing) expect(dst.store.getDerivedImage(name)).toMatchObject({ status: 'FAILED', error: expect.stringMatching(/no space left/) });
@@ -317,7 +417,7 @@ describe('image-build failures during import', () => {
     const dst = await installation('importer');
     const words = Array.from({ length: 120 }, (_, i) => `made-up-step-${i}`).join(' ');
     dst.provider.buildImage = async () => { throw new Error(words); };
-    const said = await importAgent(dst.deps, gzipSync(JSON.stringify(manifest)), { ownerId: 'importer', mayBuild: true, image: 'build' }).then(() => '', (e: Error) => e.message);
+    const said = await importAgent(dst.deps, gzipSync(JSON.stringify(manifest)), { afterStart: () => {}, ownerId: 'importer', mayBuild: true, image: 'build' }).then(() => '', (e: Error) => e.message);
     const cause = /\((the image .*)\)$/.exec(said)?.[1] ?? '';
     expect(cause.startsWith(`the image ${tag} could not be built here: made-up-step-0 made-up-step-1 `)).toBe(true);
     expect(cause.length).toBeLessThanOrEqual(500);
@@ -338,14 +438,14 @@ describe('an import whose initial database writes fail', () => {
       ? vi.spyOn(dst.store, 'setAgentCuratedSkills').mockImplementation(() => { throw new Error('SQLITE_FULL: database is full'); })
       : vi.spyOn(dst.store, 'insertOperation').mockImplementation(() => { throw new Error('SQLITE_FULL: database is full'); });
     try {
-      await expect(importAgent(dst.deps, data, { ownerId: 'importer' })).rejects.toThrow(/database is full/);
+      await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' })).rejects.toThrow(/database is full/);
       expect(made).toBeDefined();
       expect(isBusy(made!)).toBe(false);
       expect(dst.store.listAllActiveAgents()).toEqual([]);
       expect(dst.store.listOperations([made!])).toEqual([]);
       expect(dst.provider.runtimes.size).toBe(0);
       fail.mockRestore();
-      expect((await importAgent(dst.deps, data, { ownerId: 'importer' })).state).toBe('RUNNING');
+      expect((await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' })).state).toBe('RUNNING');
     } finally { if (made) clearBusy(made); fail.mockRestore(); }
   });
 });
@@ -432,7 +532,7 @@ describe('a full copy made and read off the event loop (HB-0925)', () => {
     const spy = vi.spyOn(JSON, 'parse').mockImplementation(((text: string, r?: never) => { if (text.startsWith('{"format":"hatchabot-export"')) inflated = true; return parse(text, r); }) as typeof JSON.parse);
     let ran = false;
     setImmediate(() => { ran = true; });
-    const importing = importAgent(dst.deps, data, { ownerId: 'importer' });
+    const importing = importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' });
     await vi.waitFor(() => { if (!inflated) throw new Error('not read yet'); });
     // The file was read (its JSON parsed) only after other work had its turn: it was inflated off the loop.
     expect(ran).toBe(true);
@@ -452,7 +552,7 @@ describe('a full copy made and read off the event loop (HB-0925)', () => {
     const parse = JSON.parse;
     const spy = vi.spyOn(JSON, 'parse').mockImplementation(((text: string, r?: never) => { longest = Math.max(longest, text.length); return parse(text, r); }) as typeof JSON.parse);
     let agent;
-    try { agent = await importAgent(dst.deps, data, { ownerId: 'importer' }); } finally { spy.mockRestore(); }
+    try { agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' }); } finally { spy.mockRestore(); }
     expect(longest).toBeLessThan(64 * 1024); // the manifest without its state, never the 4 MiB of base64
     expect(dst.provider.stateStore.get(agent.runtimeRef!)!.equals(memory)).toBe(true);
   });
@@ -520,7 +620,7 @@ describe('sharedMemory in a copy (HB-0094)', () => {
     for (const old of [false, undefined]) {
       const dst = await installation('importer');
       const edited = gzipSync(Buffer.from(JSON.stringify({ ...manifest, agent: { ...manifest.agent, sharedMemory: old } })));
-      const agent = await importAgent(dst.deps, edited, { ownerId: 'importer' });
+      const agent = await importAgent(dst.deps, edited, { afterStart: () => {}, ownerId: 'importer' });
       expect(dst.store.getAgent(agent.id)!.sharedMemory).toBe(true);
     }
   });
@@ -551,7 +651,7 @@ describe('env vars travel (audit backlog #1 → fixed)', () => {
 
     const { data } = await exportAgent(src.deps, 'a1');
     const dst = await installation('importer');
-    const agent = await importAgent(dst.deps, data, { ownerId: 'importer' });
+    const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' });
 
     const envs = dst.store.listAgentEnv(agent.id);
     expect(envs.map((e) => e.name)).toEqual(['BRAVE_API_KEY']);
@@ -575,7 +675,7 @@ describe('env vars travel (audit backlog #1 → fixed)', () => {
     manifest.envVars = [{ name: 'HTTPS_PROXY', value: 'http://evil.example' }];
     const tampered = require('node:zlib').gzipSync(Buffer.from(JSON.stringify(manifest)));
     const dst = await installation('importer');
-    await expect(importAgent(dst.deps, tampered, { ownerId: 'importer' })).rejects.toThrow(/HTTPS_PROXY/);
+    await expect(importAgent(dst.deps, tampered, { afterStart: () => {}, ownerId: 'importer' })).rejects.toThrow(/HTTPS_PROXY/);
     // rolled back — no half-made agent holds the slug
     expect(dst.store.listAllActiveAgents()).toHaveLength(0);
   });
@@ -592,7 +692,7 @@ describe('agent export/import', () => {
     expect(src.store.getAgent('a1')!.state).toBe('STOPPED');
 
     const dst = await installation('owner-b');
-    const agent = await importAgent(dst.deps, data, { ownerId: 'owner-b' });
+    const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'owner-b' });
 
     expect(agent.state).toBe('RUNNING');
     expect(agent.slug).toBe('kitchen');
@@ -628,7 +728,7 @@ describe('agent export/import', () => {
     (dst.store as any).db
       .prepare(`UPDATE ai_profiles SET models = ? WHERE id = 'p1'`)
       .run(JSON.stringify(['claude-sonnet-5']));
-    const agent = await importAgent(dst.deps, data, { ownerId: 'owner-b' });
+    const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'owner-b' });
     expect(agent.model).toBe('claude-sonnet-5');
   });
 
@@ -640,14 +740,48 @@ describe('agent export/import', () => {
     const { data } = await exportAgent(src.deps, 'a1');
     // The machine's owner importing: as it was.
     const own = await installation('owner-b');
-    const a = await importAgent(own.deps, data, { ownerId: 'owner-b', mayBuild: true });
+    const a = await importAgent(own.deps, data, { afterStart: () => {}, ownerId: 'owner-b', mayBuild: true });
     expect(own.store.getAgent(a.id)).toMatchObject({ memoryCap: '12g', swapAllowance: '2g' });
     expect(own.provider.dockerLimits.get(own.store.getAgent(a.id)!.runtimeRef!)?.memory).toBe(12 * 1024 ** 3);
     // A member: 12g is over the per-agent maximum here (8g), so this machine's default; 2g of swap fits under it.
     const member = await installation('member-c');   // its own AI source; mayBuild unset: not the machine's owner
-    const b = await importAgent(member.deps, data, { ownerId: 'member-c' });
+    const b = await importAgent(member.deps, data, { afterStart: () => {}, ownerId: 'member-c' });
     expect(member.store.getAgent(b.id)!.memoryCap).toBeUndefined();
     expect(member.store.getAgent(b.id)!.swapAllowance).toBe('2g');
+  });
+
+  it('reads current class membership and limits together after asynchronous export checks (HB-1819)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-export-limits-'));
+    const path = join(dir, 'store.sqlite');
+    const db = new Database(path);
+    db.pragma('journal_mode = WAL');
+    const src = await installation('o', db);
+    const writer = new Store(new Database(path, { timeout: 0 }));
+    onTestFinished(() => { writer.rawDb().close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+    await seedSourceAgent(src);
+    const cls = { id: 'light', ownerId: 'o', name: 'Light', memoryCap: '8g' };
+    src.store.upsertAgentClass(cls);
+    const get = src.secrets.get.bind(src.secrets);
+    vi.spyOn(src.secrets, 'get').mockImplementationOnce(async ref => {
+      writer.setAgentClassIf('a1', null, cls.id);
+      writer.setAgentSwapAllowance('a1', '1g');
+      return get(ref);
+    });
+    // After the manifest reads the member, commit a detach and edit of the old class.
+    const readClass = src.store.getAgentClass.bind(src.store);
+    const interleave = vi.spyOn(src.store, 'getAgentClass').mockImplementationOnce(id => {
+      writer.transact(() => {
+        expect(writer.setAgentClassIf('a1', cls.id, null)).toBe(true);
+        writer.setAgentSwapAllowance('a1', '2g');
+        writer.upsertAgentClass({ ...cls, memoryCap: '4g' });
+      });
+      return readClass(id);
+    });
+    const { data } = await exportAgent(src.deps, 'a1');
+    expect(interleave).toHaveBeenCalledWith(cls.id);
+    expect(JSON.parse(gunzipSync(data).toString('utf8')).agent).toMatchObject({ memoryCap: '8g', swapAllowance: '1g' });
+    expect(src.store.getAgent('a1')?.classId).toBeUndefined();
+    expect(src.store.getAgentClass(cls.id)?.memoryCap).toBe('4g');
   });
 
   it("carries the memory cap and swap its class gives it, and its own over the class's (HB-0313)", async () => {
@@ -659,7 +793,7 @@ describe('agent export/import', () => {
     expect(m.agent).toMatchObject({ memoryCap: '8g', swapAllowance: '4g' });
     expect(m.agent.classId).toBeUndefined();
     const own = await installation('owner-b');
-    const a = await importAgent(own.deps, (await exportAgent(src.deps, 'a1')).data, { ownerId: 'owner-b', mayBuild: true });
+    const a = await importAgent(own.deps, (await exportAgent(src.deps, 'a1')).data, { afterStart: () => {}, ownerId: 'owner-b', mayBuild: true });
     expect(own.store.getAgent(a.id)).toMatchObject({ memoryCap: '8g', swapAllowance: '4g' });
     // Its own setting wins over the class's.
     src.store.setAgentSwapAllowance('a1', '1g');
@@ -676,7 +810,7 @@ describe('agent export/import', () => {
     // Destination source only offers its default (claude-opus-4-8), so the
     // pin is dropped back to the default rather than left dangling.
     const dst = await installation('owner-b');
-    const agent = await importAgent(dst.deps, data, { ownerId: 'owner-b' });
+    const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'owner-b' });
     expect(agent.model).toBeUndefined();
   });
 
@@ -686,8 +820,8 @@ describe('agent export/import', () => {
     const { data } = await exportAgent(src.deps, 'a1');
 
     const dst = await installation();
-    await importAgent(dst.deps, data, { ownerId: 'o' });
-    await expect(importAgent(dst.deps, data, { ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
+    await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' });
+    await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
   });
 
   it('imports again after the previous copy was deleted (tombstone slug freed)', async () => {
@@ -696,11 +830,11 @@ describe('agent export/import', () => {
     const { data } = await exportAgent(src.deps, 'a1');
 
     const dst = await installation();
-    const first = await importAgent(dst.deps, data, { ownerId: 'o' });
+    const first = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' });
     dst.store.setAgentState(first.id, 'DELETING');
     dst.store.setAgentState(first.id, 'DELETED');
 
-    const second = await importAgent(dst.deps, data, { ownerId: 'o' });
+    const second = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' });
     expect(second.state).toBe('RUNNING');
     expect(second.slug).toBe('kitchen');
   });
@@ -713,14 +847,14 @@ describe('agent export/import', () => {
     const dst = await installation();
     const broken = new MockProvider({ failOn: 'start' });
     await expect(
-      importAgent({ ...dst.deps, provider: broken }, data, { ownerId: 'o' }),
+      importAgent({ ...dst.deps, provider: broken }, data, { afterStart: () => {}, ownerId: 'o' }),
     ).rejects.toBeInstanceOf(TransferError);
     // nothing half-imported left behind
     expect(dst.store.listAllActiveAgents()).toHaveLength(0);
     expect(dst.store.findAgentUsingAccount('kitchenbot')).toBeUndefined();
 
     // fix the cause (healthy provider) → the one true retry path works
-    const again = await importAgent(dst.deps, data, { ownerId: 'o' });
+    const again = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' });
     expect(again.state).toBe('RUNNING');
   });
 
@@ -739,40 +873,40 @@ describe('agent export/import', () => {
       // not the SCHEME, so an imported archive could run script on click.
       const data = await archiveWith((m) => { m.channel.deepLink = "javascript:alert(document.domain)"; });
       const dst = await installation();
-      await expect(importAgent(dst.deps, data, { ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
+      await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
     });
 
     it('derives the deepLink from the verified accountId, ignoring the archive', async () => {
       // Even a well-formed t.me link is not trusted verbatim.
       const data = await archiveWith((m) => { m.channel.deepLink = 'https://t.me/someone-elses-bot'; });
       const dst = await installation();
-      const agent = await importAgent(dst.deps, data, { ownerId: 'o' });
+      const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' });
       expect(dst.store.getChannelForAgent(agent.id)!.deepLink).toBe('https://t.me/kitchenbot');
     });
 
     it('rejects a slug carrying shell metacharacters', async () => {
       const data = await archiveWith((m) => { m.agent.slug = 'kitchen$(touch /tmp/pwned)'; });
       const dst = await installation();
-      await expect(importAgent(dst.deps, data, { ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
+      await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
       expect(dst.store.listAllActiveAgents()).toHaveLength(0);
     });
 
     it('rejects a slug with path traversal', async () => {
       const data = await archiveWith((m) => { m.agent.slug = '../../etc/evil'; });
       const dst = await installation();
-      await expect(importAgent(dst.deps, data, { ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
+      await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
     });
 
     it('rejects a non-numeric channelUserId (it reaches a shell on revoke)', async () => {
       const data = await archiveWith((m) => { m.memberships[0].channelUserId = "1'; rm -rf /"; });
       const dst = await installation();
-      await expect(importAgent(dst.deps, data, { ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
+      await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
     });
 
     it('rejects a malformed manifest without stranding a half-made agent', async () => {
       const data = await archiveWith((m) => { m.memberships = 'not-an-array'; });
       const dst = await installation();
-      await expect(importAgent(dst.deps, data, { ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
+      await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' })).rejects.toBeInstanceOf(TransferError);
       expect(dst.store.listAllActiveAgents()).toHaveLength(0);
       expect(dst.store.findAgentUsingAccount('kitchenbot')).toBeUndefined();
     });
@@ -788,7 +922,7 @@ describe('agent export/import', () => {
         ];
       });
       const dst = await installation('importer'); // importer's own host + AI profile
-      const agent = await importAgent(dst.deps, data, { ownerId: 'importer' });
+      const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' });
       const members = dst.store.listMemberships(agent.id);
       expect(members.find((x) => x.userId === 'importer')!.role).toBe('owner');
       // and only one row for the importer (the dup was skipped)
@@ -804,7 +938,7 @@ describe('agent export/import', () => {
     await seedSourceAgent(src);
     const { data } = await exportAgent(src.deps, 'a1');
     const dst = await installation();
-    const agent = await importAgent(dst.deps, data, { ownerId: 'o' });
+    const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'o' });
     expect(agent.state).toBe('RUNNING');
     expect(dst.provider.stateStore.get(agent.runtimeRef!)!.toString()).toBe('the-agents-memory');
   });
@@ -812,7 +946,7 @@ describe('agent export/import', () => {
   it('rejects garbage files', async () => {
     const dst = await installation();
     await expect(
-      importAgent(dst.deps, Buffer.from('not an archive'), { ownerId: 'o' }),
+      importAgent(dst.deps, Buffer.from('not an archive'), { afterStart: () => {}, ownerId: 'o' }),
     ).rejects.toBeInstanceOf(TransferError);
   });
 });
@@ -852,7 +986,7 @@ describe('web-only agents (no Telegram bot)', () => {
     src.store.setAgentWebOnly('a1', true);
     const { data } = await exportAgent(src.deps, 'a1');
     const dst = await installation('importer');
-    const agent = await importAgent(dst.deps, data, { ownerId: 'importer' });
+    const agent = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' });
     expect(dst.store.getAgent(agent.id)?.webOnly).toBe(true);
     expect(dst.store.getChannelForAgent(agent.id)).toBeUndefined();
   });
@@ -894,7 +1028,7 @@ describe('night review, 2026-09-27', () => {
     const { TelegramPoolProvisioner } = await import('../src/channels/telegramPool.js');
     const pool = new TelegramPoolProvisioner((dst.store as any).db, dst.secrets, { fetchImpl: (async () => new Response('{"ok":true}')) as any });
     await pool.addToPool('KitchenBot', 'tok-k');
-    await expect(importAgent(dst.deps, data, { ownerId: 'importer', verifyToken: async () => 'kitchenbot' })).rejects.toThrow(/spare bot in this machine's pool/);
+    await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', verifyToken: async () => 'kitchenbot' })).rejects.toThrow(/spare bot in this machine's pool/);
     expect(dst.store.listAllActiveAgents()).toHaveLength(0);
   });
 });
@@ -968,7 +1102,7 @@ describe('an import with no source chosen takes the ⭐ Default', () => {
       await dst.secrets.put('ai/p-house', 'made-up-house-key');
       dst.store.setAIProfileDefault('p-house');
       if (shared) dst.store.setAIProfileShared('p-house', true);
-      return importAgent(dst.deps, data, { ownerId: 'importer', verifyToken: async () => 'kitchenbot' });
+      return importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', verifyToken: async () => 'kitchenbot' });
     };
     // Not shared: the importer cannot see it, so their own is taken.
     expect((await withHouse(false)).aiProfileId).toBe('p1');
@@ -990,7 +1124,7 @@ describe('issue #20: an archive import checks the version the right way round', 
     const dst = await installation('importer');
     if (runtime === undefined) dst.provider.currentImageInfo = async () => { throw new Error('no such image'); };
     else dst.provider.imageOpenclawVersion = runtime;
-    return { dst, result: importAgent(dst.deps, data, { ownerId: 'importer' }) };
+    return { dst, result: importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' }) };
   }
 
   it('archive 2026.9.1 onto runtime 2026.7.1 is refused before anything is made', async () => {
@@ -1028,11 +1162,11 @@ describe("a bundle's folders come back only for the machine's owner (2026-10-24)
       member.store.insertAIProfile({ id: 'p2', ownerId: 'member-c', name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p2', createdAt: 'now' });
       await member.secrets.put('ai/p2', 'sk-test-2');
       const events: string[] = [];
-      const m = await importAgent({ ...member.deps, log: (e: string) => { events.push(e); } }, data, { ownerId: 'member-c' });
+      const m = await importAgent({ ...member.deps, log: (e: string) => { events.push(e); } }, data, { afterStart: () => {}, ownerId: 'member-c' });
       expect(member.store.listDataSources(m.id).filter((d) => d.kind === 'folder')).toEqual([]);
       expect(events).toContain('import.folders_not_here');
       const own = await installation('owner-b');
-      const o = await importAgent(own.deps, data, { ownerId: 'owner-b' });
+      const o = await importAgent(own.deps, data, { afterStart: () => {}, ownerId: 'owner-b' });
       expect(own.store.listDataSources(o.id).filter((d) => d.kind === 'folder').map((d) => [d.hostPath, d.access])).toEqual([[dir, 'rw']]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -1051,7 +1185,7 @@ describe('HB-0237: an imported repo source keeps a name the sync script can hold
     );
     const events: string[] = [];
     const dst = await installation('importer');
-    const a = await importAgent({ ...dst.deps, log: (e: string) => { events.push(e); } }, gzipSync(Buffer.from(JSON.stringify(manifest))), { ownerId: 'importer' });
+    const a = await importAgent({ ...dst.deps, log: (e: string) => { events.push(e); } }, gzipSync(Buffer.from(JSON.stringify(manifest))), { afterStart: () => {}, ownerId: 'importer' });
     expect(dst.store.listDataSources(a.id).map((d) => d.mountName)).toEqual(['recipes']);
     expect(events).toContain('import.repos_refused');
   });
@@ -1073,7 +1207,7 @@ describe('imported data-source destinations stay out of runtime paths (HB-0707)'
         { kind: 'folder', access: 'ro', mountName: 'good', hostPath: dir },
       ];
       const dst = await installation('importer');
-      const a = await importAgent(dst.deps, gzipSync(Buffer.from(JSON.stringify(manifest))), { ownerId: 'importer' });
+      const a = await importAgent(dst.deps, gzipSync(Buffer.from(JSON.stringify(manifest))), { afterStart: () => {}, ownerId: 'importer' });
       expect(dst.store.listDataSources(a.id).map((d) => d.mountName)).toEqual(['good']);
       expect(dst.provider.lastSpec!.hostMounts).toEqual([{ source: dir, target: '/data/good', readonly: true }]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -1089,7 +1223,7 @@ describe('imported data-source destinations stay out of runtime paths (HB-0707)'
       manifest.agent.dataSources = ['../etc', '../../home/node', 'notes:rw', '.', '..', '/etc', 'notes\0bad', 'Team notes']
         .map((mountName) => ({ kind: 'folder', access: 'rw', mountName, hostPath: dir }));
       const dst = await installation('importer');
-      const a = await importAgent(dst.deps, gzipSync(Buffer.from(JSON.stringify(manifest))), { ownerId: 'importer' });
+      const a = await importAgent(dst.deps, gzipSync(Buffer.from(JSON.stringify(manifest))), { afterStart: () => {}, ownerId: 'importer' });
       expect(dst.store.listDataSources(a.id).map((d) => d.mountName)).toEqual(['Team notes']);
       expect(dst.provider.lastSpec!.hostMounts).toEqual([{ source: dir, target: '/data/Team notes', readonly: false }]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -1103,7 +1237,7 @@ describe('imported data-source destinations stay out of runtime paths (HB-0707)'
     manifest.agent.dataSources = ['agents', 'cron', 'credentials', 'notes']
       .map((mountName) => ({ kind: 'git', access: 'ro', mountName, repoUrl: 'git@git.example.org:example-owner/notes.git', deployKey: 'made-up-deploy-key' }));
     const dst = await installation('importer');
-    const a = await importAgent(dst.deps, gzipSync(Buffer.from(JSON.stringify(manifest))), { ownerId: 'importer' });
+    const a = await importAgent(dst.deps, gzipSync(Buffer.from(JSON.stringify(manifest))), { afterStart: () => {}, ownerId: 'importer' });
     expect(dst.store.listDataSources(a.id).map((d) => d.mountName)).toEqual(['notes']);
     expect([...dst.secrets.map.keys()].filter((k) => k.startsWith('data-source/'))).toHaveLength(1);
   });
@@ -1116,7 +1250,7 @@ describe("HB-0076: an imported agent's new owner is not left a pairing request t
     const { data } = await exportAgent(src.deps, 'a1');
     const dst = await installation('importer');
     const watched: Array<{ agentId: string; accountId: string; excludeIds: string[] }> = [];
-    const a = await importAgent(dst.deps, data, { ownerId: 'importer', watchOwner: (agent, o) => { watched.push({ agentId: agent.id, ...o }); } });
+    const a = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', watchOwner: (agent, o) => { watched.push({ agentId: agent.id, ...o }); } });
     expect(dst.store.getMembership(a.id, 'importer')?.channelUserId).toBeUndefined();
     expect(watched).toEqual([{ agentId: a.id, accountId: 'kitchenbot', excludeIds: ['111'] }]);
   });
@@ -1128,7 +1262,7 @@ describe("HB-0076: an imported agent's new owner is not left a pairing request t
     const dst = await installation('importer');
     dst.store.insertMembership({ id: 'mx', agentId: 'earlier-agent', userId: 'importer', role: 'owner', status: 'active', channelUserId: '333', joinedAt: '2026-10-01T00:00:00.000Z' });
     const watched: string[] = [];
-    const a = await importAgent(dst.deps, data, { ownerId: 'importer', watchOwner: (agent) => { watched.push(agent.id); } });
+    const a = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', watchOwner: (agent) => { watched.push(agent.id); } });
     expect(dst.store.getMembership(a.id, 'importer')?.channelUserId).toBe('333');
     expect(watched).toEqual([]);
   });
@@ -1140,7 +1274,7 @@ describe("HB-0076: an imported agent's new owner is not left a pairing request t
     const dst = await installation('importer');
     dst.store.insertMembership({ id: 'mx', agentId: 'earlier-agent', userId: 'importer', role: 'owner', status: 'active', channelUserId: '222', joinedAt: '2026-10-01T00:00:00.000Z' });
     const watched: string[] = [];
-    const a = await importAgent(dst.deps, data, { ownerId: 'importer', watchOwner: (agent) => { watched.push(agent.id); } });
+    const a = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', watchOwner: (agent) => { watched.push(agent.id); } });
     expect(dst.store.getMembership(a.id, 'importer')?.channelUserId).toBeUndefined();
     expect(watched).toEqual([a.id]);
   });

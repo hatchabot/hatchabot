@@ -417,7 +417,7 @@ schema_work_wait() {
 # probe's 5, HB-1732 review 2), when timeout or gtimeout is there.
 # service_docker_context DB_PATH [WHAT_FOLLOWS] [SECONDS]
 service_docker_context() {
-  local rec="$1.docker-context" name="" why="" t size said rc host="${DOCKER_HOST:-}" ctx="${DOCKER_CONTEXT:-}"
+  local rec="$1.docker-context" name="" why="" t tmo size said rc host="${DOCKER_HOST:-}" ctx="${DOCKER_CONTEXT:-}"
   local follows="${2:-}" gone="" limit="${3:-10}"
   [ -z "${host//[[:space:]]/}" ] && [ -z "${ctx//[[:space:]]/}" ] || return 0
   [ -e "$rec" ] || [ -L "$rec" ] || return 0
@@ -431,7 +431,9 @@ service_docker_context() {
         ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.+-]*) why="not a docker context name"; name="${name:0:120}" ;;
         *)
           t="$(command -v timeout 2>/dev/null || command -v gtimeout 2>/dev/null || true)"
-          rc=0; said="$(${t:+$t -k 2 $limit} docker context inspect --format '{{.Name}}' "$name" 2>&1)" || rc=$?
+          # The timeout is one word (an array), whatever its folder is named (HB-1777).
+          tmo=(); [ -z "$t" ] || tmo=("$t" -k 2 "$limit")
+          rc=0; said="$(${tmo[@]+"${tmo[@]}"} docker context inspect --format '{{.Name}}' "$name" 2>&1)" || rc=$?
           if [ "$rc" = 0 ] && [ "${said##*$'\n'}" = "$name" ]; then
             export DOCKER_CONTEXT="$name"
             return 0

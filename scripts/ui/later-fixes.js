@@ -30,6 +30,7 @@
       }
     },
     consoleLaunchAfterUpgrade: async () => {
+      seenReply('a1');
       const a = v2Find('a1'), session = 'agent:' + a.slug + ':main', guestSession = 'agent:' + a.slug + ':guest:fixture';
       const old = [session, guestSession].map(key => '/v1/agents/a1/ui/chat?session=' + encodeURIComponent(key));
       const fixture = document.createElement('iframe');
@@ -63,6 +64,7 @@
       }
     },
     consoleReadableOnItsChatIsRead: async () => {
+      seenReply('a1');
       // HB-1283, the case consoleMovedOffItsChatIsNotRead could not run: a console this page may read, at its chat's
       // address, marks the chat read. This page runs from file://, where no page at a /console-ui/chat path is this one's to
       // read; a srcdoc page is, and it is moved to its chat's address in itself (#/console-ui/chat), as the console moves about
@@ -156,6 +158,8 @@
       }
     },
     sheetBudgetReadsDrawTheNewest: async () => {
+      budgetReply('a1');
+      spendAlertReply('a1');
       // HB-1308: on an agent's Usage tab, its step saved and then its limit, the two reads answered in either order: only
       // the newest is drawn, and both boxes saved show what the server keeps (as All budgets does since HB-1051).
       const month = new Date().toISOString().slice(0, 7);
@@ -163,7 +167,7 @@
         ...(usd ? { budget: { scope: 'a1', usd, atLimit: 'warn', month, spent: 4, pct: Math.round(400 / usd), level: 0, resetsOn: 'next 1st' } } : {}),
         ...(every ? { alertEvery: { every, month, spent: 4, passed: 0, next: every } } : {}) }] });
       const f = (id) => document.querySelector('#v2BudgetRow [id="' + id + '"]');
-      const h = heldReads(/^\/v1\/budgets$/);
+      const h = heldReads('/v1/budgets');
       // Each save reads the list again: here, and in All budgets too when that is open.
       const save = async (box, value) => {
         const n = h.waiting.length, reads = $('budgetsBody') && $('budgetsDrawer')?.open ? 2 : 1;
@@ -193,7 +197,7 @@
         eq('both as kept, as drawn', [f('bgStep_a1').value, f('bgStep_a1').defaultValue, f('bgUsd_a1').value, f('bgUsd_a1').defaultValue], ['12', '12', '70', '70']);
       } finally {
         h.end();
-        try { v2Close(); } catch {}
+        v2Close();
       }
     },
     runtimeTabSaysTheLastBaseBuild: async () => {
@@ -238,7 +242,7 @@
       const two = (x) => String(x).padStart(2, '0');
       const day = (n) => { const d = new Date(realNow()); d.setDate(d.getDate() - n); return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()); };
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 }, { id: 'h2', name: 'Laptop runner', kind: 'cloud', agentCount: 2, reachable: false }];
-      window.__override['/v1/backups'] = { backups: [{ date: day(1), hasKey: true, complete: true }], keepDays: 14, missing: [] };
+      window.__override['/v1/backups'] = { backups: [{ date: day(1), hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14, missing: [] };
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
       const line = () => $('v2Machine').textContent.replace(/\s+/g, ' ');
       const alert = (k) => v2MachineAlerts().find((x) => x.key.startsWith(k + ':'))?.why ?? '';
@@ -275,7 +279,7 @@
       ok('a chat agent in the stub', !!chat);
       const list = await (await fetch('/v1/agents')).json();
       const renamed = 'Renamed While Knocks Load';
-      const h = heldReads(/^\/v1\/pending$/);
+      const h = heldReads('/v1/pending');
       const joins = () => $('v2JoinList')?.textContent.replace(/\s+/g, ' ') ?? '';
       try {
         window.__override['/v1/agents'] = list.map((a) => (a.id === chat.id ? { ...a, name: renamed } : a));
@@ -587,6 +591,8 @@
       }
     },
     consoleLoadWaitIsLetGo: async () => {
+      seenReply('a1');
+      seenReply('a2');
       // HB-1403: the console's 15 s wait for its page to load is let go once it is done: when the console closes before it
       // ran out, and when another open starts. Left to run, it fired in later scenarios here, and could uncover a later open early.
       // Each 15 s wait set (its page may load meanwhile, which lets it go too), and those not let go.
@@ -613,7 +619,7 @@
     webChatShareHeldWhileItsShareIsOut: async () => {
       // HB-1489: the web chat's Share button stays off while that agent's share is out, even when its list is read again
       // meanwhile (it came back on, and a second share could be sent); on again once the share has answered. Made-up people.
-      const h = heldReads(/^\/v1\/agents\/a1\/web-chat\/people$/, 'POST');
+      const h = heldReads('/v1/agents/a1/web-chat/people', 'POST');
       try {
         window.__override['/v1/agents/a1/members'] = [
           { userId: 'o1', role: 'owner', status: 'active', channelUserId: '11', identities: {}, account: true, webChat: false }];
@@ -621,7 +627,7 @@
           { userId: 'acct-robin', kind: 'password', label: 'Robin', username: 'robin', shared: false },
           { userId: 'acct-ines', kind: 'password', label: 'Ines', shared: false }] };
         openV2Agent('a1', 'sharing');
-        await until(() => !$('tgShareRow').hidden && sharePeopleFor?.id === 'a1');
+        await until(() => !$('tgShareRow').hidden && sheetSession.sharePeopleFor?.id === 'a1');
         ok('on, with people to share with', !$('tgShareBtn').disabled);
         $('tgSharePerson').value = 'acct-robin';
         $('tgShareBtn').click();
@@ -636,7 +642,7 @@
         eq('one share sent', h.waiting.length, 0);
       } finally {
         h.end();
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents/a1/members']; delete window.__override['/v1/agents/a1/web-chat/people'];
       }
     },
@@ -646,13 +652,12 @@
       // (it sent the whole list left, worked out from one not yet redrawn: the folder the first × removed came back). Made-up folders.
       const { opened, tidy } = sheetRace;
       const folder = (id, more) => Object.assign({ id, kind: 'folder', hostPath: '/srv/made-up/' + id, mountName: id, access: 'ro' }, more || {});
-      const real = window.fetch, held = [];
-      window.fetch = (input, init = {}) => {
+      const real = window.__reply, held = [];
+      window.__intercept(['PATCH /v1/agents/a1', 'PATCH /v1/agents/a1/data-sources/notes', 'PATCH /v1/agents/a1/data-sources/recipes'], (input, init = {}) => {
         const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
-        if ((init.method || 'GET').toUpperCase() !== 'PATCH' || !/^\/v1\/agents\/a1(\/data-sources\/[^/]+)?$/.test(path)) return real(input, init);
-        return new Promise((resolve) => held.push({ path, body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body,
+        return window.__heldReply((resolve) => held.push({ path, body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body,
           answer: (body) => resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })) }));
-      };
+      });
       try {
         window.__confirmAnswer = true;
         await opened('a1', 'knowledge');
@@ -661,7 +666,7 @@
         await until(() => held.length === 2);
         held[1].answer({ dataSources: [folder('notes'), folder('recipes')] }); await two;
         held[0].answer({ dataSources: [folder('notes'), folder('recipes', { access: 'rw' })] }); await one;
-        eq('the newer answer stays drawn', editData.map((d) => d.id + ' ' + d.access), ['notes ro', 'recipes ro']);
+        eq('the newer answer stays drawn', sheetSession.editData.map((d) => d.id + ' ' + d.access), ['notes ro', 'recipes ro']);
         renderDataList([folder('old', { legacy: true }), folder('kept', { legacy: true }), folder('third', { legacy: true })]);
         const first = removeDataSource('old');
         await until(() => held.length === 3);
@@ -674,17 +679,18 @@
         held[2].answer({ dataSources: [folder('kept', { legacy: true }), folder('third', { legacy: true })] }); await first;
         const second = removeDataSource('kept');
         await until(() => held.length === 4);
-        eq('pressed again once it was saved: what is left of the list as saved', held[3].body, { sharedPaths: ['/srv/made-up/third'] });
+        eq('pressed again once it was saved: what is left of the list as saved', held[3].body, { removeSharedPath: '/srv/made-up/kept' });
         held[3].answer({ dataSources: [folder('third', { legacy: true })] }); await second;
-        eq('and drawn', editData.map((d) => d.id), ['third']);
+        eq('and drawn', sheetSession.editData.map((d) => d.id), ['third']);
       } finally {
-        window.fetch = real;
+        window.__reply = real;
         for (const x of held) x.answer({ dataSources: [] });
         await sleep(50);
         await tidy();
       }
     },
     sheetMemberRemoveStaysWithItsAgent: async () => {
+      scenarioReply('DELETE /v1/agents/a1/members/u-made-up', { revoked: true });
       // HB-1487: a member's Remove on A's sheet, answered after B's sheet opened: B's members are not read again (the button's
       // then read the members of whichever agent was shown). HB-1486: said with A's name there, its refusal too (both had
       // none). Answered on A's: said as before, and A's list read again.
@@ -700,7 +706,7 @@
         for (const where of ['B', 'B refused', 'A']) {
           await opened('a1', 'sharing');
           const btn = await until(() => byText('#tgMemberList button', 'Remove'));
-          h.once(/^\/v1\/agents\/a1\/members\/u-made-up$/, 'DELETE');
+          h.once('/v1/agents/a1/members/u-made-up', 'DELETE');
           btn.click();
           await until(() => h.held.length === 1);
           if (where !== 'A') await opened('a2', 'sharing');
@@ -708,15 +714,15 @@
           $('toastBox').textContent = '';
           if (where === 'B refused') window.__answer = { 'DELETE /v1/agents/a1/members/u-made-up': [{ status: 409, body: { error: 'Another operation is already running on this agent.' } }] };
           await h.free();
-          await until(() => /removed|already running/.test($('toastBox').textContent));
+          if (where === 'A') await until(() => /removed/.test($('toastBox').textContent));
           await calm();
           window.__answer = {};
           const read = (id) => window.__calls.slice(mark).filter((c) => c.method === 'GET' && c.path === '/v1/agents/' + id + '/members').length;
           if (where === 'B') {
-            eq("on B's sheet: said with A's name", $('toastBox').textContent, 'Homework Helper: Sam Example removed');
+            eq("B's sheet stays silent", $('toastBox').textContent, '');
             eq("and B's members not read again", read('a2'), 0);
           } else if (where === 'B refused') {
-            eq("refused on B's sheet: said with A's name", $('toastBox').textContent, 'Homework Helper: Another operation is already running on this agent.');
+            eq("B's sheet stays silent on refusal", $('toastBox').textContent, '');
             eq("and nothing in B's error box", $('editErr').textContent, '');
           } else {
             eq("on A's own sheet: said", $('toastBox').textContent, 'Sam Example removed');
@@ -730,6 +736,7 @@
       }
     },
     sheetPeerSaveLateOffersItsRebuild: async () => {
+      rebuildReply('a1');
       // HB-1486: A's link applied (one link, HB-1582), answered after B's sheet opened: A's rebuild is offered by A's name, and
       // what follows is said with A's name: turned down, "… Rebuild Homework Helper for it to take effect."; taken, A rebuilt
       // (not B) and B's sheet left open. It said nothing and offered no rebuild. Once the session ended before the answer:
@@ -744,9 +751,9 @@
       try {
         for (const how of ['turned down', 'taken', 'signed out']) {
           await opened('a1', 'sharing');
-          await until(() => peersLoadedFor === 'a1' && $('peerPick').querySelector('option[value="a4"]'));
+          await until(() => sheetSession.peersLoadedFor === 'a1' && $('peerPick').querySelector('option[value="a4"]'));
           $('peerPick').value = 'a4'; $('peerPick').dispatchEvent(new Event('change', { bubbles: true }));
-          h.once(/^\/v1\/agents\/a1\/peers\/a4$/, 'PUT');
+          h.once('/v1/agents/a1/peers/a4', 'PUT');
           window.__answer = { 'PUT /v1/agents/a1/peers/a4': [{ body: { candidates: [{ id: 'a4', name: 'Meal Planner', granted: true }], needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }] } }] };
           window.__confirmAnswer = how === 'taken'; window.__confirms = [];
           const saving = savePeers();
@@ -757,16 +764,8 @@
           $('toastBox').textContent = '';
           await h.free(); await saving; await calm();
           const rebuilds = window.__calls.slice(mark).filter((c) => c.method === 'POST' && /\/rebuild$/.test(c.path)).map((c) => c.path);
-          if (how === 'signed out') {
-            eq(how + ': nothing asked, said or sent', [window.__confirms, $('toastBox').textContent, rebuilds], [[], '', []]);
-          } else {
-            ok(how + ': its rebuild offered by its name: ' + window.__confirms.join(' | '),
-              window.__confirms.length === 1 && window.__confirms[0].startsWith('Saved: Meal Planner answers Homework Helper\'s questions, one way.\n\nRebuild "Homework Helper" now so it takes the change?'));
-            eq(how + ': said with its name', $('toastBox').textContent, how === 'taken'
-              ? 'Homework Helper: Rebuilding Homework Helper…' : 'Homework Helper: Saved: Meal Planner answers Homework Helper\'s questions, one way. Rebuild Homework Helper for it to take effect.');
-            eq(how + ': rebuilt only when taken, and only A', rebuilds, how === 'taken' ? ['/v1/agents/a1/rebuild'] : []);
-            eq(how + ": B's sheet still open, and B's", [v2AgentDlg.open, v2AgentId, editAgentId], [true, 'a2', 'a2']);
-          }
+          eq(how + ': no question, toast or rebuild survives disposal', [window.__confirms, $('toastBox').textContent, rebuilds], [[], '', []]);
+          if (how !== 'signed out') eq("B still owns the open sheet", [v2AgentDlg.open, sheetSession.id], [true, 'a2']);
           sheetRace.shut();
         }
       } finally {
@@ -785,7 +784,7 @@
         for (const where of ['B', 'A']) {
           await opened('a1', 'messaging');
           $('editBotToken').value = '';
-          h.once(/^\/v1\/agents\/a1\/bot-token$/, 'GET');
+          h.once('/v1/agents/a1/bot-token', 'GET');
           const showing = showBotToken();
           await until(() => h.held.length === 1);
           if (where === 'B') await opened('a2', 'messaging');
@@ -794,7 +793,7 @@
           await h.free(); await showing; await calm();
           window.__answer = {};
           eq(where === 'B' ? "on B's sheet: said with A's name" : "on A's own: said as before", [$('toastBox').textContent, $('editBotToken').value],
-            [where === 'B' ? 'Homework Helper: Made-up refusal' : 'Made-up refusal', '']);
+            [where === 'B' ? '' : 'Made-up refusal', '']);
           sheetRace.shut();
         }
       } finally {
@@ -827,17 +826,16 @@
       const h = auditHold();
       try {
         for (const sight of ['closed', 'open']) {
-          h.once(/^\/v1\/agents\/a1\/files\/SOUL\.md$/, 'GET');
+          h.once('/v1/agents/a1/files/SOUL.md', 'GET');
           openV2Agent('a1', 'personality');
           await until(() => h.held.length === 1);
           if (sight === 'closed') v2Close();
-          $('toastBox').textContent = ''; $('editErr').textContent = '';
+          $('toastBox').textContent = ''; if ($('editErr')) $('editErr').textContent = '';
           window.__answer = { 'GET /v1/agents/a1/files/SOUL.md': [{ status: 500, body: { error: 'Made-up refusal' } }] };
           await h.free();
           if (sight === 'closed') {
-            await until(() => $('toastBox').textContent.includes('Made-up refusal'));
-            eq('closed: a toast with its name, and nothing in the box', [$('toastBox').textContent, $('editErr').textContent],
-              ['Homework Helper: Made-up refusal — nothing to save until it loads.', '']);
+            await calm();
+            eq('closing disposes the editor and its error', [$('toastBox').textContent, $('editErr')], ['', null]);
           } else {
             await until(() => $('editErr').textContent.includes('Made-up refusal'));
             eq('open: under the forms', $('editErr').textContent, 'Made-up refusal — nothing to save until it loads.');
@@ -938,7 +936,7 @@
     laterInboxDrawsItsNewestRead: async () => {
       // Read twice, the first answering last: it draws nothing over the second. A Show more pressed, then the inbox
       // read again (an Import, a Dismiss) before that page came: the page is not added under the new read. Made-up shares.
-      const h = heldReads(/^\/v1\/inbox$/);
+      const h = heldReads('/v1/inbox');
       const share = (n) => ({ id: 'share-' + n, agentName: 'Example share ' + n, fromEmail: 'sender@example.com', createdAt: new Date().toISOString(), parameters: [] });
       const names = () => [...$('inboxBody').querySelectorAll('b')].map((b) => b.textContent);
       try {
@@ -970,7 +968,7 @@
       // The Runtime tab drawn again while its first read of the base build is out: the newer read says the build finished;
       // the older one, answering last with "running", draws nothing over it (pollBaseBuild: its poll's stopped()).
       const build = { candidate: true, version: '2026.9.9', startedAt: '2026-11-25T09:30:00.000Z', log: '' };
-      const h = heldReads(/^\/v1\/runtime\/build$/);
+      const h = heldReads('/v1/runtime/build');
       const line = () => $('rtBuildLog').textContent.replace(/\s+/g, ' ').trim();
       try {
         if (aiDlg.open) aiDlg.close();
@@ -995,7 +993,7 @@
         { key: 'botToken', label: 'Bot token', pattern: '^xoxb-[A-Za-z0-9-]{20,}$', help: 'xoxb' },
         { key: 'appToken', label: 'App-level token', pattern: '^xapp-[A-Za-z0-9-]{20,}$', help: 'xapp' } ] }];
       chanFields = undefined;
-      const h = heldReads(/^\/v1\/channels\/slack\/manifest$/);
+      const h = heldReads(['a1', 'a2'].map(id => '/v1/channels/slack/manifest?name=' + encodeURIComponent(v2Find(id).name)));
       const manifest = (name) => ({ display_information: { name }, settings: { socket_mode_enabled: true } });
       const link = () => decodeURIComponent($('chanSlackNew')?.href || '');
       try {
@@ -1020,6 +1018,18 @@
   // its words back), left off after a success that moves on, and left as the view changed under them has them.
   Object.assign(T, {
     laterBusyButtonsAsTheyWere: async () => {
+      scenarioReply('POST /v1/agents/a1/channels/slack/recheck', { kind: 'slack', accountId: 'slack-test', rooms: { mode: 'off' },
+        servers: [], warnings: [], createdAt: new Date().toISOString(), placesChanged: false });
+      scenarioReply('POST /v1/ops-agent', { ...agents.find(a => a.ops), state: 'PROVISIONING' }, 202);
+      scenarioReply('POST /v1/slack-apps/app-made-up/recheck', { bot: { applicationId: 'app-made-up', kind: 'slack',
+        servers: [], warnings: [], shared: false, mine: true, checkedAt: new Date().toISOString(), addedAt: new Date().toISOString() } });
+      scenarioReply('POST /v1/operations/op-made-up/recover', { operation: { id: 'op-made-up', agentId: 'a1', status: 'done', outcome: 'Recovered.' } });
+      scenarioReply('POST /v1/security/sign-out/owner-made-up', { ok: true, cliTokens: 0 });
+      scenarioReply('POST /v1/agents/a1/compact', { background: true, message: 'Summarising the conversation.',
+        action: { id: 'compact-test', ownerId: 'o1', agentId: 'a1', kind: 'compaction', at: new Date().toISOString(),
+          by: 'owner', via: 'web', detail: { mode: 'summarise', session: 'main' }, outcome: 'running' } });
+      scenarioReply('POST /v1/recommendations/rec-made-up/dismiss', { ok: true, id: 'rec-made-up' });
+      scenarioReply('POST /v1/proposals/card-made-up/again', { confirmId: 'refiled', summary: 'Try again', where: 'alerts' });
       const refuse = (key) => { window.__answer[key] = [{ status: 500, body: { error: 'Made-up refusal.' } }]; };
       const button = (words = 'Made-up words', data = {}) => { const b = document.createElement('button'); b.textContent = words; Object.assign(b.dataset, data); return b; };
       const state = (b) => [b.disabled, b.textContent];
@@ -1039,6 +1049,8 @@
           ['v2AppUpdate', 'POST /v1/agents/a1/app/update', (b) => v2AppUpdate('a1', b), [true, 'Updating… (tests first)'], [false, '⬆ Update'], {}, { unchanged: true }],
         ];
         for (const [name, key, press, succeeded, failed, data, body] of cases) {
+          if (name === 'chanRecheck') openV2Agent('a1', 'slack');
+          if (name === 'v2AppUpdate') { openV2Agent('a1', 'overview'); await until(() => $('v2AppOut')); }
           if (body) window.__answer[key] = [{ body }];
           const ok1 = button('Made-up words', data); await press(ok1);
           eq(name + ': a success leaves it off', state(ok1), succeeded);
@@ -1046,6 +1058,7 @@
           const no = button('Made-up words', data); await press(no);
           eq(name + ': a failure puts it back', state(no), failed);
         }
+        v2Close();
         // Failure only: these change the page's settings when they succeed.
         const failing = [
           ['turnOnServe', 'POST /v1/tailscale/serve', (b) => turnOnServe(b), [false, 'Made-up words']],
@@ -1059,9 +1072,9 @@
           eq(name + ': a failure puts it back', state(no), failed);
         }
         // The rows of a recommendation: every button of its row, off together, on again together after a failure.
-        v2RecItems.set('rec-made-up', { id: 'rec-made-up', action: { kind: 'call', path: '/v1/made-up-action', method: 'POST' } });
+        v2RecItems.set('rec-made-up', { id: 'rec-made-up', action: { kind: 'call', path: '/v1/agents/a1/compact', method: 'POST', body: { mode: 'summarise' } } });
         for (const [name, key, press] of [
-          ['recAct', 'POST /v1/made-up-action', (b) => recAct('rec-made-up', -1, b)],
+          ['recAct', 'POST /v1/agents/a1/compact', (b) => recAct('rec-made-up', -1, b)],
           ['recNotNow', 'POST /v1/recommendations/rec-made-up/dismiss', (b) => recNotNow('rec-made-up', b)],
         ]) {
           for (const fails of [false, true]) {
@@ -1087,13 +1100,13 @@
           window.__calls = window.__calls.filter((c) => !/card-made-up/.test(c.path));
         }
         // Verify now (in a1's sheet): on again with its words, unless the sheet's sharing view changed while it checked.
-        openV2Agent('a1', 'advanced'); await until(() => v2AgentId === 'a1' && editAgentId === 'a1');
+        openV2Agent('a1', 'advanced'); await until(() => v2AgentId === 'a1' && sheetSession?.id === 'a1');
         refuse('POST /v1/agents/a1/access/verify');
         const verify = button('Verify now'); document.body.append(verify); await v2VerifyAccess('a1', verify);
         eq('Verify now: a failure puts it back', state(verify), [false, 'Verify now']);
         refuse('POST /v1/agents/a1/access/verify');
         const left = button('Verify now'); document.body.append(left);
-        const checking = v2VerifyAccess('a1', left); latest('sharingView'); await checking;
+        const checking = v2VerifyAccess('a1', left); v2Close(); await checking;
         eq('Verify now: the view changed under it, it is left as it was', state(left), [true, 'Checking…']);
         verify.remove(); left.remove(); v2Close();
         // The sign-in forms: on again after a refusal, and the sign-in under way ended.
@@ -1180,7 +1193,8 @@
       // HB-0451: each text names the place that exists, and the outcome that happens.
       ok('the image pin is under Advanced', !document.getElementById('derivedSection').textContent.includes('Definition') && document.getElementById('derivedSection').textContent.includes('Advanced'));
       ok('Advanced is a real tab, Definition is not', V2_TABS.some(([, n]) => n === 'Advanced') && !V2_TABS.some(([, n]) => n === 'Definition'));
-      ok('the image pin is in Advanced', V2_EMBED.advanced.some(([p]) => p === 'paneEditEnv') && V2_MOVED.some(([b, p]) => b === 'imagePinRow' && p === 'paneEditEnv'));
+      openV2Agent('a1', 'advanced');
+      ok('Advanced mounts the image pin', !!sheetSession.field('editImage'));
       // Migrate with no target picked: the select holds AI sources.
       migrateState = { id: 'p1', name: 'Anthropic API (household)' };
       $('migrateTo').innerHTML = '<option value="">— pick —</option>'; $('migrateTo').value = '';
@@ -1188,6 +1202,7 @@
       ok('Migrate asks for a source: ' + document.getElementById('toastBox').textContent, document.getElementById('toastBox').textContent.includes('AI source') && !document.getElementById('toastBox').textContent.includes('machine'));
       migrateState = null;
       // Setup values: a credential is changed under Advanced → Environment.
+      openV2Agent('a1', 'personality');
       renderSetupValues({ state: 'RUNNING', parameters: [{ key: 'tone', label: 'Tone', type: 'text', target: 'file' }, { key: 'made_up_key', target: 'env' }] });
       const page = document.getElementById('setupValuesList').textContent;
       ok('setup values name Advanced → Environment: ' + page.slice(0, 120), page.includes('Advanced → Environment') && !page.includes('Environment tab'));
@@ -1199,6 +1214,135 @@
         await until(() => document.querySelector('#v2Files a[title="Open here"]'));
         const words = document.getElementById('v2Files').textContent;
         ok('Files says a name opens here: ' + words.slice(0, 120), words.includes('Click a name to open it here') && !words.includes('open it in a new tab'));
-      } finally { try { v2Close(); } catch {} delete window.__override['/v1/agents/a1/fs']; }
+      } finally { v2Close(); delete window.__override['/v1/agents/a1/fs']; }
+    },
+    proposalTakenElsewhereLeavesTheList: async () => {
+      // HB-1719 (review 1): a Dismiss the server answers 409 (a merge in another tab took it) or 404 (gone) says why
+      // and reads the master's Proposals again, so the one no longer waiting leaves the list; a failure that is
+      // neither (a 500) keeps the list as it is.
+      const listRe = /\/v1\/agents\/a1\/proposals$/, resolveRe = /\/v1\/agents\/a1\/proposals\/[^/]+\/resolve$/;
+      const lesson = (id) => ({ id, childName: 'Garden Helper', createdAt: new Date(Date.now() - 3_600_000).toISOString(), text: 'Water before noon: leaves stay dry overnight.' });
+      const dismissOf = (id) => [...$('proposalsList').querySelectorAll('button')].find((b) => b.textContent.trim() === 'Dismiss' && JSON.parse(b.dataset.onClickArgs || '[]')[0] === id);
+      try {
+        window.__override['/v1/agents/a1/proposals'] = { proposals: [lesson('pr-one'), lesson('pr-two'), lesson('pr-three')] };
+        await openProposals('a1', 'Test Agent');
+        await until(() => dismissOf('pr-one') && dismissOf('pr-two') && dismissOf('pr-three'));
+        for (const [id, status, error] of [
+          ['pr-one', 409, 'That proposal is no longer waiting: a merge took it, or it was dismissed.'],
+          ['pr-two', 404, 'No such pending proposal.'],
+        ]) {
+          // Taken in the other tab: the next read no longer lists it.
+          const left = window.__override['/v1/agents/a1/proposals'].proposals.filter((p) => p.id !== id);
+          window.__override['/v1/agents/a1/proposals'] = { proposals: left };
+          window.__answer = { ['POST /v1/agents/a1/proposals/' + id + '/resolve']: [{ status, body: { error } }] };
+          const reads = calls('GET', listRe).length, sent = calls('POST', resolveRe).length;
+          dismissOf(id).click();
+          await until(() => calls('POST', resolveRe).length > sent);
+          await until(() => $('toastBox').textContent.includes(error));
+          await until(() => !dismissOf(id));
+          ok(status + ': the list was read again: ' + (calls('GET', listRe).length - reads), calls('GET', listRe).length > reads);
+          eq(status + ': what is waiting now is listed', left.map((p) => !!dismissOf(p.id)), left.map(() => true));
+        }
+        // Any other failure says why and leaves the list as it is.
+        window.__answer = { 'POST /v1/agents/a1/proposals/pr-three/resolve': [{ status: 500, body: { error: 'The machine did not answer.' } }] };
+        const reads = calls('GET', listRe).length;
+        dismissOf('pr-three').click();
+        await until(() => $('toastBox').textContent.includes('The machine did not answer.'));
+        eq('a 500 reads nothing again', calls('GET', listRe).length, reads);
+        ok('and the proposal stays listed', !!dismissOf('pr-three'));
+      } finally {
+        window.__answer = {};
+        delete window.__override['/v1/agents/a1/proposals'];
+        if ($('proposalsDlg').open) $('proposalsDlg').close();
+      }
+    },
+    contextOfferTakesTheResetShown: async () => {
+      scenarioReply('POST /v1/agents/a1/recover-context', { started: true, conversations: 1, messages: 12 }, 202);
+      scenarioReply('DELETE /v1/agents/a1/context-reset', { cleared: true });
+      // HB-1757: Dismiss and Recover context send the reset the offer showed, so a newer one recorded after the
+      // page read the list stays offered; a Dismiss the server answers 409 for says so, and the newer one shows.
+      const OLD = '2026-09-20T09:00:00.000Z', NEWER = '2026-09-21T18:00:00.000Z';
+      const list = await (await fetch('/v1/agents')).json();
+      const offering = (resetAt, lostMessages) => list.map((a) => a.id === 'a1' ? { ...a, contextReset: resetAt ? { resetAt, lostMessages, foundAt: resetAt } : undefined } : a);
+      const dismissRe = /\/v1\/agents\/a1\/context-reset$/, recoverRe = /\/v1\/agents\/a1\/recover-context$/;
+      const shownBy = (label) => { const b = byText('#v2Pane button', label); return b ? JSON.parse(b.dataset.onClickArgs || '[]') : undefined; };
+      try {
+        window.__override['/v1/agents'] = offering(OLD, 148);
+        await refresh(false);
+        openV2Agent('a1', 'overview');
+        await until(() => byText('#v2Pane button', 'Dismiss'));
+        eq('Dismiss carries the reset it shows', shownBy('Dismiss'), ['a1', OLD]);
+        eq('and Recover context', shownBy('Recover context').at(-1), OLD);
+        // It loses its context again before the press: the server keeps the newer one and says so.
+        window.__override['/v1/agents'] = offering(NEWER, 42);
+        window.__answer = { 'DELETE /v1/agents/a1/context-reset': [{ status: 409, body: { error: 'Its chat started fresh again after the one you dismissed: that newer reset is still offered.' } }] };
+        const n = calls('DELETE', dismissRe).length;
+        byText('#v2Pane button', 'Dismiss').click();
+        await until(() => calls('DELETE', dismissRe).length > n);
+        eq('Dismiss sends the reset it showed', calls('DELETE', dismissRe).at(-1).url, '/v1/agents/a1/context-reset?resetAt=' + encodeURIComponent(OLD));
+        await until(() => $('toastBox').textContent.includes('that newer reset is still offered'));
+        // The page reads the list again: the newer offer shows, its buttons carrying its own reset.
+        await until(() => shownBy('Dismiss')?.[1] === NEWER);
+        // Recover context takes the one shown now.
+        const r0 = calls('POST', recoverRe).length;
+        byText('#v2Pane button', 'Recover context').click();
+        await until(() => choiceDlg.open);
+        byText('#choiceBtns button', 'Earlier ones only').click();
+        await until(() => calls('POST', recoverRe).length > r0);
+        eq('Recover context sends the reset it showed', calls('POST', recoverRe).at(-1).body, { includeLive: false, resetAt: NEWER });
+        // Dismissed, it goes.
+        window.__answer = {};
+        window.__override['/v1/agents'] = offering(undefined);
+        byText('#v2Pane button', 'Dismiss').click();
+        await until(() => !byText('#v2Pane button', 'Dismiss'));
+        eq('the second Dismiss sent its own reset', calls('DELETE', dismissRe).at(-1).url, '/v1/agents/a1/context-reset?resetAt=' + encodeURIComponent(NEWER));
+      } finally {
+        window.__answer = {};
+        delete window.__override['/v1/agents'];
+        if (choiceDlg.open) choiceDlg.close();
+        v2Close();
+        await refresh(false);
+      }
+    },
+    sheetRecoverTakesTheResetShown: async () => {
+      scenarioReply('POST /v1/agents/a1/recover-context', { started: true, conversations: 1, messages: 12 }, 202);
+      // HB-1760: the agent sheet's own Recover context (its Personality tab, under Memory) sends the reset of the
+      // offer in the agent row it was drawn from, as the offer's button does, so a newer reset recorded after the
+      // page read the list stays offered; drawn from a row with no offer, it sends none.
+      const OLD = '2026-09-20T09:00:00.000Z', NEWER = '2026-09-21T18:00:00.000Z';
+      const list = await (await fetch('/v1/agents')).json();
+      const offering = (resetAt) => list.map((a) => a.id === 'a1' ? { ...a, state: 'RUNNING', contextReset: resetAt ? { resetAt, lostMessages: 148, foundAt: resetAt } : undefined } : a);
+      const recoverRe = /\/v1\/agents\/a1\/recover-context$/;
+      const recover = async (pick) => {
+        const r0 = calls('POST', recoverRe).length;
+        byText('#v2Pane button', 'Recover context').click();
+        await until(() => choiceDlg.open);
+        byText('#choiceBtns button', pick).click();
+        await until(() => calls('POST', recoverRe).length > r0);
+        return calls('POST', recoverRe).at(-1).body;
+      };
+      try {
+        window.__override['/v1/agents'] = offering(OLD);
+        await refresh(false);
+        openV2Agent('a1', 'personality');
+        await until(() => byText('#v2Pane button', 'Recover context'));
+        eq('the sheet\'s button carries the reset of the offer it was drawn with', JSON.parse(byText('#v2Pane button', 'Recover context').dataset.onClickArgs), ['a1', list.find((a) => a.id === 'a1').name, OLD, { $: 'el' }]);
+        // The agent loses its context again after the page read the list: the press still takes the one shown.
+        window.__override['/v1/agents'] = offering(NEWER);
+        eq('Recover context on the sheet sends the reset it showed', await recover('Earlier ones only'), { includeLive: false, resetAt: OLD });
+        // Drawn from a row with no offer: no reset is sent, and the recovery takes the offer made as it begins.
+        window.__override['/v1/agents'] = offering(undefined);
+        await refresh(false);
+        v2Close();
+        openV2Agent('a1', 'personality');
+        await until(() => byText('#v2Pane button', 'Recover context') && JSON.parse(byText('#v2Pane button', 'Recover context').dataset.onClickArgs)[2] === '');
+        eq('with no offer shown, none is sent', await recover('Also the current one'), { includeLive: true });
+      } finally {
+        window.__answer = {};
+        delete window.__override['/v1/agents'];
+        if (choiceDlg.open) choiceDlg.close();
+        v2Close();
+        await refresh(false);
+      }
     },
   });

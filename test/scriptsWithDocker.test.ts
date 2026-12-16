@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { sandboxedScript, scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
 
 // Every test here runs a real shell script in a sandbox; one waits out the
 // probe's 5 s deadline, and the machine may be loaded.
@@ -39,8 +39,12 @@ const shim = (dir: string, name: string, body: string) => writeFileSync(join(dir
  */
 function launcher(docker: string, opts: { noTimeout?: boolean; group?: string; stretch?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hb-with-docker-')); dirs.push(root);
-  const bin = join(root, 'bin'), home = join(root, 'home'), log = join(root, 'calls.log');
-  for (const d of [bin, home]) mkdirSync(d);
+  const bin = join(root, 'bin'), home = join(root, 'home'), log = join(root, 'calls.log'), app = join(root, 'app');
+  for (const d of [bin, home, join(app, 'scripts')]) mkdirSync(d, { recursive: true });
+  // A copy in an install folder of its own, with no .env and no database: run
+  // from the checkout, its probe read the checkout's real .env and the record
+  // of the database that names (S14 review 1 #1).
+  for (const f of ['with-docker.sh', 'service-env.sh']) writeFileSync(join(app, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
   shim(bin, 'docker', docker);
   shim(bin, 'id', 'echo made-up-user');
   writeFileSync(join(root, 'group'), `${opts.group ?? 'docker:x:990:made-up-user'}\n`);
@@ -54,7 +58,7 @@ function launcher(docker: string, opts: { noTimeout?: boolean; group?: string; s
     const stretch = opts.stretch ? `[ "$*" != ${opts.stretch} ] || set -- 60\n` : '';
     shim(bin, 'sleep', `echo "$$ $*" >> '${sleepsAt}'\n${stretch}exec '${real}' "$@"`);
   }
-  const run = () => spawnSync('bash', ['scripts/with-docker.sh', join(bin, 'app'), 'serve'], { encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${bin}:${system}`) });
+  const run = () => spawnSync('bash', [sandboxedScript(join(app, 'scripts', 'with-docker.sh')), join(bin, 'app'), 'serve'], { cwd: app, encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${bin}:${system}`) });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
   /** The sleeps started, the watcher's and a probe's, that are still running. */
   const asked = () => (existsSync(sleepsAt) ? readFileSync(sleepsAt, 'utf8').split('\n').filter(Boolean).map((l) => l.split(' ')) : []);
@@ -169,8 +173,8 @@ echo "permission denied while trying to connect to the Docker daemon socket at u
     shim(bin, 'sg', `echo "sg $1" >> '${log}'; [ "$2" = -c ] && exec bash -c "$3"`);
     shim(bin, 'app', `echo "app ran (in docker group: \${HATCHABOT_IN_DOCKER_GROUP:-no}; DOCKER_CONTEXT=\${DOCKER_CONTEXT:-unset})" >> '${log}'`);
     const system = opts.noTimeout ? systemPathWithout(join(root, 'system'), ['timeout', 'gtimeout']) : '/usr/bin:/bin';
-    const run = (extra: Record<string, string> = {}) => spawnSync('bash', [join(app, 'scripts', 'with-docker.sh'), join(bin, 'app')], {
-      cwd: app, encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${bin}:${system}`, extra),
+    const run = (extra: Record<string, string> = {}, cwd = app) => spawnSync('bash', [sandboxedScript(join(app, 'scripts', 'with-docker.sh')), join(bin, 'app')], {
+      cwd, encoding: 'utf8', timeout: RUN_LIMIT_MS, env: scriptEnv(home, `${bin}:${system}`, extra),
     });
     const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
     return { app, bin, log, run, calls };
@@ -193,6 +197,50 @@ echo "permission denied while trying to connect to the Docker daemon socket at u
     const r = i.run();
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(i.calls()).toEqual(['docker info on default', 'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)']);
+  });
+
+  it('run by hand from another folder, the probe still reads the install\'s own record, beside the script: the database its .env names, else data/ there; one the environment names is taken as it is (HB-1734)', () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'hb-with-docker-cwd-')); dirs.push(elsewhere);
+    const i = install('default');
+    const r = i.run({}, elsewhere);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(i.calls()).toEqual(['docker info on default', 'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)']);
+    // The install's .env names its database elsewhere in the folder: its record is the one read, not data/'s.
+    const named = install();
+    mkdirSync(join(named.app, 'db'));
+    writeFileSync(join(named.app, '.env'), 'HATCHABOT_DB=db/made-up.sqlite\n');
+    writeFileSync(join(named.app, 'db', 'made-up.sqlite.docker-context'), 'default\n');
+    expect(named.run({}, elsewhere).status).toBe(0);
+    expect(named.calls()).toEqual(['docker info on default', 'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)']);
+    // Named in the environment (the units load .env): as it is, from the working directory, as the service opens it.
+    const env = install();
+    mkdirSync(join(elsewhere, 'data'), { recursive: true });
+    writeFileSync(join(elsewhere, 'data', 'other.sqlite.docker-context'), 'default\n');
+    expect(env.run({ HATCHABOT_DB: 'data/other.sqlite' }, elsewhere).status).toBe(0);
+    expect(env.calls()).toEqual(['docker info on default', 'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)']);
+  });
+
+  it('run by hand, the probe asks the Docker the install\'s .env names (a DOCKER_HOST over a DOCKER_CONTEXT, with its other daemon settings), not the current context; the environment\'s own wins, and the command\'s settings are left as they were (HB-1759)', () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'hb-with-docker-env-')); dirs.push(elsewhere);
+    // A service with DOCKER_HOST in its .env writes no record down: the probe asked the current context.
+    const host = install();
+    writeFileSync(join(host.app, '.env'), 'DOCKER_HOST="unix:///made-up/engine.sock"\nDOCKER_CONTEXT=desktop-linux\nDOCKER_CONFIG=/made-up/docker-config\n');
+    shim(host.bin, 'env', `echo "env $*" >> '${host.log}'; exec /usr/bin/env "$@"`);
+    expect(host.run({}, elsewhere).status).toBe(0);
+    expect(host.calls()).toEqual([
+      'env DOCKER_HOST=unix:///made-up/engine.sock DOCKER_CONFIG=/made-up/docker-config docker info', 'docker info on unix:///made-up/engine.sock',
+      'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)',
+    ]);
+    // A DOCKER_CONTEXT alone in .env: that context, over the record.
+    const ctx = install('desktop-linux');
+    writeFileSync(join(ctx.app, '.env'), 'DOCKER_CONTEXT=default\n');
+    expect(ctx.run({}, elsewhere).status).toBe(0);
+    expect(ctx.calls()).toEqual(['docker info on default', 'sg docker', 'app ran (in docker group: 1; DOCKER_CONTEXT=unset)']);
+    // This shell's own wins over .env's.
+    const own = install();
+    writeFileSync(join(own.app, '.env'), 'DOCKER_HOST=unix:///made-up/engine.sock\n');
+    expect(own.run({ DOCKER_CONTEXT: 'desktop-linux' }, elsewhere).status).toBe(0);
+    expect(own.calls()).toEqual(['docker info on desktop-linux', 'app ran (in docker group: no; DOCKER_CONTEXT=desktop-linux)']);
   });
 
   it('with no record, or DOCKER_HOST or DOCKER_CONTEXT set (the units give .env\'s), the probe asks what it did before', () => {

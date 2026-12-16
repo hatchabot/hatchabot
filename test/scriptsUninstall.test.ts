@@ -1,12 +1,11 @@
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync, spawnSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { cliScriptPath, fixtureBin, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -22,37 +21,63 @@ vi.setConfig({ testTimeout: 30_000 });
  * CLI token and channel pin survive a plain uninstall.
  */
 const dirs: string[] = [];
-afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllEnvs(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 function world() {
-  const root = mkdtempSync(join(tmpdir(), 'hb-uninstall-')); dirs.push(root);
+  const root = readerHome('hb-uninstall-'); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(join(home, '.config', 'hatchabot'), { recursive: true });
   writeFileSync(join(home, '.config', 'hatchabot', 'env'), 'HATCHABOT_URL=http://127.0.0.1:8080\nHATCHABOT_TOKEN=fake-cli-token\n');
   writeFileSync(join(home, '.config', 'hatchabot', 'channel'), 'stable\n');
   const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
-  for (const f of ['uninstall.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
+  for (const f of ['uninstall.sh', 'cli-launcher.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
   writeFileSync(join(repo, '.env'), 'HATCHABOT_SECRET_KEY=x\n');
   writeFileSync(join(repo, 'data', 'hatchabot.sqlite'), 'not really a database');
-  const bin = join(root, 'bin'); mkdirSync(bin);
+  const bin = fixtureBin(root, dirs);
   const log = join(root, 'calls.log');
   for (const tool of ['systemctl', 'docker', 'npm', 'launchctl']) {
-    writeFileSync(join(bin, tool), `#!/usr/bin/env bash\necho "${tool} $*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(join(bin, tool), `#!/usr/bin/env bash\necho "${tool} $*" >> ${shellWord(log)}\nexit 0\n`, { mode: 0o755 });
   }
   // The script reads the database with node. Only node itself joins the shims —
   // not its directory, which can hold a real `hbt` (see the PATH note below);
   // on GitHub's runner node is not in /usr/bin at all.
   symlinkSync(process.execPath, join(bin, 'node'));
-  return { home, repo, bin, log };
+  return { home, repo, bin, log, path: cliScriptPath(bin) };
 }
 const run = (w: ReturnType<typeof world>, args: string[], extra: Record<string, string> = {}) =>
-  spawnSync('bash', [join(w.repo, 'scripts', 'uninstall.sh'), ...args], {
+  childProcess.spawnSync('bash', [join(w.repo, 'scripts', 'uninstall.sh'), ...args], {
     // A minimal PATH: the script removes the `hbt` shim it finds on PATH, and with the
-    // user's PATH it removed the machine's real one (2026-09-27). Only the shims and the system dirs.
+    // user's PATH it removed the machine's real one (2026-09-27). Only private shims and named tools.
     // Built from scratch, never from process.env: a HATCHABOT_DB exported in the
     // shell running the tests reached the script, and --purge removed THAT
     // data directory (review, 2026-10-09).
-    encoding: 'utf8', env: scriptEnv(w.home, `${w.bin}:/usr/bin:/bin`, extra),
+    cwd: w.home, encoding: 'utf8', env: scriptEnv(w.home, w.path, { TMPDIR: w.home, ...extra }),
   });
+
+// On macOS use the system parser. The Linux fixture supplies its raw-string
+// extraction with plistlib, including the absence of an output newline (-n).
+function macPlistTools(w: ReturnType<typeof world>) {
+  writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Darwin\n', { mode: 0o755 });
+  if (process.platform === 'darwin') symlinkSync('/usr/bin/plutil', join(w.bin, 'plutil'));
+  else writeFileSync(join(w.bin, 'plutil'), `#!/usr/bin/python3 -I
+import plistlib, sys
+_, extract, key, fmt, expect, typ, no_newline, out, stdout, path = sys.argv
+assert [extract, fmt, expect, typ, no_newline, out, stdout] == ['-extract', 'raw', '-expect', 'string', '-n', '-o', '-']
+with open(path, 'rb') as f:
+    args = plistlib.load(f)['ProgramArguments']
+assert key.startswith('ProgramArguments.')
+value = args[int(key.split('.')[1])]
+assert isinstance(value, str)
+sys.stdout.buffer.write(value.encode())
+`, { mode: 0o755 });
+}
+
+function servicePlist(w: ReturnType<typeof world>, dir: string, kind = 'service') {
+  const result = childProcess.spawnSync('bash', [resolve('scripts/launchd-plist.sh'), kind, dir, w.path], {
+    cwd: w.home, encoding: 'utf8', env: scriptEnv(w.home, w.path, { TMPDIR: w.home }),
+  });
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout;
+}
 
 /** A purge-able install: a real database naming two agents, and the module to read it. */
 function purgeWorld() {
@@ -68,7 +93,7 @@ function purgeWorld() {
   // docker: each agent's volume exists; the leaky one is held by a never-
   // started one-shot (removable), the stuck one's rm is refused regardless.
   writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
-echo "docker $*" >> ${JSON.stringify(w.log)}
+echo "docker $*" >> ${shellWord(w.log)}
 case "$1 $2" in
   "volume ls") for a in "$@"; do case "$a" in name=*) n="\${a#name=^}"; echo "\${n%\$}" ;; esac; done ;;
   "volume rm") if [ "$3" = hatchabot-stuck-22222222-vol ]; then echo "Error response from daemon: remove $3: volume is in use - [feedc0de]" >&2; exit 1; fi ;;
@@ -80,6 +105,21 @@ exit 0
 }
 
 describe('scripts/uninstall.sh', () => {
+  it('keeps every shim on one PATH entry when the temp directory contains a colon', () => {
+    const parent = readerHome('hb-uninstall:temp-'); dirs.push(parent);
+    vi.stubEnv('TMPDIR', parent);
+    const w = world();
+    expect(w.repo.startsWith(parent + '/')).toBe(true);
+    expect(w.bin).not.toContain(':'); // Before running anything that might find a system Docker.
+    expect(realpathSync(w.bin)).toBe(realpathSync(join(dirname(w.repo), 'bin')));
+    using start = vi.spyOn(childProcess, 'spawnSync');
+    const result = run(w, ['--yes']);
+    expect(start.mock.lastCall?.[2]?.cwd).toBe(w.home);
+    expect(start.mock.lastCall?.[2]?.env).toStrictEqual(scriptEnv(w.home, w.path, { TMPDIR: w.home }));
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(w.log, 'utf8')).toContain('systemctl ');
+  });
+
   it('--purge removes a leaked one-shot holding a volume, and names a volume it could not remove (review, 2026-09-29)', () => {
     const w = purgeWorld();
     const r = run(w, ['--purge', '--yes']);
@@ -116,7 +156,7 @@ describe('scripts/uninstall.sh', () => {
   });
 });
 
-describe('scripts/uninstall.sh acts on the Docker the service pinned at its start, not the docker CLI\'s current context (HB-1728)', () => {
+describe('scripts/uninstall.sh acts on the Docker the service runs its agents on, as its start wrote it down, not the docker CLI\'s current context (HB-1728)', () => {
   /**
    * Docker Engine (`default`) and Docker Desktop (`desktop-linux`) on one
    * machine, in front of purgeWorld's database: the agents' volumes are on
@@ -131,8 +171,8 @@ describe('scripts/uninstall.sh acts on the Docker the service pinned at its star
     writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
 if [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST
 elif [ -n "\${DOCKER_CONTEXT:-}" ]; then to=$DOCKER_CONTEXT
-else read -r to < '${current}'; fi
-echo "$to|$*" >> '${log}'
+else read -r to < ${shellWord(current)}; fi
+echo "$to|$*" >> ${shellWord(log)}
 if [ "$1 $2" = 'context inspect' ]; then
   name="\${5:-$to}"
   case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
@@ -185,12 +225,14 @@ exit 0
     ['a FIFO, not a regular file', null, 'cannot be read (not a regular file)'],
   ] as const)('a record naming %s: --purge refuses and deletes nothing, naming the record and the way on (HB-1728 review)', (_, text, said) => {
     const { w, record, changed, db } = twoDockers();
-    if (text === null) execFileSync('mkfifo', [record]); else writeFileSync(record, text);
+    if (text === null) execFileSync('mkfifo', [record], { cwd: w.home, env: scriptEnv(w.home, w.path, { TMPDIR: w.home }) }); else writeFileSync(record, text);
     const r = run(w, ['--purge', '--yes']);
     expect(r.status, r.stdout + r.stderr).toBe(2);
     expect(r.stderr).toContain(said);
     expect(r.stderr).toContain('so --purge stops here (below).');
-    expect(r.stdout).toContain(`The docker context Hatchabot's service pinned at its start, where its agents are, is in ${record}, and the docker client here cannot use it (above).`);
+    // Not "pinned at its start, where its agents are": a start keeps a record whose context is missing for now, and pins another (HB-1734).
+    expect(r.stdout).toContain(`The docker context Hatchabot's service runs its agents on, as its start wrote it down in ${record}, is not one the docker client here can use (above).`);
+    expect(r.stdout).not.toContain('pinned at its start');
     expect(r.stdout).toContain('Refusing.');
     expect(r.stdout).toContain(`name the Docker its agents are on in ${w.repo}/.env (DOCKER_CONTEXT=<a context of this client> or DOCKER_HOST=…)`);
     expect(r.stdout).toContain('--purge-anyway');
@@ -328,7 +370,7 @@ describe('scripts/uninstall.sh --purge refuses when Docker answers with none of 
 describe('scripts/uninstall.sh when Docker does not answer (audit #024)', () => {
   /** A docker whose every call fails as a stopped daemon's does — or only the calls `failing` matches. */
   const dockerDown = (w: ReturnType<typeof world>, failing = '*') => writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
-echo "docker $*" >> ${JSON.stringify(w.log)}
+echo "docker $*" >> ${shellWord(w.log)}
 case "$*" in ${failing}) echo "Cannot connect to the Docker daemon. Is the docker daemon running?" >&2; exit 1 ;; esac
 exit 0
 `, { mode: 0o755 });
@@ -391,10 +433,10 @@ describe('scripts/uninstall.sh removes nothing while the service may still run (
     const units = join(w.home, '.config', 'systemd', 'user'); mkdirSync(units, { recursive: true });
     const unit = join(units, 'hatchabot.service'); writeFileSync(unit, `[Service]\nWorkingDirectory=${w.repo}\n`);
     writeFileSync(join(w.bin, 'systemctl'), `#!/usr/bin/env bash
-echo "systemctl $*" >> ${JSON.stringify(w.log)}
+echo "systemctl $*" >> ${shellWord(w.log)}
 case "$*" in
   *"disable --now hatchabot.service") echo "Failed to stop hatchabot.service: Transport endpoint is not connected" >&2; exit 1 ;;
-  *"is-active hatchabot.service") echo ${JSON.stringify(state)}; [ ${JSON.stringify(state)} = active ] && exit 0; exit 3 ;;
+  *"is-active hatchabot.service") echo ${shellWord(state)}; [ ${shellWord(state)} = active ] && exit 0; exit 3 ;;
 esac
 exit 0
 `, { mode: 0o755 });
@@ -420,14 +462,81 @@ exit 0
     expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(false);
   });
 
+  it.each(['newline', 'trailing newline', 'malformed', 'conflicting jobs'])(
+    'refuses a service plist with %s before taking any action', (kind) => {
+      const w = purgeWorld();
+      macPlistTools(w);
+      const agents = join(w.home, 'Library/LaunchAgents');
+      mkdirSync(agents, { recursive: true });
+      const plist = join(agents, 'com.hatchabot.control-plane.plist');
+      const dir = kind === 'newline' ? w.repo + '\nother' : kind === 'trailing newline' ? w.repo + '\n' : w.repo + '-missing';
+      if (kind.includes('newline')) mkdirSync(dir);
+      if (kind === 'conflicting jobs') {
+        mkdirSync(dir);
+        writeFileSync(join(agents, 'com.agentclaw.control-plane.plist'), servicePlist(w, dir));
+      }
+      // The writer strips trailing newlines from its own substitutions. Supply
+      // that byte explicitly to check an on-disk plist that really contains it.
+      const xml = kind === 'trailing newline'
+        ? servicePlist(w, dir + 'END').replaceAll('\nEND', '\n')
+        : servicePlist(w, kind === 'conflicting jobs' ? w.repo : dir);
+      writeFileSync(plist, kind === 'malformed' ? '<plist>' : xml);
+      const r = run(w, ['--purge', '--installed', '--yes']);
+      expect(r.status, r.stdout + r.stderr).toBe(2);
+      expect(r.stdout + r.stderr).toMatch(/nothing was removed/i);
+      expect(r.stderr).toContain('If no install uses that job any more, unload and remove it');
+      expect(existsSync(plist)).toBe(true);
+      expect(existsSync(w.log)).toBe(false);
+      expect(existsSync(join(w.repo, 'data/hatchabot.sqlite'))).toBe(true);
+    });
+
+  it('a launchd job whose checkout is gone does not block uninstalling this clone, as a systemd unit\'s does not', () => {
+    const w = purgeWorld();
+    dockerShim(w, VOLS);
+    macPlistTools(w);
+    const agents = join(w.home, 'Library/LaunchAgents');
+    mkdirSync(agents, { recursive: true });
+    // An AgentClaw-era backup job left behind by a checkout since deleted.
+    const gone = w.repo + '-deleted';
+    const stale = join(agents, 'com.agentclaw.backup.plist');
+    writeFileSync(stale, servicePlist(w, gone, 'backup'));
+    writeFileSync(join(w.bin, 'launchctl'), `#!/usr/bin/env bash\necho "launchctl $*" >> ${shellWord(w.log)}\n[ "$1" = list ] && exit 113\nexit 0\n`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('names ' + gone + ', which is not there');
+    expect(r.stdout).not.toContain('The service runs from');
+    // The stale job itself is still unloaded and removed, as before.
+    expect(readFileSync(w.log, 'utf8')).toContain('launchctl unload');
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(join(w.repo, 'data/hatchabot.sqlite'))).toBe(false);
+  });
+
+  it('recognizes the pre-v2.162 launchd command with a literal absolute checkout', () => {
+    const w = world();
+    macPlistTools(w);
+    const agents = join(w.home, 'Library/LaunchAgents');
+    mkdirSync(agents, { recursive: true });
+    // Use a simple absolute spelling even when the test's TMPDIR contains shell syntax.
+    const checkout = mkdtempSync('/tmp/hb-old-plist-');
+    dirs.push(checkout);
+    const xml = servicePlist(w, checkout).replace('&quot;$1&quot;', () => '&quot;' + checkout + '&quot;')
+      .replace(/<string>hatchabot<\/string><string>.*<\/string>\n/, '');
+    writeFileSync(join(agents, 'com.agentclaw.control-plane.plist'), xml);
+    const r = run(w, ['--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(2);
+    expect(r.stdout).toContain('The service runs from ' + checkout);
+    expect(existsSync(w.log)).toBe(false);
+  });
+
   it('on a Mac, a launchd job still listed after the unload is kept, and nothing else is touched', () => {
     const w = purgeWorld();
     dockerShim(w, VOLS);
-    writeFileSync(join(w.bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
-    writeFileSync(join(w.bin, 'launchctl'), `#!/usr/bin/env bash\necho "launchctl $*" >> ${JSON.stringify(w.log)}\n[ "$1" = unload ] && exit 5\nexit 0\n`, { mode: 0o755 });
+    macPlistTools(w);
+    writeFileSync(join(w.bin, 'launchctl'), `#!/usr/bin/env bash\necho "launchctl $*" >> ${shellWord(w.log)}\n[ "$1" = unload ] && exit 5\nexit 0\n`, { mode: 0o755 });
     const agents = join(w.home, 'Library', 'LaunchAgents'); mkdirSync(agents, { recursive: true });
     const plist = join(agents, 'com.hatchabot.control-plane.plist');
-    writeFileSync(plist, `<array><string>hatchabot</string><string>${w.repo}</string></array>\n`);
+    writeFileSync(plist, servicePlist(w, w.repo));
+    writeFileSync(join(agents, 'com.hatchabot.backup.plist'), servicePlist(w, w.repo, 'backup'));
     const r = run(w, ['--purge', '--yes']);
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stdout).toContain('could NOT stop com.hatchabot.control-plane');
@@ -497,7 +606,7 @@ describe('scripts/uninstall.sh and agents on a runner (audit #037)', () => {
 /** A docker that logs every call and answers from `body` (a bash `case "$*"` body). */
 function dockerShim(w: ReturnType<typeof world>, body: string) {
   writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
-echo "docker $*" >> ${JSON.stringify(w.log)}
+echo "docker $*" >> ${shellWord(w.log)}
 case "$*" in
 ${body}
 esac
@@ -1046,7 +1155,7 @@ describe('scripts/uninstall.sh and the backups (review, 2026-10-09)', () => {
     for (const [says, named] of [['systemd 255 (255.4-1ubuntu8.4)', true], ['systemd 252 (252.30-1~deb12u2)', false]] as const) {
       const w = purgeWorld();
       dockerShim(w, VOLS);
-      writeFileSync(join(w.bin, 'systemctl'), `#!/usr/bin/env bash\necho "systemctl $*" >> ${JSON.stringify(w.log)}\n[ "$1" != --version ] || echo '${says}'\nexit 0\n`, { mode: 0o755 });
+      writeFileSync(join(w.bin, 'systemctl'), `#!/usr/bin/env bash\necho "systemctl $*" >> ${shellWord(w.log)}\n[ "$1" != --version ] || echo '${says}'\nexit 0\n`, { mode: 0o755 });
       const data = join(dirname(w.repo), 'elsewhere'); mkdirSync(data);
       copyFileSync(join(w.repo, 'data', 'hatchabot.sqlite'), join(data, 'hb.sqlite'));
       writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\n# it was on E:\\old\\\nHATCHABOT_DB=${join(data, 'hb.sqlite')}\n`);
@@ -1194,7 +1303,7 @@ describe('scripts/uninstall.sh --purge takes a whole data folder only when it is
   }
 
   it('a folder whose path only passes through a hatchabot-data* folder loses the database, not what is beside it', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-uninstall-shared-')); dirs.push(root);
+    const root = readerHome('hb-uninstall-shared-'); dirs.push(root);
     const shared = join(root, 'hatchabot-data-experiments', 'shared-files');
     const { db, r } = movedTo(shared);
     expect(r.status, r.stdout + r.stderr).toBe(0);
@@ -1204,7 +1313,7 @@ describe('scripts/uninstall.sh --purge takes a whole data folder only when it is
   });
 
   it('in a folder that is not Hatchabot\'s, what the app keeps beside its database stays and is named, its keys said (HB-1152)', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-uninstall-home-')); dirs.push(root);
+    const root = readerHome('hb-uninstall-home-'); dirs.push(root);
     const home = join(root, 'household-files');
     mkdirSync(join(home, 'embed'), { recursive: true }); writeFileSync(join(home, 'embed', 'server-key'), 'made-up-embed-key');
     mkdirSync(join(home, 'models')); writeFileSync(join(home, 'models', 'made-up.gguf'), 'made-up model');
@@ -1221,7 +1330,7 @@ describe('scripts/uninstall.sh --purge takes a whole data folder only when it is
   });
 
   it('a folder named hatchabot-data is Hatchabot\'s own, and goes whole', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-uninstall-own-')); dirs.push(root);
+    const root = readerHome('hb-uninstall-own-'); dirs.push(root);
     const own = join(root, 'hatchabot-data');
     const { r } = movedTo(own);
     expect(r.status, r.stdout + r.stderr).toBe(0);
@@ -1242,7 +1351,7 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     const db = new Database(file, { readonly: true });
     try { return db.prepare('SELECT v FROM settings').get(); } finally { db.close(); }
   };
-  const folder = (name: string) => { const root = mkdtempSync(join(tmpdir(), 'hb-uninstall-shared-db-')); dirs.push(root); return join(root, name); };
+  const folder = (name: string) => { const root = readerHome('hb-uninstall-shared-db-'); dirs.push(root); return join(root, name); };
   const moveCopies = (dbName: string) => `move-copies-${createHash('sha256').update(dbName).digest('hex').slice(0, 16)}`;
 
   /** This install's database moved into `dir` as `name`, with its -wal and -shm, and what the app keeps beside a database. */
@@ -1388,8 +1497,8 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     for (let i = 0; i < 40; i++) writeFileSync(join(tree, `p${i}.jpg`), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, i, 0xc3, 0xa9, 0x00, 0x01]));
     writeFileSync(join(tree, 'notes.txt'), 'made-up notes, é and all\n');
     // head and tr as the system has them, each call noted.
-    const calls = join(w.bin, '..', 'readers.log');
-    for (const t of ['head', 'tr']) writeFileSync(join(w.bin, t), `#!/usr/bin/env bash\necho "${t} $*" >> ${JSON.stringify(calls)}\nfor d in /usr/bin /bin; do [ -x "$d/${t}" ] && exec "$d/${t}" "$@"; done\nexit 127\n`, { mode: 0o755 });
+    const calls = join(w.home, 'readers.log');
+    for (const t of ['head', 'tr']) writeFileSync(join(w.bin, t), `#!/usr/bin/env bash\necho "${t} $*" >> ${shellWord(calls)}\nfor d in /usr/bin /bin; do [ -x "$d/${t}" ] && exec "$d/${t}" "$@"; done\nexit 127\n`, { mode: 0o755 });
     const r = run(w, ['--purge', '--yes']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(existsSync(own), r.stdout).toBe(false); // none of them a database: the folder goes whole, as before
@@ -1588,11 +1697,86 @@ describe('scripts/uninstall.sh --purge deletes only the runtime images this inst
 });
 
 describe('scripts/uninstall.sh on a bundle install (review, 2026-10-09)', () => {
+  it.each([false, true])('reads the database with the colon-bearing bundle’s own Node (--installed %s)', (installed) => {
+    const w = purgeWorld();
+    const selected = join(dirname(w.repo), 'selected:bundle');
+    renameSync(w.repo, selected);
+    rmSync(join(w.bin, 'node'));
+    mkdirSync(join(selected, '.node', 'bin'), { recursive: true });
+    const calls = join(w.home, 'bundle-node-path');
+    writeFileSync(join(selected, '.node', 'bin', 'node'),
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$PATH" >> ${shellWord(calls)}\nexec ${shellWord(process.execPath)} "$@"\n`, { mode: 0o755 });
+    if (installed) {
+      mkdirSync(join(w.repo, 'scripts'), { recursive: true });
+      mkdirSync(join(w.repo, '.node', 'bin'), { recursive: true });
+      writeFileSync(join(w.repo, '.node', 'bin', 'node'), '#!/bin/sh\nexit 71\n', { mode: 0o755 });
+      for (const f of ['uninstall.sh', 'cli-launcher.sh', 'backup-owner.sh', 'service-env.sh']) copyFileSync(join(selected, 'scripts', f), join(w.repo, 'scripts', f));
+      const units = join(w.home, '.config', 'systemd', 'user');
+      mkdirSync(units, { recursive: true });
+      writeFileSync(join(units, 'hatchabot.service'), `WorkingDirectory=${selected}\n`);
+    }
+    const r = run({ ...w, repo: installed ? w.repo : selected }, installed ? ['--installed', '--yes'] : ['--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('Unlinking the hatchabot CLI');
+    expect(new Set(readFileSync(calls, 'utf8').trimEnd().split('\n'))).toEqual(new Set([w.path]));
+    expect(readFileSync(w.log, 'utf8')).toContain('name=^/hatchabot-leaky-11111111$');
+  });
+
+  it('uses the invoking bundle Node when --installed selects a native checkout', () => {
+    const w = purgeWorld();
+    const selected = join(dirname(w.repo), 'native');
+    renameSync(w.repo, selected);
+    rmSync(join(w.bin, 'node'));
+    mkdirSync(join(w.repo, '.node/bin'), { recursive: true });
+    symlinkSync(process.execPath, join(w.repo, '.node/bin/node'));
+    mkdirSync(join(w.repo, 'scripts'));
+    for (const f of ['uninstall.sh', 'cli-launcher.sh', 'service-env.sh']) copyFileSync(join(selected, 'scripts', f), join(w.repo, 'scripts', f));
+    const units = join(w.home, '.config/systemd/user');
+    mkdirSync(units, { recursive: true });
+    writeFileSync(join(units, 'hatchabot.service'), `WorkingDirectory=${selected}\n`);
+    const r = run(w, ['--installed', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(readFileSync(w.log, 'utf8')).toContain('name=^/hatchabot-leaky-11111111$');
+  });
+
+  it.each([false, true])('service settings cannot change the helper, checkout or Node (macOS %s)', (mac) => {
+    const w = purgeWorld();
+    const decoy = join(w.home, 'other');
+    mkdirSync(join(decoy, 'scripts'), { recursive: true });
+    const marker = join(w.home, 'wrong-helper');
+    writeFileSync(join(decoy, 'scripts/cli-launcher.sh'), `printf wrong > ${shellWord(marker)}\n`);
+    mkdirSync(join(w.repo, '.node/bin'), { recursive: true });
+    symlinkSync(process.execPath, join(w.repo, '.node/bin/node'));
+    if (mac) writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Darwin\n', { mode: 0o755 });
+    const settings = ['HERE', 'REPO', 'ENV_DIR', 'CLI_NODE'].map((key) => key + '=' + shellWord(decoy));
+    settings.push('PURGE=1');
+    // macOS expands settings in the service shell. Its HERE can name the
+    // database directory even though the uninstaller must retain its own HERE.
+    const loaded = join(w.home, 'helper-already-loaded');
+    if (mac) {
+      const helper = join(w.repo, 'scripts/cli-launcher.sh');
+      writeFileSync(helper, readFileSync(helper, 'utf8') + `\nprintf loaded > ${shellWord(loaded)}\n`);
+      settings.unshift(`[ -f ${shellWord(loaded)} ] || printf wrong > ${shellWord(marker)}`);
+      renameSync(join(w.repo, 'data/hatchabot.sqlite'), join(decoy, 'agents.sqlite'));
+      settings.push('HATCHABOT_DB="$HERE/agents.sqlite"');
+    }
+    writeFileSync(join(w.repo, '.env'), settings.join('\n') + '\n');
+    const r = run(w, ['--yes']);
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(join(w.repo, '.env'))).toBe(true);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(readFileSync(w.log, 'utf8')).toContain('name=^/hatchabot-leaky-11111111$');
+  });
+
   it('removes the ~/.local/bin launchers that run this install, and leaves anyone else\'s', () => {
     const w = world();
     rmSync(join(w.repo, 'data', 'hatchabot.sqlite'));
     const bin = join(w.home, '.local', 'bin'); mkdirSync(bin, { recursive: true });
-    const launcher = (dir: string) => `#!/usr/bin/env bash\n# Hatchabot (hatchabot) — written by scripts/link-cli.sh\nexec "${dir}/.node/bin/node" "${dir}/bin/hatchabot.mjs" "$@"\n`;
+    // Match link-cli.sh's on-disk format, including its escaping inside double quotes.
+    const launcher = (dir: string) => {
+      const here = dir.replace(/[\\"$`]/g, (c) => '\\' + c);
+      return `#!/usr/bin/env bash\n# Hatchabot (hatchabot) — written by scripts/link-cli.sh\nexec "${here}/.node/bin/node" "${here}/bin/hatchabot.mjs" "$@"\n`;
+    };
     writeFileSync(join(bin, 'hatchabot'), launcher(w.repo), { mode: 0o755 });
     writeFileSync(join(bin, 'hbt'), launcher('/srv/another-install'), { mode: 0o755 });
     const r = run(w, ['--yes']);
@@ -1610,7 +1794,7 @@ describe('scripts/uninstall.sh unlinks only its own CLI (audit #029)', () => {
     for (const dir of [w.repo, other]) { mkdirSync(join(dir, 'bin'), { recursive: true }); writeFileSync(join(dir, 'bin', 'hatchabot.mjs'), '// made-up CLI\n'); }
     const global = join(dirname(w.repo), 'npm-global', 'lib', 'node_modules'); mkdirSync(global, { recursive: true });
     symlinkSync(globalTo === 'mine' ? w.repo : other, join(global, 'hatchabot'));
-    writeFileSync(join(w.bin, 'npm'), `#!/usr/bin/env bash\necho "npm $*" >> ${JSON.stringify(w.log)}\n[ "$*" = "root -g" ] && echo ${JSON.stringify(global)}\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'npm'), `#!/usr/bin/env bash\necho "npm $*" >> ${shellWord(w.log)}\n[ "$*" = "root -g" ] && echo ${shellWord(global)}\nexit 0\n`, { mode: 0o755 });
     return { other, global };
   }
 
@@ -1633,7 +1817,7 @@ describe('scripts/uninstall.sh unlinks only its own CLI (audit #029)', () => {
     const r = run(w, ['--yes']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('removed hbt');
-    expect(existsSync(join(w.bin, 'hbt'))).toBe(false);
+    expect(lstatSync(join(w.bin, 'hbt'), { throwIfNoEntry: false })).toBeUndefined();
     expect(readFileSync(w.log, 'utf8')).toContain('npm unlink -g hatchabot');
   });
 });
@@ -1791,7 +1975,7 @@ describe('scripts/uninstall.sh --purge and a database reached through a link (HB
       d.close();
     }
     for (const tool of ['podman', 'ssh', 'openclaw']) {
-      writeFileSync(join(w.bin, tool), `#!/usr/bin/env bash\necho "${tool} $*" >> ${JSON.stringify(w.log)}\nexit 0\n`, { mode: 0o755 });
+      writeFileSync(join(w.bin, tool), `#!/usr/bin/env bash\necho "${tool} $*" >> ${shellWord(w.log)}\nexit 0\n`, { mode: 0o755 });
     }
     const real = join(dirname(w.repo), 'moved-data');
     mkdirSync(real);
@@ -1834,7 +2018,7 @@ describe('scripts/uninstall.sh --purge and a database reached through a link (HB
       const r = run(w, [...args]);
       expect(r.status, what + r.stdout + r.stderr).toBe(status);
       for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}.lock`]) expect(existsSync(f), `${what}: ${f}`).toBe(true);
-      expect(r.stdout, what).toContain(says.replace('DB', db));
+      expect(r.stdout, what).toContain(says.replace('DB', () => db));
       expect(r.stdout, what).not.toMatch(/and (the )?database are gone/);
       expect(readFileSync(w.log, 'utf8'), what).not.toMatch(/^(podman|ssh|openclaw) /m);
     }
@@ -1843,22 +2027,18 @@ describe('scripts/uninstall.sh --purge and a database reached through a link (HB
 
 describe('scripts/uninstall.sh refuses a database it cannot read', () => {
   it('a module that is installed but fails to open the database is "unknown", not "no agents"', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-night-uninstall-')); dirs.push(root);
-    const home = join(root, 'home'); mkdirSync(join(home, '.config', 'hatchabot'), { recursive: true });
-    const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
+    const parent = readerHome('hb-uninstall:temp-'); dirs.push(parent);
+    vi.stubEnv('TMPDIR', parent);
+    const w = world();
+    const { repo, bin, log } = w;
+    expect(bin).not.toContain(':');
+    expect(realpathSync(bin)).toBe(realpathSync(join(dirname(repo), 'bin')));
     mkdirSync(join(repo, 'node_modules', 'better-sqlite3'), { recursive: true });
-    for (const f of ['uninstall.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
-    writeFileSync(join(repo, '.env'), 'HATCHABOT_SECRET_KEY=x\n');
-    writeFileSync(join(repo, 'data', 'hatchabot.sqlite'), 'x');
-    const bin = join(root, 'bin'); mkdirSync(bin);
-    const log = join(root, 'calls.log');
-    for (const tool of ['systemctl', 'docker', 'npm', 'launchctl']) {
-      writeFileSync(join(bin, tool), `#!/usr/bin/env bash\necho "${tool} $*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
-    }
+    rmSync(join(bin, 'node')); // replace the fixture link, never write through it
     // node that cannot load the native module (a Node major upgrade).
     writeFileSync(join(bin, 'node'), '#!/usr/bin/env bash\necho "NODE_MODULE_VERSION mismatch" >&2\nexit 1\n', { mode: 0o755 });
     for (const args of [['--yes'], ['--purge', '--yes']]) {
-      const r = spawnSync('bash', [join(repo, 'scripts', 'uninstall.sh'), ...args], { encoding: 'utf8', env: scriptEnv(home, `${bin}:/usr/bin:/bin`) });
+      const r = run(w, args);
       expect(r.status, r.stdout + r.stderr).toBe(2);
       expect(r.stdout).toMatch(/Cannot read the database/);
     }

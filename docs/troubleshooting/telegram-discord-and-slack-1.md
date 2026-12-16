@@ -6,6 +6,30 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Telegram, Discord and Slack
 
+### Two Invite questions produce two invitations when only the last link is shown
+
+- **Check:** If Invite was opened twice before the first handle question was answered, check whether the browser sent two invitation requests.
+- **Cause:** Answering the earlier question could create an invitation after another opening had taken its place. Only the newer opening could display its link.
+- **Fix:** Cancel the older question. With the fix, ending an invitation dismisses its handle question, including a request to correct an invalid handle.
+- **Fixed in:** — (unreleased, HB-1672)
+- **Code:** `web/app/panels.js` — `invite`, `inviteCurrent`
+
+### Invite loses the handle question or link when a pairing arrives
+
+- **Check:** Open Invite in Sharing. Check whether a new pairing appeared for the same agent while you were entering the handle or waiting for the link.
+- **Cause:** A poll rebuilt the Sharing pane and cancelled work that belonged to the open sheet.
+- **Fix:** With the fix, continue entering the handle or waiting for the link. Closing the sheet, switching agents or losing ownership cancels the pending invitation.
+- **Fixed in:** — (unreleased, HB-1672)
+- **Code:** `web/app/sheet.js` — `v2RenderSheet`, `leaveSheet`. `web/app/panels.js` — `invite`, `askHandle`
+
+### An invitation appears over another agent’s settings, or completing a second factor creates an earlier invitation
+
+- **Check:** Check whether you changed agents while the invitation request was pending, or opened Invite again before completing the second factor. Compare the agent and recipient on the link with the settings you have open.
+- **Cause:** The pending result could outlive its originating sheet. A request waiting for the second factor could also retry after a newer invitation replaced it.
+- **Fix:** Open Invite on the intended agent and check the recipient before sharing. With the fix, a superseded opening drops its pending result and cancels its retry.
+- **Fixed in:** — (unreleased, HB-1672)
+- **Code:** `web/app/panels.js` — `invite`, `endInviteOpening`, `inviteCurrent`
+
 ### A new agent has no Telegram bot, and no Telegram link to tap
 - **Check:** the agent was made in the app (New agent, a clone, a template, an app from a repo) or drafted by the Hatchabot agent, on v2.176.0 or later, and **Use Telegram** was not ticked; its Telegram tab offers **Connect** and its tile has no Telegram mark. Its results, a scheduled task's among them, arrive in its console conversation (the red dot on its icon).
 - **Cause:** a setting, not a fault. Telegram is off unless it is asked for: the web console is how most agents are talked to, and a new agent no longer takes a bot from the pool unless you tick it; one the Hatchabot agent drafts for you starts without one too. The command line keeps its old default (`hatchabot create` takes a bot; `--no-telegram` goes without), and so does the API when a request does not say. The Hatchabot agent was always made without a bot; its own Telegram (for alerts on your phone) is still attached from its Telegram tab.
@@ -95,7 +119,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** OpenClaw capped outgoing media at 5 MB on every app and dropped bigger files silently.
 - **Fix:** upgrade and rebuild: each app gets its own ceiling (Telegram 50 MB, Discord 10 MB, Slack 100 MB).
 - **Fixed in:** `v2.88.5`
-- **Code:** `src/openclaw/configWriter.ts` — `mediaMaxMb`
+- **Code:** `src/openclaw/compatibility.ts` — `mediaMaxMb`; `src/openclaw/configWriter.ts` — `buildConfigCommands`
 
 ### Connecting Discord or Slack keeps saying "Couldn't reach the server for the setup steps — try again", until the page is reloaded
 - **Check:** the first try came while the app was restarting or the connection dropped; every try after it says the same at once.
@@ -116,7 +140,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** before 2.146.1 the promote check was inverted: it refused moving the fleet UP across 2026.8 over agents still on 2026.7 (the normal path; their volume is healed on rebuild), instead of refusing a move DOWN below 2026.8 over agents already migrated.
 - **Fix:** update to 2.146.1. `hatchabot image promote 2026.9.8` (a bare version now means that base image, not a derived image's name).
 - **Fixed in:** `v2.146.1`
-- **Code:** `src/api/machine/imageRoutes.ts` — `'/v1/runtime/images/promote'`; `src/openclaw/configWriter.ts` — `needsPortHeal`
+- **Code:** `src/api/machine/imageRoutes.ts` — `'/v1/runtime/images/promote'`; `src/openclaw/compatibility.ts` — `needsPortHeal`
 
 ### An agent's times are hours off (it thinks it is in UTC)
 - **Check:** `openclaw config get agents.defaults.userTimezone` in the agent (unset before 2.143.0); `date` in its container says UTC.
@@ -158,7 +182,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** with no owner named, OpenClaw makes the first person approved by pairing its command owner.
 - **Fix:** upgrade: every build names the owner's chat ids, and a daily sweep sets it live on older agents.
 - **Fixed in:** `v2.109.1`
-- **Code:** `src/openclaw/configWriter.ts` — `commands.ownerAllowFrom`
+- **Code:** `src/openclaw/compatibility.ts` — `commands.ownerAllowFrom`; `src/openclaw/configWriter.ts` — `buildConfigCommands`
 
 ### Two agents answer on one bot after you deleted or archived an agent whose downloaded copy runs elsewhere
 - **Check:** the agent was downloaded (or moved by file) while it stood stopped and imported on another Hatchabot; then the stopped original here was deleted or archived, and a new agent here got the same bot (its Messaging row names the same @username as the copy's).

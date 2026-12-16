@@ -11,6 +11,17 @@ const PROVIDERS = new Map([
   ['OpenAI', { id: 'openai', hosts: ['api.openai.com', 'chatgpt.com'] }],
 ]);
 
+/** What a grant's context reads of the store: the manager, fresh, its machine and its sources. */
+type VoiceContextStore = Pick<Store, 'getAgent' | 'getHost' | 'getAIProfile'>;
+/** What granting reads and writes: the context, and the grant. */
+export type VoiceGrantStore = VoiceContextStore & Pick<Store, 'setVoiceNetworkGrant'>;
+/**
+ * What the hosts a grant admits, and whether one is ready, read: the
+ * context and the grant, which a grant made before HB-1105 is written again
+ * bound as grants are now; nothing else.
+ */
+export type VoiceNetworkStore = VoiceGrantStore & Pick<Store, 'getVoiceNetworkGrant'>;
+
 function agentContext(agent: Agent): unknown[] {
   return [agent.id, agent.ownerId, agent.slug, agent.runtimeRef, agent.hostId,
     agent.aiProfileId, agent.appliedProfileId, agent.appliedProfileAt];
@@ -33,7 +44,7 @@ function sourceContext(profile: AIProfile | undefined): Omit<AIProfile, 'default
  * owner. Hash records, not credentials, and never trust a stale caller copy.
  * `legacy`: the hash grants were made with before HB-1105 (the source's whole
  * record), still honoured while that record is unchanged. */
-function context(store: Store, agent: Agent, opts: { legacy?: boolean } = {}): string | undefined {
+function context(store: VoiceContextStore, agent: Agent, opts: { legacy?: boolean } = {}): string | undefined {
   if (!agent.ops || agent.state !== 'RUNNING' || !agent.runtimeRef) return undefined;
   const fresh = store.getAgent(agent.id);
   if (!fresh?.ops || fresh.state !== 'RUNNING' || !fresh.runtimeRef ||
@@ -46,7 +57,7 @@ function context(store: Store, agent: Agent, opts: { legacy?: boolean } = {}): s
 }
 
 /** Extra fixed hosts admitted by the owner's explicit Set up Talk action. */
-export function voiceNetworkHosts(store: Store, agent: Agent): string[] {
+export function voiceNetworkHosts(store: VoiceNetworkStore, agent: Agent): string[] {
   const current = context(store, agent);
   if (!current) return [];
   const raw = store.getVoiceNetworkGrant(agent.id);
@@ -70,7 +81,7 @@ export function voiceNetworkHosts(store: Store, agent: Agent): string[] {
 
 /** Ordinary agents have no manager jail. Google text already admits its voice
  * host; OpenAI voice also needs its OAuth broker, so requires explicit setup. */
-export function voiceNetworkReady(store: Store, agent: Agent, providerLabel?: string): boolean {
+export function voiceNetworkReady(store: VoiceNetworkStore, agent: Agent, providerLabel?: string): boolean {
   if (!agent.ops) return true;
   const provider = PROVIDERS.get(providerLabel ?? '');
   if (!provider || !context(store, agent)) return false;
@@ -82,7 +93,7 @@ export function voiceNetworkReady(store: Store, agent: Agent, providerLabel?: st
 /** Called synchronously only after the owner setup route's final context
  * check and configured catalog result. No reads or configuration checks grant
  * access, and an unsupported label cannot broaden the proxy. */
-export function grantVoiceNetwork(store: Store, agent: Agent, providerLabel?: string): void {
+export function grantVoiceNetwork(store: VoiceGrantStore, agent: Agent, providerLabel?: string): void {
   const provider = PROVIDERS.get(providerLabel ?? '');
   if (!provider) return;
   const current = context(store, agent);

@@ -2,16 +2,28 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: loadBackupAge, loadFleetKeys, loadTailnet, renderSetup, setupDrawn, setupOpen, tailnet */
+/* offers: poolAvail */
 
 // ---- setup: first-run subscription profile --------------------------------
 
 let setupOpen = false; // the guide is also reachable long after the first agent
+function noteSetupOpen(open) {
+  if (setupOpen !== open) resetSetupOpening();
+  setupOpen = open;
+}
+
+let setupLifetime = new AbortController();
+function resetSetupOpening() {
+  setupLifetime.abort(); setupLifetime = new AbortController();
+  const button = $('wizBotBtn');
+  if (button) button.disabled = false;
+}
 
 let backupAgeH = null; // hours since the newest backup set; null = unknown or not the machine owner
 let backupIncomplete = false; // the newest set's run failed or never finished (review, 2026-09-29)
 /** What this machine knows about its own tailnet, for the HTTPS setup step. */
 let tailnet = null;
+
 async function loadTailnet() {
   try { tailnet = await api('/v1/tailscale'); }
   catch { tailnet = null; } // not the machine owner, or the probe is unavailable
@@ -261,7 +273,7 @@ async function rememberPublicUrl(btn) {
     await withBusy(btn, async () => {
       const r = await api('/v1/tailscale/use-for-links', { method: 'POST', body: {} });
       msg.innerHTML = html`✓ written to <code>${r.written}</code>`;
-      appConfig = { ...(appConfig ?? {}), appUrl: r.url };
+      rememberAppUrl(r.url);
       toast(`Links now use ${r.url.replace(/^https:\/\//, '')}.`, 8000);
       setupRedraw();
     }, { on: 'failed' });
@@ -271,7 +283,7 @@ async function rememberPublicUrl(btn) {
 /** Open the guide deliberately — from the account menu, the header, or the
  *  Setup tile on the dashboard. */
 function openSetupGuide() {
-  setupOpen = true;
+  noteSetupOpen(true);
   void loadTailnet().then(() => { if (setupOpen) renderSetup(); });
   renderSetup();
   $('setup').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -345,19 +357,46 @@ function renderSetup() {
     </div>`);
 }
 
+let poolAvail = 0; // instant bots ready — drives the create dialog's pool checkbox
+
+function setPoolCount(count) {
+  poolAvail = count;
+  runPageHooks('poolChanged');
+}
+
+// Pool stock changes outside this tab too. Read the count on every poll.
+async function refreshPoolCount() {
+  const session = latest.now('pageSession'), turn = latest('poolCount');
+  try {
+    const pool = await api('/v1/pool');
+    if (session.ok() && turn.answered()) setPoolCount(pool.availableBots);
+  } catch { /* keep the last count */ }
+}
+
 async function wizardAddBot() {
-  const token = $('wizBotToken').value.trim();
+  const field = $('wizBotToken'), button = $('wizBotBtn'), token = field.value.trim();
   if (!token) { $('wizBotErr').textContent = 'Paste the token BotFather sent you.'; return; }
+  const session = latest.now('pageSession'), retrySignal = setupLifetime.signal;
+  const here = () => session.ok() && !retrySignal.aborted;
   $('wizBotErr').textContent = '';
   try {
-    await withBusy($('wizBotBtn'), async () => {
-      const r = await api('/v1/pool', { method: 'POST', body: { token, shared: false } });
-      poolAvail = r.availableBots;
-      toast(`@${r.username} is ready — it will be used by your first agent.`, 6000);
-      $('wizBotToken').value = ''; // parked: not a draft to carry
-      setupRedraw();
-    }, { on: 'failed' });
-  } catch (e) { $('wizBotErr').textContent = e.message; }
+    await withBusy(button, async () => {
+      const r = await api('/v1/pool', { method: 'POST', retrySignal, body: { token, shared: false } });
+      if (!session.ok()) return;
+      const confirmedHere = here();
+      if (confirmedHere) {
+        latest('poolCount').answered(); // polls started before this confirmation cannot replace it
+        setPoolCount(r.availableBots);
+        toast(`@${r.username} is ready — it will be used by your first agent.`, 6000);
+        const currentField = $('wizBotToken');
+        if (currentField?.value.trim() === token) currentField.value = '';
+        setupRedraw();
+      }
+      // Another tab may already have taken the bot. Only draw back into the confirming guide.
+      await refreshPoolCount();
+      if (confirmedHere && here()) renderSetup();
+    }, { current: here });
+  } catch (e) { if (here() && $('wizBotErr')) $('wizBotErr').textContent = e.message; }
 }
 
 async function createSubscriptionProfile() {
@@ -392,3 +431,26 @@ async function createApiKeyProfileFromSetup() {
     toast('Claude connected');
   } catch (e) { $('setupErr').textContent = e.message; }
 }
+
+registerPageHooks('setup', {
+  sessionEnded() { setPoolCount(0); resetSetupOpening(); },
+  accountChanged() { setPoolCount(0); resetSetupOpening(); },
+  fleetMetaRefresh(withMeta) {
+    void loadBackupAge(); void loadFleetKeys();
+    if (withMeta && tailnet === null && !appConfig.publicAddress) void loadTailnet();
+  },
+  fleetDrawing(pairingsOnly) { if (!pairingsOnly) renderSetup(); },
+  accountFormsCleared() {
+    // The setup guide's menus too, back to what it drew, and what it said to the last person (its error lines), which a
+    // redraw with the same steps kept until the reload (HB-1305): drawn fresh at its next paint, with nothing of theirs carried.
+    for (const el of $('setup').querySelectorAll('select')) el.value = ([...el.options].find((o) => o.defaultSelected) ?? el.options[0])?.value ?? '';
+    for (const el of $('setup').querySelectorAll('.err')) el.textContent = '';
+    setupDrawn = null;
+  },
+  fleetReadStarting() { void refreshPoolCount(); },
+});
+
+registerActions({
+  createApiKeyProfileFromSetup, createSubscriptionProfile, noteSetupOpen, openSetupGuide,
+  rememberPublicUrl, turnOnServe, wizardAddBot,
+});

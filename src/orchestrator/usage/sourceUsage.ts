@@ -166,7 +166,7 @@ export async function sampleAgentUsage(deps: SampleDeps, a: Agent, now = Date.no
   // One sample of an agent at a time: the timer's and a rebuild's checkpoint
   // both read the same cursor and both counted the same failed calls (#109).
   let turns = sampling.get(deps.store);
-  if (!turns) sampling.set(deps.store, (turns = keyedLock()));
+  if (!turns) sampling.set(deps.store, (turns = keyedLock({ name: 'sampling' })));
   return turns.run(a.id, () => sampleOnce(deps, a, now));
 }
 const sampling = new WeakMap<Store, KeyedLock>();
@@ -392,8 +392,15 @@ export interface SourceUsage {
   others?: { agents: number; liveAgents: number; requests5h: number; requests7d: number };
 }
 
+/**
+ * What the per-source summary reads of the store: the viewer's agents and
+ * sources and every active agent, their cursors, hour and slot buckets,
+ * limit hits, token samples and practice runs; nothing else.
+ */
+export type SourceUsageSummaryStore = Pick<Store, 'listAgents' | 'listAllActiveAgents' | 'listAIProfiles' | 'usageCursor'
+  | 'practiceUsageFor' | 'modelCallHoursFor' | 'modelCallSlotsFor' | 'tokenIncreases' | 'tokenIncreasesByAgent' | 'limitHitsFor' | 'firstTokenSampleAt'>;
 /** Per-source usage for one viewer: their own agents, plus other accounts' totals on sources they own. */
-export function summarizeSourceUsage(store: Store, ownerId: string, now = Date.now()): SourceUsage[] {
+export function summarizeSourceUsage(store: SourceUsageSummaryStore, ownerId: string, now = Date.now()): SourceUsage[] {
   const mine = store.listAgents(ownerId).filter((a) => a.state !== 'DELETED');
   const all = store.listAllActiveAgents();
   const h1 = hourOf(new Date(now - 3_600_000).toISOString());

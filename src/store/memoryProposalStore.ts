@@ -61,11 +61,15 @@ export class MemoryProposalStore {
     );
   }
 
-  /** A merge's text is in the master's playbook: 'merging' becomes 'merged'. */
-  finishProposalMerge(masterAgentId: string, id: string): void {
-    this.db
+  /**
+   * A merge's text is in the master's playbook: 'merging' becomes 'merged'.
+   * False when it was no longer 'merging' (another process's start put it
+   * back to waiting meanwhile), so the merge answers a conflict (HB-1719).
+   */
+  finishProposalMerge(masterAgentId: string, id: string): boolean {
+    return this.db
       .prepare(`UPDATE agent_proposals SET status = 'merged' WHERE id = ? AND master_agent_id = ? AND status = 'merging'`)
-      .run(id, masterAgentId);
+      .run(id, masterAgentId).changes === 1;
   }
 
   /** Undo a merge claim whose file write failed — the proposal must stay

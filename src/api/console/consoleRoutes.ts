@@ -5,22 +5,24 @@ import { onConsoleUpgrade } from '../appShutdown.js';
 import type { SessionAccess } from '../apiDeps.js';
 import type { AppShutdown } from '../../util/appShutdown.js';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
-import type { Duplex } from 'node:stream';
+import { pipeline, type Duplex } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { diagnosticCredentials } from '../../orchestrator/provisioning/diagnosticCredentials.js';
+import { redactSecrets } from '../../domain/redact.js';
+import { redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import type { Agent } from '../../domain/types.js';
 import { consoleIdentity, type ConsoleRole } from '../../openclaw/consoleIdentity.js';
-import { isBusy } from '../../orchestrator/coordination/busy.js';
+import { agentWorkRefusal } from '../../orchestrator/coordination/agentWork.js';
 import type { GuestAdmission } from '../../orchestrator/console/consoleAccess.js';
 import type { ConsolesDeps } from '../../orchestrator/console/consoles.js';
 import type { ConsoleGate } from '../../orchestrator/console/consoleGate.js';
 import type { ConsoleSocket } from '../../orchestrator/console/consoleSockets.js';
-import { operationRefusal } from '../../orchestrator/coordination/operations.js';
 import { parsePendingPairing, pendingPairingShell } from '../../orchestrator/console/pairing.js';
 import {
   forwardedClientAddress, GUEST_CONNECT_TIMEOUT_MS, GUEST_IDLE_TO_CLOSE_MS, GuestActivity, GUEST_ROOM_EVERY_MS, GUEST_VIEW_SCRIPT, GUEST_VIEW_SCRIPT_PATH, guestHttpPath, MAX_GUEST_CONSOLES,
-  spliceGuest, stripClientIdentity, withConsoleIdentity,
+  ownerGatewayFrames, spliceGuest, stripClientIdentity, withConsoleIdentity,
 } from './consoleProxy.js';
-import { consoleRedirect, readConsoleGateway, readConsoleSettings, setConsoleRelayHeaders } from './consoleRelay.js';
+import { consoleRelayBody, consoleRedirect, readConsoleGateway, readConsoleSettings, setConsoleRelayHeaders } from './consoleRelay.js';
 import { CONSOLE_WORKER_STUB } from './consoleWorkerStub.js';
 import { CONTROL_UI_MATH_PREFIX, readControlUiMathAsset } from './controlUiMath.js';
 import { TALK_PROXY_SCRIPT, TALK_PROXY_SCRIPT_PATH } from './controlUiRebase.js';
@@ -198,6 +200,16 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
    * this person just caused, not anything that has been sitting there.
    */
   const CONSOLE_PAIRING_WINDOW_MS = 10 * 60_000;
+  async function deviceDiagnostic(agent: Agent, text: string): Promise<string> {
+    if (text.length > 8192) return 'OpenClaw output exceeded its capture limit.';
+    try {
+      const values = await diagnosticCredentials(ctx, agent.id);
+      const masked = redactSecrets(redactConsoleIdentities(text, values));
+      return lastLine(masked)?.slice(0, 200) ?? 'OpenClaw did not answer.';
+    } catch {
+      return 'OpenClaw output omitted because credentials could not be read.';
+    }
+  }
   /**
    * The recent pairing requests, or undefined when neither the store nor the
    * CLI could be read: that is not "nothing waiting", which the page takes
@@ -220,8 +232,12 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
         return rows.filter((r) => r.ts >= since && /^[A-Za-z0-9-]{8,64}$/.test(r.requestId));
       }
     } catch { /* fall through to the CLI */ }
-    const res = await provider.exec(agent.runtimeRef, ['devices', 'list', '--json'], { timeoutMs: 20_000 });
-    if (res.code !== 0) return undefined;
+    const res = await provider.exec(agent.runtimeRef, ['devices', 'list', '--json'], { timeoutMs: 20_000 }).catch(async (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      trace(agent.id)('console.pending_unreadable', { error: await deviceDiagnostic(agent, message) });
+      return undefined;
+    });
+    if (!res || res.incomplete || res.code !== 0) return undefined;
     try {
       const j = JSON.parse(res.stdout) as { pending?: Array<{ requestId?: string; ts?: number }> };
       const since = Date.now() - CONSOLE_PAIRING_WINDOW_MS;
@@ -250,7 +266,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     if (!agent?.runtimeRef || agent.state !== 'RUNNING') return reply.code(404).send({ error: 'Not found' });
     const session = watchConsoleHttp(req, reply, agent.ownerId), context = consoleContext(agent);
     const current = () => session.valid() && consoleStillCurrent(agent.ownerId, { agent, role: 'owner' }, context);
-    if (isBusy(agent.id) || operationRefusal(store, agent.id)) return reply.code(409).send({ error: 'The agent is busy. Try again when its operation finishes.' });
+    if (agentWorkRefusal(agent.id, { busyStore: store })) return reply.code(409).send({ error: 'The agent is busy. Try again when its operation finishes.' });
     const pending = await pendingConsoleRequests(agent);
     if (!current()) return reply.code(404).send({ error: 'Not found' });
     if (!pending) return reply.code(502).send({ error: PENDING_UNREAD });
@@ -262,11 +278,16 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     let failure: string | undefined;
     for (const r of pending) {
       if (!current()) return reply.code(404).send({ error: 'Not found' });
-      if (isBusy(agent.id) || operationRefusal(store, agent.id)) return reply.code(409).send({ error: 'The agent is busy. Try again when its operation finishes.' });
-      const res = await providerFor(agent.hostId).exec(agent.runtimeRef, ['devices', 'approve', r.requestId], { timeoutMs: 20_000 });
-      if (res.code === 0) approved++;
-      // Its error's last line, from stderr first: stdout's progress lines came after, and hid it (HB-1134 review).
-      else failure = (lastLine(res.stderr) ?? lastLine(res.stdout))?.slice(0, 200) ?? `exit ${res.code}`;
+      if (agentWorkRefusal(agent.id, { busyStore: store })) return reply.code(409).send({ error: 'The agent is busy. Try again when its operation finishes.' });
+      try {
+        const res = await providerFor(agent.hostId).exec(agent.runtimeRef, ['devices', 'approve', r.requestId], { timeoutMs: 20_000 });
+        if (res.code === 0) { approved++; continue; }
+        // Prefer the error on stderr to progress on stdout.
+        failure = res.incomplete ? 'OpenClaw output was incomplete.'
+          : await deviceDiagnostic(agent, res.stderr.trim() ? res.stderr : res.stdout || `exit ${res.code}`);
+      } catch (err) {
+        failure = await deviceDiagnostic(agent, err instanceof Error ? err.message : String(err));
+      }
     }
     if (!current()) return reply.code(404).send({ error: 'Not found' });
     const failed = pending.length - approved;
@@ -502,13 +523,16 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
       if (!location) return reply.code(502).type('text/plain').send('The gateway redirect is outside the permitted console paths.');
       return reply.code(upstream.status).header('location', location).send();
     }
-    setConsoleRelayHeaders(reply, upstream.headers);
     if (req.method === 'HEAD') {
+      setConsoleRelayHeaders(reply, upstream.headers);
       const length = upstream.headers['content-length'];
       if (length && /^\d+$/.test(length)) reply.header('content-length', length);
       return reply.code(upstream.status).send();
     }
-    return reply.code(upstream.status).send(upstream.body);
+    const safe = await consoleRelayBody(upstream);
+    if (!current()) return reply.code(404).send({ error: 'Not found' });
+    setConsoleRelayHeaders(reply, safe.headers);
+    return reply.code(safe.status).send(safe.body);
   });
 
   // The Control UI opens a WebSocket for live updates; without it the page
@@ -723,13 +747,13 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
       if (identity) void consoleAccess.nameGuests(caller.agent).catch(() => {});
       upSocket.on('error', () => socket.destroy());
       socket.on('error', () => upSocket.destroy());
-      upSocket.pipe(socket).pipe(upSocket);
+      socket.pipe(upSocket);
+      pipeline(upSocket, source => ownerGatewayFrames(source, upRes.headers['sec-websocket-extensions']), socket, err => { if (err) upSocket.destroy(); });
     });
     // The gateway answered without upgrading (it refused): say so, then close.
     up.on('response', (res) => {
-      try { socket.write(`HTTP/1.1 ${res.statusCode ?? 502} ${res.statusMessage ?? ''}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch { /* gone */ }
-      res.resume();
-      socket.destroy();
+      try { socket.end(`HTTP/1.1 ${res.statusCode ?? 502} Gateway refused the upgrade\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`, () => socket.destroy()); } catch { socket.destroy(); }
+      res.destroy();
     });
     up.on('error', deny);
     // An owner's early bytes went with the request as before; a guest's went through the filter above.

@@ -17,10 +17,10 @@
 # It acts on the install it lives in; when the service runs from another one,
 # it refuses unless --installed says to act on that one instead.
 set -uo pipefail
-cd "$(dirname "$0")/.."
-[ -x .node/bin/node ] && PATH="$PWD/.node/bin:$PATH" && export PATH  # a bundle install's own Node (install.sh)
-REPO="$(pwd)"
-HERE="$REPO"  # this script's own clone, where its helpers are (REPO can become the service's install, below)
+CDPATH="" cd "$(dirname "$0")/.." || exit 2
+REPO="$PWD"
+case "$REPO" in *$'\n'*) echo "The checkout path contains a newline. Nothing was removed." >&2; exit 2 ;; esac
+readonly HERE="$REPO"  # this script's own clone, where its helpers are (REPO can become the service's install, below)
 
 PURGE=0; BACKUPS=0; ASSUME_YES=0; INSTALLED=0; FORGET_RUNNERS=0; PURGE_ANYWAY=0
 for arg in "$@"; do
@@ -44,34 +44,61 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # test clone, this purged PRODUCTION's containers, volumes, data and .env.
 # Now a clone that is not the service's own refuses, naming both, unless
 # --installed says to act on the service's install from here.
-# The install dir a launchd plist runs from: the job's argument since v2.162.0
-# (launchd-plist.sh, XML-escaped), before that baked in as `cd "<dir>"`.
-plist_dir() {
-  local d
-  d="$(sed -n 's/.*<string>hatchabot<\/string><string>\(.*\)<\/string>.*/\1/p' "$1" | sed -n 1p \
-    | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&quot;/"/g' -e "s/&apos;/'/g" -e 's/&amp;/\&/g')"
-  [ -n "$d" ] || d="$(sed -n 's/.*cd &quot;\([^&]*\)&quot;.*/\1/p;s/.*cd "\([^"]*\)".*/\1/p' "$1" | sed -n 1p)"
-  printf '%s' "$d"
+# plutil parses XML and binary plists. -n omits its own newline; the sentinel
+# keeps trailing newlines in the actual string until the caller can refuse it.
+plist_string() { plutil -extract "ProgramArguments.$2" raw -expect string -n -o - "$1" 2>/dev/null; }
+service_plist_dir() {
+  local cmd dir
+  [ "$(plist_string "$1" 0 && printf .)" = /bin/bash. ] &&
+    [ "$(plist_string "$1" 1 && printf .)" = -c. ] || return 1
+  cmd="$(plist_string "$1" 2 && printf .)" || return 1
+  case "${cmd##* && exec }" in
+    'node --import ./node_modules/tsx/dist/loader.mjs src/index.ts.'|'./node_modules/.bin/tsx src/index.ts.'|'./scripts/backup-volumes.sh.') ;;
+    *) return 1 ;;
+  esac
+  cmd="${cmd% && exec *}"
+  case "$cmd" in 'cd "'*'" && set -a && . ./.env && set +a') ;; *) return 1 ;; esac
+  dir="${cmd#'cd "'}"; dir="${dir%'" && set -a && . ./.env && set +a'}"
+  if [ "$dir" = "\$1" ]; then
+    [ "$(plist_string "$1" 3 && printf .)" = hatchabot. ] || return 1
+    plist_string "$1" 4
+  else
+    # The pre-v2.162 writer embedded this directory directly in shell code.
+    # Only a literal absolute directory identifies an install without evaluation.
+    case "$dir" in *\"*|*\$*|*\`*|*\\*) return 1 ;; /*) printf '%s' "$dir" ;; *) return 1 ;; esac
+  fi
 }
 UNIT="$HOME/.config/systemd/user/hatchabot.service"
 INSTALLED_DIR=""
-if [ -f "$UNIT" ]; then
+if [ "$(uname -s)" = Darwin ]; then
+  for p in com.hatchabot.control-plane com.agentclaw.control-plane com.hatchabot.backup com.agentclaw.backup; do
+    PL="$HOME/Library/LaunchAgents/$p.plist"
+    [ -e "$PL" ] || [ -L "$PL" ] || continue
+    if ! PL_DIR="$(service_plist_dir "$PL" && printf .)"; then PL_DIR=""; fi
+    PL_DIR="${PL_DIR%.}"
+    # A job whose checkout is gone runs nothing: as the systemd unit's, it
+    # leaves the choice to this clone (a stale plist must not block uninstall).
+    if [[ "$PL_DIR" = /* && "$PL_DIR" != *$'\n'* ]] && [ ! -e "$PL_DIR" ] && [ ! -L "$PL_DIR" ]; then
+      echo "  $PL names $PL_DIR, which is not there: it is not counted as the service's install."
+      continue
+    fi
+    if [[ "$PL_DIR" != /* || "$PL_DIR" = *$'\n'* ]] || [ ! -d "$PL_DIR" ] ||
+       { [ -n "$INSTALLED_DIR" ] && [ ! "$PL_DIR" -ef "$INSTALLED_DIR" ]; }; then
+      echo "Cannot identify a single existing checkout without a newline for $PL. Nothing was removed." >&2
+      echo "  If no install uses that job any more, unload and remove it (launchctl unload \"$PL\"; rm \"$PL\"), then run this again." >&2
+      exit 2
+    fi
+    INSTALLED_DIR="$PL_DIR"
+  done
+elif [ -f "$UNIT" ]; then
   INSTALLED_DIR="$(sed -n 's/^WorkingDirectory=//p' "$UNIT" | sed -n 1p)"
   INSTALLED_DIR="${INSTALLED_DIR/#\%h/$HOME}"
   # install-service.sh doubles a % in the folder for systemd (audit, 2026-10-29).
-  INSTALLED_DIR="$(printf '%s' "$INSTALLED_DIR" | sed 's/%%/%/g')"
-elif [ "$(uname -s)" = "Darwin" ]; then
-  # launchd has no WorkingDirectory here: the job is given the install dir
-  # (plist_dir), so read it back out of whichever plist exists.
-  for p in com.hatchabot.control-plane com.agentclaw.control-plane; do
-    PL="$HOME/Library/LaunchAgents/$p.plist"
-    [ -f "$PL" ] || continue
-    INSTALLED_DIR="$(plist_dir "$PL")"
-    [ -n "$INSTALLED_DIR" ] && break
-  done
+  INSTALLED_DIR="${INSTALLED_DIR//%%/%}"
 fi
+case "$INSTALLED_DIR" in *$'\n'*) echo "The service install path contains a newline. Nothing was removed." >&2; exit 2 ;; esac
 # Compared as real paths: a symlinked home or a trailing slash is the same place.
-if [ -n "$INSTALLED_DIR" ] && [ -d "$INSTALLED_DIR" ] && [ "$(cd "$INSTALLED_DIR" && pwd -P)" != "$(pwd -P)" ]; then
+if [ -n "$INSTALLED_DIR" ] && [ -d "$INSTALLED_DIR" ] && [ ! "$INSTALLED_DIR" -ef . ]; then
   if [ "$INSTALLED" != 1 ]; then
     echo "The service runs from $INSTALLED_DIR, but this script is in $REPO."
     echo "Refusing: removing the service here would take the other install's service and agents with it."
@@ -80,10 +107,23 @@ if [ -n "$INSTALLED_DIR" ] && [ -d "$INSTALLED_DIR" ] && [ "$(cd "$INSTALLED_DIR
     exit 2
   fi
   printf '\033[1mNote:\033[0m acting on the install the service runs from, %s (--installed), not this clone.\n' "$INSTALLED_DIR"
-  REPO="$(cd "$INSTALLED_DIR" && pwd)"
-  [ -x "$REPO/.node/bin/node" ] && PATH="$REPO/.node/bin:$PATH" && export PATH
+  cd "$INSTALLED_DIR" || exit 2
+  REPO="$PWD"
 fi
-ENV_DIR="$REPO"
+readonly REPO
+readonly ENV_DIR="$REPO"
+# Pin the executable before the service can set PATH. A native service may
+# still need the invoking bundle's Node to read its own database.
+if [ -x "$REPO/.node/bin/node" ]; then CLI_NODE="$REPO/.node/bin/node"
+elif [ -x "$HERE/.node/bin/node" ]; then CLI_NODE="$HERE/.node/bin/node"
+else
+  CLI_NODE="$(type -P node || true)"
+  case "$CLI_NODE" in /*|'') ;; *) CLI_NODE="$PWD/$CLI_NODE" ;; esac
+fi
+readonly CLI_NODE
+if [ -n "$CLI_NODE" ]; then node() { "$CLI_NODE" "$@"; }; fi
+# shellcheck source=scripts/cli-launcher.sh
+if [ -r "$HERE/scripts/cli-launcher.sh" ]; then . "$HERE/scripts/cli-launcher.sh"; fi
 
 # Where the data lives, read as the service and its nightly backup read it.
 # Sourced on Linux, a passphrase key with a $ or a quote read as something else
@@ -144,22 +184,42 @@ if [ -f "$ENV_DIR/.env" ] && command -v node >/dev/null 2>&1; then
     const { parseEnv } = require("node:util");
     const text = require("node:fs").readFileSync(process.env.ENV_FILE, "utf8");
     const say = (k, v) => { if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) process.stdout.write(k + "=" + v + "\0"); };
-    if (process.env.ENV_HOW === "systemd") for (const [k, v] of Object.entries(systemd(text, process.argv[1]))) say(k, v);
+    if (process.env.ENV_HOW === "systemd") {
+      for (const [k, v] of Object.entries(systemd(text, process.argv[1]))) {
+        if (/^(HATCHABOT_|AGENTCLAW_|DOCKER_)/.test(k)) say(k, v);
+      }
+    }
     const parsed = parseEnv(text);
     for (const n of ["KEY:SECRET_KEY", "DB:DB", "BACKUP_DIR:BACKUP_DIR"]) {
       const [as, name] = n.split(":");
       const v = parsed["HATCHABOT_" + name] ?? parsed["AGENTCLAW_" + name];
       if (v !== undefined) say("ENV_ALT_" + as, v);
     }' "${SYSTEMD_MAJOR:-}" > "$ENV_KV" 2>/dev/null; then
-    while IFS= read -r -d '' kv; do export "$kv"; done < "$ENV_KV"
+    while IFS= read -r -d '' kv; do export "${kv?}"; done < "$ENV_KV"
     ENV_READ=1
   fi
   rm -f "$ENV_KV"
 fi
-# As the launchd job does it. (-u off: a $VAR it never set is empty there too,
-# and here it would end the script.)
+# Source settings in a separate shell, as launchd does. Service variables can
+# refer to one another (e.g. HATCHABOT_DB="$HERE/db") without changing the
+# uninstaller's checkout, executable, options or home. Only the resulting
+# Hatchabot and Docker settings are needed in this shell.
 if { [ "$ENV_READ" = 0 ] || [ "$ENV_HOW" = shell ]; } && [ -f "$ENV_DIR/.env" ]; then
-  set +u; set -a; . "$ENV_DIR/.env" 2>/dev/null || true; set +a; set -u
+  ENV_READ=0
+  while IFS= read -r -d '' kv; do
+    case "$kv" in
+      .) ENV_READ=1 ;;
+      HATCHABOT_*=*|AGENTCLAW_*=*|DOCKER_*=*) export "${kv?}" ;;
+    esac
+  done < <(/bin/bash -c 'set -a; . "$1" >/dev/null 2>&1; set +a
+    for k in "${!HATCHABOT_@}" "${!AGENTCLAW_@}" "${!DOCKER_@}"; do
+      printf "%s=%s\0" "$k" "${!k}"
+    done
+    printf ".\0"' service-settings "$ENV_DIR/.env" </dev/null)
+  if [ "$ENV_READ" = 0 ]; then
+    echo "Could not read the service settings in $ENV_DIR/.env. Nothing was removed." >&2
+    exit 2
+  fi
 fi
 # A pre-rename .env says AGENTCLAW_*: the server takes each for its HATCHABOT_*
 # name unless that is set (src/envCompat.ts), and so does this. Without it an
@@ -311,8 +371,11 @@ if [ -n "$RUNNERS" ] && [ "$PURGE" = 1 ] && [ "$FORGET_RUNNERS" != 1 ]; then
   echo "  To purge anyway and leave them running where they are: add --forget-runners."
   exit 2
 fi
-# This install's docker calls go to the Docker its service pinned at its
-# start (service_docker_context, scripts/service-env.sh), unless .env sets
+# This install's docker calls go to the Docker its service runs its agents
+# on, as its start wrote it down beside the database (a start that finds
+# the record's context missing for now keeps it, and a first start on a
+# Docker with none of its agents writes none: service_docker_context,
+# scripts/service-env.sh; HB-1732, HB-1733, HB-1734), unless .env sets
 # DOCKER_HOST or DOCKER_CONTEXT: after Docker Desktop opened on Linux and made
 # its context current, the docker CLI's has none of its agents, and a --purge
 # removed none of them but deleted the database that named them (HB-1728).
@@ -323,7 +386,7 @@ fi
 CONTEXT_STOPS=""
 if [ "$PURGE" = 1 ] && [ "$PURGE_ANYWAY" != 1 ] && [ "$LOCAL_N" -gt 0 ]; then CONTEXT_STOPS="so --purge stops here (below)."; fi
 if ! service_docker_context "$DB_PATH" "$CONTEXT_STOPS" && [ -n "$CONTEXT_STOPS" ]; then
-  echo "The docker context Hatchabot's service pinned at its start, where its agents are, is in $DB_PATH.docker-context, and the docker client here cannot use it (above)."
+  echo "The docker context Hatchabot's service runs its agents on, as its start wrote it down in $DB_PATH.docker-context, is not one the docker client here can use (above)."
   echo "--purge would ask another Docker, find none of this install's $LOCAL_N agent$([ "$LOCAL_N" = 1 ] || echo s) on this machine there, and delete the database and .env, the only record of them and the key to their data. Refusing."
   echo "  Run this as the user Hatchabot runs as (its docker client has that context), or name the Docker its agents are on in $ENV_DIR/.env (DOCKER_CONTEXT=<a context of this client> or DOCKER_HOST=…), then run this again."
   echo "  If its agents are gone from this machine for good: --purge-anyway."
@@ -591,31 +654,53 @@ say "Unlinking the hatchabot CLI…"
 # Only THIS install's commands. Any link to a hatchabot CLI used to count as
 # ours, and uninstalling a test clone took the production install's hbt with
 # it (audit #029).
-# The short name first: a link that ends at this install's CLI (npm link's
-# chain), or at a link-cli.sh launcher that runs it.
+# Preserve the final newline of a path in the comparison. A missing target
+# or a failed path resolution is never evidence that we own a link.
+same_cli_target() {
+  local first second
+  [ -e "$1" ] && [ -e "$2" ] || return 1
+  first="$(readlink -f "$1" && printf .)" && second="$(readlink -f "$2" && printf .)" && [ "$first" = "$second" ]
+}
+owns_cli_command() {
+  local dir
+  [ -f "$1" ] || return 1
+  if [ -L "$1" ] && same_cli_target "$1" "$REPO/bin/hatchabot.mjs"; then return 0; fi
+  declare -F recorded_launcher_dir >/dev/null || return 1
+  if ! dir="$(recorded_launcher_dir bundle "$1" "$REPO")"; then
+    [ "$1" = "$HOME/.local/bin/hatchabot" ] && [ ! -L "$1" ] || return 1
+    dir="$(recorded_launcher_dir migration "$1" "$HOME/hatchabot-prod")" || return 1
+  fi
+  [ "$dir" -ef "$REPO" ]
+}
+# Classify both short links while their targets still exist. The local
+# directory may be off PATH, or a distinct on-PATH link may lead through it.
+CLI_PATHS=("$HOME/.local/bin/hbt" "$HOME/.local/bin/hatchabot")
 HBT="$(command -v hbt 2>/dev/null || true)"
-if [ -n "$HBT" ] && [ -L "$HBT" ]; then
-  T="$(readlink -f "$HBT" 2>/dev/null || true)"
-  if [ -n "$T" ] && { [ "$T" = "$(readlink -f "$REPO/bin/hatchabot.mjs" 2>/dev/null)" ] || grep -qF "\"$REPO/bin/hatchabot.mjs\"" "$T" 2>/dev/null; }; then
-    rm -f "$HBT" && echo "  removed hbt"
+if [ -L "$HBT" ] && [ "$HBT" != "${CLI_PATHS[0]}" ]; then CLI_PATHS+=("$HBT"); fi
+OWNED_CLI=()
+# The rename created this exact absolute symlink. Its target can now be a
+# bundle wrapper after relinking, so classify it before either name is removed.
+OLD_CLI="$HOME/.local/bin/agentclaw"
+if [ -e "$OLD_CLI" ] || [ -L "$OLD_CLI" ]; then
+  if [ -L "$OLD_CLI" ] && [ "$(readlink "$OLD_CLI" && printf .)" = "${CLI_PATHS[1]}"$'\n.' ] &&
+     owns_cli_command "${CLI_PATHS[1]}"; then OWNED_CLI+=("$OLD_CLI")
+  else echo "  kept $OLD_CLI: could not confirm it belongs to this install"
   fi
 fi
-# A bundle install's commands are two launchers link-cli.sh wrote into
-# ~/.local/bin (it has no npm to link with); they outlived the uninstall
-# (review, 2026-10-09). Only the ones that run THIS install.
-# (The folder as link-cli.sh writes it inside the launcher's quotes: a $, `, "
-# or \ escaped.)
-REPO_IN_LAUNCHER="$(printf '%s' "$REPO" | sed -e 's/[\\$`"]/\\&/g')"
-for name in hatchabot hbt; do
-  L="$HOME/.local/bin/$name"
-  [ -f "$L" ] && [ ! -L "$L" ] && grep -q 'written by scripts/link-cli.sh' "$L" 2>/dev/null && grep -qF "\"$REPO_IN_LAUNCHER/bin/hatchabot.mjs\"" "$L" 2>/dev/null \
-    && rm -f "$L" && echo "  removed ~/.local/bin/$name"
+for L in "${CLI_PATHS[@]}"; do
+  [ -e "$L" ] || [ -L "$L" ] || continue
+  if owns_cli_command "$L"; then OWNED_CLI+=("$L")
+  else echo "  kept $L: could not confirm it belongs to this install"
+  fi
+done
+for L in ${OWNED_CLI[@]+"${OWNED_CLI[@]}"}; do
+  rm -f "$L" && echo "  removed ${L##*/} ($L)"
 done
 # The global `hatchabot` npm link: npm link made it a link to the install
 # folder, so it is this one's only when it leads here.
 G="$(npm root -g 2>/dev/null || true)"
 if [ -n "$G" ] && [ -L "$G/hatchabot" ]; then
-  if [ "$(readlink -f "$G/hatchabot")" = "$(cd "$REPO" && pwd -P)" ]; then
+  if same_cli_target "$G/hatchabot" "$REPO"; then
     npm unlink -g hatchabot >/dev/null 2>&1 && echo "  unlinked" || echo "  could not unlink it: run  npm unlink -g hatchabot"
   else
     echo "  kept the global hatchabot command: it runs another install ($(readlink -f "$G/hatchabot"))"

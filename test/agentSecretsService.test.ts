@@ -19,8 +19,8 @@ import { MemSecrets } from './helpers/memSecrets.js';
 const OWNER = 'user-owner';
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
-/** A token of the shape Telegram's are, never a real one. */
-const fakeToken = (n: number) => [String(4000 + n), 'Z'.repeat(20) + String.fromCharCode(97 + n).repeat(15)].join(':');
+// Passes the numeric-id syntax check with a deliberately short test secret.
+const fakeToken = (n: number) => `42:made-up-${n}`;
 /** A value of an env variable, made at run time. */
 const fakeValue = (n: number) => ['value', 'for', 'test', String(n)].join('-');
 

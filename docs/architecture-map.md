@@ -76,6 +76,8 @@ Conventions used here:
 
 ## [Live-test failure evidence](architecture-map/live-test-failure-evidence.md)
 
+## [OpenClaw compatibility](architecture-map/openclaw-compatibility.md)
+
 ---
 
 The sections above are each a file in `docs/architecture-map/`, a file per part of Hatchabot: search those files, or read the one you need. A new section is a new file there; `node scripts/docs-archive.mjs map` adds its link above.

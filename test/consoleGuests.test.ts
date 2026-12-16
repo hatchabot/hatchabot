@@ -1,7 +1,8 @@
+import { constants as zlib, deflateRawSync, gzipSync } from 'node:zlib';
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, request, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Store } from '../src/store/store.js';
@@ -15,6 +16,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { databasePath } from '../src/envCompat.js';
 import { installImageFixture } from './helpers/controlUiImage.js';
+import { consoleConfigBatch } from './helpers/consoleConfigBatch.js';
 import { until } from './helpers/until.js';
 import { testWorld } from './helpers/testWorld.js';
 
@@ -26,6 +28,8 @@ import { testWorld } from './helpers/testWorld.js';
  * behaviour of the real one was proven on a throwaway 2026.9.6 agent).
  */
 
+const OWNER_PROFILE = randomUUID();
+const OLD_OWNER_PROFILE = 'gateway-owner';
 const OWNER = 'user-owner';
 const GUEST = 'user-guest';
 const OTHER = 'user-other-guest';
@@ -47,11 +51,14 @@ interface FakeGateway {
   upgrades: Array<{ url: string; headers: IncomingHttpHeaders }>;
   /** Upgrades for this identity are held, not answered (a gateway that hangs mid-handshake) until letIn. */
   holdFor?: string;
+  refuseUpgrade?: { identity: string; status: number };
+  roster?: unknown[];
+  refuseBrowserConnect?: boolean;
   held: import('node:net').Socket[];
   /** Answer every upgrade held and still open. */
   letIn: () => void;
   /** Each connection it accepted, by name, with a way to send it a message. */
-  conns: Array<{ identity?: string; send: (o: unknown) => void; write: (b: Buffer) => void; end: () => void; closed: () => boolean; unsent: () => number }>;
+  conns: Array<{ url?: string; identity?: string; send: (o: unknown) => void; write: (b: Buffer) => void; end: () => void; closed: () => boolean; unsent: () => number }>;
   /** The payload of its answer to a request, when not the echo. */
   answer?: (method: string, params: any) => unknown;
   received: Array<{ identity?: string; method: string; params: any }>;
@@ -118,6 +125,11 @@ async function fakeGateway(): Promise<FakeGateway> {
     socket.on('close', () => sockets.delete(socket as never));
     g.upgrades.push({ url: req.url ?? '', headers: req.headers });
     const identity = req.headers['x-hatchabot-user'] as string | undefined;
+    if (g.refuseUpgrade && identity === g.refuseUpgrade.identity && req.url === '/?fixture-refusal') {
+      const body = 'gateway diagnostic: ' + identity;
+      socket.end(`HTTP/1.1 ${g.refuseUpgrade.status} Refused ${identity}\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+      return;
+    }
     if (g.holdFor && identity === g.holdFor) {
       g.held.push(socket as never);
       socket.on('error', () => {});
@@ -129,9 +141,16 @@ async function fakeGateway(): Promise<FakeGateway> {
   });
   const answerUpgrade = (req: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, identity: string | undefined) => {
     const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    const send = (o: unknown) => socket.write(encodeFrame(0x1, Buffer.from(JSON.stringify(o)), false));
-    g.conns.push({ identity, send, write: (b) => socket.write(b), end: () => socket.end(), closed: () => socket.destroyed, unsent: () => socket.writableLength });
+    const compress = req.url === '/?owner-compressed' && req.headers['sec-websocket-extensions']?.includes('permessage-deflate');
+    const extension = compress ? 'Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n' : '';
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${extension}\r\n`);
+    const send = (o: unknown) => {
+      const data = Buffer.from(JSON.stringify(o));
+      const wire = encodeFrame(1, compress ? deflateRawSync(data, { finishFlush: zlib.Z_SYNC_FLUSH }).subarray(0, -4) : data, false);
+      if (compress) wire[0]! |= 0x40;
+      return socket.write(wire);
+    };
+    g.conns.push({ url: req.url, identity, send, write: (b) => socket.write(b), end: () => socket.end(), closed: () => socket.destroyed, unsent: () => socket.writableLength });
     send({ type: 'event', event: 'connect.challenge', payload: { nonce: 'n' } });
     const reader = new FrameReader(1 << 20);
     socket.on('data', (d: Buffer) => {
@@ -140,13 +159,21 @@ async function fakeGateway(): Promise<FakeGateway> {
         if (f.opcode !== 0x1) continue;
         const m = JSON.parse(f.payload.toString());
         g.received.push({ identity, method: m.method, params: m.params });
+        if (g.refuseBrowserConnect && m.method === 'connect' && req.url === '/?refused-connect') {
+          send({ type: 'res', id: m.id, ok: false, error: { code: 'UNAVAILABLE', message: 'gateway starting for ' + identity,
+            retryable: true, retryAfterMs: 1500, details: { reason: 'startup-sidecars' } } });
+          const reason = Buffer.from('  refused ' + identity);
+          reason.writeUInt16BE(1013);
+          socket.write(encodeFrame(8, reason, false));
+          continue;
+        }
         if (m.method === 'connect' && g.allow && !g.allow.has(identity ?? '')) {
           g.refusedConnects.push(identity ?? '');
           send({ type: 'res', id: m.id, ok: false, error: { code: 'INVALID_REQUEST', message: 'unauthorized', details: { code: 'AUTH_UNAUTHORIZED' } } });
           socket.end();
         } else if (m.method === 'connect') {
           send({ type: 'res', id: m.id, ok: true, payload: { type: 'hello-ok', auth: { scopes: g.scopes(identity) }, snapshot: {
-            presence: [{ mode: 'gateway', reason: 'self' }, { mode: 'webchat', user: { email: ['owner-somebody', 'hatchabot.invalid'].join('@') } }],
+            presence: g.roster,
           } } });
         } else {
           send({ type: 'res', id: m.id, ok: true, payload: g.answer?.(m.method, m.params) ?? { method: m.method } });
@@ -202,26 +229,26 @@ async function world(opts: {
   const writes: Array<{ names: string[]; at: number; effective?: number }> = [];
   if (opts.liveList) {
     gw.allow = new Set(initial);
-    const origExec = provider.exec.bind(provider);
-    (provider as any).exec = async (ref: string, argv: string[], o?: any) => {
-      const r = await origExec(ref, argv, o);
-      if (argv[0] === 'config' && argv[1] === 'set') {
-        const names = (JSON.parse(argv[3]!) as Array<{ path: string; value: unknown }>).find((b) => b.path === 'gateway.auth.trustedProxy.allowUsers')?.value as string[] | undefined;
-        if (names) {
-          setListed(names);
-          const w: { names: string[]; at: number; effective?: number } = { names, at: Date.now() };
-          writes.push(w);
-          setTimeout(() => { gw.allow = new Set(names); w.effective = Date.now(); gw.dropAll(); }, opts.liveList!.reloadMs);
-        }
+    const origExec = provider.execShell.bind(provider);
+    provider.execShell = async (ref, script, options) => {
+      const r = await origExec(ref, script, options);
+      const names = consoleConfigBatch(script)?.find(b => b.path === 'gateway.auth.trustedProxy.allowUsers')?.value;
+      if (r.code === 0 && names) {
+        setListed(names);
+        const w: { names: string[]; at: number; effective?: number } = { names, at: Date.now() };
+        writes.push(w);
+        setTimeout(() => { gw.allow = new Set(names); w.effective = Date.now(); gw.dropAll(); }, opts.liveList!.reloadMs);
       }
       return r;
     };
   }
   const ownerId = consoleIdentity(token, 'owner', OWNER);
+  gw.roster = [{ mode: 'gateway', reason: 'self' }, { mode: 'webchat', user: { id: 'owner-profile', email: ownerId, name: 'Keeper' } },
+    { mode: 'webchat', user: { id: 'guest-profile', email: consoleIdentity(token, 'guest', GUEST), name: 'Anna' } }];
   let ownerHasRole = opts.ownerAdmin !== false;
   gw.scopes = (id) => (id === ownerId && ownerHasRole ? ['operator.admin'] : id?.startsWith('guest-') ? ['operator.read', 'operator.write'] : []);
   provider.execResponses.set('gateway call users.list', { code: 0, stderr: '', stdout: JSON.stringify({ profiles: [
-    { id: 'p-owner', emails: [ownerId] }, { id: 'p-old-owner', emails: [['owner-000000000000000000000000', 'hatchabot.invalid'].join('@')], role: OWNER_ROLE },
+    { id: OWNER_PROFILE, emails: [ownerId] }, { id: OLD_OWNER_PROFILE, emails: [['owner-000000000000000000000000', 'hatchabot.invalid'].join('@')], role: OWNER_ROLE },
   ] }) });
   const setRole = { code: 0, stderr: '', stdout: '{}' };
   provider.execResponses.set('gateway call users.setRole', setRole);
@@ -595,7 +622,8 @@ describe("a guest's socket", () => {
     expect(up.headers['x-openclaw-scopes']).toBe('operator.read,operator.write');
     expect(up.headers['sec-websocket-extensions']).toBeUndefined();
     // Other people are not in what comes back.
-    expect(JSON.stringify(hello)).not.toContain('owner-somebody');
+    expect(hello.payload.snapshot.presence).toEqual([{ mode: 'gateway', reason: 'self' },
+      { mode: 'webchat', user: { id: 'self', name: 'Anna' } }]);
     expect((await c.call('1', 'chat.send', { sessionKey: 'k', message: 'hi' })).ok).toBe(true);
     for (const [i, m] of ['logs.tail', 'config.get', 'users.list', 'audit.list', 'tools.invoke', 'cron.add'].entries()) {
       const r = await c.call(`x${i}`, m);
@@ -603,6 +631,52 @@ describe("a guest's socket", () => {
       expect(r.error.code).toBe('FORBIDDEN');
     }
     expect(gw.received.filter((r) => r.identity === guestId).map((r) => r.method)).toEqual(['connect', 'chat.send']);
+  });
+
+  it('receives the startup retry flag and delay, closes, and reconnects to its masked guest profile', async () => {
+    const { port, gw, guestId } = await world();
+    const path = '/v1/agents/a1/console-ui?refused-connect';
+    gw.refuseBrowserConnect = true;
+    const first = openConsole(port, GUEST, {}, path);
+    const closed = new Promise<{ code: number; reason: string }>(resolve => first.ws.addEventListener('close', resolve, { once: true }));
+    expect(await first.ready).toEqual({ type: 'res', id: 'c', ok: false, error: { code: 'UNAVAILABLE', message: 'gateway starting for <redacted>',
+      retryable: true, retryAfterMs: 1500, details: { reason: 'startup-sidecars' } } });
+    expect(await closed).toMatchObject({ code: 1013, reason: 'Gateway closed the connection' });
+    gw.refuseBrowserConnect = false;
+    gw.answer = method => method === 'users.self' ? { profile: { name: 'Anna', emails: [guestId] } } : undefined;
+    const next = openConsole(port, GUEST, {}, path);
+    expect((await next.ready).ok).toBe(true);
+    expect(await next.call('profile', 'users.self')).toEqual({ id: 'profile', type: 'res', ok: true,
+      payload: { profile: { name: 'Anna', emails: ['<redacted>'] } } });
+  });
+
+  it('reports an empty gateway Close to the guest browser as 1005', async () => {
+    const { port, gw } = await world();
+    const path = '/v1/agents/a1/console-ui?empty-close';
+    const guest = openConsole(port, GUEST, {}, path);
+    expect((await guest.ready).ok).toBe(true);
+    const closed = new Promise<{ code: number; reason: string }>(resolve => guest.ws.addEventListener('close', resolve, { once: true }));
+    gw.conns.find(conn => conn.url === '/?empty-close')!.write(encodeFrame(8, Buffer.alloc(0), false));
+    expect(await closed).toMatchObject({ code: 1005, reason: '' });
+  });
+
+  it.each([[OWNER, 403], [GUEST, 403], [OWNER, 503], [GUEST, 503]] as const)(
+    'keeps the status of a refused browser upgrade with a fixed reason (%s, %i)', async (person, status) => {
+    const { port, gw, guestId, ownerId } = await world();
+    gw.refuseUpgrade = { identity: person === GUEST ? guestId : ownerId, status };
+    const res = await new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port, path: '/v1/agents/a1/console-ui?fixture-refusal',
+        headers: { cookie: `hbu=${person}`, upgrade: 'websocket', connection: 'Upgrade',
+          'sec-websocket-key': randomBytes(16).toString('base64'), 'sec-websocket-version': '13' } }, resolve);
+      req.once('error', reject);
+      req.end();
+    });
+    expect(res.statusCode).toBe(status);
+    expect(res.statusMessage).toBe('Gateway refused the upgrade');
+    expect(res.headers['content-length']).toBe('0');
+    const chunks = [];
+    for await (const chunk of res) chunks.push(chunk);
+    expect(Buffer.concat(chunks)).toHaveLength(0);
   });
 
   it('closes the moment web chat is turned off for them', async () => {
@@ -1244,15 +1318,60 @@ describe("a guest's socket", () => {
     expect(access.openGuests('a1')).toBe(0);
   });
 
-  it("the owner's socket is named, uncapped and passed through untouched", async () => {
+  it('preserves membership and admin scopes across an unrelated owner config edit and reconnects', async () => {
+    const { port, gw, ownerId, guestId } = await world();
+    let config = { messages: { ackReaction: '👍' }, gateway: { auth: {
+      trustedProxy: { allowUsers: [ownerId, guestId] },
+      identityScopes: { [ownerId]: ['operator.admin'] },
+    } } };
+    gw.allow = new Set(config.gateway.auth.trustedProxy.allowUsers);
+    gw.scopes = id => config.gateway.auth.identityScopes[id ?? ''] ?? ['operator.read', 'operator.write'];
+    gw.answer = (method, params) => {
+      if (method === 'config.get') return { config, hash: 'fixture-hash' };
+      if (method === 'config.set') {
+        config = JSON.parse(params.raw);
+        gw.allow = new Set(config.gateway.auth.trustedProxy.allowUsers);
+        return { ok: true };
+      }
+    };
+    const owner = openConsole(port, OWNER);
+    expect((await owner.ready).ok).toBe(true);
+    const guest = openConsole(port, GUEST);
+    expect((await guest.ready).ok).toBe(true);
+    const { payload } = await owner.call('read', 'config.get');
+    payload.config.messages.ackReaction = '✅';
+    expect((await owner.call('save', 'config.set', { baseHash: payload.hash, raw: JSON.stringify(payload.config) })).ok).toBe(true);
+    expect(config.messages.ackReaction).toBe('✅');
+    gw.dropAll();
+    await until('both consoles to disconnect', () => owner.isClosed() && guest.isClosed());
+    for (const [user, scopes] of [[OWNER, ['operator.admin']], [GUEST, ['operator.read', 'operator.write']]] as const) {
+      expect(await openConsole(port, user).ready).toMatchObject({ ok: true, payload: { auth: { scopes } } });
+    }
+  });
+
+  it("the owner's roster, admin calls and reconnect keep working with a fixed gateway close reason", async () => {
     const { port, gw, ownerId } = await world();
-    const c = openConsole(port, OWNER);
-    const hello = await c.ready;
-    expect(hello?.ok).toBe(true);
-    expect(gw.upgrades.at(-1)!.headers['x-hatchabot-user']).toBe(ownerId);
-    expect(gw.upgrades.at(-1)!.headers['x-openclaw-scopes']).toBeUndefined();
-    expect(JSON.stringify(hello)).toContain('owner-somebody'); // nothing scrubbed for the owner
-    expect((await c.call('1', 'config.get')).ok).toBe(true);
+    const path = '/v1/agents/a1/console-ui?owner-compressed';
+    const roster = [{ mode: 'gateway', reason: 'self' }, { mode: 'webchat', user: { id: 'owner-profile', email: '<redacted>', name: 'Keeper' } },
+      { mode: 'webchat', user: { id: 'guest-profile', email: '<redacted>', name: 'Anna' } }];
+    for (const code of [4001, 1005]) {
+      const c = openConsole(port, OWNER, {}, path);
+      const hello = await c.ready;
+      expect(hello.payload.snapshot.presence).toEqual(roster);
+      expect(c.ws.extensions).toContain('permessage-deflate');
+      const headers = gw.upgrades.filter(u => u.url === '/?owner-compressed').at(-1)!.headers;
+      expect(headers['x-hatchabot-user']).toBe(ownerId);
+      expect(headers['x-openclaw-scopes']).toBeUndefined();
+      const connection = gw.conns.filter(conn => conn.url === '/?owner-compressed').at(-1)!;
+      connection.send({ type: 'event', event: 'presence', seq: 2, payload: { presence: gw.roster } });
+      expect((await c.call('admin', 'config.get')).ok).toBe(true);
+      expect(c.got.find(m => m.seq === 2).payload.presence).toEqual(roster);
+      const closed = new Promise<{ code: number; reason: string }>(resolve => c.ws.addEventListener('close', resolve, { once: true }));
+      const bytes = Buffer.from('  refused ' + ownerId);
+      bytes.writeUInt16BE(code);
+      connection.write(encodeFrame(8, code === 1005 ? Buffer.alloc(0) : bytes, false));
+      expect(await closed).toMatchObject({ code, reason: code === 1005 ? '' : 'Gateway closed the connection' });
+    }
   });
 
   /**
@@ -1437,7 +1556,8 @@ describe('keeping the gateway in step', () => {
     if (change === 'stopped') w.store.setAgentState('a1', 'STOPPED');
     release();
     expect(await pending).toMatchObject({ mode: 'unavailable' });
-    expect([...w.provider.execLog, ...provider.execLog].filter((argv) => argv[0] === 'config' && argv[1] === 'set')).toEqual([]);
+    expect([...w.provider.execLog, ...provider.execLog].filter(([cmd, arg]) =>
+      (cmd === 'config' && arg === 'set') || (cmd === 'sh' && arg === 'consoleConfigBatch'))).toEqual([]);
   });
 
   it.each(['owner', 'runtime'] as const)('does not assign an obsolete owner role after %s changes during profile lookup', async (change) => {
@@ -1460,12 +1580,13 @@ describe('keeping the gateway in step', () => {
   });
 
   it("adds a new guest's name before they connect", async () => {
-    const { app, provider, guestId, ownerId } = await world({ allowUsers: 'missing-guest' });
+    const { app, provider, guestId, ownerId, writes } = await world({ allowUsers: 'missing-guest', liveList: { reloadMs: 0 } });
     const res = await app.inject({ method: 'GET', url: '/v1/agents/a1/console/access', headers: { 'x-hatchabot-owner': GUEST } });
     expect(res.json().console).toBe('identity');
-    const set = provider.execLog.find((a) => a[0] === 'config' && a[1] === 'set' && a[2] === '--batch-json');
-    expect(set).toBeTruthy();
-    expect(JSON.parse(set![3]!)).toEqual([{ path: 'gateway.auth.trustedProxy.allowUsers', value: [ownerId, guestId] }]);
+    expect(writes.map(w => w.names)).toEqual([[ownerId, guestId]]);
+    expect(provider.secretShells).toContain('consoleConfigBatch');
+    expect(provider.execLog).toContainEqual(['sh', 'consoleConfigBatch']);
+    for (const identity of [ownerId, guestId]) expect(JSON.stringify([provider.execLog, provider.secretShells])).not.toContain(identity);
   });
 
   it("gives the owner's profile the owner role on the first open, and takes it from anyone else", async () => {
@@ -1475,13 +1596,13 @@ describe('keeping the gateway in step', () => {
     const origExec = w.provider.exec.bind(w.provider);
     (w.provider as any).exec = async (ref: string, argv: string[], o?: any) => {
       const r = await origExec(ref, argv, o);
-      if (argv.join(' ').startsWith('gateway call users.setRole') && argv[4]?.includes('"p-owner"')) w.grantOwnerRole();
+      if (argv.join(' ').startsWith('gateway call users.setRole') && argv[4]?.includes(OWNER_PROFILE)) w.grantOwnerRole();
       return r;
     };
     const res = await w.app.inject({ method: 'GET', url: '/v1/agents/a1/console/access', headers: { 'x-hatchabot-owner': OWNER } });
     expect(res.json()).toEqual({ role: 'owner', console: 'identity' });
     const roles = w.provider.execLog.filter((a) => a.slice(0, 3).join(' ') === 'gateway call users.setRole').map((a) => JSON.parse(a[4]!));
-    expect(roles).toEqual([{ profileId: 'p-old-owner', role: null }, { profileId: 'p-owner', role: OWNER_ROLE }]);
+    expect(roles).toEqual([{ profileId: OLD_OWNER_PROFILE, role: null }, { profileId: OWNER_PROFILE, role: OWNER_ROLE }]);
   });
 
   it('does not declare owner-role synchronization successful when an older owner could not be demoted', async () => {
@@ -1491,8 +1612,8 @@ describe('keeping the gateway in step', () => {
       const result = await original(ref, argv, options);
       if (argv.slice(0, 3).join(' ') === 'gateway call users.setRole') {
         const change = JSON.parse(argv[4]!);
-        if (change.profileId === 'p-old-owner') return { code: 1, stdout: '', stderr: 'fixture role write failed' };
-        if (change.profileId === 'p-owner') w.grantOwnerRole();
+        if (change.profileId === OLD_OWNER_PROFILE) return { code: 1, stdout: '', stderr: 'fixture role write failed' };
+        if (change.profileId === OWNER_PROFILE) w.grantOwnerRole();
       }
       return result;
     };
@@ -1500,7 +1621,7 @@ describe('keeping the gateway in step', () => {
     expect(result).toMatchObject({ mode: 'unavailable', identity: true });
     const grants = w.provider.execLog.filter((argv) => argv.slice(0, 3).join(' ') === 'gateway call users.setRole')
       .map((argv) => JSON.parse(argv[4]!));
-    expect(grants).toEqual([{ profileId: 'p-old-owner', role: null }]);
+    expect(grants).toEqual([{ profileId: OLD_OWNER_PROFILE, role: null }]);
   });
 });
 
@@ -1848,6 +1969,27 @@ describe('gateway content through the console proxy', () => {
       expect(refused.headers.location).toBeUndefined();
       expect(refused.headers['content-security-policy']).toBe('sandbox');
       expect(refused.body).toContain('redirect');
+    }
+  });
+
+  it('masks textual media diagnostics while preserving the status and successful binary media', async () => {
+    const { app, gw, ownerId } = await world();
+    const url = '/v1/agents/a1/console-ui/__openclaw__/assistant-media/item';
+    for (const person of [GUEST, OWNER]) {
+      const headers = { 'x-hatchabot-owner': person };
+      gw.holdHttp = (_req, res) => {
+        res.writeHead(403, { 'content-type': 'application/problem+json', 'content-encoding': 'gzip' })
+          .end(gzipSync(JSON.stringify({ error: 'refused ' + ownerId })));
+        return true;
+      };
+      const error = await app.inject({ url, headers });
+      expect(error.statusCode).toBe(403);
+      expect(error.json()).toEqual({ error: 'refused <redacted>' });
+      const bytes = Buffer.from([0, 255, 1, 128]);
+      gw.holdHttp = (_req, res) => { res.writeHead(200, { 'content-type': 'image/png' }).end(bytes); return true; };
+      const image = await app.inject({ url, headers });
+      expect(image.statusCode).toBe(200);
+      expect(image.rawPayload).toEqual(bytes);
     }
   });
 

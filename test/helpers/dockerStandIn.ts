@@ -10,7 +10,14 @@ export interface DockerReplies {
   inspect?: string;
 }
 
-/** A docker executable that records argv and keeps each container's status, volume and mount mode on disk. */
+/**
+ * A docker executable that records argv and keeps each container's status,
+ * volume, mount mode and one-shot label on disk (`state|vol|rw|label`). Its
+ * `ps` lists as Docker does: by `--filter volume=`, by `--filter status=`
+ * (repeated ones or'ed), and only running ones without `-a` or a status
+ * filter (S14 review 1 #2); a format that reads the one-shot label gets it,
+ * and the container's state after it when the format asks for it.
+ */
 export function writeDockerStandIn(dir: string, over: DockerReplies = {}) {
   const bin = join(dir, 'docker');
   const log = join(dir, 'argv.log');
@@ -20,22 +27,36 @@ export function writeDockerStandIn(dir: string, over: DockerReplies = {}) {
 [ "$1" = -H ] && shift 2 # a runner's: logged as a local call
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 C=${JSON.stringify(containers)}
-name=; vol=; rw=true; vf=; prev=; fmt=
+name=; vol=; rw=true; vf=; st=; all=; prev=; fmt=
 for a in "$@"; do
   case "$prev" in
     --name) name=$a ;; --format) fmt=$a ;;
     -v) [ -n "$vol" ] || { vol=\${a%%:*}; case "$a" in *:ro) rw=false ;; esac; } ;; # the first mount: the agent's volume
-    --filter) case "$a" in volume=*) vf=\${a#volume=} ;; esac ;;
+    --filter) case "$a" in volume=*) vf=\${a#volume=} ;; status=*) st="$st \${a#status=}" ;; esac ;;
   esac
+  case "$a" in -a|-aq|--all) all=1 ;; esac
   prev=$a
 done
 field() { cut -d"|" -f"$1" "$2"; }
+# Whether ps lists this container file: its volume, its status, and without -a or a status filter only a running one.
+listed() {
+  [ -z "$vf" ] || [ "$(field 2 "$1")" = "$vf" ] || return 1
+  if [ -n "$st" ]; then case "$st " in *" $(field 1 "$1") "*) ;; *) return 1 ;; esac
+  elif [ -z "$all" ]; then [ "$(field 1 "$1")" = running ] || return 1; fi
+}
 ${over.commands ?? ''}
 case "$1" in
   volume) exit 0 ;;
   ps)
     ${over.ps ?? ':'}
-    for f in "$C"/*; do [ -f "$f" ] || continue; n=\${f##*/}; [ -z "$vf" ] || [ "$(field 2 "$f")" = "$vf" ] || continue; echo "$n|$(field 1 "$f")"; done ;;
+    for f in "$C"/*; do
+      [ -f "$f" ] && listed "$f" || continue; n=\${f##*/}
+      case "$fmt" in
+        *'.Label "hatchabot.oneshot"'*'.State'*) echo "$n|$(field 4 "$f")|$(field 1 "$f")" ;;
+        *'.Label "hatchabot.oneshot"'*) echo "$n|$(field 4 "$f")" ;;
+        *) echo "$n|$(field 1 "$f")" ;;
+      esac
+    done ;;
   container)
     ${over.inspect ?? ':'}
     shift 4; gone=0

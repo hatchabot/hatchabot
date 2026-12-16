@@ -159,7 +159,7 @@ describe('restoreAgentFromBackup', () => {
     mkdirSync(join(rbase, '2026-08-20'), { recursive: true });
     writeFileSync(join(rbase, '2026-08-20', agentArchiveName(runtimeRef)), 'backed-up-memory');
 
-    const r = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-08-20');
+    const r = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-08-20');
     expect(r).toEqual({ date: '2026-08-20', running: true });
     // the volume now holds the backup, and the agent is running again
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('backed-up-memory');
@@ -176,7 +176,7 @@ describe('restoreAgentFromBackup', () => {
     // What the restored volume holds: Sam still approved, and the bot it had then.
     provider.execResponses.set('sh-volume', { code: 0, stdout: JSON.stringify({ ids: ['4242'], telegramAccounts: ['OldBot'] }), stderr: '' });
     const reapplied: string[] = [];
-    const r = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, reapply: async (ref) => { reapplied.push(ref); } }, 'a1', '2026-08-22');
+    const r = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, reapply: async (ref) => { reapplied.push(ref); } }, 'a1', '2026-08-22');
     expect(reapplied).toEqual([runtimeRef]);
     expect(r.undone).toEqual([
       "That night's copy still let Sam in; they stay removed.",
@@ -205,7 +205,7 @@ describe('restoreAgentFromBackup', () => {
       if (script.includes('t.policy')) { landed.push('door'); return { code: 0, stdout: 'set\n', stderr: '' }; }
       return onVolume(ref, script, o);
     };
-    const restoring = restoreAgentFromBackup({ store, operations: quietOperations(store), provider, reapply: async () => {} }, 'a1', '2026-08-23');
+    const restoring = restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, reapply: async () => {} }, 'a1', '2026-08-23');
     await reached;
     // A knock window opens the door while Sam is being removed again.
     const door = setDmPolicy({ store, provider }, { agentId: 'a1', runtimeRef, kind: 'telegram', accountId: 'NewBot', policy: 'pairing' });
@@ -420,7 +420,7 @@ describe('restoreAgentFromBackup', () => {
     mkdirSync(join(rbase, '2026-08-23'), { recursive: true });
     writeFileSync(join(rbase, '2026-08-23', agentArchiveName(runtimeRef)), 'that-night');
     provider.execResponses.set('sh-volume', { code: 1, stdout: '', stderr: 'disk full' });
-    await expect(restoreAgentFromBackup({ store, operations: quietOperations(store), provider, reapply: async () => { throw new Error('no build'); } }, 'a1', '2026-08-23'))
+    await expect(restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, reapply: async () => { throw new Error('no build'); } }, 'a1', '2026-08-23'))
       .rejects.toBeInstanceOf(RestoreError);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(store.getAgent('a1')!.state).toBe('RUNNING');
@@ -443,7 +443,7 @@ describe('restoreAgentFromBackup', () => {
     mkdirSync(join(rbase, '2026-08-25'), { recursive: true });
     writeFileSync(join(rbase, '2026-08-25', agentArchiveName(runtimeRef)), 'that-night');
     tornImports(provider, runtimeRef, 1, 1); // the restore tears; the rollback lands
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-08-25').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-08-25').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toBe('Restore failed — the agent was left as it was.');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
@@ -457,7 +457,7 @@ describe('restoreAgentFromBackup', () => {
     mkdirSync(join(rbase, '2026-08-26'), { recursive: true });
     writeFileSync(join(rbase, '2026-08-26', agentArchiveName(runtimeRef)), 'that-night');
     tornImports(provider, runtimeRef, 1);
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-08-26').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-08-26').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).not.toMatch(/left as it was/);
     expect(err.userMessage).toContain('simulated disk failure #1');
@@ -477,7 +477,7 @@ describe('restoreAgentFromBackup', () => {
 
     // Restoring a backup again is the way back, and leaves it for Retry.
     provider.importState = async (ref, data) => { provider.stateStore.set(ref, data); };
-    const r = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-08-26');
+    const r = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-08-26');
     expect(r.running).toBe(false);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('that-night');
     expect(store.getAgent('a1')!.state).toBe('FAILED');
@@ -493,7 +493,7 @@ describe('restoreAgentFromBackup', () => {
     provider.execResponses.set('sh-volume', { code: 1, stdout: '', stderr: 'disk full' });
     // A re-apply that started the container before failing.
     const reapply = async (ref: string) => { await provider.start(ref); throw new Error('no build'); };
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, reapply }, 'a1', '2026-08-27').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, reapply }, 'a1', '2026-08-27').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).not.toMatch(/left as it was/);
     expect(err.userMessage).toContain('dropping the old bot failed');
@@ -507,7 +507,7 @@ describe('restoreAgentFromBackup', () => {
   it('refuses when the set has no tarball for this agent, leaving it untouched', async () => {
     const { store, provider, runtimeRef } = await runningAgent();
     mkdirSync(join(rbase, '2026-08-21'), { recursive: true }); // empty set
-    await expect(restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-08-21')).rejects.toBeInstanceOf(
+    await expect(restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-08-21')).rejects.toBeInstanceOf(
       RestoreError,
     );
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');

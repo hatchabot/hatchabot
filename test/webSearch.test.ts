@@ -405,7 +405,7 @@ describe('watching the quota', () => {
     let key = 'made-up-old';
     const w = world({ agents: [running('a')], exec: (_r, script) => {
       // What this agent's container does: it holds the old key.
-      const stale = script.includes('if [ "$have" =') && !script.includes(`"$have" = "${hash('made-up-old')}"`);
+      const stale = script.includes('"fleetOn":true') && !script.includes(hash('made-up-old'));
       return { code: 0, stdout: stale ? 'same needs-rebuild' : 'changed', stderr: '' };
     } });
     const n = net([{ status: 429 }, { status: 429 }, { status: 200, headers: QUOTA(2000) }]);
@@ -513,8 +513,8 @@ describe('watching the quota', () => {
     release();
     await watch.idle();
     const lastFor = (ref: string) => w.scripts.filter((x) => x.ref === ref).at(-1)!.script;
-    expect(lastFor('docker://x')).not.toContain('want=""');
-    expect(lastFor('docker://y')).not.toContain('want=""');
+    expect(lastFor('docker://x')).not.toContain('"fleetOn":true');
+    expect(lastFor('docker://y')).not.toContain('"fleetOn":true');
   });
 
   it('passes asked for while one runs are one more pass after it, not one each, and idle waits for that one (HB-1622)', async () => {
@@ -562,7 +562,7 @@ describe('watching the quota', () => {
     expect(s).toMatchObject({ active: 'duckduckgo', why: 'The Brave key has run out of quota.', since: new Date(T0).toISOString() });
     expect(w.notes).toEqual(['Web search moved to DuckDuckGo']);
     expect(w.scripts.map((x) => x.ref)).toEqual(['docker://a', 'docker://b']);
-    expect(w.scripts[0]!.script).not.toContain('want=""');
+    expect(w.scripts[0]!.script).not.toContain('"fleetOn":true');
     expect(s.applied).toMatchObject({ changed: 2, failed: [] });
     expect(Date.parse(s.nextCheckAt!)).toBe(T0 + HOUR + 60_000);
     // Nothing more until then, and not told twice.
@@ -581,7 +581,7 @@ describe('watching the quota', () => {
     const s = await settledCheck(watch);
     expect(s).toMatchObject({ active: 'brave', why: 'Brave has quota.' });
     expect(w.notes).toEqual(['Web search moved to DuckDuckGo', 'Web search is back on Brave']);
-    expect(w.scripts.at(-1)!.script).toContain('want=""');
+    expect(w.scripts.at(-1)!.script).toContain('"fleetOn":true');
   });
 
   it('a fleet parked on DuckDuckGo by a metered plan goes back at the next check (HB-0454)', async () => {
@@ -592,7 +592,7 @@ describe('watching the quota', () => {
     const s = await settledCheck(watch);
     expect(s.active).toBe('brave');
     expect(s.brave).toEqual({ status: 'ok', detail: 'Brave works, on a plan with no monthly cap.' });
-    expect(w.scripts.at(-1)!.script).toContain('want=""');
+    expect(w.scripts.at(-1)!.script).toContain('"fleetOn":true');
   });
 
   it('there and back and there again: an agent is put right every time, not just the first', async () => {
@@ -602,7 +602,7 @@ describe('watching the quota', () => {
     const wants: boolean[] = [];
     for (const active of ['brave', 'duckduckgo', 'brave', 'duckduckgo']) {
       expect((await settledCheck(watch)).active).toBe(active);
-      wants.push(w.scripts.at(-1)!.script.includes('want=""'));
+      wants.push(w.scripts.at(-1)!.script.includes('"fleetOn":true'));
     }
     expect(w.scripts).toHaveLength(4);
     expect(wants).toEqual([true, false, true, false]);
@@ -712,8 +712,8 @@ describe('going through the agents', () => {
 
   it('an agent with its own key keeps it while the fleet is on DuckDuckGo', async () => {
     const { w } = await out([running('own'), running('fleet')], { own: ['own'] });
-    expect(w.scripts.find((x) => x.ref === 'docker://own')!.script).toContain('[ -n "$BRAVE_API_KEY" ]');
-    expect(w.scripts.find((x) => x.ref === 'docker://fleet')!.script).not.toContain('want=""');
+    expect(w.scripts.find((x) => x.ref === 'docker://own')!.script).toContain('"own":["BRAVE_API_KEY"]');
+    expect(w.scripts.find((x) => x.ref === 'docker://fleet')!.script).not.toContain('"fleetOn":true');
   });
 
   it('own means a key for any search provider, and not any credential', () => {
@@ -958,4 +958,22 @@ describe("the search asked of the agent's running gateway (HB-1598)", () => {
     expect(old.code).toBe(0);
     expect(readGatewaySearchTest(old)).toBeUndefined();
   });
+});
+
+it('runs the watcher decision with the held key and manual configuration inside its container', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { createRequire } = await import('node:module');
+  const builtin = createRequire(import.meta.url);
+  const hash = createHash('sha256').update('current fixture').digest('hex');
+  const script = applySearchScript({ fleetKey: hash, fleetOn: true });
+  const source = script.split("<<'HB_SEARCH_DECISION'\n")[1]!.split('\nHB_SEARCH_DECISION')[0]!;
+  const decide = (provider: string, key: string) => {
+    const log = vi.fn();
+    runInNewContext(source, { console: { log }, process: { env: { BRAVE_API_KEY: key } },
+      require: (name: string) => name === 'fs' ? { readFileSync: () => JSON.stringify({ tools: { web: { search: { provider } } } }) } : builtin(name) });
+    return log.mock.calls[0]![0];
+  };
+  expect(decide('duckduckgo', 'current fixture')).toBe('auto');
+  expect(decide('duckduckgo', 'old fixture')).toBe('same needs-rebuild');
+  expect(decide('gemini', 'current fixture')).toBe('custom');
 });

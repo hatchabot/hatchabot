@@ -1,6 +1,8 @@
 import { CURATED_SKILLS } from '../../openclaw/skills.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import { versionBehind } from '../transfer/migrate.js';
+import { versionBehind } from '../../openclaw/compatibility.js';
+import { PRACTICE_OPENCLAW, practiceVersionOutput, isPracticeRelease } from '../../openclaw/releaseLabel.mjs';
+export { PRACTICE_OPENCLAW } from '../../openclaw/releaseLabel.mjs';
 import type { PracticeSpent } from '../../domain/practiceSpent.js';
 
 /** Practice exercises use local, invented material. They do not test external accounts. */
@@ -67,16 +69,6 @@ const MESSAGES: Record<SkillTrialStatus, string> = {
 /** Practice's words when the isolated run does not know the agent's model: not the agent or its source, so "check them" would mislead. */
 const MODEL_UNKNOWN = "Practice could not finish: the isolated practice run does not know this agent's model. The agent itself is not affected. Nothing was spent.";
 /**
- * The one OpenClaw release Practice runs on: where its `agent exec --state-dir`
- * keeps the run's transcript was read in it, and what the run spent is counted
- * from there (HB-0933). Another release is let in only once that is read again:
- * the candidate gate runs one practice on each candidate's release and checks
- * it (scripts/practice-check.ts, HB-1418), and a release moves this by hand.
- */
-export const PRACTICE_OPENCLAW = '2026.9.8';
-/** A release as `openclaw --version` names it, the only shape its words may carry. */
-const OPENCLAW_RELEASE = /^\d{4}\.\d{1,2}\.\d{1,3}(?:-[A-Za-z0-9.]{1,24})?$/;
-/**
  * Practice refused for the agent's OpenClaw release, named (HB-1253): it said
  * only that "this runtime" did not support it, with no reason, after an upgrade.
  * An older release is the agent's to leave by a rebuild onto an image with
@@ -117,7 +109,7 @@ export function skillTrialScript(target: { slug: string }, skill: { id: string; 
   const release = check ? check.release : PRACTICE_OPENCLAW;
   const sample = describeSkillTrial(skill.id);
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(target.slug) || typeof skill.content !== 'string' || !skill.content.trim() || Buffer.byteLength(skill.content) > 64 * 1024 || !Number.isSafeInteger(expiresAt)) throw new Error('The skill cannot be used for practice.');
-  if (!OPENCLAW_RELEASE.test(release)) throw new Error('Practice runs only on an OpenClaw release named as openclaw --version names one.');
+  if (!isPracticeRelease(release)) throw new Error('Practice runs only on an OpenClaw release named as openclaw --version names one.');
   const letIn = release.replace(/\./g, '\\.');
   const payload = Buffer.from(JSON.stringify({ slug: target.slug, id: skill.id, content: skill.content, sample, facts: SAMPLES[skill.id]!.facts, expiresAt, ...(check ? { ids: true } : {}) })).toString('base64');
   const code = String.raw`
@@ -244,7 +236,7 @@ async function main() {
   // read in that release. Another is named, so Practice says which it runs (HB-1253).
   // The candidate gate lets in its candidate's release instead, to check it (HB-1418).
   if(version.code!==0||!/^OpenClaw\s+${letIn}(?:\s|$)|^${letIn}(?:\s|$)/m.test(version.out)){
-    const seen=version.code===0?/^(?:OpenClaw\s+)?(\d{4}\.\d{1,2}\.\d{1,3}(?:-[A-Za-z0-9.]{1,24})?)(?:\s|$)/m.exec(version.out):null;
+    const seen=version.code===0?${practiceVersionOutput}.exec(version.out):null;
     return result('unsupported',seen?{openclaw:seen[1]}:{});
   }
   const source=JSON.parse(loadFile(path.join(base,'openclaw.json')));
@@ -393,7 +385,7 @@ function projected(value: Record<string, unknown>): SkillTrialResult {
   const status = value.status as SkillTrialStatus, out = empty(status, status === 'unavailable' ? reason : undefined);
   if (reason === 'model_unknown' && status === 'unavailable') out.message = MODEL_UNKNOWN;
   // The agent's OpenClaw release, when that is the reason: checked to its shape before it is in any words.
-  if (status === 'unsupported' && typeof value.openclaw === 'string' && OPENCLAW_RELEASE.test(value.openclaw) && value.openclaw !== PRACTICE_OPENCLAW) out.message = practiceReleaseWords(value.openclaw);
+  if (status === 'unsupported' && typeof value.openclaw === 'string' && isPracticeRelease(value.openclaw) && value.openclaw !== PRACTICE_OPENCLAW) out.message = practiceReleaseWords(value.openclaw);
   if (status !== 'completed' && status !== 'not_observed') return out;
   if (typeof value.output !== 'string' || value.output.length > 12_000 || !record(value.evidence)) return empty('unavailable', 'answer_unreadable');
   const e = value.evidence;

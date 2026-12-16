@@ -25,6 +25,7 @@ import { proxyPort, proxyPortClash, serveCommand } from './api/proxyListener.js'
 import { tailscaleProcesses, trustedUids, type TailscaleProcess } from './ops/peerUser.js';
 import { envFilePath, publicIntentIsStale, readCleanupRecord, readPublicIntent, switchErrorCode } from './ops/publicIntent.js';
 import { PublicCleanupStore } from './store/publicCleanupStore.js';
+import { unkeptOffHolders } from './ops/publicOffMark.js';
 import { adminAccounts, evaluateSafeguards, hostOf, publicConfig, type SafeguardCheck } from './api/safeguards.js';
 import { autoUpgradeStatus } from './ops/autoUpgrade.js';
 import { browserImage, browserRefreshDate } from './orchestrator/console/browser.js';
@@ -162,6 +163,11 @@ export interface DoctorFacts {
      * (HB-1707). `unreadable`: that record cannot be read, and nothing in Hatchabot clears it.
      */
     offHeld?: 'held' | 'unreadable';
+    /**
+     * An Off nothing could keep (HB-1722), as its mark beside the database says (HB-1726): held in the
+     * memory of process `pid`, which is `running` still, or stopped holding it (its next start reopens).
+     */
+    offUnkept?: { pid: number; running: boolean };
     /** Off, and Funnel pointed at the public port: what happened when the doctor took the entry out. */
     leftover?: { removed: boolean; error?: string; command?: string };
   };
@@ -607,7 +613,16 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
   } else if (p.offHeld) {
     settings.push({ level: 'fail', text: 'Turning public access off has not finished: Hatchabot keeps the public listener closed until hatchabot reach off completes', fix: 'Run hatchabot reach off: its answer names the step that stops it. If the settings file is missing, create an empty one first.' });
   }
-  if (pending || p.offHeld) return [...out, ...settings];
+  // An Off nothing could keep (HB-1726): the saved setting says on, and the service refuses On meanwhile.
+  // A start reads that setting and opens the public listener, so the way out of a stopped holder's comments
+  // it out first: the start then reads off, and its look removes a Funnel entry left on the listener.
+  if (p.offUnkept) {
+    const { pid } = p.offUnkept;
+    settings.push(p.offUnkept.running
+      ? { level: 'fail', text: `Turning public access off is held only in the memory of the running Hatchabot (process ${pid}): nothing could keep the decision (neither the switch note beside the settings file nor the database took it, and the saved setting still says on, usually for want of disk space). It keeps the public listener closed and refuses On meanwhile, but a restart now turns public access back on`, fix: 'Free space, then run hatchabot reach off (or open Settings → Reach it from anywhere) until its answer no longer says "Nothing could keep this decision". Do not restart Hatchabot before then, unless HATCHABOT_PUBLIC_ACCESS and HATCHABOT_PUBLIC_ACCESS_URL are first commented out in .env (a # before each).' }
+      : { level: 'fail', text: `Hatchabot (process ${pid}) stopped while it held an Off of public access that nothing could keep: the saved setting still says on, so its next start turns public access back on`, fix: 'Free space, then comment out HATCHABOT_PUBLIC_ACCESS and HATCHABOT_PUBLIC_ACCESS_URL in .env (a # before each) before Hatchabot starts: it then reads public access off, keeps the public listener closed and removes a Funnel entry left on it. Start it, then run hatchabot reach off to finish.' });
+  }
+  if (pending || p.offHeld || p.offUnkept) return [...out, ...settings];
   if (!p.on) {
     out.push({ level: 'ok', text: `Public access: off (private only)${off.length ? ` — not ready to turn on: ${off.map((c) => c.title).join('; ')}` : ' — every safeguard is in place'}` });
     if (p.leftover?.removed) out.push({ level: 'warn', text: `Tailscale Funnel pointed at the public listener's port ${p.port} while public access is off (a switch that did not finish): the entry has been removed` });
@@ -655,6 +670,12 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
       } finally { db.close(); }
     } catch { /* unreadable: nobody is known to have a second factor, which fails the safeguard */ }
   }
+  // An Off the running service holds because nothing could keep it leaves a mark beside the database (HB-1726).
+  // Only while the saved setting says on: beside settings that read off a mark holds nothing (the stop's
+  // readback cleared them after its mark step, or the owner commented the setting out), and the next start
+  // removes it. A mark written before this machine started is a stopped process's, whatever has its id now.
+  const marks = cfg.on ? unkeptOffHolders(dbPath) : [];
+  const offUnkept = marks.find((m) => m.running) ?? marks[0];
   const fs = await (probe.funnel ?? funnelStatus)().catch(() => ({ readable: false, entries: [] }));
   // The listener tailscale serve is pointed at is private too (HB-1239).
   const proxy = proxyPort(env as NodeJS.ProcessEnv);
@@ -681,7 +702,7 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
   const publicHost = hostOf(cfg.url) ?? hostOf(env.HATCHABOT_PUBLIC_URL);
   const safeguards = evaluateSafeguards({
     authMode,
-    managed: !!env.HATCHABOT_MANAGED_BY?.trim(),
+    managed: !!envSettings.managedBy.read(env),
     admins,
     invitedOnly: cfg.invitedOnly,
     ownerHeader: env.HATCHABOT_ALLOW_OWNER_HEADER === '1',
@@ -697,7 +718,7 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
     on: cfg.on, unknownProvider: cfg.unknownProvider, url: cfg.url, port: cfg.port, safeguards, funnel,
     ...(cfg.guestsWithoutSecondFactor ? { guestsExempt: true } : {}),
     ...(cfg.forAllIgnored !== undefined ? { forAllIgnored: cfg.forAllIgnored } : {}),
-    ...(pending ? { pending } : {}), ...(offHeld ? { offHeld } : {}), ...(leftover ? { leftover } : {}),
+    ...(pending ? { pending } : {}), ...(offHeld ? { offHeld } : {}), ...(offUnkept ? { offUnkept } : {}), ...(leftover ? { leftover } : {}),
   };
 }
 
@@ -1258,10 +1279,10 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
     : { ok: false, error: dockerCli ? 'daemon not reachable' : undefined };
   let runtimeImage: DoctorFacts['runtimeImage'];
   if (dockerDaemon.ok) {
-    const img = docker(['image', 'inspect', '--format', '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{.Size}}', env.HATCHABOT_IMAGE ?? 'hatchabot-runtime:latest']);
+    const img = docker(['image', 'inspect', '--format', '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{.Size}}', envSettings.image.read(env)]);
     if (img) runtimeImage = { openclawVersion: img.split('|')[0] || undefined, sizeGb: Number(img.split('|')[1]) / 1e9 };
   }
-  const prefix = env.HATCHABOT_PREFIX ?? 'hatchabot';
+  const prefix = envSettings.prefix.read(env);
   // Whether this machine's agents are on the context the service stays on (HB-1732 review).
   let agentVolumes: DoctorFacts['agentVolumes'];
   let contextUnrecorded: DoctorFacts['contextUnrecorded'];

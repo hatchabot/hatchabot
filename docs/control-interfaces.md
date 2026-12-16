@@ -36,6 +36,10 @@ Both authenticate with a **personal access token** (the existing "CLI token"):
 | List tokens | `GET /v1/cli-tokens` |
 | Revoke | `DELETE /v1/cli-tokens/:id` |
 
+When the first account adopts a shared-password install, its old personal
+tokens end. Make a new token in **Settings → Security → Access tokens** and
+replace the saved token in each client. The new owner can dismiss the adoption notice on the home screen.
+
 Every request then carries `Authorization: Bearer <token>`; it resolves to an
 owner in **both** password and identity modes (`cliTokenOwner` in
 `src/api/signIn/auth.ts`). The token is the whole credential, so treat it like a

@@ -4,7 +4,7 @@ import { guestConsoleSessionKey } from '../../openclaw/consoleIdentity.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { cronStoreReadShell } from '../schedules/crons.js';
-import { RecentTracker, RECENT_CAP, orderRecent, previewFor, previewLine, type RecentPeople, type RecentViewer } from './recent.js';
+import { RecentTracker, RECENT_CAP, newestActivity as recentActivity, orderRecent, previewFor, previewLine, type RecentPeople, type RecentViewer } from './recent.js';
 import { consoleActivity, cronRunsSignature, markQuietTasks, quietTaskIds, type SessionEntry, sessionsReadShell } from './unread.js';
 import { webChatStoreKey } from './webChat.js';
 import { lastActivityOf } from './lastActivity.js';
@@ -43,6 +43,8 @@ export interface Conversations {
   activityEvidence(a: Agent): Promise<{ read: boolean; lastActiveAt?: string }>;
   /** Has this agent said something in its console since this person last had it open? */
   unreadFor(a: Agent, ownerId: string): Promise<boolean>;
+  /** Project already-read sessions with the rights the viewer has when the list is delivered. */
+  unreadFrom(a: Agent, viewer: string, sessions: Record<string, SessionEntry> | undefined): boolean;
   /** The same, from its conversations read now, never the list's cache; undefined when they could not be read (HB-1337). */
   unreadNow(a: Agent, ownerId: string): Promise<boolean | undefined>;
   /** Its cached sessions are dropped: the next read is fresh (a turn just ran in it). */
@@ -208,12 +210,12 @@ export function createConversations(deps: ConversationsDeps): Conversations {
     catch { return { read: false }; }
   };
   /** Has this agent said something in its console since this person last had it open? */
-  const unreadFor = async (a: Agent, ownerId: string): Promise<boolean> => {
+  const unreadFrom: Conversations['unreadFrom'] = (a, ownerId, sessions) => {
     // As the console would show them (recentViewerOf): the owner every
     // conversation, a web-chat guest only their own, anyone else none.
     const viewer = recentViewerOf(a, ownerId);
     if (viewer.kind === 'none') return false;
-    const at = consoleActivity(await sessionsFor(a), { webOnly: !!a.webOnly, ...(viewer.kind === 'guest' ? { keys: viewer.keys } : {}) });
+    const at = consoleActivity(sessions, { webOnly: !!a.webOnly, ...(viewer.kind === 'guest' ? { keys: viewer.keys } : {}) });
     const seen = store.getAgentSeen(ownerId, a.id);
     if (seen === undefined) {
       // First look at this agent: start from now rather than flagging its whole past.
@@ -222,6 +224,9 @@ export function createConversations(deps: ConversationsDeps): Conversations {
     }
     return at > seen;
   };
+
+  const unreadFor = async (a: Agent, ownerId: string): Promise<boolean> =>
+    recentViewerOf(a, ownerId).kind !== 'none' && unreadFrom(a, ownerId, await sessionsFor(a));
 
   /**
    * The same, for a decision that would mark things read (an owner's ask):
@@ -248,7 +253,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
   const recentViewerOf = (a: Agent, me: string): RecentViewer => {
     if (a.ownerId === me) return { kind: 'owner', userId: me };
     if (!a.ops && a.gatewayToken && store.webChatAllowed(a.id, me)) {
-      return { kind: 'guest', userId: me, keys: [guestConsoleSessionKey(a.gatewayToken, a.slug, me), webChatStoreKey(a.slug, me)] };
+      return { kind: 'guest', userId: me, keys: [guestConsoleSessionKey(a.gatewayToken, a.slug, me), webChatStoreKey(a.slug, me, 'member', a.transferredLocalOwner)] };
     }
     return { kind: 'none', userId: me };
   };
@@ -264,7 +269,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
       for (const id of Object.values(store.memberIdentities(a.id, m.userId))) if (id && !byChannelId.has(id)) byChannelId.set(id, who);
       if (m.userId !== a.ownerId) {
         if (a.gatewayToken) byKey.set(guestConsoleSessionKey(a.gatewayToken, a.slug, m.userId), who);
-        byKey.set(webChatStoreKey(a.slug, m.userId), who);
+        byKey.set(webChatStoreKey(a.slug, m.userId, 'member', a.transferredLocalOwner), who);
       }
     }
     return { byChannelId, byKey };
@@ -279,7 +284,7 @@ export function createConversations(deps: ConversationsDeps): Conversations {
   };
 
   return {
-    readSessions, sessionsFor, newestActivity, lastActiveFor, activityEvidence, unreadFor, unreadNow,
+    readSessions, sessionsFor, newestActivity, lastActiveFor, activityEvidence, unreadFor, unreadFrom, unreadNow,
     lastActivityFor: lastActivityOf(store, lastActiveFor),
     forget: (agentId) => { sessionsCache.delete(agentId); },
     forgetAgent: (agentId) => { sessionsCache.delete(agentId); quietTasksCache.delete(agentId); },
@@ -291,28 +296,29 @@ export function createConversations(deps: ConversationsDeps): Conversations {
      * is asleep or stopped is never read or woken — its stored line is used.
      */
     async recent(me, all) {
-      const rows = (await Promise.all(store.listVisibleAgents(me)
-        .filter((a) => a.state !== 'ARCHIVED' && a.state !== 'DELETING' && a.state !== 'DELETED')
-        .map(async (a) => {
-          const role = store.accessRole(a.id, me);
-          if (!role) return undefined;
-          const live = Date.parse((await lastActiveFor(a).catch(() => undefined)) ?? '') || 0;
+      const candidates = store.listVisibleAgents(me).filter(a => a.state !== 'ARCHIVED' && a.state !== 'DELETING');
+      const sessions = await Promise.all(candidates.map(a => sessionsFor(a).catch(() => undefined)));
+      // Read access and choose each preview after the last machine has answered.
+      // unreadFrom can initialize this viewer's seen mark.
+      const readRows = () => {
+        const current = new Map(store.listVisibleAgents(me).map(a => [a.id, a]));
+        return candidates.flatMap((before, i) => {
+          const a = current.get(before.id);
+          if (!a || a.state === 'ARCHIVED' || a.state === 'DELETING') return [];
+          const live = recentActivity(sessions[i]);
+          const unread = unreadFrom(a, me, sessions[i]);
           const record = recentTracker.record(a.id);
           const preview = previewFor(record, recentViewerOf(a, me), recentPeopleOf(a));
           const needsYou = a.ownerId === me ? recentNeedsYou(a) : undefined;
-          return {
-            id: a.id,
-            name: a.name,
-            icon: a.icon,
-            at: Math.max(live, record?.lastActiveAt ?? 0),
-            unread: await unreadFor(a, me).catch(() => false),
+          return [{
+            id: a.id, name: a.name, icon: a.icon, at: Math.max(live, record?.lastActiveAt ?? 0), unread,
             asleep: !!a.hibernatedAt || a.state !== 'RUNNING' || undefined,
-            line: previewLine(preview, needsYou),
-            by: needsYou ? 'needs-you' : preview?.by,
-            /** The last line alone, without a Alerts state (the app words those itself). */
+            line: previewLine(preview, needsYou), by: needsYou ? 'needs-you' : preview?.by,
             said: previewLine(preview),
-          };
-        }))).filter((r): r is NonNullable<typeof r> => !!r);
+          }];
+        });
+      };
+      const rows = store.transact(readRows, 'immediate');
       const ordered = orderRecent(rows, { all });
       return {
         cap: RECENT_CAP,

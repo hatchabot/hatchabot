@@ -15,6 +15,9 @@
  * its last build, and a replaced one's old key may be the empty one.
  */
 import { createHash } from 'node:crypto';
+import { applySearchScript } from '../../openclaw/applySearch.js';
+export { applySearchScript } from '../../openclaw/applySearch.js';
+import { searchKeyNames } from '../../config/containerEnvironment.cjs';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -56,21 +59,12 @@ export interface WebSearchState {
   awaySaid?: string;
 }
 
-/**
- * Environment variables that give an agent a search of its own, by provider
- * (OpenClaw 2026.9.8's manifests). Set on the agent, the fleet's state does not
- * move it. Read from its own settings, not its container: the fleet's Gemini key
- * is in every container too.
- */
-const OWN_SEARCH_KEYS = new Set([
-  'BRAVE_API_KEY', 'EXA_API_KEY', 'FIRECRAWL_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'KIMI_API_KEY',
-  'MINIMAX_API_KEY', 'MOONSHOT_API_KEY', 'PERPLEXITY_API_KEY', 'TAVILY_API_KEY', 'XAI_API_KEY',
-]);
+/** Only an agent's own settings distinguish its keys from credentials inherited from the fleet. */
 export function ownSearchKeys(env: ReadonlyArray<{ name: string }>): string[] {
-  return env.map((e) => e.name).filter((n) => OWN_SEARCH_KEYS.has(n));
+  return env.map((e) => e.name).filter((n) => searchKeyNames.includes(n));
 }
 /** Names the key, not the secret: a hash of it is what the script compares in the container. */
-const keyHash = (key: string) => createHash('sha256').update(key).digest('hex');
+export const searchKeyHash = (key: string) => createHash('sha256').update(key).digest('hex');
 
 export function readWebSearch(store: Pick<Store, 'getOwnerPref'>): WebSearchState {
   const raw = store.getOwnerPref(WEB_SEARCH_PREF_OWNER, 'webSearch');
@@ -161,37 +155,6 @@ export async function probeDuckDuckGo(deps: { fetchImpl?: typeof fetch } = {}): 
   }
 }
 
-/**
- * The script that puts one running agent right; prints what it did. `own`: the
- * agent's own search keys, which it uses once they reach its container.
- * `fleetKey`: the hash of the fleet's key. `fleetOn`: the fleet is on Brave, so
- * the agent may use it, if that key is the one it holds. Everything put in is a
- * fixed name or hex.
- */
-export function applySearchScript(a: { own?: string[]; fleetKey?: string; fleetOn?: boolean }): string {
-  const own = (a.own ?? []).filter((n) => OWN_SEARCH_KEYS.has(n));
-  const fleet = (a.fleetKey ?? '').replace(/[^a-f0-9]/g, '');
-  const others = own.filter((n) => n !== 'BRAVE_API_KEY').map((n) => `$${n}`).join('');
-  // A Brave key equal to the fleet's is the fleet's, still there from its last build: not its own yet.
-  const ownBrave = own.includes('BRAVE_API_KEY') ? `{ [ -n "$BRAVE_API_KEY" ] && [ "$have" != "${fleet}" ]; }` : '';
-  const ownHere = [others ? `[ -n "${others}" ]` : '', ownBrave].filter(Boolean).join(' || ');
-  const fleetCase = a.fleetOn && fleet
-    ? `if [ "$have" = "${fleet}" ]; then want=""; else note=" needs-rebuild"; fi`
-    : own.length ? `note=" needs-rebuild"` : ':';
-  const usesBrave = ownHere ? `if ${ownHere}; then want=""; else ${fleetCase}; fi` : fleetCase;
-  return [
-    // The hash first: it is never empty, and the provider may be.
-    `set -- $(node -e 'const c=(()=>{try{return JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"))}catch{return {}}})();process.stdout.write(require("crypto").createHash("sha256").update(process.env.BRAVE_API_KEY||"").digest("hex")+" "+String((c.tools&&c.tools.web&&c.tools.web.search&&c.tools.web.search.provider)||""))')`,
-    `have="$1"; cur="\${2:-}"`,
-    // Set by hand: not ours to move.
-    `case "$cur" in ""|duckduckgo) ;; *) echo custom; exit 0 ;; esac`,
-    `want=duckduckgo; note=""`,
-    usesBrave,
-    `[ "$cur" = "$want" ] && { echo "same$note"; exit 0; }`,
-    `if [ -n "$want" ]; then openclaw config set tools.web.search.provider "$want" >/dev/null; else openclaw config unset tools.web.search.provider >/dev/null; fi && echo "changed$note"`,
-  ].join('\n');
-}
-
 export interface SearchWatchDeps {
   store: Pick<Store, 'getOwnerPref' | 'setOwnerPref' | 'listAllActiveAgents' | 'listAgentEnv'>;
   /** The fleet's Brave key, undefined if none is set. Rejects when the key could not be read: that is not "none". */
@@ -259,7 +222,7 @@ export function createSearchWatch(deps: SearchWatchDeps): SearchWatch {
   /** One pass. Reads the state at each agent, so a change made during the pass reaches the rest of it. */
   async function goThroughAgents(): Promise<void> {
     const key = await deps.braveKey();
-    const fleetKey = key ? keyHash(key) : undefined;
+    const fleetKey = key ? searchKeyHash(key) : undefined;
     const failed: string[] = [];
     let changed = 0;
     let rebuild = 0;
@@ -312,7 +275,7 @@ export function createSearchWatch(deps: SearchWatchDeps): SearchWatch {
     if (brave && (brave.status === 'ok' || brave.status === 'low')) deps.spentQuery?.();
     // After the probes, and no await until it is saved: a mode set while they ran is the one that counts.
     const before = readWebSearch(deps.store);
-    const keyMark = key ? keyHash(key).slice(0, 16) : undefined;
+    const keyMark = key ? searchKeyHash(key).slice(0, 16) : undefined;
     let s: WebSearchState = { ...before, checkedAt: iso(now()), duckduckgo, nextCheckAt: iso(brave ? nextCheck(brave) : now() + every) };
     if (keyMark) s.keyMark = keyMark; else delete s.keyMark;
     if (!brave) {

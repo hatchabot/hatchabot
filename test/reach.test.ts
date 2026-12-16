@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { applyLegacyEnv } from '../src/config/legacyEnv.js';
 import { clearLiveSettings } from '../src/config/liveSettings.js';
+import { envSettings } from '../src/config/envCatalog.js';
 import { agentRow, giveWebChat } from './helpers/publicWorld.js';
 import { foreignRequest } from '../src/api/requestOrigin.js';
 import { publicConfig } from '../src/api/safeguards.js';
@@ -442,6 +443,20 @@ describe('reach on', () => {
       await s.h.close(); h = undefined;
     }
   }, 60_000);
+
+  it('is refused on a hosted install the catalogue names, as the page names it (HB-1731)', async () => {
+    const { call } = await start();
+    const was = envSettings.managedBy.default;
+    try {
+      envSettings.managedBy.default = 'Example Hosting';
+      const r = await call('POST', '/v1/public-access/on', { confirm: true });
+      expect(r.statusCode).toBe(409);
+      expect(r.json().failing.map((c: any) => c.id)).toEqual(['auth-mode']);
+      expect(r.json().failing[0].detail).toMatch(/hosted for you/);
+      expect((await call('GET', '/v1/config')).json().managed).toMatchObject({ by: 'Example Hosting' });
+    } finally { envSettings.managedBy.default = was; }
+    expect(changing()).toEqual([]);
+  });
 
   it('is refused in password mode', async () => {
     h = await publicApp({ off: true, fullRoutes: true, mode: 'password', env: { HATCHABOT_TAILSCALE_BIN: shim.bin, HATCHABOT_ENV_FILE: envFile } });

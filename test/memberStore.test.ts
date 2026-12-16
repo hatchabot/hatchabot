@@ -292,7 +292,7 @@ type Data<M extends keyof MemberStore, S extends keyof Store> = Pick<Store, S> &
 type Log = (event: string, detail: Record<string, unknown>) => void;
 type Runtime<S> = { store: S; provider: RuntimeProvider; log?: Log };
 type ClaimMethods = 'channelUserBoundAnywhere' | 'getMemberByIdentity' | 'openPairingWindow' | 'renewPairingWindow';
-type ClaimSupport = 'activeOperationFor' | 'agentHold' | 'bindMemberIdentity' | 'bindMembershipChannelUser'
+type ClaimSupport = 'adoption' | 'activeOperationFor' | 'agentHold' | 'bindMemberIdentity' | 'bindMembershipChannelUser'
   | 'clearAgentHold' | 'closePairingWindow' | 'getActiveMembershipByChannelUser' | 'getAgent' | 'getChannelForAgent'
   | 'getMembership' | 'listAllowedChannelUserIds' | 'listMemberships' | 'memberIdentities' | 'pairingWindows'
   | 'setAgentHold' | 'transact';
@@ -346,7 +346,7 @@ it('claim, recovery, admission and revocation receive only their operations and 
   type Admit = Runtime<Data<'absorbOwnerTelegram' | 'canBindMemberIdentity' | 'getMemberByIdentity' | 'telegramBoundOutside',
     'bindMemberIdentity' | 'bindMembershipChannelUser' | 'closePairingWindow' | 'getActiveMembershipByChannelUser'
     | 'getAgent' | 'getMembership' | 'insertMembership' | 'knownChannelUserId' | 'listMemberships' | 'memberIdentities'
-    | 'pairingWindows' | 'setAccountTelegram' | 'transact'>>;
+    | 'adoptionRecovery' | 'pairingWindows' | 'setAccountTelegram' | 'transact'>>;
   type Revoke = Runtime<Data<'revokeMembership', 'getAgent' | 'getChannelForAgent' | 'getMembership' | 'memberIdentities'>>;
   expectTypeOf<Shape<Parameters<typeof claimFirstContact>[0]>>().toEqualTypeOf<Shape<Claim>>();
   expectTypeOf<Shape<Parameters<typeof resumeFirstContacts>[0]>>().toEqualTypeOf<Shape<Recovery>>();
@@ -357,7 +357,7 @@ it('claim, recovery, admission and revocation receive only their operations and 
 it('member announcements, denials, grants and door operations take exactly their declared capabilities', () => {
   type Config = Pick<Store, 'getAgent'>;
   type Door = Pick<Store, 'getAgent' | 'listAllowedChannelUserIds'>;
-  type CloseStore = Pick<Store, 'getAgent' | 'listAllowedChannelUserIds' | 'closePairingWindow' | 'getChannelForAgent' | 'pairingWindows'>;
+  type CloseStore = Pick<Store, 'adoption' | 'getAgent' | 'listAllowedChannelUserIds' | 'closePairingWindow' | 'getChannelForAgent' | 'pairingWindows'>;
   type Close = Runtime<CloseStore> & { providerFor?: ProviderFor };
   type Hold = Close & { store: { members: Pick<MemberStore, 'openPairingWindow'> } };
   type Unbound = Data<'getMemberByIdentity', 'getAgent' | 'getActiveMembershipByChannelUser'>;
@@ -375,7 +375,7 @@ it('member announcements, denials, grants and door operations take exactly their
   expectTypeOf<Shape<Parameters<typeof scrubChannelAllowlist>[0]>>().toEqualTypeOf<Shape<Runtime<Config>>>();
   expectTypeOf<Shape<Parameters<typeof setDmPolicy>[0]>>().toEqualTypeOf<Shape<Runtime<Door>>>();
   expectTypeOf<Shape<Parameters<typeof writeDmPolicy>[0]>>().toEqualTypeOf<Shape<Runtime<Door>>>();
-  expectTypeOf<Shape<Parameters<typeof doorAsItIs>[0]>>().toEqualTypeOf<Shape<Runtime<Door & Pick<Store, 'pairingWindows'>>>>();
+  expectTypeOf<Shape<Parameters<typeof doorAsItIs>[0]>>().toEqualTypeOf<Shape<Runtime<Door & Pick<Store, 'pairingWindows' | 'adoption'>>>>();
   expectTypeOf<Shape<Parameters<typeof closeKnockWindow>[0]>>().toEqualTypeOf<Shape<Close>>();
   expectTypeOf<Shape<Parameters<typeof holdDoorForKnocks>[0]>>().toEqualTypeOf<Shape<Hold>>();
 });

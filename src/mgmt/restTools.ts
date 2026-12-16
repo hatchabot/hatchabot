@@ -1,3 +1,4 @@
+import { spareDetachOutcome, telegramDetachOutcome } from '../domain/detachOutcome.js';
 import type { ToolDef } from './toolDefinition.js';
 
 /**
@@ -310,11 +311,11 @@ export const REST_TOOLS: RestTool[] = [
     // could not take yet, memory limits its container kept, a rebuild still
     // owed. Dropped, the receipt read ✅ over an agent on its old model (HB-0557).
     done: (out) => {
-      const r = (out ?? {}) as { rebuild?: unknown; modelPending?: unknown; memoryPending?: unknown };
+      const r = (out ?? {}) as { rebuild?: unknown; rebuildReason?: string; modelPending?: unknown; memoryPending?: unknown };
       const lines = [
         typeof r.modelPending === 'string' && r.modelPending ? `⚠ ${r.modelPending}` : '',
         typeof r.memoryPending === 'string' && r.memoryPending ? `⚠ ${r.memoryPending}` : '',
-        r.rebuild === true ? 'Its new source or image waits for its next rebuild (rebuild_agent applies it now).' : '',
+        r.rebuild === true ? `${r.rebuildReason ?? 'Its class settings apply at its next rebuild.'} Use rebuild_agent to apply them now.` : '',
       ].filter(Boolean);
       return lines.length ? lines.join('\n') : undefined;
     },
@@ -434,7 +435,7 @@ export const REST_TOOLS: RestTool[] = [
     description:
       'Settle a HELD operation (list_operations shows it, with its choices): e.g. a move interrupted by a restart while the other machine was not answering '
       + '("retry" when it is back, "put-back" onto the machine it came from), or a move to another Hatchabot that server has not confirmed '
-      + '("retry" to ask again, "arrived" if it is running there, "start-here" if it is not). Only an action the operation offers.',
+      + '("retry" to ask again, "arrived" if it is running there, "start-here" to request cancellation). Use "delivery-blocked" only when the owner confirms they have blocked delivery and checked there is no other copy. If they find the agent there, use "arrived". Only an action the operation offers.',
     input_schema: obj({ operation: str(64, 'the operation id (op_…)'), action: str(32, 'one of its recovery.actions[].action') }, ['operation', 'action']),
     call: async ({ input, get, resolve }) => {
       const id = need(input.operation, 'operation');
@@ -662,10 +663,11 @@ export const REST_TOOLS: RestTool[] = [
   },
   {
     name: 'remove_telegram', tier: 'mutate', agentArg: true,
-    description: "Detach an agent from Telegram: its bot goes back to the pool, its Telegram contacts get a goodbye, and the owner keeps talking to it in the app.",
+    description: "Detach Telegram and try to save the bot in its pool. The owner can keep talking to the agent in the app.",
     input_schema: obj({ agent: agentRef }, ['agent']),
     call: ({ agent }) => ({ method: 'DELETE', path: `/v1/agents/${agent!.id}/telegram` }),
-    card: ({ agent }) => `✈ Detach "${agent!.name}" from Telegram. Its bot returns to your pool, and its Telegram contacts lose access and get a goodbye.`,
+    card: ({ agent }) => `✈ Detach "${agent!.name}" from Telegram. People lose Telegram access. Hatchabot tries to send a goodbye and save the bot in its pool. All outstanding invites expire, including web-chat invites.`,
+    done: telegramDetachOutcome,
   },
   {
     name: 'list_discord_bots', tier: 'read',
@@ -697,13 +699,14 @@ export const REST_TOOLS: RestTool[] = [
   },
   {
     name: 'remove_channel', tier: 'mutate', agentArg: true,
-    description: "Detach an agent from Slack or Discord. It keeps its memory; the people it talked to there get a goodbye and stop reaching it; the bot or app is parked under Settings → Messaging for another agent. (Connecting one needs tokens, so that is done in the app, never here.)",
+    description: "Detach an agent from Slack or Discord. It keeps its memory; people lose access there. Hatchabot tries to send a goodbye and park the bot or app under Settings → Messaging for another agent. (Connecting one needs tokens, so that is done in the app, never here.)",
     input_schema: obj({ agent: agentRef, channel: { type: 'string', enum: ['slack', 'discord'] } }, ['agent', 'channel']),
     call: ({ agent, input }) => {
       if (input.channel !== 'slack' && input.channel !== 'discord') throw new Error('channel must be "slack" or "discord".');
       return { method: 'DELETE', path: `/v1/agents/${agent!.id}/channels/${input.channel}` };
     },
-    card: ({ agent, input }) => `✂ Detach "${agent!.name}" from ${input.channel === 'discord' ? 'Discord' : 'Slack'}. People stop reaching it there; it restarts and keeps its memory.`,
+    card: ({ agent, input }) => `✂ Detach "${agent!.name}" from ${input.channel === 'discord' ? 'Discord' : 'Slack'}. People stop reaching it there. Hatchabot tries to park it as a spare. A running agent rebuilds and keeps its memory.`,
+    done: spareDetachOutcome,
   },
   {
     name: 'create_invite', tier: 'mutate', agentArg: true,

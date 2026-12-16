@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, vi, onTestFinished } from 'vitest';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { agentMemoryLimits } from '../src/domain/swap.js';
 import { createTrace } from '../src/orchestrator/coordination/trace.js';
@@ -10,6 +10,7 @@ import { backfillModelLedger } from '../src/orchestrator/usage/modelLedger.js';
 import { REMOVED_OWNER } from '../src/store/connectionStore.js';
 import { OWNER_CLEANUP, type OwnerCleanup } from '../src/store/ownerCleanup.js';
 import { OWNER_COLUMNS, Store } from '../src/store/store.js';
+import { makeWorld, restartWorld, seedRunningAgent } from './support/world.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
 /**
@@ -119,20 +120,20 @@ function readingsToday(store: Store, agentIds: string[]): number {
 
 /** A set_model card the owner confirmed, about one of their agents: what the ledger's backfill reads at every start. */
 function confirmedModelCard(store: Store, id: string, ownerId: string, agentId: string, atMs: number): void {
-  store.putMgmtProposal({ id, ownerId, status: 'pending', createdAtMs: atMs - 60_000, expiresAtMs: atMs + 3_600_000,
+  store.mgmtCards.putMgmtProposal({ id, ownerId, status: 'pending', createdAtMs: atMs - 60_000, expiresAtMs: atMs + 3_600_000,
     tool: 'set_model', resolved: { agentId, agentName: agentId, model: 'claude-sonnet-5' }, summary: 'Made up.' } as never);
-  store.resolveMgmtProposal(id, 'confirmed', atMs);
-  store.setMgmtProposalOutcome(id, '✅ Switched (made up).');
+  store.mgmtCards.resolveMgmtProposal(id, 'confirmed', atMs);
+  store.mgmtCards.setMgmtProposalOutcome(id, '✅ Switched (made up).', 'confirmed');
 }
 
 describe('deleting an account takes what is only theirs (HB-1742)', () => {
-  it("takes the account's drafts, preferences, dismissals, proposals and the words it gave about its agents, keeps its deleted agent's billing history and the work still owed, and leaves another account's", () => {
+  it("takes the account's drafts, preferences, dismissals, proposals, the words it gave about its agents and their spike warnings, keeps its deleted agent's billing history and the work still owed, and leaves another account's", () => {
     const { db, store } = fullSchema();
     for (const owner of [LEAVING, STAYING]) {
       store.addProblemReport({ id: `draft-${owner}`, ownerId: owner, by: 'person', title: 'The meal planner forgets the list', body: 'Made up for a test.', createdAt: AT });
       store.setOwnerPref(owner, 'ownBotsOnly', '1');
       store.dismissRecommendation(owner, 'right-size:meals', 'made-up-fingerprint', AT);
-      store.putMgmtProposal({ id: `card-${owner}`, ownerId: owner, status: 'pending', createdAtMs: Date.now(), expiresAtMs: Date.now() + 3_600_000 });
+      store.mgmtCards.putMgmtProposal({ id: `card-${owner}`, ownerId: owner, status: 'pending', createdAtMs: Date.now(), expiresAtMs: Date.now() + 3_600_000 });
     }
     // Its agent, deleted first (the route refuses an account with a live one): what it cost stays on its days.
     store.insertAgent({ id: 'meals', ownerId: LEAVING, name: 'Meal Planner', slug: 'meal-planner', state: 'DELETED', aiProfileId: 'p1', hostId: 'h1',
@@ -145,6 +146,8 @@ describe('deleting an account takes what is only theirs (HB-1742)', () => {
       store.modelLedger.addModelChange({ id: `mc-${owner}`, agentId, ownerId: owner, to: 'claude-sonnet-5', at: AT, by: 'owner', via: 'app', source: 'model', why: 'Cheaper for the weekly plan (made up).', outcome: 'pending' });
       store.addTokenAction({ id: `ta-${owner}`, agentId, ownerId: owner, kind: 'budget', at: AT, by: 'owner', via: 'app', why: 'Keep it under five (made up).', detail: { to: { usd: 5 } }, outcome: 'applied' });
       store.openTokenIncident({ id: `ti-${owner}`, agentId, ownerId: owner, kind: 'tool-loop', key: 'made-up', openedAt: AT, updatedAt: AT, count: 3, text: 'It looped (made up).', fix: 'Made up.' });
+      // A spike warning, which stays with its deleted agent (AGENT_CLEANUP) until its account goes.
+      store.addUsageAlert({ agentId, ownerId: owner, at: AT, tokens: 900, usual: 100, told: true });
     }
     // A Google token Google has yet to confirm ended: the pass goes on asking.
     store.recordConnectionCleanup({ ownerId: LEAVING, secretRef: 'connection/leaving', kind: 'google', email: 'leaving@example.com', clientId: null });
@@ -159,10 +162,12 @@ describe('deleting an account takes what is only theirs (HB-1742)', () => {
     expect(store.modelLedger.listModelChanges({ ownerId: LEAVING })).toEqual([]);
     expect(store.listTokenActions({ ownerId: LEAVING })).toEqual([]);
     expect(store.listTokenIncidents({ ownerId: LEAVING })).toEqual([]);
+    expect(store.usageAlertsSince('2026-01-01', { ownerId: LEAVING })).toEqual([]);
     // Another account's, untouched.
     expect(store.modelLedger.listModelChanges({ ownerId: STAYING }).map((c) => c.id)).toEqual([`mc-${STAYING}`]);
     expect(store.listTokenActions({ ownerId: STAYING }).map((a) => a.id)).toEqual([`ta-${STAYING}`]);
     expect(store.listTokenIncidents({ ownerId: STAYING }).map((i) => i.id)).toEqual([`ti-${STAYING}`]);
+    expect(store.usageAlertsSince('2026-01-01', { ownerId: STAYING }).map((x) => x.agentId)).toEqual(['old-garden']);
     expect(store.listProblemReports(STAYING).map((r) => r.id)).toEqual([`draft-${STAYING}`]);
     expect(store.getOwnerPref(STAYING, 'ownBotsOnly')).toBe('1');
     expect([...store.recommendationDismissals(STAYING)]).toEqual([['right-size:meals', 'made-up-fingerprint']]);
@@ -200,6 +205,69 @@ describe('deleting an account takes what is only theirs (HB-1742)', () => {
     // Another account's class is not copied onto its members: it still holds.
     expect(store.getAgent('budget')?.memoryCap).toBeUndefined();
     expect(store.getAgent('budget')?.swapAllowance).toBeUndefined();
+  });
+
+  it('settles detach holds before inheriting a deleted account’s class limits (HB-1819)', () => {
+    const { store } = fullSchema();
+    store.upsertAgentClass({ id: 'light', ownerId: LEAVING, name: 'Light', aiProfileId: 'p1', memoryCap: '8g', swapAllowance: '2g' });
+    for (const [id, aiProfileId] of [['garden', 'other'], ['pond', 'p1']] as const) {
+      agentOf(store, id, STAYING, 'RUNNING', { aiProfileId });
+      store.setAgentClassIf(id, null, 'light');
+      store.setAgentHold(id, 'class-detach', 'light');
+    }
+    // A refused decision rolls the account deletion back, including all holds.
+    const fail = vi.spyOn(store, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    expect(() => store.deleteLocalAccount(LEAVING)).toThrow('fixture disk full');
+    fail.mockRestore();
+    expect(store.agentHolds('class-detach')).toHaveLength(2);
+    expect(store.getAgentClass('light')).toBeDefined();
+    store.deleteLocalAccount(LEAVING);
+    expect(store.getAgent('garden')?.memoryCap).toBeUndefined();
+    expect(store.getAgent('garden')?.swapAllowance).toBeUndefined();
+    expect(store.getAgent('pond')).toMatchObject({ memoryCap: '8g', swapAllowance: '2g' });
+    expect(store.agentHolds('class-detach')).toEqual([]);
+  });
+
+  it.each(['retry', 'restart'])('applies a surviving container’s limits after account deletion on %s (HB-1819)', async how => {
+    let w = await makeWorld(STAYING);
+    await seedRunningAgent(w, { id: 'garden', owner: STAYING });
+    const { store, provider } = w;
+    store.insertLocalAccount({ id: LEAVING, username: 'leaving', pwHash: '', pwSalt: '', hostOwner: false, disabled: false, createdAt: AT });
+    store.upsertAgentClass({ id: 'light', ownerId: LEAVING, name: 'Light', aiProfileId: 'other', memoryCap: '8g', swapAllowance: '2g' });
+    store.setAgentClassIf('garden', null, 'light');
+    store.setAgentHold('garden', 'class-detach', 'light');
+    const ref = store.getAgent('garden')!.runtimeRef!;
+    await provider.updateMemory(ref, '8g', '2g');
+    vi.stubEnv('HATCHABOT_AGENT_MEMORY', '5g');
+    vi.stubEnv('HATCHABOT_AGENT_SWAP', '1g');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const fail = vi.spyOn(Store.prototype, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    try {
+      w = await restartWorld(w);
+      await w.routes!.resumeOperations();
+      const update = vi.spyOn(provider, 'updateMemory');
+      // A failure after the cleanup wrote its rows must also roll back its provider work.
+      expect(() => w.store.transact(() => { w.store.deleteLocalAccount(LEAVING); throw Error('rollback'); })).toThrow('rollback');
+      expect(w.store.agentHold('garden', 'class-detach')).toBe('light');
+      expect(w.store.agentHold('garden', 'class-limits')).toBeUndefined();
+      expect(update).not.toHaveBeenCalled();
+      w.store.deleteLocalAccount(LEAVING);
+      expect(w.store.agentHold('garden', 'class-limits')).toBe('light');
+      expect(w.store.getAgent('garden')?.classId).toBeUndefined();
+      if (how === 'restart') {
+        w = await restartWorld(w);
+        await w.routes!.resumeOperations();
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(update.mock.calls).toEqual([[ref, '5g', '1g']]);
+      expect(w.store.agentHold('garden', 'class-limits')).toBeUndefined();
+    } finally {
+      fail.mockRestore();
+      await w.routes?.stop();
+      await w.f.close();
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
   });
 
   it("the machine's passes after the delete write none of a removed account's rows back, and still write another owner's", () => {
@@ -285,7 +353,7 @@ describe('deleting an account takes what is only theirs (HB-1742)', () => {
     store.addProblemReport({ id: 'draft', ownerId: LEAVING, by: 'person', title: 'The list is gone (made up)', body: 'Made up.', createdAt: AT });
     store.setOwnerPref(LEAVING, 'ownBotsOnly', '1');
     store.dismissRecommendation(LEAVING, 'right-size:meals', 'made-up-fingerprint', AT);
-    store.putMgmtProposal({ id: 'card', ownerId: LEAVING, status: 'pending', createdAtMs: now, expiresAtMs: now + 3_600_000 });
+    store.mgmtCards.putMgmtProposal({ id: 'card', ownerId: LEAVING, status: 'pending', createdAtMs: now, expiresAtMs: now + 3_600_000 });
     confirmedModelCard(store, 'card-model', LEAVING, 'meals', now - 3_600_000);
     store.upsertAgentClass({ id: 'light', ownerId: LEAVING, name: 'Light', memoryCap: '8g' });
     store.addAgentTodo(LEAVING, 'Plan the week (made up)');

@@ -63,9 +63,10 @@ describe('moving between machines on different OpenClaw versions and images', ()
   beforeEach(() => { prevDb = process.env.HATCHABOT_DB; process.env.HATCHABOT_DB = join(mkdtempSync(join(tmpdir(), 'hb-move-matrix-')), 'hatchabot.sqlite'); });
   afterEach(() => { if (prevDb === undefined) delete process.env.HATCHABOT_DB; else process.env.HATCHABOT_DB = prevDb; });
 
-  it('a current agent onto a runner still on 2026.7: refused before anything is touched (2026.7 cannot read its data)', async () => {
+  it.each([OLD, 'v2026.7.1', 'nightly'])('a current agent onto a runner labelled %s running 2026.7 is refused', async label => {
     const m = await world();
-    m.machine(m.w.provider, NEW); m.machine(m.runner, OLD);
+    m.machine(m.w.provider, NEW); m.machine(m.runner, label);
+    if (label === 'nightly') m.runner.tags[0]!.buildInputs = 'v1;openclaw=2026.7.1;engine=baked;packages=;node=node:22;channels=;channel-plugins=;plugins=;plugin-install=link;embed-plugin=;claude-code=;by-hand=;release=';
     const id = await m.agentOn('h1', NEW);
     const r = await m.move(id, 'h2');
     expect(r.statusCode).toBe(409);

@@ -1,3 +1,4 @@
+import { configKeys } from '../../openclaw/compatibility.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Agent, ChannelKind } from '../../domain/types.js';
@@ -73,7 +74,7 @@ export class ChannelConfigTurnNested extends Error {
  */
 export function inChannelConfigTurn<T>(store: ChannelConfigData, agentId: string, fn: () => Promise<T>, opts: { waitMs?: number } = {}): Promise<T> {
   let turns = channelConfigTurns.get(store);
-  if (!turns) { turns = keyedLock({ refusal: () => new ChannelConfigBusyError('') }); channelConfigTurns.set(store, turns); }
+  if (!turns) { turns = keyedLock({ name: 'channelConfigTurns', refusal: () => new ChannelConfigBusyError('') }); channelConfigTurns.set(store, turns); }
   const held = turnsHeld.getStore() ?? [];
   if (held.some((h) => h.live && h.turns === turns && h.agentId === agentId)) {
     // A mistake in the code, and most callers make any failure a write that
@@ -122,7 +123,7 @@ type UnboundData = MemberData<'getMemberByIdentity', 'getAgent' | 'getActiveMemb
 type AdmissionData = MemberData<'absorbOwnerTelegram' | 'canBindMemberIdentity' | 'getMemberByIdentity' | 'telegramBoundOutside',
   'bindMemberIdentity' | 'bindMembershipChannelUser' | 'closePairingWindow' | 'getActiveMembershipByChannelUser'
   | 'getAgent' | 'getMembership' | 'insertMembership' | 'knownChannelUserId' | 'listMemberships'
-  | 'memberIdentities' | 'pairingWindows' | 'setAccountTelegram' | 'transact'>;
+  | 'memberIdentities' | 'adoptionRecovery' | 'pairingWindows' | 'setAccountTelegram' | 'transact'>;
 /**
  * Revoke = flip status + drop the member from the bot's allowlist immediately
  * (§12.3 step 5). OpenClaw keeps pairing approvals in
@@ -495,9 +496,12 @@ async function admitOtherChannel(deps: MemberRuntimeDeps<AdmissionData>, opts: A
 
   const agent = store.getAgent(opts.agentId);
   if (agent && opts.asSelf) {
-    if (!store.bindMemberIdentity(opts.agentId, agent.ownerId, kind, req.id)) {
-      return refuseApprovedIdentity(deps, opts, req.id, 'You are already linked to a different account on this channel.');
-    }
+    const linked = store.transact(() => {
+      if (!store.bindMemberIdentity(opts.agentId, agent.ownerId, kind, req.id)) return false;
+      if (kind === 'discord') store.adoptionRecovery.confirm(agent.ownerId, kind, req.id);
+      return true;
+    });
+    if (!linked) return refuseApprovedIdentity(deps, opts, req.id, 'You are already linked to a different account on this channel.');
     log('member.owner_self_claim', { agentId: opts.agentId, kind, channelUserId: req.id });
     return { userId: agent.ownerId, displayName: 'You', channelUserId: req.id, alreadyMember: true };
   }
@@ -1210,10 +1214,10 @@ export function allowlistScrubScript(targets: Array<{ channel: string; acct: str
         }
       }
       // Never a command owner once removed (2026-09-29).
-      const owners = cfg && cfg.commands && cfg.commands.ownerAllowFrom;
+      const owners = cfg?.${configKeys.commandOwners.replaceAll('.', '?.')};
       if (Array.isArray(owners)) {
         const kept = owners.filter((x) => String(x) !== t.channel + ":" + t.id);
-        if (kept.length !== owners.length) { cfg.commands.ownerAllowFrom = kept.length ? kept : [t.channel + ":0"]; cfgChanged = true; }
+        if (kept.length !== owners.length) { cfg.${configKeys.commandOwners} = kept.length ? kept : [t.channel + ":0"]; cfgChanged = true; }
       }
       // And every room: Slack channels and Discord servers carry their own
       // users list, and a removed member could still @mention the bot there

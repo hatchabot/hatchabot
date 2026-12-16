@@ -2,14 +2,14 @@ import type { Agent, AIProfile } from '../../domain/types.js';
 import type { Store, TokenIncidentRow } from '../../store/store.js';
 import type { PendingConfirm } from '../../mgmt/pendingStore.js';
 import type { TokenHealthRaw } from './usage.js';
-import { agentCost, costsFor } from './agentCosts.js';
+import { agentCost, costsFor, type CostsStore } from './agentCosts.js';
 import { budgetLine, budgetView, MACHINE, monthElapsed, monthKey, monthName, monthSpend, stepView, suggestBudget, type BudgetView } from './budgets.js';
-import { assessModelChange, type ModelFigures } from './modelLedger.js';
+import { assessModelChange, type ModelCheckStore, type ModelFigures } from './modelLedger.js';
 import { modelOption } from '../../domain/modelOptions.js';
-import { practiceMixes } from './practiceUsage.js';
-import { buildScorecard, type StoredProfile } from './modelScorecard.js';
-import { summarizeSourceUsage } from './sourceUsage.js';
-import { buildTokenHealth, clockOf, THRESHOLDS } from './tokenHealth.js';
+import { practiceMixes, type PracticeMixStore } from './practiceUsage.js';
+import { buildScorecard, type ScorecardStore, type StoredProfile } from './modelScorecard.js';
+import { summarizeSourceUsage, type SourceUsageSummaryStore } from './sourceUsage.js';
+import { buildTokenHealth, clockOf, THRESHOLDS, type TokenHealthStore } from './tokenHealth.js';
 
 /**
  * Recommended (docs/recommendations-design.md): ONE ranked list of the cost,
@@ -136,6 +136,8 @@ export function isCostCard(p: Pick<PendingConfirm, 'tool' | 'resolved'>): boolea
 /** The agents Recommended lists items for: the owner's, not archived or going. */
 const listed = (a: Pick<Agent, 'state'>) => a.state !== 'DELETED' && a.state !== 'DELETING' && a.state !== 'ARCHIVED';
 
+/** What inRecommended reads of the store: the card's agent, nothing else. */
+export type InRecommendedStore = Pick<Store, 'getAgent'>;
 /**
  * Whether a pending card can show in Recommended: a cost card on an agent
  * Recommended lists. One on an agent archived since was in neither list,
@@ -145,7 +147,7 @@ const listed = (a: Pick<Agent, 'state'>) => a.state !== 'DELETED' && a.state !==
  * either (HB-1269). The home screen's cards list leaves out only those
  * (mgmtChat.ts, GET /v1/proposals).
  */
-export function inRecommended(store: Store, p: Pick<PendingConfirm, 'tool' | 'resolved' | 'ownerId'>): boolean {
+export function inRecommended(store: InRecommendedStore, p: Pick<PendingConfirm, 'tool' | 'resolved' | 'ownerId'>): boolean {
   if (!isCostCard(p)) return false;
   const a = p.resolved?.agentId ? store.getAgent(p.resolved.agentId) : undefined;
   return !!a && a.ownerId === p.ownerId && listed(a);
@@ -178,7 +180,7 @@ const compactOp = (body: Record<string, unknown>): string =>
 const confirmCard = (p: PendingConfirm): RecAction => ({ kind: 'confirm-card', label: cardLabel(p), method: 'POST', path: `/v1/proposals/${encodeURIComponent(p.id)}/confirm`, body: {} });
 
 interface Ctx {
-  store: Store;
+  store: RecommendationsStore;
   ownerId: string;
   now: number;
   tz: string;
@@ -540,12 +542,26 @@ function matchCard(items: Recommendation[], p: PendingConfirm): Recommendation |
 }
 
 /**
+ * What Recommended reads and tidies of the store: what each check it is
+ * built from reads (budgetView, summarizeSourceUsage, buildScorecard,
+ * assessModelChange, buildTokenHealth, costsFor, practiceMixes), and its own
+ * reads: the owner's agents and sources, the open incidents, budgets, pauses
+ * and spending alerts, today's spikes, the ledger's pending changes and the
+ * guard's, stored health, the management cards, and the Not nows it keeps
+ * and prunes; nothing else.
+ */
+export type RecommendationsStore = Pick<Store, 'listAgents' | 'getAIProfile' | 'modelProfiles' | 'listTokenIncidents'
+  | 'getBudget' | 'getBudgetPause' | 'getSpendAlert' | 'usageAlertsSince' | 'getModelChange' | 'listModelChanges'
+  | 'tokenHealths' | 'listMgmtProposals' | 'recommendationDismissals' | 'pruneRecommendationDismissals' | 'costBetween'>
+  & Parameters<typeof budgetView>[0] & SourceUsageSummaryStore & ScorecardStore & ModelCheckStore & TokenHealthStore
+  & CostsStore & PracticeMixStore;
+/**
  * The owner's list, ranked (the design's order, then money within it), one
  * item per cause. machineOwner: the machine's own budget too. `prune:
  * false`: only read, never tidy the stored Not nows (the cards list, which
  * the home screen polls every few seconds, reads it so; HB-1269).
  */
-export function buildRecommendations(store: Store, ownerId: string, opts: { now?: number; tz?: string; machineOwner?: boolean; includeDismissed?: boolean; prune?: boolean } = {}): RecommendationList {
+export function buildRecommendations(store: RecommendationsStore, ownerId: string, opts: { now?: number; tz?: string; machineOwner?: boolean; includeDismissed?: boolean; prune?: boolean } = {}): RecommendationList {
   const now = opts.now ?? Date.now();
   const tz = opts.tz ?? (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } })();
   const agents = store.listAgents(ownerId).filter(listed);

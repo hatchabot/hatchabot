@@ -69,6 +69,27 @@ describe('GET /v1/events', () => {
     expect(evs.every((e: any) => e.agentName)).toBe(true);
   });
 
+  it('withholds pre-upgrade hook diagnostics, including a cut-off credential', async () => {
+    const { store, f } = await routeWorld();
+    try {
+      for (const event of ['rebuild_hook.ran', 'rebuild_hook.failed', 'rebuild_hook.error']) {
+        store.recordEvent('a1', event, { code: 7, output: 'fixture ending with no field name', error: 'old garden credential' });
+      }
+      store.recordEvent('a1', 'rebuild_hook.failed', { code: 7, redacted: true, output: 'No space left on device' });
+      for (const query of ['', '?agentId=a1']) {
+        const res = await f.inject({ url: '/v1/events' + query, headers: as });
+        expect(res.statusCode).toBe(200);
+        expect(res.json().filter((row: { event: string }) => row.event.startsWith('rebuild_hook.'))).toHaveLength(4);
+        expect(res.body).toContain('No space left on device');
+        expect(res.body).not.toContain('fixture ending');
+        expect(res.body).not.toContain('old garden credential');
+      }
+      const setup = await f.inject({ url: '/v1/agents/a1/events', headers: as });
+      expect(setup.statusCode).toBe(200);
+      expect(setup.body).not.toContain('old garden credential');
+    } finally { await f.close(); }
+  });
+
   it('filters to a single agent with ?agentId=', async () => {
     const { f } = await routeWorld();
     const res = await f.inject({ method: 'GET', url: '/v1/events?agentId=a1', headers: as });

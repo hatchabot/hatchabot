@@ -2,6 +2,66 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.205.0] — 2026-12-15
+
+### Upgrading
+
+- **Roll back to v2.204.0 only when no agent is moving between machines.** Every database change since v2.204.0 is additive, so that release can open the upgraded database. Before rolling back either machine, check the moving agent’s Activity for a finished move and the destination’s Activity for an unfinished import. Resolve any move still waiting in Alerts first. If you roll back during a move, v2.204.0 can accept a late restore for a move you already cancelled, leaving two copies running. Upgrade both machines to get the new move checks at both ends.
+- Agents need no rebuild for this upgrade, and no setting in `.env` is new or renamed. A tab left open asks you to **Reload**. Reopen any open console to pick up its display changes.
+- If the home screen says that access tokens from the shared-password account have ended, sign in to the CLI with `hatchabot login`. Replace any affected script’s token in **Settings → Security → Access tokens**.
+- If an older rebuild hook printed a credential, remove it from the hook’s output and rotate the credential. Old logs and saved copies can still hold earlier values. If an interrupted setup left a staging folder, remove it once that setup has stopped. If someone may have seen a private web chat identity, stop the affected agent and follow the [console recovery instructions](docs/troubleshooting/console-and-web-chat.md#console-membership-sync-exposes-owner-and-guest-identities-in-process-arguments).
+
+### Security
+
+- When you switch from a shared password to the first account, Hatchabot lets work already under way finish before it transfers the agents. If it is still busy, ownership stays where it was and you can try again. Browser setup works with the service running. For `hatchabot accounts create --host-owner`, the CLI gives the steps to stop the service, create the account and start it again.
+- The handover ends the shared password’s personal CLI tokens. Existing chats keep working. In **Settings → You**, confirm a carried-over Telegram or Discord account before it can receive password reset links or security alerts.
+- When you switch accounts in a browser, a late reply from the previous account can no longer fill the new account’s agent list, finish a send or show its recovery code. One-time codes wait for the account that requested them. A signed-out console bookmark takes you through sign-in and back to the console.
+- Private details in replies about a busy agent go only to its current owner, including when ownership changes while Start, a restore or a settings change is waiting. A class belonging to another account stays private when someone assigns or deletes a class.
+- Hatchabot masks private web chat identities in presence updates, connection refusals, the runtime logs it shows, Activity and collected diagnostics. Display names stay readable. Removing a member’s web chat access takes effect even when a grant was still finishing.
+- Rebuild, setup and browser-approval diagnostics mask agent credentials and private chat identities before picking a line to show. Setup streams its private settings straight into the temporary container on both local machines and runners. Interrupting it leaves no new setup script on the host.
+- A moved-away agent no longer offers to show its bot token. Only the machine’s owner can include a shared house bot when copying or moving an agent.
+
+### Changed
+
+- The agents' browser image is built again on each machine with the Chromium Debian has today (a minute or two, the next time a browser starts), and running browsers are replaced with it.
+- **Bulk actions → Detach chat app** disconnects Telegram, Discord, Slack or all three from selected agents. The result beside each agent says which apps detached, which are still connected and whether the bot was saved as a spare. Detaching Telegram also expires that agent’s outstanding invitations, including web chat invitations.
+- **Alerts** now tells an owner when a running agent’s search, plugins, memory, chat connections or added tools differ from its settings. Hatchabot checks after builds and starts, at service startup and once a day. A confirmed difference names the affected feature and offers **Rebuild**. The check uses no model turn.
+- After an interrupted move, the source restarts on its own only when the destination confirms it refused that move for that account. If the answer is uncertain, the source stays stopped. Use **Ask again** in Alerts once the destination is reachable. If you find the agent running there, choose **It is running on …** and keep that copy.
+
+### Fixed
+
+- A tracked rebuild gives its hook the full five minutes. If Hatchabot can confirm the hook never started, it can retry. If recovery finds an attempt with an unknown result, it skips the repeat and records the interruption in Activity. Check what the hook did before requesting another rebuild.
+- After a restart interrupts a rebuild, Hatchabot checks that the replacement container belongs to that rebuild and respects a later Stop or settings change.
+- An agent whose budget you lower while it is starting or rebuilding stays stopped if the new budget calls for a pause.
+- Before a restore or rebuild writes to an agent’s volume, Hatchabot checks that the previous writer has stopped. If a runner drops out, reconnect it and retry. A hold names the container and Docker to check when another container can still write there.
+- Moves and imports compare the OpenClaw release that wrote the agent’s data with the image that will read it, and refuse a known downgrade. Setup and upgrade also keep a newer installed runtime image when the default is older.
+- A repeated move request follows the import already in progress. A refused restore leaves other accounts’ moves alone, and Hatchabot retries recording the outcome if the destination disk was full.
+- If an older release lost the draft for a copy you accepted, Activity now names the copy and its sender and tells you to ask them to share it again.
+- Changing an AI source, applying a model or rebuilding checks that the image the agent will use can run its model before stopping the agent or saving the change. If the image changes in the meantime, Hatchabot checks again.
+- Saving a source, syncing models or applying a default keeps model-list edits made in another window. Saving just the list also keeps a default someone changed while your window was open.
+- If an agent’s removal from a class could not be saved, Hatchabot retries it. Class edits, deletion and affected moves wait, so the class cannot overwrite the model or limits the owner chose.
+- A waiting app install keeps its own settings and runs when the agent’s gateway answers, including after a wake, restore or move. If the gateway takes more than two minutes, or a direct install failed, the agent’s page offers **Try again**.
+- Changing or parking a chat bot saves its token with its place in the spare list. A competing Telegram setup or change keeps the winning connection intact. If an older release lost a pasted token, paste it again after upgrading.
+- An archived agent keeps its Discord bot or Slack app for Restore when another copy may still answer on it. Hatchabot returns a stranded Telegram bot to the pool at startup when it can confirm the agent was never copied. After **Rebuild here, empty**, Archive and Delete remind you to stop the old container before reusing its bot.
+- An agent’s settings keep their drafts while the agent list refreshes. Switching agents or closing a panel keeps a late schedule edit, invitation or sent copy from acting on the next agent.
+- Tabs and **Close** still respond when the agent list refreshes between pressing and releasing the button.
+- On a narrow phone screen, the image picker, chat rooms, backup buttons and long notifications wrap within the screen.
+- **Recover context** and **Dismiss** act on the conversation reset you saw. If a newer reset arrives while the panel is open, its offer stays available.
+- Simultaneous decisions on a memory proposal or management card keep the first completed decision. Filing a card again reports when another request already handled it. A model-change verdict stays with the change it reviewed.
+- Saving **Extra credentials** from two windows respects the name and count limits and reports a conflict.
+- A gateway credential made entirely of digits keeps its exact value. If initial setup previously failed for that reason, choose **Retry**. For an existing affected agent, choose **Rebuild**.
+- Saving settings in the app, or starting Hatchabot while you edit its settings file by hand, preserves the lines you changed.
+- Leaving `HATCHABOT_IMAGE` or `HATCHABOT_PREFIX` empty selects its default.
+- The new-agent page shows the same agent limit Hatchabot uses when you create one.
+- `hatchabot doctor` recognises a request to turn off public access that the running service still needs to save, and gives the steps to finish it.
+- The Hatchabot management agent refreshes its tools once the management service is ready and the agent is idle, including after a restart interrupted its start.
+- More maintenance commands use the Docker recorded for the install, including `scripts/with-docker.sh`. Linking or uninstalling the CLI recognises this install’s own launchers and preserves other commands with the same name.
+
+### For developers
+
+- Feature stores share the database connection, startup checks its dependencies before recovery, and Docker providers send commands through one client. The dependency lock also updates `semver` to 7.8.6.
+- The browser checks exercise sign-in, a settings edit and reload against an isolated server. The wider click-through can replay a shuffled order. Script and CLI tests use private tool paths.
+
 ## [2.204.0] — 2026-12-10
 
 ### Upgrading

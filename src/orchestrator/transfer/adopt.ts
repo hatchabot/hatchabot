@@ -226,6 +226,12 @@ export async function packWorkspace(preview: Pick<WorkspacePreview, 'path' | 'fi
 
 export interface AdoptDeps extends ProvisionDeps {
   store: Store;
+  /**
+   * What a Start runs once it is up (the after-start's startHooksFor), for
+   * an agent the adopt started again: its waiting app install among it
+   * (HB-1756). Adopt again and a restart's rule start it as Start does.
+   */
+  afterStart: (agentId: string) => void;
 }
 
 /**
@@ -267,7 +273,7 @@ async function applyWorkspaceInner(
   // there left a half-copied workspace that started as if whole (HB-0980).
   const op = beginOperation(deps.operations, 'adopt-workspace', agentId, { from: preview.path, wasRunning });
   try {
-    await copyIn({ store, provider, log }, op, agentId, preview, tar, wasRunning, false);
+    await copyIn({ store, provider, log, afterStart: deps.afterStart }, op, agentId, preview, tar, wasRunning, false);
   } catch (err) {
     rethrowIfCrash(err);
     const now = op.get();
@@ -296,7 +302,7 @@ async function applyWorkspaceInner(
   return { files: preview.files.length, bytes: preview.bytes };
 }
 
-type CopyDeps = Pick<AdoptDeps, 'store' | 'provider' | 'log'>;
+type CopyDeps = Pick<AdoptDeps, 'store' | 'provider' | 'log' | 'afterStart'>;
 
 /**
  * The copy, step by step: the adopt's own, and Adopt again's (`again`: the
@@ -356,6 +362,7 @@ async function copyIn(
     await provider.start(agent.runtimeRef);
     store.setAgentState(agentId, 'RUNNING');
     op.step('started');
+    deps.afterStart(agentId);
   }
 }
 
@@ -417,19 +424,25 @@ export interface AdoptResumeDeps {
   operations: OperationRecorder;
   provider: RuntimeProvider;
   log?: (event: string, detail: Record<string, unknown>) => void;
+  /** What follows a start (the after-start's startHooksFor), for one whose record it puts right as running (startAgain, HB-1756). Never throws. */
+  afterStart: (agentId: string) => void;
 }
 
 /**
  * Started again after a restart, if the adopt had stopped it: as Start starts
  * it (StartAfter), so a rebuild it was owed meanwhile is that start, owed on
  * the record before the operation is finished (oweStart). One the adopt never
- * stopped is running as it was, and only its record is put right.
+ * stopped is running as it was, and only its record is put right: from
+ * stopped, it has what follows a start, as one reconcile marks (HB-1756).
  */
 async function startAgain(deps: AdoptResumeDeps, opId: string, agentId: string, runtimeRef: string): Promise<StartAfter | void> {
   const phase = await deps.provider.status(runtimeRef).then((s) => s.phase, () => undefined);
   const now = deps.store.getAgent(agentId);
   if (phase === 'running') {
-    if (now?.state === 'STOPPED') deps.store.setAgentState(agentId, 'RUNNING');
+    if (now?.state === 'STOPPED') {
+      deps.store.setAgentState(agentId, 'RUNNING');
+      deps.afterStart(agentId);
+    }
     return;
   }
   // Stopped for the copy before its record said so: Start takes a STOPPED agent.

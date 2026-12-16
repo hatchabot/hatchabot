@@ -6,6 +6,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Usage, costs and budgets
 
+### Refreshing or reopening Usage briefly shows fresh totals, then older figures or an error
+
+- **Check:** In the agent menu’s Usage dialog, refresh while the first read is still loading, or close it and immediately reopen the same agent. Check whether the newest totals appear before the earlier request finishes.
+- **Cause:** The dialog accepted replies by agent ID. Two reads of the same agent could finish in reverse order. A pending spend chart could also draw after another refresh started or the dialog closed.
+- **Fix:** Refresh once and let that read finish. With the fix, only the most recent read of the open dialog updates its totals and chart.
+- **Fixed in:** — (unreleased, HB-1672)
+- **Code:** `web/app/spend.js` — `openUsage`, `loadUsage`, `loadSpendChart`
+
 ### Usage shows small, flat token numbers for an agent that is busy all day
 - **Check:** a release before v2.100.0.
 - **Cause:** OpenClaw's `totalTokens` is the size of the last call's context, not a running total.
@@ -647,6 +655,42 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** — pending release (HB-1709).
 - **Code:** `src/orchestrator/usage/budgets.ts` — `resumeStillAuthorized`, `runBudgets`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
 
+### An agent its budget paused runs though its budget was lowered while it was starting
+
+- **Symptom:** You raise a budget that had paused an agent, and lower it again (or another budget pauses it) while the agent is still starting. The agent runs, over its budget, until the next budget pass stops it, about a minute and a half later.
+- **Check:** In Activity, the budget's resume comes before your second change, and the agent's start took a few seconds or more (a runner, limits put on its container, an image check).
+- **Cause:** The budget's resume was checked against the pause and the budgets right before the container was asked to start, not once it had started; a change in between was not seen until the next pass.
+- **Fix:** Stop the agent if it should stay stopped; the next pass pauses it again anyway. On a release containing the fix, the start is checked again under the write lock once the container is up: a resume no longer in force stops the container again (`budget.resume_called_off`), and the pause stays. A container that will not stop is left running and marked so, for the next pass to stop.
+- **Fixed in:** — pending release (HB-1717).
+- **Code:** `src/orchestrator/lifecycle/power.ts` — `startStopped`; `src/orchestrator/usage/budgets.ts` — `resumeStillAuthorized`
+
+### A rebuild a budget's resume queued runs though the budget was lowered before its turn
+
+- **Symptom:** A budget's resume of an agent that owed a rebuild queues the rebuild; you lower the budget (or another pauses the agent) while the rebuild waits for a free slot. The rebuilt agent starts and runs until the next budget pass stops it.
+- **Check:** In Activity, the rebuild ran after your change; other rebuilds were running, so it waited its turn.
+- **Cause:** The resume was checked when the rebuild was queued; at its turn, the queue looked only for a budget stop under way.
+- **Fix:** Stop the agent if it should stay stopped. On a release containing the fix, the queue checks the resume again under the write lock when the rebuild's turn comes: one no longer in force is skipped (`rebuild.skipped`, "its budget pause is in force again"), the agent stays stopped, and the rebuild it owes waits for its next start. A budget lowered during the rebuild itself is the next entry.
+- **Fixed in:** — pending release (HB-1717).
+- **Code:** `src/orchestrator/lifecycle/rebuildQueue.ts` — `createRebuildQueue`; `src/orchestrator/lifecycle/power.ts` — `startStopped`
+
+### A rebuild a budget's resume queued runs though the budget was lowered while it rebuilt
+
+- **Symptom:** A budget's resume of an agent that owed a rebuild queues the rebuild, and its turn comes. You lower the budget (or another budget pauses the agent) while the rebuild runs, which takes about a minute. The rebuilt agent runs, over its budget, until the next budget pass stops it.
+- **Check:** In Activity, your change falls between the rebuild's start and its end, and the agent is running after it.
+- **Cause:** The resume was checked when the rebuild was queued and again when its turn came. Nothing checked it once the rebuild was under way, so the rebuild's end set the agent running.
+- **Fix:** Stop the agent if it should stay stopped; the next budget pass pauses it again anyway. On a release containing the fix, the rebuild's end checks the resume again, in the same write that would mark it running. If the resume is no longer in force, the new container is stopped again: Activity shows `budget.resume_called_off` ("as its rebuild ended"), the rebuild's operation says "Rebuilt, and stopped again", and the pause stays. A container that will not stop is left running and marked so, for the next pass to stop. A restart during the rebuild is judged at the boot, for a rebuild a budget's resume asked for (an owner's Rebuild of a paused agent ends running, as it would have without the restart, and the next budget pass pauses it again). If the new container was answering, the rest of the rebuild runs again, and the agent is stopped again when a pause of it is open and its budget is reached. If its container was already stopped (the restart came while it was being stopped again), it stays stopped, with the pause open, and is rebuilt at its next start; before, it was marked failed ("tap Retry"). Not covered: a restart before the new container's gateway answered still leaves it failed ("tap Retry"), as any rebuild cut off then; a Retry runs it until the next budget pass stops it.
+- **Fixed in:** — pending release (HB-1763).
+- **Code:** `src/orchestrator/provisioning/rebuild.ts` — `rebuildAgentInner`, `finishInterruptedRebuild`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `createRebuildQueue`; `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`; `src/orchestrator/usage/budgets.ts` — `resumeStillAuthorized`, `pausedOverRebuild`
+
+### For a minute and a half after a restart, no budget stops an agent whose Start the restart cut off
+
+- **Symptom:** Hatchabot restarted while you were starting an agent its budget had paused. Until the first budget pass after the restart (about 90 seconds), no budget stops that agent, even if the Start never got its container up.
+- **Check:** In Activity, `budget.started_by_hand` with `afterRestart` (or the Start let go) comes with the first budget pass, not at the restart.
+- **Cause:** The Start kept across the restart (the `owner-start` hold) was settled only by the first budget pass, and it holds off every budget's stop of that agent while it is unsettled.
+- **Fix:** Wait for the first pass. On a release containing the fix, the restart settles it after its first look at the containers and before it takes up the operations it cut off, waiting a few seconds at most on each machine's answer; one whose machine does not answer by then is kept for the passes, as before. A Start it finds took has what follows a start run, once.
+- **Fixed in:** — pending release (HB-1717).
+- **Code:** `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`; `src/orchestrator/usage/budgets.ts` — `settleOwnerStarts`; `src/orchestrator/usage/monthlyBudgets.ts` — `createMonthlyBudgets`
+
 ### A model you chose goes back to the budget's cheaper model, or the budget's switch puts back an older model over your choice
 
 - **Symptom:** You choose a model for an agent whose budget had it on a cheaper model, and the budget later switches it again, or a raise or the 1st puts back the model the budget had replaced instead of the one you chose. It happens most when the model you chose is the same as the one it already had (the budget's cheaper model, or its own model the budget had just put back for a pause).
@@ -704,6 +748,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade: at its next start Hatchabot lets go of such a mark where the card cannot have been cleared away (a verdict under a week old), and the next usage pass files the card. An older one can't be told from a card answered and cleared after its week: switch the model back by hand if you want it.
 - **Fixed in:** `v2.193.0` (HB-1178).
 - **Code:** `src/store/modelLedgerStore.ts` — `claimModelChangeGuard`; `src/orchestrator/usage/modelLedger.ts` — `fileGuardProposals`
+
+### A switch-back card came though another model card was waiting or the agent had moved on, a verdict changed by itself, or a card's switch is in the ledger twice
+- **Symptom:** with a second Hatchabot process on the same data (or a script writing to its database), one of: the quality guard's "↩ Switch … back to …" card arrived beside another model card for the same agent, or for an agent already moved to another model; a change's verdict in the model ledger (GET `/v1/model-changes`) changed from one pass to the next with nothing new; a confirmed set_model card's switch shows twice, once `via: proposal` and once `via: backfill`.
+- **Check:** two processes ran at the moment (two services on one data folder, or a start while another was running); with one Hatchabot process every one of these steps runs with nothing between its look and its write, so with one process this is not the problem.
+- **Cause:** each was a look and then a write: the guard looked at the agent's model and the cards waiting before its claim's transaction; an evaluation wrote its verdict whatever another evaluator had written since its read; the start-up backfill's "already recorded" look came before its insert (HB-1715).
+- **Fix:** upgrade. Cancel the extra card; the verdict now stands as the first evaluator wrote it. Since the fix the guard's looks run in its claim's transaction under the writer lock, a verdict is written only while the change is as it was read (its verdict, and the agent's next change), and the backfill looks for a recording of the card in its insert's own statement. A duplicate row already written stays; it is pruned with the rest after about 13 months.
+- **Fixed in:** — (HB-1715, unreleased)
+- **Code:** `src/orchestrator/usage/modelLedger.ts` — `fileGuardProposals`, `evaluateModelChanges`, `backfillModelLedger`; `src/store/modelLedgerStore.ts` — `setModelChangeOutcome`, `addModelChange`
 
 ### The usage trend's total tokens jump on the days Usage was opened
 - **Symptom:** the usage trend's day points (GET `/v1/usage/history`, `totalTokens`) are higher on the days someone opened Usage than on the days between, by about what the agents' skill Practice runs ever spent; each day's own use (`delta`) is right.

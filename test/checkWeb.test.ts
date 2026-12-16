@@ -9,7 +9,7 @@ import { checkWeb } from '../scripts/check-web.mjs';
 // @ts-expect-error — a plain .mjs script, no types
 import { loadOrderProblems } from '../scripts/load-order.mjs';
 // @ts-expect-error — a plain .mjs script, no types
-import { bareIds, busyPairs, crossFileUses, elementIds, freeNames, htmlWrites, idNames, nativeAsks, offersOf, rawFetches, rawMarkup, staleCounters, topNames } from '../scripts/web-sinks.mjs';
+import { bareIds, busyPairs, crossFileUses, elementIds, freeNames, htmlWrites, idNames, nativeAsks, offersOf, rawFetches, rawMarkup, registeredActions, staleCounters, topNames } from '../scripts/web-sinks.mjs';
 
 /**
  * scripts/check-web.mjs fails the gate on an action that names no function.
@@ -96,6 +96,26 @@ describe('check-web sees the actions the page names', () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('the action table names "openChanSetup", which is not defined');
   });
+  it('recognizes a feature’s function-valued bindings and rejects non-functions', () => {
+    const errors: string[] = [];
+    const code = 'const arrow = () => {}, ordinary = function() {}, count = 1; registerActions({ arrow, ordinary, count });';
+    expect(registeredActions(code, (msg: string) => errors.push(msg))).toEqual(['arrow', 'ordinary', 'count']);
+    registeredActions('registerActions({ pick }); var pick = () => {};', (msg: string) => errors.push(msg));
+    expect(errors).toContain('the action "pick" is registered before its function is initialized');
+    expect(errors).toContain('the action table names "count", which is not defined as a top-level function in this script');
+  });
+  it('rejects a nested lookalike, another feature’s handler and a duplicate registration', () => {
+    const src = readFileSync('web/app/images.js', 'utf8');
+    const r = run({ 'app/images.js': src + '\nfunction outer() { function inner() {} }\nregisterActions({ inner, openReport, discardTrial });' });
+    expect(r.stderr).toContain('the action table names "inner", which is not defined as a top-level function in this script');
+    expect(r.stderr).toContain('the action table names "openReport", which is not defined as a top-level function in this script');
+    expect(r.stderr).toContain('the action "discardTrial" is registered twice');
+    for (const indirect of ['window.registerActions({ openReport })', 'window.registerActions.call(window, { openReport })',
+      'registerActions.apply(null, [{ openReport }])', 'const add = registerActions; add({ openReport })']) {
+      const qualified = check('\ninitV2();', '\n' + indirect + ';\ninitV2();', { in: 'app/start.js' });
+      expect(qualified.stderr, indirect).toContain('call registerActions directly');
+    }
+  });
   it('an action named in markup but missing from the table fails it', () => {
     const r = check('data-on-click="openInbox"', 'data-on-click="openInboxElsewhere"');
     expect(r.status).toBe(1);
@@ -142,6 +162,13 @@ describe('check-web sees the actions the page names', () => {
 });
 
 describe('check-web sees what splitting the page into scripts makes possible (HB-0811)', () => {
+  it('reports an unresolved global through its error callback and finishes the other checks', () => {
+    const code = readFileSync('web/app/actions.js', 'utf8');
+    const r = run({ 'app/actions.js': code + '\nfunction readKey(key) { return window[key]; }' });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/actions\.js: line \d+: computed global property/);
+    expect(r.stdout).toContain('UNOFFERED_USE');
+  });
   it('an inline script in a page fails it: the code goes in web/app/', () => {
     const r = check('<script src="app/core.js"></script>', '<script>const x = 1;</script><script src="app/core.js"></script>', { in: 'index.html' });
     expect(r.status).toBe(1);
@@ -155,7 +182,7 @@ describe('check-web sees what splitting the page into scripts makes possible (HB
     expect(gone.stderr).toMatch(/missing\.js/);
   });
   it('a script that does not parse fails it, named by its file', () => {
-    const r = check('function onAction(', 'function onAction(}', { in: 'app/actions.js' });
+    const r = check('function runActions(', 'function runActions(}', { in: 'app/actions.js' });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('✗ web/app/actions.js:');
     // Read as a browser reads a classic script, not as a CommonJS file (node --check), which allows a top-level return.
@@ -232,28 +259,24 @@ describe('check-web sees what splitting the page into scripts makes possible (HB
 });
 
 describe("check-web holds the agent sheet's forms to their handles (HB-0644)", () => {
-  // One set of edit forms serves every agent. A save that looks at editAgentId in its async code reads
-  // whichever agent's forms are open by then, and one that draws its answer into them outside its
-  // handle draws into another agent's: HB-0584 sent one agent's folders to another, HB-0590 drew one
-  // agent's model menu for another. Each case puts such a save back in the real page.
-  it('a save that reads editAgentId fails it, named with its function', () => {
-    const r = check("    f.draw(() => { $('editAgent').textContent = name; });", "    if (editAgentId === f.id) $('editAgent').textContent = name;", { in: 'app/panels.js' });
+  it('rejects a current subject read in the continuation of a real save', () => {
+    const r = check("    f.say('Renamed');", "    if (v2AgentId === f.id) toast(name);", { in: 'app/panels.js' });
     expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/web\/app\/panels\.js:\d+: renameAgent reads editAgentId in an async function/);
+    expect(r.stderr).toMatch(/renameAgent reads the current sheet/);
   });
-  it('a save that takes its agent as it used to fails it, though it reads it before its await (the HB-0590 shape)', () => {
-    const r = check("  const f = sheetSave('editDesc').hold('descBtn');\n", "  const forId = editAgentId, f = forAgent(forId);\n  f.saved = () => {}; f.done = () => {};\n", { in: 'app/panels.js' });
+  it('rejects a lookup deferred from the press', () => {
+    const r = check("  const f = sheetSave('editDesc').hold('descBtn');", "  queueMicrotask(() => toast(sheetSession.id));\n  const f = sheetSave('editDesc').hold('descBtn');", { in: 'app/panels.js' });
     expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/saveDescription reads editAgentId in an async function/);
+    expect(r.stderr).toMatch(/saveDescription reads the current sheet/);
   });
   it('a new save that reads its agent and draws its answer by hand fails it twice (HB-0584 itself)', () => {
-    const r = check('async function removeEnvVar(id, name) {', "async function addThing() {\n  const id = editAgentId;\n  const u = await api(`/v1/agents/${id}/data-sources`, { method: 'POST', body: {} });\n  renderDataList(u.dataSources);\n}\nasync function removeEnvVar(id, name) {", { in: 'app/connections.js' });
+    const r = check('async function removeEnvVar(id, name) {', "async function addThing() {\n  await Promise.resolve();\n  const id = v2AgentId;\n  const u = await api(`/v1/agents/${id}/data-sources`, { method: 'POST', body: {} });\n  renderDataList(u.dataSources);\n}\nasync function removeEnvVar(id, name) {", { in: 'app/connections.js' });
     expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/connections\.js:\d+: addThing reads editAgentId in an async function/);
+    expect(r.stderr).toMatch(/connections\.js:\d+: addThing reads the current sheet/);
     expect(r.stderr).toMatch(/connections\.js:\d+: addThing calls renderDataList after an await, which draws into the edit forms/);
   });
   it("a class set whose model menu is drawn without its handle's draw fails it (HB-0590 itself)", () => {
-    const r = check('    f.draw(() => renderModelPickerForAgent(agents.find(x => x.id === id)));', '    renderModelPickerForAgent(agents.find(x => x.id === id));', { in: 'app/classes.js' });
+    const r = check('      await refresh(false);', '    renderModelPickerForAgent(agents.find(x => x.id === id));', { in: 'app/classes.js' });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/classes\.js:\d+: assignClass calls renderModelPickerForAgent after an await, which draws into the edit forms/);
   });
@@ -263,7 +286,7 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
     expect(r.stderr).toMatch(/connections\.js:\d+: removeEnvVar calls renderEnvList after an await, which draws into the edit forms/);
   });
   it("a fill for an agent named, after an await, fails it: prepareEdit told the answer's agent fills the forms under another's sheet", () => {
-    const r = check("    f.draw(() => { $('editAgent').textContent = name; });", '    prepareEdit(f.id, name);', { in: 'app/panels.js' });
+    const r = check("    f.say('Renamed');", '    prepareEdit(f.id, name);', { in: 'app/panels.js' });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/panels\.js:\d+: renameAgent calls prepareEdit after an await, which draws into the edit forms/);
   });
@@ -278,7 +301,7 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
     expect(r.stderr).toMatch(/connections\.js:\d+: removeLater takes its handle \(sheetSave\) in a function that runs later/);
   });
   it('an error written in the shared box by hand after an await fails it', () => {
-    const r = check("    f.saved();\n    f.draw(() => { $('editAgent').textContent = name; });", "    f.saved();\n    $('editErr').textContent = '';", { in: 'app/panels.js' });
+    const r = check("    f.saved();\n    f.say('Renamed');", "    f.saved();\n    $('editErr').textContent = '';", { in: 'app/panels.js' });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/renameAgent touches the shared error box after an await/);
   });
@@ -287,11 +310,6 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
       "  } catch (e) { f.fail(e); }\n  finally { $('modelBtn').disabled = false; }\n}\n\nasync function switchProfile() {", { in: 'app/connections.js' });
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/connections\.js:\d+: switchModel turns modelBtn on or off after an await: by then the forms may be another agent's.* \(HB-1484\)/);
-  });
-  it("a button held that the list of shared buttons leaves out fails it: another agent's fill would not set it (HB-1484)", () => {
-    const r = check('renameBtn: null, descBtn: null, paramSaveBtn: null,', 'renameBtn: null, descBtn: null,', { in: 'app/sheetstate.js' });
-    expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/values\.js:\d+: saveSetupFields holds paramSaveBtn, which SHEET_BUTTONS does not list/);
   });
   it("a button given back by its attribute, after an await, fails it as one turned on by hand does (HB-1484)", () => {
     const r = check('  } catch (e) { f.fail(e); }\n  finally { f.done(); }\n}\n\nasync function switchProfile() {',
@@ -302,7 +320,7 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
   it("a hold taken after an await fails it: by then it holds the button of the agent shown (HB-1484)", () => {
     // switchProfile holds Use this from the press, through its question (HB-1626): here, after the question and the save's await.
     const code = readFileSync('web/app/connections.js', 'utf8'), hold = "  f.hold('profileBtn');\n";
-    const saved = "    const saved = await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { aiProfileId: id } });\n";
+    const saved = "    const saved = await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { aiProfileId: id } });\n";
     const start = code.indexOf(`${hold}  try {\n`), end = code.indexOf(saved, start) + saved.length;
     expect(start).toBeGreaterThan(-1); expect(end).toBeGreaterThan(start + saved.length);
     const from = code.slice(start, end);
@@ -319,9 +337,6 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
     const held = check('  } catch (e) { f.fail(e); }\n  finally { f.done(); }\n}\n\nasync function deleteSnapshot(', '  } catch (e) { f.fail(e); }\n}\n\nasync function deleteSnapshot(', { in: 'app/connections.js' });
     expect(held.status).toBe(1);
     expect(held.stderr).toMatch(/connections\.js:\d+: takeSnapshot holds a button \(\.hold\) that no finally of its own gives back \(f\.done\(\), in no branch of it\).* \(HB-1484\)/);
-    const pressed = check('  finally { pressed(cronAgentId === forId); }', '  pressed(cronAgentId === forId);', { in: 'app/panels.js' });
-    expect(pressed.status).toBe(1);
-    expect(pressed.stderr).toMatch(/panels\.js:\d+: addCronJob holds a button \(sheetPress\) that no finally of its own gives back \(pressed\(…\), in no branch of it\)/);
   });
   it('a hold given back only in a branch of its finally fails it: the old savePeers shape (its request is peerSend now, HB-1582) left the press counted (HB-1484)', () => {
     const r = check('  } finally { f.done(); f.draw(() => peerButtons(f.id)); } // on again only while its list is the one read (SHEET_BUTTONS)',
@@ -335,11 +350,6 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/connections\.js:\d+: removeEnvVar saves a list \(\.redraws\) that no finally of its own ends \(f\.done\(\), in no branch of it\).* \(HB-1485\)/);
   });
-  it("a press of an edit-dialog button the list leaves out fails it, as a hold of one does (HB-1484)", () => {
-    const r = check("sheetPress('cronAddBtn', forId)", "sheetPress('botTokenBtn', forId)", { in: 'app/panels.js' });
-    expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/panels\.js:\d+: addCronJob presses botTokenBtn, which SHEET_BUTTONS does not list/);
-  });
   it("the web chat's Share button turned on by hand after its read fails it, as the others do (HB-1489)", () => {
     // The old shape: armed by its own read's guard, it came on while that agent's share was still out.
     const r = check('  const open = people.filter((p) => !p.shared);', "  $('tgShareBtn').disabled = false;\n  const open = people.filter((p) => !p.shared);", { in: 'app/panels.js' });
@@ -350,9 +360,9 @@ describe("check-web holds the agent sheet's forms to their handles (HB-0644)", (
     expect(share.stderr).toMatch(/panels\.js:\d+: shareWebChatWith turns tgShareBtn on or off after an await/);
   });
   it('a fill that notes its baseline by hand fails it: only sheetFill does', () => {
-    const r = check("sheetFill(['editEmbedMode'], () => { $('editEmbedMode').value = a.embedMode || 'baked'; });", "{ $('editEmbedMode').value = a.embedMode || 'baked'; v2SheetBaseline('editEmbedMode'); }", { in: 'app/sheet.js' });
+    const r = check("        $('editEmbedMode').value = cur.embedMode || 'baked';", "{ $('editEmbedMode').value = a.embedMode || 'baked'; v2SheetBaseline('editEmbedMode'); }", { in: 'app/connections.js' });
     expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/web\/app\/sheet\.js:\d+: v2EmbedPanes calls v2SheetBaseline: only sheetFill\(\) does/);
+    expect(r.stderr).toMatch(/web\/app\/connections\.js:\d+: prepareEdit calls v2SheetBaseline: only sheetFill\(\) does/);
   });
 });
 
@@ -511,20 +521,14 @@ describe('check-web holds each file to what the others offer it (HB-1625)', () =
     expect(offersOf('// web/app/x.js: what it is\n/* offers: api,\n   toast */\nfunction api() {}')).toEqual({ names: ['api', 'toast'], line: 2 });
     expect(offersOf('function api() {}')).toBeNull();
   });
-  it("lists each name a file takes from another file of its page, once, and not the action table's", () => {
+  it("lists each name a file takes from another file of its page, including action references", () => {
     const owner = new Map([['api', 'core.js'], ['toast', 'core.js'], ['go', 'a.js'], ['stay', 'a.js'], ['mine', 'actions.js']]);
     const code = [
       'function mine() { api(); api(); toast(); }',
-      'let ACTIONS;',
-      'function actionFor(name) {',
-      '  ACTIONS ??= {',
-      '    go, stay, mine,',
-      '  };',
-      '  return go;',
-      '}',
+      'registerActions({ go, stay, mine });',
     ].join('\n');
     expect(crossFileUses(code, 'actions.js', owner)).toEqual([
-      { line: 1, name: 'api', from: 'core.js' }, { line: 1, name: 'toast', from: 'core.js' }, { line: 7, name: 'go', from: 'a.js' },
+      { line: 1, name: 'api', from: 'core.js' }, { line: 1, name: 'toast', from: 'core.js' }, { line: 2, name: 'go', from: 'a.js' }, { line: 2, name: 'stay', from: 'a.js' },
     ]);
   });
   it('a use of a name another file does not offer fails it, with its line and what to do instead; offering it passes', () => {

@@ -3,7 +3,7 @@ import type { RuntimeStatus } from '../../providers/provider.js';
 import type { BudgetStore } from '../../store/budgetStore.js';
 import type { BudgetPauseRow, BudgetRow, SpendAlertRow, Store } from '../../store/store.js';
 import { HOUR_FIELDS } from './usage.js';
-import { rethrowIfCrash, settleStartsOwedOn, type OpKind } from '../coordination/operations.js';
+import { REMAKES_RUNTIME, rethrowIfCrash, settleStartsOwedOn, type OpKind } from '../coordination/operations.js';
 import type { StoredProfile } from './modelScorecard.js';
 import { LOCAL_MODEL, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { envSettings } from '../../config/envCatalog.js';
@@ -452,9 +452,10 @@ export interface BudgetDeps {
   /**
    * Start an agent a budget paused. False keeps the pause open for the next pass: it could not be started now, or only a rebuild was queued, which may never bring it up.
    * `authorized`: whether this resume may still start it, judged by Start under the write lock right
-   * before it starts the runtime or queues its rebuild (resumeStillAuthorized, HB-1709).
+   * before it starts the runtime or queues its rebuild (resumeStillAuthorized, HB-1709), and with
+   * `'rebuilt'` at the end of that rebuild (HB-1763).
    */
-  resume(agent: Agent, authorized: () => boolean): Promise<boolean>;
+  resume(agent: Agent, authorized: (at?: 'rebuilt') => boolean, pause: BudgetPauseRow): Promise<boolean>;
   /**
    * Move an agent to the cheapest model its source offers that its runtime can use (live), recorded in
    * the model ledger as the budget's; undefined when there is nothing cheaper.
@@ -477,6 +478,14 @@ export interface BudgetDeps {
    */
   reapplyCheaper?(agent: Agent, model: string | null, made: { scope: string; month: string }): Promise<boolean | 'settled'>;
   isBusy(agentId: string): boolean;
+  /**
+   * What follows a start (the after-start's startHooksFor), for an agent a
+   * pass marked running: an owner's Start a restart cut off that it finds
+   * took (settleOwnerStarts, HB-1756). Never throws.
+   */
+  afterStart?(agentId: string): void;
+  /** The budget pass retired an owner Start without marking the agent running. */
+  settledWithoutMark?(agentId: string): void;
   /**
    * A fresh runtime observation for a cut-off stop. A sleeper keeps its
    * hold until confirmed stopped or absent. A running record keeps its
@@ -538,16 +547,37 @@ export function cheaperDue(store: Pick<Store, 'getBudget' | 'costBetween'>, agen
  * Start's checks (its image, its limits), and a pause that took the place of
  * this one, or a budget lowered again, meanwhile is in force by then. Before,
  * Start checked only for a pending stop, and the agent ran over its budget.
+ * `'rebuilt'`: judged at the end of the rebuild this resume queued, in the
+ * transaction that would say RUNNING, the agent REBUILDING then, not STOPPED
+ * (HB-1763): a budget lowered during the rebuild's own run keeps it stopped.
  */
 export function resumeStillAuthorized(
-  store: Pick<Store, 'getBudgetPause' | 'agentHold' | 'getAgent' | 'getBudget' | 'costBetween'>, p: BudgetPauseRow, month: string,
+  store: Pick<Store, 'getBudgetPause' | 'agentHold' | 'getAgent' | 'getBudget' | 'costBetween'>, p: BudgetPauseRow, month: string, at?: 'rebuilt',
 ): boolean {
   const row = store.getBudgetPause(p.agentId, p.month);
   if (!row || row.resumedAt || row.kind !== 'pause' || row.scope !== p.scope || row.pausedAt !== p.pausedAt ||
       !!row.alreadyStopped !== !!p.alreadyStopped) return false;
   if (store.agentHold(p.agentId, 'budget-pause') !== undefined) return false;
   const a = store.getAgent(p.agentId);
-  return a?.state === 'STOPPED' && pauseDue(store, a, month) === undefined;
+  return a?.state === (at === 'rebuilt' ? 'REBUILDING' : 'STOPPED') && pauseDue(store, a, month) === undefined;
+}
+
+/**
+ * A budget resume's rebuild that a restart cut off once its container was
+ * made, judged by the boot (operationsResume.ts) as its end is in the process
+ * (resumeStillAuthorized with `'rebuilt'`, HB-1763 review 1): a budget's pause
+ * of it is open (not one recorded over an agent stopped by hand, which its
+ * owner's Start may have started since) and a pause budget that covers it is
+ * reached now. Then its pause is in force again, and it is stopped, as a pass
+ * would stop it. Which rebuilds were a resume is the boot's to tell (the
+ * operation's `budgetResume`, HB-1763 review 2). The scope of the budget
+ * reached, or undefined.
+ */
+export function pausedOverRebuild(
+  store: Pick<Store, 'openBudgetPauses' | 'getBudget' | 'getBudgetPause' | 'costBetween'>, agent: Agent, now = Date.now(),
+): string | undefined {
+  if (!store.openBudgetPauses(agent.id).some((p) => p.kind === 'pause' && !p.resumedAt && !p.alreadyStopped)) return undefined;
+  return pauseDue(store, agent, monthKey(now, machineTz()));
 }
 
 interface PauseIntent {
@@ -684,32 +714,12 @@ export function recordOwnerStart(
 /** The `owner-start` hold's value (lifecycle/power.ts): when its owner asked, and the runtime and host the Start asked. */
 export interface OwnerStartIntent { at: string; ref: string; host: string }
 /**
- * Which operations make, replace or move an agent's runtime (and so may start
- * it): one begun since an owner's Start was asked means what runs now is not
- * that Start's. A rebuild keeps the runtime's name (`previousRef`), so the
- * name alone does not tell. Every kind is placed here, so a new one fails the
- * typecheck until it is. A restore of a backup or a snapshot, and an adopt,
- * keep the same container and host and start nothing that was stopped: a
- * Start's container they find up is that Start's. This relies on every remake
- * having an operation row, requested after the hold was kept: a remake with
- * no row, or under a row requested before (a rebuild queued before the Start
- * and resumed after a restart, which the queue skips for a budget-stopped
- * agent), would go unseen. There is none today.
- */
-const REMAKES_RUNTIME: Record<OpKind, boolean> = {
-  provision: true, rebuild: true, 'move-host': true, migrate: true, import: true,
-  'restore-backup': false, 'restore-snapshot': false, 'adopt-workspace': false,
-  // Not STOPPED or RUNNING after it, so never recorded as a Start; back from it is a `provision`.
-  archive: false, unarchive: false,
-  'app-install': false, 'app-update': false, 'app-rollback': false,
-  // No agent of their own: never among an agent's operations.
-  'install-image': false, 'base-build': false, 'backup-run': false, 'restore-drill': false,
-};
-
-/**
  * Its owner's Starts a restart cut off after the runtime was asked to start
  * and before the Start was recorded (the `owner-start` hold, HB-1709),
- * settled against the runtime as it is now, first in a pass: up, the Start
+ * settled against the runtime as it is now, by the boot after its first
+ * reconcile (monthlyBudgets.ts, before the starts operations still owe;
+ * HB-1717: the first pass came a minute and a half later, and until then the
+ * agent ran with its pause open) and first in every pass: up, the Start
  * took, and is recorded as one is (recordOwnerStart, with the store's record
  * of it running); stopped or gone, it did not, and only the hold goes; not
  * seen, or still starting, it is kept for the next pass, and no budget stops
@@ -718,37 +728,50 @@ const REMAKES_RUNTIME: Record<OpKind, boolean> = {
  * under way) is left to its holder. One whose agent no longer has the runtime
  * or host the Start asked, or was rebuilt or moved since, is let go
  * unjudged: what runs now is not that Start's, and a rebuild of a paused
- * agent does not end its pause.
+ * agent does not end its pause. Answers the agents whose record it marked
+ * RUNNING (from STOPPED): the boot owes them what follows a start (HB-1717
+ * review 1 #2).
  */
-async function settleOwnerStarts(deps: BudgetDeps, tz: string): Promise<void> {
+export async function settleOwnerStarts(deps: Pick<BudgetDeps, 'store' | 'isBusy' | 'runtimePhase' | 'log' | 'settledWithoutMark'>, tz: string): Promise<string[]> {
   const { store } = deps;
-  if (!deps.runtimePhase) return;
+  const marked: string[] = [];
+  if (!deps.runtimePhase) return marked;
   for (const kept of store.agentHolds('owner-start')) {
     if (deps.isBusy(kept.agentId)) continue;
     let intent: Partial<OwnerStartIntent> = {};
     try { intent = JSON.parse(kept.value) as Partial<OwnerStartIntent>; } catch { /* unreadable: asked nothing known */ }
-    // The runtime and host the Start asked, as they are on the agent now, with nothing remade since.
+    // The runtime and host the Start asked, as they are on the agent now, with
+    // nothing remade since (REMAKES_RUNTIME: one begun since the Start was
+    // asked means what runs now is not that Start's). This relies on every
+    // remake having an operation row requested after the hold was kept: one
+    // under a row requested before (a rebuild queued before the Start and
+    // resumed after a restart, which the queue skips for a budget-stopped
+    // agent) would go unseen. There is none today.
     const asked = (x: Agent | undefined): x is Agent => !!x?.runtimeRef && x.runtimeRef === intent.ref && x.hostId === intent.host &&
       !!intent.at && !store.listOperations([x.id]).some((op) => REMAKES_RUNTIME[op.kind as OpKind] === true && op.requestedAt >= intent.at!);
     const a = store.getAgent(kept.agentId);
     const phase = !asked(a) ? 'absent' : await deps.runtimePhase(a).catch(() => 'unknown' as const);
     if (phase === 'unknown' || phase === 'starting') continue;
     const at = intent.at ?? kept.at;
-    const ended = store.transact(() => {
-      if (store.agentHold(kept.agentId, 'owner-start') !== kept.value || deps.isBusy(kept.agentId)) return false;
+    const settled = store.transact(() => {
+      if (store.agentHold(kept.agentId, 'owner-start') !== kept.value || deps.isBusy(kept.agentId)) return;
       const now = store.getAgent(kept.agentId);
       const same = asked(now);
-      let ended = false;
+      let ended = false, running = false;
       if (same && phase === 'running' && (now.state === 'STOPPED' || now.state === 'RUNNING')) {
         store.setHibernated(now.id, null);
-        if (now.state === 'STOPPED') store.setAgentState(now.id, 'RUNNING');
+        if (now.state === 'STOPPED') { store.setAgentState(now.id, 'RUNNING'); running = true; }
         ended = recordOwnerStart(store, now.id, at, tz);
       }
       store.clearAgentHold(kept.agentId, 'owner-start', kept.value);
-      return ended;
+      return { ended, running };
     }, 'immediate');
-    if (ended) deps.log?.('budget.started_by_hand', { agentId: kept.agentId, afterRestart: true });
+    if (!settled) continue;
+    if (settled.running) marked.push(kept.agentId);
+    else deps.settledWithoutMark?.(kept.agentId);
+    if (settled.ended) deps.log?.('budget.started_by_hand', { agentId: kept.agentId, afterRestart: true });
   }
+  return marked;
 }
 
 /**
@@ -792,8 +815,9 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
   };
 
   // 0. Its owner's Start a restart cut off (HB-1709), settled first: it may
-  // end a budget stop that was cut off as well (recordOwnerStart).
-  await settleOwnerStarts(deps, tz);
+  // end a budget stop that was cut off as well (recordOwnerStart). One it
+  // marks running has what follows a start, as its Start would have (HB-1756).
+  for (const id of await settleOwnerStarts(deps, tz)) deps.afterStart?.(id);
   // A pause an earlier process stopped its agent for and ended before it
   // recorded (HB-0835): the boot records them first (recordCutOffPauses); a
   // pass records any still there. One whose record says RUNNING is let go
@@ -882,7 +906,7 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
       continue;
     }
     if (deps.isBusy(a.id)) continue;
-    if (await deps.resume(a, () => resumeStillAuthorized(store, p, month)).catch(() => false)) {
+    if (await deps.resume(a, (at) => resumeStillAuthorized(store, p, month, at), p).catch(() => false)) {
       if (!store.budgets.closeBudgetPause(p, nowIso, why)) continue;
       resumed.push(a.id);
       deps.log?.('budget.resumed', { agentId: a.id, why });

@@ -1,5 +1,5 @@
+import { envFilePath } from '../../config/envFile.js';
 import { setLiveSetting } from '../../config/liveSettings.js';
-import { join } from 'node:path';
 import type { Agent } from '../../domain/types.js';
 import type { ChannelKindForFiles } from '../../domain/filesLimit.js';
 import { parseMemoryCap } from '../../domain/memoryCap.js';
@@ -65,7 +65,7 @@ export function createDefaults(deps: DefaultsDeps): Defaults {
       if (!spec) return { ok: false, why: 'invalid', error: 'Unknown setting.' };
       const checked = spec.check(value);
       if (!checked.ok) return { ok: false, why: 'invalid', error: checked.error };
-      const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
+      const envFile = envFilePath();
       // The validated budget may include a second word (e.g. 12 pause).
       const saved = checked.value.includes(' ') ? `'${checked.value}'` : checked.value;
       const wrote = await writeEnvVar(envFile, spec.env, saved, () => true, `Written by Hatchabot: ${spec.label} (Settings → Hosts → Defaults for this machine).`)

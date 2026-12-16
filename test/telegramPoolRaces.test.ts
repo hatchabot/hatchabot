@@ -1,3 +1,8 @@
+import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
@@ -6,7 +11,8 @@ import { CompositeTelegramProvisioner } from '../src/channels/composite.js';
 import { TelegramManualProvisioner } from '../src/channels/telegramManual.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { MemSecrets, testWorld } from './helpers/testWorld.js';
-import { clearBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
+import { queuesForTests } from '../src/util/queues.js';
+import { clearBusy, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
 import { newBootForTests } from '../src/orchestrator/coordination/operations.js';
 import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
@@ -53,8 +59,7 @@ const answeredWithClockStill = async (lease: Promise<{ accountId: string }>, wha
   return until(`${what}: an answer with the clock standing still (not after a wait)`, () => answer);
 };
 
-function world(poolOpts: { goodbyeWaitMs?: number } = {}) {
-  const db = new Database(':memory:');
+function world(poolOpts: { goodbyeWaitMs?: number } = {}, db = new Database(':memory:')) {
   const store = new Store(db); // memberships, and the pool's table
   const secrets = new MemSecrets();
   /** Each bot's display name, by token, as Telegram holds it. */
@@ -95,15 +100,402 @@ function world(poolOpts: { goodbyeWaitMs?: number } = {}) {
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' });
   /** The real routes over this pool, as the app calls them. */
   const routes = async () => {
-    const { f, register } = testWorld({ store, secrets });
+    const { f, register, provider } = testWorld({ store, secrets });
     const channel = new CompositeTelegramProvisioner(pool, new TelegramManualProvisioner(secrets));
     await register({ channel, oauthFetch: fetchImpl });
     const inject = (method: string, url: string, payload?: unknown) =>
       f.inject({ method: method as never, url, headers: { 'x-hatchabot-owner': OWNER }, payload: payload as never });
-    return { f, inject, channel };
+    return { f, inject, channel, provider };
   };
   return { db, store, secrets, pool, names, users, sent, hold, agent, routes, fetchImpl };
 }
+
+describe('a refused Telegram park (HB-1807)', () => {
+  it.each([false, true])('preserves the source and the previous spare credential (already parked: %s)', async existing => {
+    const w = world();
+    if (existing) await w.pool.addToPool('gardenbot', 'previous spare credential', OWNER);
+    await w.secrets.put('telegram/bot/GardenBot', 'pasted credential');
+    w.db.exec(`CREATE TEMP TRIGGER refuse_park BEFORE INSERT ON telegram_pool BEGIN SELECT RAISE(ABORT, 'refused insert'); END`);
+    await expect(w.pool.addToPool('GardenBot', 'pasted credential', OWNER)).rejects.toThrow('refused insert');
+    expect([...w.secrets.map.values()].sort()).toEqual(existing ? ['pasted credential', 'previous spare credential'] : ['pasted credential']);
+    if (existing) expect(await w.secrets.get(w.pool.list()[0]!.secretRef)).toBe('previous spare credential');
+    expect(w.secrets.map.get('telegram/bot/GardenBot')).toBe('pasted credential');
+    expect(w.pool.owns('gardenbot')).toBe(existing);
+  });
+
+  it('a parked pasted credential and its channel share the committed version until detach finishes', async () => {
+    const w = world();
+    w.agent('a1', 'Garden Log');
+    const source = 'telegram/bot/gardenbot';
+    await w.secrets.put(source, 'previous credential');
+    w.store.insertChannel({ id: 'garden-channel', agentId: 'a1', kind: 'telegram', accountId: 'GardenBot',
+      secretRef: source, deepLink: 'x', createdAt: 'now' });
+    for (const value of ['previous credential', 'replacement credential']) {
+      const secretRef = w.store.getChannelForAgent('a1')!.secretRef;
+      await expect(w.pool.addToPool('gardenbot', value, OWNER, { handoff: { agentId: 'a2', secretRef } })).rejects.toThrow(/live identity/);
+      await expect(w.pool.addToPool('GardenBot', value, OWNER, { handoff: { agentId: 'a1', secretRef: 'stale-ref' } })).rejects.toThrow(/live identity/);
+      await w.pool.addToPool('gardenbot', value, OWNER, { handoff: { agentId: 'a1', secretRef } });
+      const ref = w.pool.list()[0]!.secretRef;
+      expect(w.store.getChannelForAgent('a1')!.secretRef).toBe(ref);
+      expect([...w.secrets.map]).toEqual([[ref, value]]);
+    }
+  });
+
+  it('holds the write lock at the wearer check and rolls back the whole handoff if the channel update fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'telegram-handoff-'));
+    const file = join(dir, 'pool.sqlite');
+    const peer = new Database(file, { timeout: 0 });
+    const lockResults: string[] = [];
+    const db = new Database(file, { verbose(sql) {
+      if (/\bFROM\s+channels c JOIN agents\b/i.test(String(sql))) {
+        try { peer.transaction(() => {}).immediate(); lockResults.push('acquired'); }
+        catch (err) { lockResults.push((err as { code: string }).code); }
+      }
+    } });
+    try {
+      const w = world({}, db);
+      w.agent('a1', 'Garden Log');
+      await w.pool.addToPool('gardenbot', 'previous credential', OWNER);
+      const [previous] = w.pool.list();
+      const row = { id: 'garden-channel', agentId: 'a1', kind: 'telegram' as const, accountId: 'GardenBot',
+        secretRef: previous!.secretRef, deepLink: 'x', createdAt: 'now' };
+      w.store.insertChannel(row);
+      const before = w.store.getChannelForAgent('a1');
+      lockResults.length = 0;
+      db.exec(`CREATE TRIGGER refuse_handoff BEFORE UPDATE OF secret_ref ON channels
+        BEGIN SELECT RAISE(ABORT, 'refused channel update'); END`);
+      await expect(w.pool.addToPool('GardenBot', 'replacement credential', OWNER, { handoff: row }))
+        .rejects.toThrow('refused channel update');
+      expect(lockResults).toEqual(['SQLITE_BUSY']);
+      expect(w.pool.list()).toEqual([previous]);
+      expect(w.store.getChannelForAgent('a1')).toEqual(before);
+      expect([...w.secrets.map]).toEqual([[row.secretRef, 'previous credential']]);
+    } finally {
+      db.close();
+      peer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([false, true])('rechecks ownership when a competing park commits first (leased: %s)', async leased => {
+    const w = world();
+    const token = '42:made-up-first';
+    w.users.set(token, 'GardenBot');
+    const { f } = await w.routes();
+    const park = w.pool.addToPool.bind(w.pool);
+    vi.spyOn(w.pool, 'addToPool').mockImplementationOnce(async (...args) => {
+      await park('gardenbot', 'winning value', 'second-parker');
+      if (leased) w.db.exec("UPDATE telegram_pool SET leased_to = 'pending-agent'");
+      return park(...args);
+    });
+    try {
+      const result = await f.inject({ method: 'POST', url: '/v1/pool', headers: { 'x-hatchabot-owner': 'first-parker' }, payload: { token } });
+      expect(result.statusCode).toBe(409);
+      expect(w.pool.list()[0]).toMatchObject({ ownerId: 'second-parker' });
+      expect([...w.secrets.map.values()]).toEqual(['winning value']);
+    } finally { await f.close(); }
+  });
+
+  it.each(['pantrybot', 'PantryBot'])('a direct park cannot replace a pending lease stored as %s', async spelling => {
+    const w = world();
+    await w.pool.addToPool('pantrybot', 'leased credential', OWNER);
+    w.db.prepare('UPDATE telegram_pool SET username = ?').run(spelling);
+    const naming = w.hold('getMe', 'leased credential');
+    const lease = w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
+    await naming.reached;
+    try {
+      const before = w.pool.list();
+      expect(before[0]?.leasedTo).toBe('a1');
+      await expect( w.pool.addToPool('pantrybot', 'replacement credential', OWNER)).rejects.toThrow(/leased/);
+      expect(w.pool.list()).toEqual(before);
+      naming.open();
+      expect(await w.secrets.get((await lease).secretRef)).toBe('leased credential');
+    } finally { naming.open(); await lease; }
+  });
+
+  it('a failed pasted Add clears only its own submission while a newer one waits', async () => {
+    const w = world();
+    w.agent('a1', 'Garden');
+    w.users.set('42:made-up-first', 'gardenbot');
+    const { f, channel, inject } = await w.routes();
+    vi.spyOn(channel, 'provision').mockImplementationOnce(async () => {
+      await channel.submitToken('a1', 'new paste', 'pantrybot');
+      throw new Error('credential write refused');
+    });
+    try {
+      const answer = await inject('POST', '/v1/agents/a1/telegram', { token: '42:made-up-first' });
+      expect(answer.statusCode).toBeGreaterThanOrEqual(400);
+      expect(await channel.heldBot('a1', 'new paste')).toBe('pantrybot');
+    } finally { await f.close(); }
+  });
+
+  it('a refused pasted Add leaves a paused setup its own credential', async () => {
+    const w = world();
+    w.agent('setup', 'Setup');
+    w.db.prepare("UPDATE agents SET state = 'PROVISIONING', runtime_ref = NULL WHERE id = 'setup'").run();
+    w.agent('add', 'Add');
+    w.store.setAgentState('add', 'STOPPED');
+    await w.secrets.put('ai/p1', 'made up');
+    const token = '42:made-up-add';
+    w.users.set(token, 'GardenBot');
+    const { f, channel, inject } = await w.routes();
+    await channel.manual.submitToken('setup', 'setup credential', 'GardenBot');
+    const hold = gate();
+    const provision = channel.manual.provision.bind(channel.manual);
+    vi.spyOn(channel.manual, 'provision').mockImplementation(async req => {
+      const found = await provision(req);
+      if (req.agentId === 'setup') { hold.entered(); await hold.opened; }
+      return found;
+    });
+    const setup = runProvisionSteps({ store: w.store, provider: new MockProvider(), channel, secrets: w.secrets, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, sleep: async () => {} }, 'setup');
+    try {
+      await hold.reached;
+      vi.spyOn(w.store, 'insertChannel').mockImplementationOnce(() => { throw new Error('refused Add'); });
+      expect((await inject('POST', '/v1/agents/add/telegram', { token })).statusCode).toBe(500);
+      expect([...w.secrets.map.values()]).not.toContain(token);
+      expect([...w.secrets.map.values()]).toContain('setup credential');
+      hold.open();
+      expect((await setup).agent.state).toBe('RUNNING');
+      expect(await w.secrets.get(w.store.getChannelForAgent('setup')!.secretRef)).toBe('setup credential');
+    } finally { hold.open(); await setup; await f.close(); }
+  });
+
+  it('Settings parks a mixed-case handle after Add checked the pool and before its manual write', async () => {
+    const w = world();
+    w.agent('add', 'Add');
+    w.store.setAgentState('add', 'STOPPED');
+    const token = '42:made-up-park';
+    w.users.set(token, 'GardenBot');
+    const { f, channel, inject } = await w.routes();
+    const hold = gate();
+    const provision = channel.manual.provision.bind(channel.manual);
+    vi.spyOn(channel.manual, 'provision').mockImplementation(async req => {
+      hold.entered(); await hold.opened;
+      return provision(req);
+    });
+    const add = Promise.resolve(inject('POST', '/v1/agents/add/telegram', { token }));
+    try {
+      await hold.reached;
+      expect((await inject('POST', '/v1/pool', { token })).statusCode).toBe(201);
+      hold.open();
+      expect((await add).statusCode).toBe(409);
+      expect([...w.secrets.map]).toEqual([[w.pool.list()[0]!.secretRef, token]]);
+    } finally { hold.open(); await add; await f.close(); }
+  });
+
+  it('checks the Add claim after its last unlocked pool read', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'telegram-claim-'));
+    const file = join(dir, 'rows'), db = new Database(file), other = new Database(file);
+    const w = world({}, db);
+    w.agent('add', 'Add'); w.store.setAgentState('add', 'STOPPED');
+    const token = '42:made-up-add';
+    w.users.set(token, 'GardenBot');
+    const { f, inject } = await w.routes();
+    const winner = 'telegram/bot/gardenbot';
+    await w.secrets.put(winner, 'parked credential');
+    const owns = w.pool.owns.bind(w.pool);
+    vi.spyOn(w.pool, 'owns').mockImplementation(u => {
+      const result = owns(u);
+      if (!result && [...w.secrets.map.keys()].some(k => k.startsWith('telegram/bot/GardenBot/'))) {
+        other.prepare('INSERT INTO telegram_pool (username, secret_ref, owner_id) VALUES (?, ?, ?)').run('gardenbot', winner, 'neighbour');
+      }
+      return result;
+    });
+    try {
+      expect((await inject('POST', '/v1/agents/add/telegram', { token })).statusCode).toBe(409);
+      expect(w.store.getChannelForAgent('add')).toBeUndefined();
+      expect(w.pool.list()[0]).toMatchObject({ ownerId: 'neighbour', secretRef: winner });
+      expect([...w.secrets.map]).toEqual([[winner, 'parked credential']]);
+    } finally { await f.close(); db.close(); other.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('returns an imported pool key intact when Add is refused', async () => {
+    const w = world();
+    w.agent('add', 'Add'); w.store.setAgentState('add', 'STOPPED');
+    const ref = 'channel/imported/telegram';
+    await w.secrets.put(ref, 'pool credential');
+    w.db.prepare('INSERT INTO telegram_pool (username, secret_ref, owner_id) VALUES (?, ?, ?)').run('gardenbot', ref, OWNER);
+    const { f, inject } = await w.routes();
+    try {
+      vi.spyOn(w.store, 'insertChannel').mockImplementationOnce(() => { throw new Error('refused'); });
+      expect((await inject('POST', '/v1/agents/add/telegram', {})).statusCode).toBe(500);
+      expect(w.pool.list()[0]?.leasedTo).toBeUndefined();
+      expect(await w.secrets.get(ref)).toBe('pool credential');
+    } finally { await f.close(); }
+  });
+
+  it('checks a legacy house handle as well as the reference, including conflicting private owners', async () => {
+    const w = world();
+    w.agent('tenant', 'Garden');
+    w.db.exec("UPDATE agents SET owner_id = 'tenant' WHERE id = 'tenant'");
+    await w.pool.addToPool('gardenbot', 'pool value');
+    const ref = 'channel/legacy/telegram';
+    await w.secrets.put(ref, 'private value');
+    w.store.insertChannel({ id: 'chan', agentId: 'tenant', kind: 'telegram', accountId: 'GardenBot', secretRef: ref, createdAt: 'now', deepLink: 'x' });
+    const { f } = await w.routes();
+    const reveal = () => f.inject({ method: 'GET', url: '/v1/agents/tenant/bot-token', headers: { 'x-hatchabot-owner': 'tenant' } });
+    try {
+      expect((await reveal()).statusCode).toBe(403);
+      w.db.prepare("INSERT INTO telegram_pool (username, secret_ref, owner_id) VALUES ('anotherbot', ?, 'tenant')").run(ref);
+      expect((await reveal()).statusCode).toBe(403);
+    } finally { await f.close(); }
+  });
+
+  it('keeps a retired house credential under machine ownership and denies moved sources', async () => {
+    const w = world();
+    w.agent('tenant', 'Garden Log');
+    w.db.exec("UPDATE agents SET owner_id = 'tenant' WHERE id = 'tenant'");
+    await w.pool.addToPool('gardenbot', 'house credential');
+    const ref = w.pool.list()[0]!.secretRef;
+    w.store.insertChannel({ id: 'chan', agentId: 'tenant', kind: 'telegram', accountId: 'gardenbot', secretRef: ref, deepLink: 'x', createdAt: 'now' });
+    w.db.exec("UPDATE telegram_pool SET leased_to = 'tenant'");
+    await w.pool.removeFromPool('gardenbot', { leasedTo: 'tenant' });
+    const { f, inject } = await w.routes();
+    const reveal = () => f.inject({ method: 'GET', url: '/v1/agents/tenant/bot-token', headers: { 'x-hatchabot-owner': 'tenant' } });
+    try {
+      expect((await reveal()).statusCode).toBe(403);
+      expect((await inject('GET', '/v1/bots/gardenbot/token')).json().token).toBe('house credential');
+      w.db.exec("UPDATE agents SET migrated_to = 'Garden' WHERE id = 'tenant'");
+      expect((await reveal()).statusCode).toBe(409);
+      // If the move is undone, parking the bot again still returns it to the house.
+      w.db.exec("UPDATE agents SET migrated_to = NULL WHERE id = 'tenant'");
+      await w.pool.addToPool('gardenbot', 'house credential', 'tenant', { handoff: { agentId: 'tenant', secretRef: ref } });
+      expect(w.pool.list()[0]?.ownerId).toBeUndefined();
+      expect((await reveal()).statusCode).toBe(403);
+    } finally { await f.close(); }
+  });
+
+  it('rechecks orphan inventory ownership when the vault answers', async () => {
+    const w = world(), ref = 'telegram/bot/gardenbot';
+    // The inventory enumerates local keys. Pause the route's vault read while
+    // another feature claims the same legacy reference.
+    await new LocalSecretStore(w.db, Buffer.alloc(32, 7)).put(ref, 'fixture value');
+    await w.secrets.put(ref, 'fixture value');
+    const { f, inject } = await w.routes();
+    w.secrets.before = call => {
+      if (call.op === 'get' && call.ref === ref) {
+        w.db.prepare("INSERT INTO peers (id, owner_id, name, url, secret_ref, created_at) VALUES ('peer','neighbour','Garden','x',?,'now')").run(ref);
+      }
+    };
+    try {
+      const result = await inject('GET', '/v1/bots/gardenbot/token');
+      expect(result.statusCode).toBe(409);
+      expect(result.body).not.toContain('fixture value');
+    } finally { await f.close(); }
+  });
+
+  it('refuses a reveal when the source moves during the credential read', async () => {
+    const w = world();
+    w.agent('garden', 'Garden Log');
+    const ref = 'channel/garden/current';
+    await w.secrets.put(ref, 'fixture paste');
+    w.store.insertChannel({ id: 'chan', agentId: 'garden', kind: 'telegram', accountId: 'gardenbot', secretRef: ref, deepLink: 'x', createdAt: 'now' });
+    const { f, inject } = await w.routes();
+    w.secrets.before = call => {
+      if (call.op === 'get' && call.ref === ref) w.store.setAgentMigratedTo('garden', 'Peer');
+    };
+    try {
+      const result = await inject('GET', '/v1/agents/garden/bot-token');
+      expect(result.statusCode).toBe(409);
+      expect(result.body).not.toContain('fixture paste');
+    } finally { await f.close(); }
+  });
+
+  it('removes exactly the authorized spelling and refuses a changed owner', async () => {
+    const w = world();
+    for (const [u, owner] of [['gardenbot', 'neighbour'], ['GardenBot', OWNER]] as const) {
+      await w.secrets.put(u, owner);
+      w.db.prepare('INSERT INTO telegram_pool (username, secret_ref, owner_id) VALUES (?, ?, ?)').run(u, u, owner);
+    }
+    const { f, inject } = await w.routes();
+    try {
+      expect((await inject('DELETE', '/v1/pool/GardenBot')).statusCode).toBe(200);
+      expect([...w.secrets.map]).toEqual([['gardenbot', 'neighbour']]);
+      const remove = w.pool.removeFromPool.bind(w.pool);
+      vi.spyOn(w.pool, 'removeFromPool').mockImplementation((u, options) => {
+        w.db.prepare("UPDATE telegram_pool SET owner_id = 'new-owner' WHERE username = ?").run(u);
+        return remove(u, options);
+      });
+      expect((await inject('DELETE', '/v1/pool/gardenbot')).statusCode).toBe(409);
+      expect(w.pool.list()[0]?.ownerId).toBe('new-owner');
+      await w.secrets.put('updated-ref', 'new credential');
+      vi.spyOn(w.pool, 'removeFromPool').mockImplementation((u, options) => {
+        w.db.prepare('UPDATE telegram_pool SET secret_ref = ? WHERE username = ?').run('updated-ref', u);
+        return remove(u, options);
+      });
+      expect((await inject('DELETE', '/v1/pool/gardenbot')).statusCode).toBe(409);
+      expect(w.pool.list()[0]?.secretRef).toBe('updated-ref');
+      expect(await w.secrets.get('updated-ref')).toBe('new credential');
+    } finally { await f.close(); }
+  });
+
+  it.each(['insert refused', 'park refused'])('a pasted Add keeps its credential when the other Add is refused (%s)', async failure => {
+    const w = world();
+    for (const id of ['first', 'second']) {
+      w.agent(id, id);
+      w.store.setAgentState(id, 'STOPPED');
+    }
+    const token = '42:made-up-own-bot';
+    w.users.set(token, 'GardenBot');
+    const { f, channel, inject } = await w.routes();
+    const first = gate(), second = gate();
+    let secondRef: string | undefined;
+    const provision = channel.provision.bind(channel);
+    channel.provision = async req => {
+      const found = await provision(req);
+      const wait = req.agentId === 'first' ? first : second;
+      if (wait === second) secondRef = found.secretRef;
+      wait.entered();
+      await wait.opened;
+      return found;
+    };
+    const add = (id: string) => Promise.resolve(inject('POST', `/v1/agents/${id}/telegram`, { token }));
+    const refused = add('first');
+    await first.reached;
+    const accepted = add('second');
+    try {
+      await until('second Add wrote its credential or is waiting for the handle', () => secondRef || queuesForTests().waiting > 0);
+      if (failure === 'insert refused') vi.spyOn(w.store, 'insertChannel').mockImplementationOnce(() => { throw new Error('refused insert'); });
+      else {
+        w.store.setAgentState('first', 'ARCHIVED');
+        vi.spyOn(w.pool, 'addToPool').mockRejectedValueOnce(new Error('refused park'));
+      }
+      first.open();
+      expect((await refused).statusCode).toBe(failure === 'insert refused' ? 500 : 409);
+      await second.reached;
+      expect(w.store.getChannelForAgent('second')).toBeUndefined();
+      expect(await w.secrets.get(secondRef!)).toBe(token);
+      second.open();
+      expect((await accepted).statusCode).toBe(202);
+      expect(await w.secrets.get(w.store.getChannelForAgent('second')!.secretRef)).toBe(token);
+    } finally { first.open(); second.open(); await Promise.all([refused, accepted]); await f.close(); }
+  });
+
+  it('a refused insert during give-back of a pasted mixed-case bot leaves no pool credential (HB-1807)', async () => {
+    const w = world();
+    w.agent('a1', 'Meal Planner');
+    w.store.setAgentState('a1', 'STOPPED');
+    w.store.setAgentWebOnly('a1', true);
+    const token = '42:made-up-credential';
+    w.users.set(token, 'GardenBot');
+    w.db.exec(`CREATE TEMP TRIGGER refuse_park BEFORE INSERT ON telegram_pool BEGIN SELECT RAISE(ABORT, 'refused insert'); END`);
+    const { f, channel, inject } = await w.routes();
+    const provision = channel.provision.bind(channel);
+    channel.provision = async req => {
+      const bot = await provision(req);
+      // A state change persisted while the platform answered.
+      w.store.setAgentState('a1', 'ARCHIVED');
+      return bot;
+    };
+    try {
+      const reply = await inject('POST', '/v1/agents/a1/telegram', { token });
+      expect(reply.statusCode, reply.body).toBe(409);
+      expect(w.store.listEvents(['a1'], 50)).toContainEqual(expect.objectContaining({ event: 'channel.recycle_failed' }));
+      expect(w.pool.list()).toEqual([]);
+      expect([...w.secrets.map]).toEqual([]);
+    } finally { await f.close(); }
+  });
+});
 
 describe('a free bot\'s idle name queued while an agent takes it (HB-1035)', () => {
   /** A free bot still called after the agent it last served, its idle name due now. */
@@ -233,7 +625,7 @@ describe('a spare asked for while its farewell goes out (HB-1266)', () => {
   it('waits for the row of the agent it left to go too: an attach during a detach gets the bot, not "already belongs to"', async () => {
     const { w, g, release } = await sayingGoodbye();
     // The agent it left still has its row, which the detach removes once the release is done.
-    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: 'telegram/bot/mealplannerbot', deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
+    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: w.pool.list().find(b => b.username === 'mealplannerbot')!.secretRef, deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
     expect(w.pool.availableCount(OWNER)).toBe(1);
     w.store.setAgentState('a2', 'STOPPED');
     w.store.setAgentWebOnly('a2', true);
@@ -257,8 +649,8 @@ describe('a spare asked for while its farewell goes out (HB-1266)', () => {
     w.agent('a1', 'Meal Planner');
     w.agent('a2', 'Budget Tracker');
     await w.pool.addToPool('mealplannerbot', 'tok-meal', OWNER);
-    await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
-    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: 'telegram/bot/mealplannerbot', deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
+    const a1Lease = await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
+    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: a1Lease.secretRef, deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
     // The pool's clock and its waits are faked, and only the test moves them (HB-1631).
     stillClock();
     // Let go; its caller then failed before it removed the row.
@@ -418,7 +810,7 @@ describe('a restart while a farewell goes out (HB-1048 review)', () => {
       // The process ends here, the farewell on its way. The next one finishes what it began.
       clearBusy('a1');
       const next = restarted(w);
-      await resumeOperations({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: next.channel, providerForHost: () => provider, sleep: async () => {} });
+      await resumeOperations({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: next.channel, providerForHost: () => provider, sleep: async () => {} });
       expect(w.store.listOperations(['a1'])[0]).toMatchObject({ kind: 'archive', status: 'succeeded' });
       expect(w.store.getAgent('a1')?.state).toBe('ARCHIVED');
       expect(w.store.getChannelForAgent('a1')).toBeUndefined();
@@ -468,7 +860,7 @@ describe('a release run again after a restart (HB-1267)', () => {
 
   it('Delete pressed again after a restart cut its farewell off tells only those it had not told', async () => {
     const w = await leased();
-    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: 'telegram/bot/mealplannerbot', deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
+    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: w.pool.list().find(b => b.username === 'mealplannerbot')!.secretRef, deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
     const first = await w.routes();
     // The first is told; the process ends while the second's goodbye is on its way.
     const g = w.hold('sendMessage', 'tok-meal', '9002');
@@ -524,13 +916,13 @@ describe('a bot a restart left free in the pool while its agent\'s row still nam
     w.agent('a2', 'Budget Tracker');
     w.agent('a3', 'Garden Log');
     await w.pool.addToPool('mealplannerbot', 'tok-meal', OWNER);
-    await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
-    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: 'telegram/bot/mealplannerbot', deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
+    const a1Lease = await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
+    w.store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'mealplannerbot', secretRef: a1Lease.secretRef, deepLink: 'https://t.me/mealplannerbot', createdAt: 'now' });
     w.store.insertMembership({ id: 'm1', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active', channelUserId: '9001' });
     // The third agent on a spare of its own, with someone on it.
     await w.pool.addToPool('gardenlogbot', 'tok-garden', OWNER);
-    await w.pool.provision({ agentId: 'a3', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER });
-    w.store.insertChannel({ id: 'c3', agentId: 'a3', kind: 'telegram', accountId: 'gardenlogbot', secretRef: 'telegram/bot/gardenlogbot', deepLink: 'https://t.me/gardenlogbot', createdAt: 'now' });
+    const a3Lease = await w.pool.provision({ agentId: 'a3', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER });
+    w.store.insertChannel({ id: 'c3', agentId: 'a3', kind: 'telegram', accountId: 'gardenlogbot', secretRef: a3Lease.secretRef, deepLink: 'https://t.me/gardenlogbot', createdAt: 'now' });
     w.store.insertMembership({ id: 'm3', agentId: 'a3', userId: OWNER, role: 'owner', status: 'active', channelUserId: '9003' });
     // The second, web-only, adds Telegram.
     w.store.setAgentState('a2', 'STOPPED');
@@ -554,7 +946,7 @@ describe('a bot a restart left free in the pool while its agent\'s row still nam
       expect(w.sent.slice(sentBefore)).toEqual([]);
       expect(pool.list().find((b) => b.username === 'mealplannerbot')?.leasedTo).toBeUndefined();
       expect(pool.list().find((b) => b.username === 'gardenlogbot')?.leasedTo).toBe('a3');
-      expect(w.secrets.map.get('telegram/bot/mealplannerbot')).toBe('tok-meal');
+      expect(w.secrets.map.get(a1Lease.secretRef)).toBe('tok-meal');
       expect(pool.pendingName('mealplannerbot')?.name).not.toBe(IDLE);
     };
     return { w, pool, f, inject, untouched };
@@ -610,8 +1002,8 @@ describe('a bot a restart left free in the pool while its agent\'s row still nam
     w.agent('a2', 'Budget Tracker');
     w.agent('a4', 'Soccer Schedule');
     await w.pool.addToPool('gardenlogbot', 'tok-garden', OWNER);
-    await w.pool.provision({ agentId: 'a3', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER });
-    w.store.insertChannel({ id: 'c3', agentId: 'a3', kind: 'telegram', accountId: 'gardenlogbot', secretRef: 'telegram/bot/gardenlogbot', deepLink: 'https://t.me/gardenlogbot', createdAt: 'now' });
+    const a3Lease = await w.pool.provision({ agentId: 'a3', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER });
+    w.store.insertChannel({ id: 'c3', agentId: 'a3', kind: 'telegram', accountId: 'gardenlogbot', secretRef: a3Lease.secretRef, deepLink: 'https://t.me/gardenlogbot', createdAt: 'now' });
     w.store.insertMembership({ id: 'm3', agentId: 'a3', userId: OWNER, role: 'owner', status: 'active', channelUserId: '9003' });
     w.store.setAgentState('a2', 'STOPPED');
     w.store.setAgentWebOnly('a2', true);
@@ -687,14 +1079,82 @@ describe('a bot found to be another agent\'s after it was leased (HB-1263 review
     expect(failed.agent.stateReason ?? '').not.toMatch(/Soccer Schedule/);
   });
 
+  it('Change bot preserves the current pasted token if both parking and the replacement insert fail', async () => {
+    const w = world();
+    w.agent('a1', 'Garden Log');
+    w.store.setAgentState('a1', 'STOPPED');
+    const secretRef = 'telegram/bot/ownbot';
+    await w.secrets.put(secretRef, 'garden credential');
+    w.store.insertChannel({ id: 'current', agentId: 'a1', kind: 'telegram', accountId: 'ownbot', secretRef, deepLink: 'x', createdAt: 'now' });
+    await w.pool.addToPool('pantrybot', 'pantry credential', OWNER);
+    w.db.exec("CREATE TRIGGER refuse_park BEFORE INSERT ON telegram_pool BEGIN SELECT RAISE(ABORT, 'refused park'); END");
+    const { f, inject } = await w.routes();
+    try {
+      vi.spyOn(w.store, 'replaceChannelRow').mockImplementationOnce(() => { throw new Error('replacement refused'); });
+      expect((await inject('POST', '/v1/agents/a1/channel/swap', {})).statusCode).toBe(500);
+      expect(await w.secrets.get(w.store.getChannelForAgent('a1')!.secretRef)).toBe('garden credential');
+      await w.pool.settleDeletedLeases();
+      expect((await inject('POST', '/v1/agents/a1/channel/swap', {})).statusCode).toBe(200);
+      expect(w.store.getChannelForAgent('a1')?.accountId).toBe('pantrybot');
+      expect(w.secrets.map.has(secretRef)).toBe(false);
+    } finally { await f.close(); }
+  });
+
+  it.each(['manual', 'lease', 'new reference', 'failed stop'])('Change bot refuses a lost %s claim under the replacement lock', async source => {
+    const w = world();
+    w.agent('a1', 'Garden Log');
+    await w.pool.addToPool('gardenbot', 'old token', OWNER);
+    const old = await w.pool.provision({ agentId: 'a1', agentName: 'Garden', slug: 'garden', ownerId: OWNER });
+    w.store.insertChannel({ ...old, kind: 'telegram', id: 'old', agentId: 'a1', createdAt: 'now' });
+    await w.pool.addToPool('pantrybot', 'spare token', OWNER);
+    const { f, inject, channel, provider } = await w.routes();
+    if (source === 'manual') await channel.manual.submitToken('a1', 'manual value', 'FreshBot');
+    const provision = channel.provision.bind(channel);
+    let competingRef: string | undefined;
+    vi.spyOn(channel, 'provision').mockImplementation(async req => {
+      const made = await provision(req);
+      if (source === 'manual') {
+        await w.pool.addToPool('FreshBot', 'neighbour value', 'neighbour');
+        competingRef = w.pool.list().find(r => r.username === 'freshbot')!.secretRef;
+      } else if (source === 'new reference') {
+        competingRef = 'channel/replacement/telegram';
+        await w.secrets.put(competingRef, 'neighbour value');
+        w.db.prepare('UPDATE telegram_pool SET secret_ref = ? WHERE username = ?').run(competingRef, made.accountId);
+      } else if (source === 'failed stop') {
+        w.db.prepare('DELETE FROM telegram_pool WHERE username = ?').run(made.accountId);
+        w.db.prepare("INSERT INTO peers (id, owner_id, name, url, secret_ref, created_at) VALUES ('p','other','Peer','x',?,'now')").run(made.secretRef);
+        vi.spyOn(provider, 'stop').mockRejectedValue(new Error('offline'));
+        vi.spyOn(provider, 'status').mockResolvedValue({ phase: 'running', healthy: true });
+      } else {
+        // The previously granted lease no longer exists.
+        await w.pool.removeFromPool(made.accountId, { leasedTo: 'a1' });
+      }
+      return made;
+    });
+    try {
+      const result = await inject('POST', '/v1/agents/a1/channel/swap');
+      expect(result.statusCode, result.body).toBe(409);
+      expect(w.store.getChannelForAgent('a1')?.id).toBe('old');
+      expect(await w.secrets.get(old.secretRef)).toBe('old token');
+      expect(w.pool.list().find(r => r.username === 'gardenbot')?.leasedTo).toBe('a1');
+      if (source === 'new reference') expect(w.pool.list().find(r => r.username === 'pantrybot')?.leasedTo).toBe('a1');
+      if (source === 'failed stop') {
+        expect(result.json().error).toMatch(/would not stop/);
+        expect(await w.secrets.get('telegram/bot/pantrybot')).toBe('spare token');
+      }
+      if (competingRef) expect(await w.secrets.get(competingRef)).toBe('neighbour value');
+      expect([...w.secrets.map.values()]).not.toContain('manual value');
+    } finally { await f.close(); }
+  });
+
   it('a Change bot whose pasted token is another agent\'s bot leaves that agent\'s stored token alone', async () => {
     const w = world();
     w.agent('a4', 'Soccer Schedule');
     w.agent('a3', 'Garden Log');
     await w.pool.addToPool('sparebot', 'tok-spare', OWNER);
     await w.pool.addToPool('gardenlogbot', 'tok-garden', OWNER);
-    await w.pool.provision({ agentId: 'a3', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER });
-    w.store.insertChannel({ id: 'c3', agentId: 'a3', kind: 'telegram', accountId: 'gardenlogbot', secretRef: 'telegram/bot/gardenlogbot', deepLink: 'https://t.me/gardenlogbot', createdAt: 'now' });
+    const a3Lease = await w.pool.provision({ agentId: 'a3', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER });
+    w.store.insertChannel({ id: 'c3', agentId: 'a3', kind: 'telegram', accountId: 'gardenlogbot', secretRef: a3Lease.secretRef, deepLink: 'https://t.me/gardenlogbot', createdAt: 'now' });
     // The fourth agent is on a pasted bot of its own, its token stored under the bot's name.
     await w.secrets.put('telegram/bot/ownbot', 'tok-own');
     w.store.insertChannel({ id: 'c4', agentId: 'a4', kind: 'telegram', accountId: 'ownbot', secretRef: 'telegram/bot/ownbot', deepLink: 'https://t.me/ownbot', createdAt: 'now' });
@@ -712,6 +1172,116 @@ describe('a bot found to be another agent\'s after it was leased (HB-1263 review
   });
 });
 
+describe('a restart after a Telegram lease and before its channel row (HB-1791)', () => {
+  async function restarted(w: ReturnType<typeof world>, image: Buffer) {
+    const db = new Database(image);
+    onTestFinished(() => { db.close(); });
+    const store = new Store(db);
+    const log = vi.fn(), fetchImpl = vi.fn(w.fetchImpl);
+    const pool = new TelegramPoolProvisioner(db, w.secrets, { fetchImpl, log });
+    await pool.settleDeletedLeases();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(pool.list().find(b => b.username === 'pantrybot')?.leasedTo).toBeUndefined();
+    expect(log).toHaveBeenCalledWith('pool.unused_leases_returned', { count: 1 });
+    expect(pool.priorChatIds('pantrybot')).toEqual(['501']);
+    expect(pool.pendingName('pantrybot')?.name).toBe(IDLE);
+    expect(pool.availableCount(OWNER)).toBe(1);
+    log.mockClear();
+    await pool.settleDeletedLeases();
+    expect(log).not.toHaveBeenCalledWith('pool.unused_leases_returned', expect.anything());
+    return { store, pool };
+  }
+
+  it.each([false, true])('Change bot interrupted before replacement returns the fresh lease only with no earlier export (earlier export: %s)', async exported => {
+    const w = world();
+    w.agent('a1', 'Meal Planner');
+    w.store.setAgentState('a1', 'STOPPED');
+    if (exported) {
+      await w.pool.addToPool('pantrybot', 'pantry credential', OWNER);
+      const first = await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
+      w.store.insertChannel({ ...first, kind: 'telegram', id: 'first-channel', agentId: 'a1', createdAt: '2025-11-01' });
+      w.store.setAgentExportedAt('a1', '2025-12-01T00:00:00.000Z');
+      await w.pool.release('pantrybot', { reason: 'swapped', agentId: 'a1' });
+      w.store.deleteChannelForAgent('a1');
+    }
+    await w.pool.addToPool('gardenbot', 'garden credential', OWNER);
+    const old = await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
+    w.store.insertChannel({ ...old, accountId: 'GardenBot', kind: 'telegram', id: 'c1', agentId: 'a1', createdAt: '2026-01-01T00:00:00.000Z' });
+    if (exported) {
+      // The earlier download contained PantryBot. The latest download contains GardenBot.
+      w.store.setAgentExportedAt('a1', '2026-02-01T00:00:00.000Z');
+    }
+    if (!exported) await w.pool.addToPool('pantrybot', 'pantry credential', OWNER);
+    w.db.prepare('UPDATE telegram_pool SET prior_chat_ids = ? WHERE username = ?').run('["501"]', 'pantrybot');
+    const { f, channel, inject } = await w.routes();
+    let beforeReplace: Buffer | undefined;
+    const provision = channel.provision.bind(channel);
+    channel.provision = async req => {
+      const result = await provision(req);
+      beforeReplace = w.db.serialize();
+      return result;
+    };
+    try {
+      const reply = await inject('POST', '/v1/agents/a1/channel/swap', {});
+      expect(reply.statusCode, reply.body).toBe(200);
+    } finally { await f.close(); }
+    if (exported) {
+      const db = new Database(beforeReplace!);
+      try {
+        const pool = new TelegramPoolProvisioner(db, w.secrets);
+        await pool.settleDeletedLeases();
+        expect(pool.list().map(b => b.leasedTo)).toEqual(['a1', 'a1']);
+      } finally { db.close(); }
+      return;
+    }
+    const { store, pool } = await restarted(w, beforeReplace!);
+    expect(store.getChannelForAgent('a1')?.accountId).toBe('GardenBot');
+    expect(pool.list().find(b => b.username === 'gardenbot')?.leasedTo).toBe('a1');
+  });
+
+  it.each(['timestamp', 'operation', 'cleared timestamp', 'pruned operation'])('keeps an interrupted Add after a web-only export (%s)', async evidence => {
+    const w = world();
+    w.agent('a1', 'Meal Planner');
+    w.store.setAgentState('a1', 'STOPPED');
+    w.store.setAgentWebOnly('a1', true);
+    if (evidence.includes('timestamp')) {
+      w.store.setAgentExportedAt('a1', '2026-01-01');
+      if (evidence === 'cleared timestamp') w.store.setAgentExportedAt('a1', null);
+    } else {
+      w.db.exec(`INSERT INTO operations(id,kind,agent_id,status,params,updated_at,requested_at,boot_id)
+        VALUES ('web-export','export','a1','succeeded','{}','2026-01-01','2026-01-01','old')`);
+      if (evidence === 'pruned operation') w.db.exec("DELETE FROM operations WHERE id = 'web-export'");
+    }
+    await w.pool.addToPool('pantrybot', 'pantry credential', OWNER);
+    await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
+    const db = new Database(w.db.serialize());
+    try {
+      const pool = new TelegramPoolProvisioner(db, w.secrets);
+      await pool.settleDeletedLeases();
+      expect(pool.list()[0]?.leasedTo).toBe('a1');
+    } finally { db.close(); }
+  });
+
+  it('Add interrupted after the old attach leased outside the lock and an archive completed with no Telegram row', async () => {
+    const w = world();
+    w.agent('a1', 'Meal Planner');
+    w.store.setAgentState('a1', 'STOPPED');
+    await w.pool.addToPool('pantrybot', 'pantry credential', OWNER);
+    w.db.prepare('UPDATE telegram_pool SET prior_chat_ids = ? WHERE username = ?').run('["501"]', 'pantrybot');
+    await w.pool.provision({ agentId: 'a1', agentName: 'Meal Planner', slug: 'meal', ownerId: OWNER });
+    const { f, inject } = await w.routes();
+    try {
+      const reply = await inject('POST', '/v1/agents/a1/archive', {});
+      expect(reply.statusCode, reply.body).toBe(200);
+    } finally { await f.close(); }
+    expect(w.pool.list()[0]?.leasedTo).toBe('a1');
+    const { store, pool } = await restarted(w, w.db.serialize());
+    expect(store.getAgent('a1')?.state).toBe('ARCHIVED');
+    expect(store.getChannelForAgent('a1')).toBeUndefined();
+    expect((await pool.provision({ agentId: 'next', agentName: 'Garden Log', slug: 'garden', ownerId: OWNER })).accountId).toBe('pantrybot');
+  });
+});
+
 describe('two Telegram attaches of one agent at once (HB-1263)', () => {
   /** A web-only agent and one spare whose naming (getMe) Telegram holds. */
   const attaching = async () => {
@@ -724,87 +1294,72 @@ describe('two Telegram attaches of one agent at once (HB-1263)', () => {
     return w;
   };
 
-  it('a spare found by one, while a pasted token connected first, goes back to the pool', async () => {
+  it('holds the agent from its first pool lease through the channel insert (HB-1791)', async () => {
     const w = await attaching();
     const token = '42:made-up-own-bot';
     w.users.set(token, 'ownbot');
-    // The token box's check asks the Telegram the routes are handed (HB-1447): the fake, never the global fetch.
     const { f, inject } = await w.routes();
+    const provision = w.pool.provision.bind(w.pool);
+    let heldAtLease = false;
+    w.pool.provision = req => { heldAtLease = isBusy(req.agentId); return provision(req); };
+    const g = w.hold('getMe', 'tok-meal');
+    const fromPool = Promise.resolve(inject('POST', '/v1/agents/a1/telegram', {}));
     try {
-      const g = w.hold('getMe', 'tok-meal');
-      const fromPool = Promise.resolve(inject('POST', '/v1/agents/a1/telegram', {}));
       await g.reached;
-      const pasted = await inject('POST', '/v1/agents/a1/telegram', { token });
-      expect(pasted.statusCode, pasted.body).toBe(202);
-      g.open();
-      const r = await fromPool;
-      expect(r.statusCode, r.body).toBe(409);
-      expect(r.json().error).toMatch(/already has a Telegram bot/);
-      expect(w.store.getChannelForAgent('a1')?.accountId).toBe('ownbot');
-      // The spare is free again and counted, not leased to an agent with no row on it.
-      expect(w.pool.list()).toEqual([expect.objectContaining({ username: 'mealplannerbot', leasedTo: undefined })]);
-      expect(w.pool.availableCount(OWNER)).toBe(1);
-    } finally { await f.close(); }
-  });
-
-  it('two from the pool find one lease: the second is told it has one, and the bot stays the first one\'s', async () => {
-    const w = await attaching();
-    const { f, inject } = await w.routes();
-    try {
-      const g = w.hold('getMe', 'tok-meal');
-      const first = Promise.resolve(inject('POST', '/v1/agents/a1/telegram', {}));
-      await g.reached;
-      g.open();
-      const [a, b] = await Promise.all([first, inject('POST', '/v1/agents/a1/telegram', {})]);
-      expect([a.statusCode, b.statusCode].sort()).toEqual([202, 409]);
-      expect(w.store.getChannelForAgent('a1')?.accountId).toBe('mealplannerbot');
-      expect(w.pool.list()).toEqual([expect.objectContaining({ username: 'mealplannerbot', leasedTo: 'a1' })]);
-    } finally { await f.close(); }
-  });
-
-  it('one that goes on after the other, refused as busy, gave the spare back is refused too: no row names a free bot', async () => {
-    const w = await attaching();
-    // The second attach's look at the pool waits for a gate, so another change can take the agent after its first checks.
-    const lease = w.pool.provision.bind(w.pool);
-    const g2 = gate();
-    let leases = 0;
-    w.pool.provision = async (req) => { if (++leases === 2) { g2.entered(); await g2.opened; } return lease(req); };
-    const { f, inject } = await w.routes();
-    try {
-      // The first takes the lease; naming the bot waits on Telegram.
-      const g = w.hold('getMe', 'tok-meal');
-      const first = Promise.resolve(inject('POST', '/v1/agents/a1/telegram', {}));
-      await g.reached;
-      // A second attach finds the same lease; another change takes the agent meanwhile, so it is refused, giving the spare back.
-      const secondAsked = Promise.resolve(inject('POST', '/v1/agents/a1/telegram', {}));
-      await g2.reached;
-      markBusy('a1');
-      try {
-        g2.open();
-        const second = await secondAsked;
-        expect(second.statusCode, second.body).toBe(409);
-      } finally { clearBusy('a1'); }
-      expect(w.pool.list()).toEqual([expect.objectContaining({ username: 'mealplannerbot', leasedTo: undefined })]);
-      // The change is over; the first goes on.
-      g.open();
-      const r = await first;
-      expect(r.statusCode, r.body).toBe(409);
-      expect(r.json().error).toMatch(/went back to the pool while it was being connected/);
+      expect(heldAtLease).toBe(true);
       expect(w.store.getChannelForAgent('a1')).toBeUndefined();
-      expect(w.pool.list()).toEqual([expect.objectContaining({ username: 'mealplannerbot', leasedTo: undefined })]);
-      // Named for a1 by the first lease, its idle name is queued again.
-      expect(w.pool.pendingName('mealplannerbot')?.name).toBe(IDLE);
-      // Tried again, it is connected, on a lease of its own.
-      const again = await inject('POST', '/v1/agents/a1/telegram', {});
-      expect(again.statusCode, again.body).toBe(202);
+      expect(w.pool.list()[0]?.leasedTo).toBe('a1');
+      const pasted = await inject('POST', '/v1/agents/a1/telegram', { token });
+      expect(pasted.statusCode, pasted.body).toBe(409);
+      const archive = await inject('POST', '/v1/agents/a1/archive', {});
+      expect([archive.statusCode, archive.json().error]).toEqual([409, 'Another operation is already running on this agent.']);
+      // Bulk actions reads the current channels and calls the individual detach routes.
+      w.store.insertChannel({ id: 'attached-app', agentId: 'a1', kind: 'discord', accountId: 'garden-app',
+        secretRef: 'channel/a1/discord', deepLink: 'x', createdAt: 'now' });
+      const api = vi.fn(async (path: string, init?: { method: string }) => {
+        const reply = await inject(init?.method ?? 'GET', path);
+        const data = reply.json();
+        if (reply.statusCode >= 400) throw Object.assign(new Error(data.error), { status: reply.statusCode, data });
+        return data;
+      });
+      const detach = runInNewContext(readFileSync(new URL('../web/app/bulk.js', import.meta.url), 'utf8') + '\nfaDetachApps', {
+        registerActions() {}, api, V2_CHAN_LABEL: { discord: 'Discord' }, reasonFor: (name: string, e: Error | string) => `${name}: ${e instanceof Error ? e.message : e}`,
+      });
+      const reasons: string[] = [];
+      expect(await detach(w.store.getAgent('a1'), 'telegram', reasons)).toBe('skipped');
+      expect(await detach(w.store.getAgent('a1'), 'all', reasons)).toBe('busy');
+      expect(reasons.join(' ')).toContain('busy with another change');
+      expect(api.mock.calls.filter(([, init]) => init?.method === 'DELETE').map(([path]) => path)).toEqual(['/v1/agents/a1/channels/discord']);
+      expect(w.store.getChannelForAgent('a1', 'discord')?.id).toBe('attached-app');
+      g.open();
+      expect((await fromPool).statusCode).toBe(202);
       expect(w.store.getChannelForAgent('a1')?.accountId).toBe('mealplannerbot');
-      expect(w.pool.list()).toEqual([expect.objectContaining({ username: 'mealplannerbot', leasedTo: 'a1' })]);
-    } finally { await f.close(); }
+      expect(w.pool.list()[0]?.leasedTo).toBe('a1');
+    } finally { g.open(); await fromPool; await f.close(); }
+  });
+
+  it('two adds from the pool contend for the reservation before a second lease is taken', async () => {
+    const w = await attaching();
+    const { f, inject } = await w.routes();
+    const g = w.hold('getMe', 'tok-meal');
+    const lease = vi.spyOn(w.pool, 'provision');
+    const first = Promise.resolve(inject('POST', '/v1/agents/a1/telegram', {}));
+    try {
+      await g.reached;
+      const second = await inject('POST', '/v1/agents/a1/telegram', {});
+      expect(second.statusCode, second.body).toBe(409);
+      expect(lease).toHaveBeenCalledTimes(1);
+      expect(w.pool.list()[0]?.leasedTo).toBe('a1');
+      g.open();
+      expect((await first).statusCode).toBe(202);
+      expect(w.store.getChannelForAgent('a1')?.accountId).toBe('mealplannerbot');
+      expect(w.pool.list()[0]?.leasedTo).toBe('a1');
+    } finally { g.open(); await first; await f.close(); }
   });
 });
 
 describe('adding a spare Telegram bot to an agent that becomes busy meanwhile (HB-1131)', () => {
-  it('the attach refused as busy gives the spare back: no channel, and the pool counts it again', async () => {
+  it('a busy agent takes no spare and can attach once the reservation is free', async () => {
     const w = world();
     w.agent('a1', 'Meal Planner');
     w.store.setAgentState('a1', 'STOPPED');
@@ -813,17 +1368,11 @@ describe('adding a spare Telegram bot to an agent that becomes busy meanwhile (H
     await w.pool.addToPool('mealplannerbot', 'tok-meal', OWNER);
     const { f, inject } = await w.routes();
     try {
-      // The lease is taken; naming the bot waits on Telegram.
-      const g = w.hold('getMe', 'tok-meal');
-      const attach = Promise.resolve(inject('POST', '/v1/agents/a1/telegram', {}));
-      await g.reached;
-      // Another change takes the agent meanwhile (a rebuild, a move).
-      markBusy('a1');
+      const release = markBusy('a1');
       try {
-        g.open();
-        const r = await attach;
+        const r = await inject('POST', '/v1/agents/a1/telegram', {});
         expect(r.statusCode, r.body).toBe(409);
-      } finally { clearBusy('a1'); }
+      } finally { release(); }
       expect(w.store.getChannelForAgent('a1')).toBeUndefined();
       expect(w.pool.list()).toEqual([expect.objectContaining({ username: 'mealplannerbot', leasedTo: undefined })]);
       expect(w.pool.availableCount(OWNER)).toBe(1);
@@ -834,7 +1383,7 @@ describe('adding a spare Telegram bot to an agent that becomes busy meanwhile (H
     } finally { await f.close(); }
   });
 
-  for (const meanwhile of ['busy', 'archived'] as const) {
+  for (const meanwhile of ['insert refused', 'archived'] as const) {
     it(`a spare given back (the agent ${meanwhile} meanwhile) keeps the chats it had, for the next lease to tell (HB-1131 review)`, async () => {
       const w = world();
       w.agent('a1', 'Meal Planner');
@@ -845,29 +1394,27 @@ describe('adding a spare Telegram bot to an agent that becomes busy meanwhile (H
       w.store.insertMembership({ id: 'm1', agentId: 'a1', userId: OWNER, role: 'owner', status: 'active', channelUserId: '9001' });
       await w.pool.addToPool('mealplannerbot', 'tok-meal', OWNER);
       // Whom the bot served before.
-      w.db.prepare(`UPDATE telegram_pool SET prior_chat_ids = ? WHERE username = ?`).run(JSON.stringify(['5550001']), 'mealplannerbot');
+      w.db.prepare(`UPDATE telegram_pool SET prior_chat_ids = ? WHERE username = ?`).run(JSON.stringify(['501']), 'mealplannerbot');
       const { f, inject } = await w.routes();
       try {
         const g = w.hold('getMe', 'tok-meal');
         const attach = Promise.resolve(inject('POST', '/v1/agents/a1/telegram', {}));
         await g.reached;
-        if (meanwhile === 'busy') markBusy('a1');
+        if (meanwhile === 'insert refused') vi.spyOn(w.store, 'insertChannel').mockImplementationOnce(() => { throw new Error('refused insert'); });
         else w.store.setAgentState('a1', 'ARCHIVED');
-        try {
-          g.open();
-          const r = await attach;
-          expect(r.statusCode, r.body).toBe(409);
-        } finally { clearBusy('a1'); }
+        g.open();
+        const r = await attach;
+        expect(r.statusCode, r.body).toBe(meanwhile === 'archived' ? 409 : 500);
       } finally { await f.close(); }
       expect(w.pool.list()).toEqual([expect.objectContaining({ username: 'mealplannerbot', leasedTo: undefined })]);
-      expect(w.pool.priorChatIds('mealplannerbot')).toEqual(['5550001']);
+      expect(w.pool.priorChatIds('mealplannerbot')).toEqual(['501']);
       // The lease named it for the refused agent: the idle name is queued again.
       expect(w.pool.pendingName('mealplannerbot')?.name).toBe(IDLE);
       // The next agent's notice goes to the bot's own chats, not the refused agent's people.
       const before = w.sent.length;
       await w.pool.provision({ agentId: 'a2', agentName: 'Budget Tracker', slug: 'budget', ownerId: OWNER });
       const told = w.sent.slice(before).filter(([, , text]) => /this bot is now "Budget Tracker"/.test(text)).map(([, chat]) => chat);
-      expect(told).toEqual(['5550001']);
+      expect(told).toEqual(['501']);
     });
   }
 

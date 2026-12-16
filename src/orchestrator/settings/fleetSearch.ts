@@ -1,9 +1,9 @@
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import { SecretNotFoundError, type SecretStore } from '../../secrets/secretStore.js';
+import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { SEARCH_KEY_REF } from './fleetKeys.js';
+import { currentSearchKey, SEARCH_KEY_REF } from './fleetKeys.js';
 import { OPS_AGENT_SEARCHES, OWN_BRAVE, ownSearchKey, readSearchPrice, saveSearchPrice, SEARCH_CHECKS, searchUsageReport, type SearchPrice, type SearchUsageReport } from './searchUsage.js';
 import { AGENT_SEARCH_TEST_ARGV, createSearchWatch, gatewaySearchShell, readAgentSearchTest, readGatewaySearchTest, type AgentSearchTest, type SearchWatch, type WebSearchState } from './webSearch.js';
 
@@ -64,7 +64,7 @@ export function createFleetSearch(deps: FleetSearchDeps): FleetSearch {
   const { store, secrets, providerFor, trace } = deps;
   const searchWatch = createSearchWatch({
     store,
-    braveKey: () => secrets.get(SEARCH_KEY_REF).catch((err) => { if (err instanceof SecretNotFoundError) return undefined; throw err; }),
+    braveKey: () => currentSearchKey(secrets),
     providerFor,
     isBusy: deps.isBusy,
     notify: deps.notify,

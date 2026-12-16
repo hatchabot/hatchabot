@@ -1,6 +1,7 @@
+import { routeFactoryStartup } from './bootFactories.js';
 import { createPublicAccessRecord, registerPublicAccess } from './publicAccess.js';
 import { envSettings } from '../config/envCatalog.js';
-import { withRouteShutdown } from './appShutdown.js';
+import { withSignInAdmission, withRouteShutdown } from './appShutdown.js';
 import type { AppShutdown } from '../util/appShutdown.js';
 import { hostGit } from '../orchestrator/apps/apps.js';
 import { claudePlanAllowed } from '../config/claudePlan.js';
@@ -17,7 +18,6 @@ import { localAccountsForMode, loopbackIsRemote, registerAuth, registerSignInPre
 import { proxyListenerState, proxyPort } from './proxyListener.js';
 import { APP_VERSION } from '../domain/appVersion.js';
 import { createPageScripts, registerJoinPage, registerPageFiles, registerPageRoutes } from './machine/pageRoutes.js';
-import { isBusy } from '../orchestrator/coordination/busy.js';
 import { UP_TRIES, upEveryMs, type UpWait } from '../orchestrator/coordination/afterRestart.js';
 import { cappedModelOf, syncContextCap } from '../orchestrator/memory/compaction.js';
 import { iconCompleterFor } from './ops/mgmtLlm.js';
@@ -75,7 +75,7 @@ import { createSecurity } from '../orchestrator/accounts/security.js';
 import { createIdentityVerifier } from './signIn/identity.js';
 import { createAccounts } from '../orchestrator/accounts/accounts.js';
 import { createMachineSettings } from '../orchestrator/settings/machineSettings.js';
-import { createAgentSettings, createSettingsWait } from '../orchestrator/lifecycle/agentSettings.js';
+import { createSettingsWait } from '../orchestrator/lifecycle/agentSettings.js';
 import { createAgentRecords, createRecordActivity } from '../orchestrator/lifecycle/agentRecords.js';
 import { createBrowserSweep } from '../orchestrator/console/agentBrowsers.js';
 import { createPower } from '../orchestrator/lifecycle/power.js';
@@ -96,20 +96,17 @@ import { createMemorySearch, type MemorySearch } from '../orchestrator/memorySea
 import { createAppsAndSources } from '../orchestrator/apps/appsAndSources.js';
 import { createChatConnectors } from '../orchestrator/channels/chatBots.js';
 import { createChannels } from '../orchestrator/channels/channels.js';
-import { createBackups } from '../orchestrator/backups/backups.js';
 import { createConsoleSessionEvents } from './console/consoleSessionEvents.js';
 import { createConsoles } from '../orchestrator/console/consoles.js';
 import { createMembersAndInvites } from '../orchestrator/members/membersAndInvites.js';
 import { resumeFirstContacts } from '../orchestrator/members/claim.js';
 import { registerBrowserRoutes } from './console/browserRoutes.js';
 import { createConsoleSessionReaders, consoleSessionWatch, registerConsoleRoutes } from './console/consoleRoutes.js';
-import { createMachines } from '../orchestrator/machines/machines.js';
 import { createRouteHostProviders, createRuntimeEventLog, hostRemovalRefusal } from '../orchestrator/machines/hostProviders.js';
 import { registerMemberRoutes } from './chat/memberRoutes.js';
 import { createUsageAndBudgets } from '../orchestrator/usage/usageAndBudgets.js';
 import { createSchedules } from '../orchestrator/schedules/schedules.js';
 import { registerScheduleRoutes } from './data/scheduleRoutes.js';
-import { createConnectionsAndAccess } from '../orchestrator/google/connectionsAndAccess.js';
 import { createProblemReports } from '../orchestrator/diagnostics/problemReports.js';
 import { createHealthChecks } from '../orchestrator/health/healthChecks.js';
 import { createHatchabotAgent, createOpsTurns, unjailedOpsAllowed } from '../orchestrator/ops/hatchabotAgent.js';
@@ -122,10 +119,11 @@ import { tellOwner } from '../channels/notify.js';
 
 /** The largest file (or folder as .tar.gz) that moves through an agent's Files tab, either way. */
 const FILE_MAX_BYTES = Math.max(1, Number(process.env.HATCHABOT_FILE_MAX_MB ?? 512)) * 1024 * 1024;
-import { createAgentBusy } from '../orchestrator/lifecycle/agentBusy.js';
+import { createHibernationCheck, reservationBlocksWork } from '../orchestrator/coordination/agentWork.js';
 import { createHibernation, type Hibernation } from '../orchestrator/lifecycle/hibernation.js';
 import { createBootPinSweep } from '../orchestrator/sources/runtimePins.js';
 import { createOperationsResume } from '../orchestrator/lifecycle/operationsResume.js';
+import { registerOwnerReplies } from './ownerReplies.js';
 import { createAgentChecks } from './agentChecks.js';
 import { createRequestHolds, registerRequestHolds } from './requestHolds.js';
 import { createOperationReplies } from './operationReplies.js';
@@ -146,7 +144,9 @@ type Later = {
   opsDoor: OpsListener;
 };
 
-function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppShutdown) {
+function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppShutdown,
+  factoryStartup: ReturnType<typeof routeFactoryStartup>) {
+  const { createAgentSettings, createBackups, createMachines, createConnectionsAndAccess } = factoryStartup;
   const { store, secrets } = deps;
   const sessions = deps.sessions ?? {};
   const { throttle } = sessions.publicAccess ?? { throttle: { throttled, noteFailure } };
@@ -202,13 +202,13 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   // who may see or change the agent, gone, moved away, under a long
   // operation, busy, or not running.
   const checks = createAgentChecks({ store, isArchiving });
-  const { ownedAgent, visibleAgent, agentGone, ownsLocalHost, movedAway, operationRefuses, busyNow, heldOnDocker, runningAgent } = checks;
+  const { ownedAgent, visibleAgent, agentGone, ownsLocalHost, movedAway, operationRefuses, refuseAgentWork, heldOnDocker, runningAgent } = checks;
   const browsers = createBrowserSweep({ store, providerFor, trace, warn: (detail, msg) => { app.log.warn(detail, msg); } });
   const lifecycleStop = createLifecycleStop();
   shutdown.stopServices({ lifecycle: lifecycleStop });
   const { queue, rebuilds } = buildRebuildServices({
     lifecycleStop, shutdown, store, operations, secrets, providerFor, trace, channel: deps.channel, deleting: (id) => activity.isDeleting(id),
-    browsersNow: (id) => browsers.browsersNow(id), runPendingApp: (id) => later.runPendingApp(id),
+    browsersNow: (id) => browsers.browsersNow(id), runPendingApp: (id, opts) => later.runPendingApp(id, opts),
     activityEvidence: (a) => activityEvidence(a), embedder: () => later.memorySearch.forProvision, opsDoor: opsDoorForBuilds,
     switchPendingFor: (a) => later.memorySearch.switchPendingFor(a), sweepEveryMs: intervals.rebuild,
     warn: (detail, msg) => { app.log.warn(detail, msg); }, logError: (detail, msg) => { app.log.error(detail, msg); },
@@ -256,6 +256,8 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     limitsCheck: (opts) => later.startEffects.limitsCheck(opts),
     syncConsoleWhenUp: (id) => later.startEffects.syncConsoleWhenUp(id),
     connSyncDeps: (hostId) => later.startEffects.connSyncDeps(hostId),
+    runWaitingApp: (id) => later.runPendingApp(id, { failedToo: false }), upPollMs: intervals.upPoll,
+    warn: (detail, event) => { app.log.warn(detail, event); },
   });
   const { clearPinsWhenUp, startHooksFor } = afterStart;
 
@@ -267,7 +269,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   const settingsWait = createSettingsWait();
   const limits = createMemoryLimits({ store, providerFor, trace, withAgentsMdTurn, inFlight, upWait: settingsWait.upWait });
   const settings = createAgentSettings({
-    store, providerFor, trace, agentGone, withAgentsMdTurn,
+    shutdown, store, providerFor, trace, agentGone, withAgentsMdTurn,
     warn: (detail, event) => { app.log.warn(detail, event); },
     inFlight,
     // A budget's switch to a cheaper model the boot's write could not put on
@@ -371,10 +373,10 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     store, operations, secrets, providerFor, trace, agentGone, withAgentsMdTurn, channel: deps.channel,
     appGit: deps.appGit ?? hostGit, appCacheDir: join(databaseDir(), 'app-sources'),
     warn: (detail, event) => { app.log.warn(detail, event); },
-    syncDocsHeld: (a, provider) => syncDocsHeld(a, provider),
+    syncDocsHeld: (a, provider) => syncDocsHeld(a, provider), stopped: routesStop.signal,
   });
   const { runPendingApp, appDeps } = apps.installed;
-  late.fill('runPendingApp', (id) => apps.installed.runPendingApp(id));
+  late.fill('runPendingApp', (id, opts) => apps.installed.runPendingApp(id, opts));
 
   // ---- the console and the browser panel (HB-0808) --------------------------
   // Who may reach which agent's OpenClaw console and what ends it, each
@@ -446,7 +448,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   });
 
   const power = createPower({
-    store, providerFor, trace, kickRebuild: (id, acceptStart) => queue.kickRebuild(id, { acceptStart }), isInFlight, rebuildNeedOf, isArchiving, peersNotInstalled,
+    store, providerFor, trace, kickRebuild: (id, start) => queue.kickRebuild(id, { acceptStart: start.acceptStart, atTurn: start.atTurn, pause: start.pause }), isInFlight, rebuildNeedOf, isArchiving, peersNotInstalled,
     inLimitsTurn: (id, fn) => limits.inLimitsTurn(id, fn), applyCurrentLimits: (id) => limits.applyCurrentLimits(id),
     tellMemoryBudget: (id) => limits.tellMemoryBudget(id), clearPinsWhenUp: (a) => afterStart.clearPinsWhenUp(a),
     disownPauseOnStop, hibernateDeps: () => later.hibernation.deps,
@@ -467,7 +469,9 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     tell: (ownerId, agent, text) => tellUsageSpike(ownerId, agent, text),
     chatReaches: ownerNotes.chatReaches,
     push: (ownerId, headline, detail) => void opsPush.waiting(ownerId, headline, detail),
-    startStopped: (agent, opts) => power.startStopped(agent, { authorized: opts.authorized }),
+    startStopped: (agent, opts) => power.startStopped(agent, { authorized: opts.authorized, pause: opts.pause }),
+    // An owner's Start a restart cut off that a budget pass finds took: what follows a start (HB-1756).
+    afterStart: deps.markedRunning ?? startHooksFor, settledWithoutMark: deps.settledWithoutMark,
     secretOf: (ref) => secrets.get(ref),
     inFlight: isInFlight,
     applyModelToRuntime, subscriptionRuntimeProblem, cappedModelOf, syncContextCap,
@@ -494,6 +498,8 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     notify: (ownerId, body) => opsTurns.notifier.notify(ownerId, body),
     logError: (detail, msg) => { app.log.error(detail, msg); },
     withCoreFilesTurn,
+    // A move, an import or an adopt that leaves its agent running: what follows a start (HB-1756).
+    afterStart: (agentId) => startHooksFor(agentId),
   };
   // The schedule needs the same outstanding adopts as the later transfer service.
   const adopts = createAdopts(transferDeps);
@@ -588,7 +594,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   // said and its two timers. Its routes are in healthRoutes.ts; a start or
   // wake checks that agent's limits through `limitsCheck`.
   const health = createHealthChecks({
-    shutdown, store, providerFor, trace, inLimitsTurn,
+    shutdown, store, secrets, providerFor, trace, inLimitsTurn,
     inFlight: isInFlight,
     limitsCheckFile: intervals.limitsCheckFile,
     warn: (detail, msg) => { app.log.warn(detail, msg); },
@@ -621,7 +627,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   // routes are in machineSettingsRoutes.ts; the manager's own search
   // (the door's opsWeb, createOpsDoorHandlers below) reads the watch.
   const machineSettings = createMachineSettings({
-    shutdown, store, secrets, providerFor, trace, isBusy, inLimitsTurn,
+    shutdown, store, secrets, providerFor, trace, isBusy: reservationBlocksWork, inLimitsTurn,
     notify: ownerNotes.notifyMachineOwner,
     info: (event, detail) => app.log.info(detail, event),
     warn: (detail, msg) => app.log.warn(detail, msg),
@@ -679,7 +685,9 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   late.fill('memorySearch', memorySearch);
   const { forProvision: embedderForProvision } = memorySearch;
   const { consults, memory } = buildMemoryServices({
-    shutdown, store, secrets, providerFor, trace, agentGone, warn: (detail, msg) => app.log.warn(detail, msg),
+    shutdown, store, secrets, providerFor, trace, agentGone,
+    rebuilds: store,
+    warn: (detail, msg) => app.log.warn(detail, msg),
     ensureAwake: (agent, why) => later.hibernation.ensureAwake(agent, why),
     forgetSessions: (id) => conversations.forget(id), unreadFor, unreadNow: (agent, ownerId) => conversations.unreadNow(agent, ownerId),
     tell: (ownerId, agent, text) => tellUsageSpike(ownerId, agent, text), inFlight, withCoreFilesTurn, freshRunning, ...consultLimitsFromEnv(), askTimeoutMs: askTimeoutFromEnv(),
@@ -746,11 +754,11 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
 
   // ---- hibernation (HB-1619) -------------------------------------------------
   // Is anything at work on an agent: one answer for every notion of busy
-  // (orchestrator/lifecycle/agentBusy.ts, HB-1622). The hibernation service
+  // (orchestrator/coordination/agentWork.ts, HB-1622). The hibernation service
   // (orchestrator/lifecycle/hibernation.ts): what hibernate.ts is handed, a
   // sleeper woken for whoever wants it now (`ensureAwake`), and the idle
   // sweep's and the wake poll's timers.
-  const agentBusy = createAgentBusy({
+  const agentBusy = createHibernationCheck({
     store,
     turnInFlight: (id) => consults.turns.inFlight(id),
     recovering: (id) => memory.history.recovering(id),
@@ -785,16 +793,16 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   // settle by itself is held, and its owner chooses here.
   const operationsResume = createOperationsResume({
     store, operations, secrets, channel: deps.channel, embedder: embedderForProvision, opsDoor, peerFetch: deps.peerFetch,
-    providerFor, trace, kickRebuild,
+    providerFor, trace, kickRebuild, resumeBaseBuild: machines.images.resumeBaseBuild,
     // The memory service's recovery a source switch chains after its rebuild (HB-0832, HB-1445).
-    afterRebuild: (agentId, done) => memory.history.afterRebuild(agentId, done),
+    afterRebuild: (id, done, opId) => memory.history.afterRebuild(id, done, opId),
     appDepsOf: appDeps,
     tellOwner: (ownerId, agentId, text) => tellOwner(ownerChat, ownerId, agentId, text),
     afterStart: startHooksFor,
     startStopped: (agent, opts) => power.startStopped(agent, opts),
     isInFlight,
     // An archive's Discord and Slack bots parked (the channels service's bot changes).
-    parkOtherChannels: (agent) => channels.changes.parkArchivedChannels(agent),
+    parkOtherChannels: (agent, elsewhere) => channels.changes.parkArchivedChannels(agent, elsewhere),
   });
   const records = createAgentRecords({
     store, operations, secrets, providerFor, trace, channel: deps.channel,
@@ -814,9 +822,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     recoverOperation: (opId, action) => operationsResume.recover(opId, action),
     // The agent list (agentList.ts).
     publicAgent, noteSelfRestart, swapViewOf, defaultAliasesFor,
-    lastActiveFor: (a) => lastActiveFor(a),
-    lastActivityFor: (a) => lastActivityFor(a),
-    unreadFor: (a, ownerId) => unreadFor(a, ownerId),
+    conversations,
     botDisplayNameFor: (id, secretRef) => channels.bots.botDisplayNameFor(id, secretRef),
     warmLocalModels: (baseUrl) => warmLocalModels(baseUrl),
     peakSinceClear: (a, kernelPeak, current) => machines.resources.peakSinceClear(a, kernelPeak, current),
@@ -840,7 +846,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     runInBackground: (run, opts) => runInBackground(operations, run, opts),
     trace, providerFor,
     ownedAgent, visibleAgent, ownsLocalHost, agentGone, capProblem, capRowMade, publicAgent,
-    movedAway, operationRefuses, busyNow, heldOnDocker, holdOnce,
+    movedAway, operationRefuses, refuseAgentWork, heldOnDocker, holdOnce,
     isArchiving,
     kickProvision, provisionWhenFree, kickRebuild, oweRebuild, rebuildOrOwe,
     recordLedger, ledgered,
@@ -861,11 +867,12 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   };
 
   late.assertFilled();
+  factoryStartup.assertComplete();
 
   const logError = (obj: object, msg: string) => app.log.error(obj, msg);
   const recovery = {
     store, bootUpWait, afterStart, logError,
-    recordCutOffPauses: usage.budgets.recordCutOffPauses, resumePendingJoins: members.invites.resumePendingJoins,
+    settleOwnerStarts: usage.budgets.settleOwnerStarts, recordCutOffPauses: usage.budgets.recordCutOffPauses, resumePendingJoins: members.invites.resumePendingJoins,
     resumeContacts: () => resumeFirstContacts({ store, providerFor, trace, logError }),
     startOperations: operationsResume.start, resumeSettings: settings.resume, resumeKnockDoors: channels.knocks.resumeKnockDoors,
     handoversCutOff: channels.bots.handoversCutOff, resumeDocs: docsSync.resumeOwed,
@@ -881,8 +888,8 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
      * agentApps.ts).
      */
     stashOldPendingSecrets: () => apps.installed.stashOldPendingSecrets(),
-    /** At boot, after the first reconcile: settle what the last process left running. */
-    resumeOperations: () => resumeBootOperations(recovery),
+    /** At boot, after the first reconcile: settle what the last process left running, and start the agents it marked running (HB-1756). */
+    resumeOperations: (marked, restarting, restarted, ownerStartsSettled) => resumeBootOperations(recovery, marked, restarting, restarted, ownerStartsSettled),
     /**
      * At boot (HB-1053): each owner with confirmed changes this restart cut
      * off (markInterruptedConfirms) is told through their management agent,
@@ -895,7 +902,8 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     /** Ask again, every 10 minutes, the questions a held operation is waiting on. */
     startOperationRetryLoop: (intervalMs?: number) => operationsResume.retryLoop(intervalMs, shutdown),
     clientSecretSweep: google.delivery.clientSecretSweep,
-    services: { lifecycle, consoles, apps, backups, schedules, health, usage, accounts, memorySearch, hibernation },
+    startHooksFor,
+    services: { lifecycle, consoles, apps, backups, schedules, health, usage, accounts, memorySearch, hibernation, conversations },
     opsDoor,
     stop: () => shutdown.stop(),
   };
@@ -904,7 +912,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     notifyOps: (ownerId, body) => void opsNotifier.notify(ownerId, body),
   };
   const webChat: WebChatDeps = {
-    store, providerFor, ensureAwake, isBusy,
+    store, providerFor, ensureAwake, isBusy: reservationBlocksWork,
     trace: (id) => trace(id),
     inFlight: webChatTurns.inFlight,
     // An owner's ask's time limit, the memory service's too (HATCHABOT_ASK_TIMEOUT_MS).
@@ -928,27 +936,30 @@ function buildSignInServices(app: FastifyInstance, opts: AuthOptions, env?: Node
 /** Install the public gate around sign-in, before any other routes. */
 export async function registerInstallSignIn(app: FastifyInstance, { env, ...opts }: AuthOptions & { env?: NodeJS.ProcessEnv }) {
   const { changes, verifier, audit, guard, consoleEvents } = buildSignInServices(app, opts, env);
-  await registerSignInPrelude(app, opts.store);
-  const publicAccess = registerPublicAccess(app, {
-    store: opts.store, secret: opts.secret, mainPort: opts.mainPort, mode: opts.mode ?? 'password', throttle: guard,
-    record: audit.record, consoleEvents,
+  return withSignInAdmission(app, opts.store, async () => {
+    await registerSignInPrelude(app, opts.store);
+    const publicAccess = registerPublicAccess(app, {
+      store: opts.store, secret: opts.secret, mainPort: opts.mainPort, mode: opts.mode ?? 'password', throttle: guard,
+      record: audit.record, consoleEvents,
+    });
+    const principalFromCookieHeader = await registerAuth(app, {
+      ...opts, verifier, guard, publicGate: publicAccess, closePublicConsoles: consoleEvents.factorChanged,
+    }, changes);
+    const sessions = { principalFromCookieHeader, publicAccess };
+    return { verifier, security: changes?.security, sessions };
   });
-  const principalFromCookieHeader = await registerAuth(app, {
-    ...opts, verifier, guard, publicGate: publicAccess, closePublicConsoles: consoleEvents.factorChanged,
-  }, changes);
-  const sessions = { principalFromCookieHeader, publicAccess };
-  return { verifier, security: changes?.security, sessions };
 }
 
 export function registerRoutes(app: FastifyInstance, deps: ApiDeps): Promise<RoutesHandle> {
-  return withRouteShutdown(app, deps.shutdown, shutdown => startRoutes(app, deps, shutdown));
+  return withRouteShutdown(app, deps.shutdown, deps.store, shutdown => startRoutes(app, deps, shutdown));
 }
 
-async function startRoutes(app: FastifyInstance, deps: ApiDeps, shutdown: AppShutdown): Promise<RoutesHandle> {
+async function startRoutes(app: FastifyInstance, deps: ApiDeps, shutdown: AppShutdown,
+  factoryStartup = deps.factoryStartup ?? routeFactoryStartup()): Promise<RoutesHandle> {
   loadHeldTokens(deps.channel, deps.store);
   await registerCompression(app);
   shutdown.assertRunning();
-  const services = buildRouteServices(app, deps, shutdown);
+  const services = buildRouteServices(app, deps, shutdown, factoryStartup);
   registerFeatures(app, services);
   shutdown.assertRunning();
   startRouteBackgroundWork(services.ctx.modelChanges, services.ctx.memorySearch);
@@ -960,6 +971,7 @@ function registerFeatures(app: FastifyInstance, {
   ctx, requestHolds, mgmtChat, webChat, sessions, reachRoutes, publicSwitch, shutdown, stopConsoles, page, scripts,
 }: ReturnType<typeof buildRouteServices>): void {
   registerRecommendationTrace(app, ctx.store, ctx.trace);
+  registerOwnerReplies(app, ctx.store);
   registerHttpPolicy(app);
   registerRequestHolds(app, requestHolds);
   registerPageRoutes(app, page, scripts);
@@ -968,7 +980,7 @@ function registerFeatures(app: FastifyInstance, {
   registerAccountsRoutes(app, ctx);
   registerReachRoutes(app, reachRoutes, publicSwitch);
   registerHealthRoutes(app, ctx);
-  registerConfigRoutes(app, ctx);
+  registerConfigRoutes(app, ctx, sessions);
   registerClassRoutes(app, ctx);
   registerModelChangeRoutes(app, ctx.modelChanges);
   registerUsageRoutes(app, ctx);
@@ -978,7 +990,7 @@ function registerFeatures(app: FastifyInstance, {
   registerVoiceRoutes(app, ctx);
   registerBrowserRoutes(app, ctx, ctx.deps.loopbackIsRemote);
   registerImageRoutes(app, ctx);
-  registerChannelRoutes(app, ctx);
+  registerChannelRoutes(app, ctx, sessions.publicAccess);
   registerMachineSettingsRoutes(app, ctx);
   registerAiSourceRoutes(app, ctx);
   registerMgmtChat(app, mgmtChat);
@@ -1010,12 +1022,27 @@ function registerFeatures(app: FastifyInstance, {
 export interface RoutesHandle {
   recoverPublicAccess(when: 'startup' | 'status', inspected?: (pending: boolean) => void): Promise<PublicRecovery> | undefined;
   stashOldPendingSecrets(): Promise<void>;
-  resumeOperations(): Promise<void>;
+  /**
+   * `marked`: the agents the start's reconcile marked running before this,
+   * each to have what follows a start once (HB-1756). `restarting`: an agent
+   * the start is about to restart (a manager for its tools), whose restart
+   * hands it on instead (HB-1756 review 1 #3); `restarted`, whether that
+   * restart happened, once the start knows: one not restarted is handed on
+   * as it would have been (HB-1756). ownerStartsSettled releases the tools
+   * refresh once recovery has checked the interrupted Starts (HB-1790).
+   */
+  resumeOperations(marked?: readonly string[], restarting?: (agentId: string) => boolean, restarted?: (agentId: string) => Promise<boolean>, ownerStartsSettled?: () => void): Promise<void>;
   /** At boot: tell each owner's management agent of their confirmed changes the restart cut off (HB-1053). Never rejects. */
   tellInterruptedConfirms(cards: InterruptedConfirm[]): Promise<void>;
   startOperationRetryLoop(intervalMs?: number): NodeJS.Timeout;
   /** The pass for a new Google client secret still owed (HB-0463): run every 10 minutes here, and by tests. */
   clientSecretSweep(): Promise<{ pushing: number; waiting: number } | undefined>;
+  /**
+   * What follows a start, once its gateway answers (the after-start's
+   * startHooksFor), for an agent reconcile marked running: its waiting app
+   * install among it (HB-1756).
+   */
+  startHooksFor(agentId: string): void;
   /**
    * The services it built that src/index.ts (the daily storage measurement,
    * `health.diskSweep`) and the tests (a sweep run on demand, a service's
@@ -1034,4 +1061,4 @@ export interface RoutesHandle {
 }
 
 /** The services on the handle, as the route context carries them, and the hibernation's sweeps and wake. */
-export type RouteServices = Pick<RouteContext, 'lifecycle' | 'consoles' | 'apps' | 'backups' | 'schedules' | 'health' | 'usage' | 'accounts' | 'memorySearch'> & { hibernation: Hibernation };
+export type RouteServices = Pick<RouteContext, 'lifecycle' | 'consoles' | 'apps' | 'backups' | 'schedules' | 'health' | 'usage' | 'accounts' | 'memorySearch' | 'conversations'> & { hibernation: Hibernation };

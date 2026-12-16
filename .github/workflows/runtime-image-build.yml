@@ -58,11 +58,10 @@ jobs:
           if [ -n "$RELEASE" ]; then
             echo "$RELEASE" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "release \"$RELEASE\" is not X.Y.Z" >&2; exit 1; }
             # A release image is the Dockerfile's own OpenClaw: what the release was tested with.
-            [ -z "$ASKED" ] || { echo "a release image builds the Dockerfile's OpenClaw, not a chosen one" >&2; exit 1; }
+            [[ "$ASKED" != *[![:space:]]* ]] || { echo "a release image builds the Dockerfile's OpenClaw, not a chosen one" >&2; exit 1; }
           fi
-          V="$ASKED"
-          [ -n "$V" ] || V="$(grep -oP 'ARG OPENCLAW_VERSION=\K\S+' docker/Dockerfile.runtime)"
-          echo "$V" | grep -qE '^[0-9]{4}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "OpenClaw version \"$V\" is not a version" >&2; exit 1; }
+          DEFAULT="$(sed -n 's/^ARG OPENCLAW_VERSION=//p' docker/Dockerfile.runtime)"
+          V="$(node scripts/runtime-pins.mjs build-release "$ASKED" "$DEFAULT")"
           echo "version=$V" >> "$GITHUB_OUTPUT"
           # 2026.8+ has no engine to bake: those images are built engine-free (step 4 of the embedder design).
           echo "engine=$(node scripts/runtime-pins.mjs embed-engine "$V")" >> "$GITHUB_OUTPUT"

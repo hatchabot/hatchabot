@@ -22,9 +22,9 @@ import { crashWorld, makeWorld, seedRunningAgent } from './support/world.js';
  */
 const OWNER = 'user-owner';
 const GUEST = 'user-guest';
-const GUEST_TG = '5550000002';
-const EARLIER = '5550000007'; // wrote to the bot when it served its previous agent
-const STRANGER = '5550000099';
+const GUEST_TG = '50002';
+const EARLIER = '50007'; // wrote to the bot when it served its previous agent
+const STRANGER = '50099';
 const BOT = 'homework_helper_bot';
 const MIN = 60_000;
 

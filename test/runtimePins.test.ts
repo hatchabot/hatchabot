@@ -181,7 +181,7 @@ afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) 
 describe('an import clears conversations pinned to a runtime this machine does not configure (audit #100)', () => {
   it('a copy made on a machine-login source, imported onto an API key, answers at once', async () => {
     const source = await world(), target = await world();
-    const deps = (w: World) => ({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
+    const deps = (w: World) => ({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
     const id = await seedRunningAgent(source);
     const ref = source.store.getAgent(id)!.runtimeRef!;
     source.store.insertAIProfile({ id: 'machine-login', ownerId: source.owner, name: 'Made-up machine login', vendor: 'anthropic', kind: 'subscription', model: 'claude-opus-4-8', createdAt: 'now' });
@@ -202,7 +202,7 @@ describe('an import clears conversations pinned to a runtime this machine does n
       return exec(r, args, opts);
     };
     const copy = await exportAgent(deps(source), id);
-    const remote = await importAgent(deps(target), copy.data, { ownerId: target.owner });
+    const remote = await importAgent(deps(target), copy.data, { afterStart: () => {}, ownerId: target.owner });
     expect(remote.state).toBe('RUNNING');
     expect(target.provider.lastSpec?.workspace.configPatch.authMode).toBe('api-key');
     expect(pin).toBeNull();

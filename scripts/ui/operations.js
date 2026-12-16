@@ -136,11 +136,20 @@
         ok('this install\'s own set is not', !labelOf('2026-10-08').includes('another install'));
         const other = [...document.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')].find((i) => i.value === '2026-10-07');
         other.checked = true; other.dispatchEvent(new Event('change', { bubbles: true }));
-        const go = await until(() => byText('#v2RecoveryPick button', 'Restore from 2026-10-07'));
+        await until(() => byText('#v2RecoveryPick button', 'Restore from 2026-10-07'));
         ok('the keyboard stays on the choice', document.activeElement && document.activeElement.value === '2026-10-07');
+        const focused = document.activeElement;
+        const changed = answer({});
+        changed.agents.push({ agentId: 'a2', status: 'stale', line: 'Example backup is old.' });
+        window.__override['/v1/backups/readiness'] = changed;
+        await v2LoadReadinessPaint(true);
+        ok('a different agent’s status leaves this restore date focused', document.activeElement === focused && focused.isConnected);
+        changed.agents[0].line = 'Recoverable from the selected backup';
+        await v2LoadReadinessPaint(true);
+        eq('a change to this agent keeps its selected date focused', [document.activeElement.name, document.activeElement.value], ['v2RecDate', '2026-10-07']);
         // The existing typed-name confirm stays: a wrong name restores nothing.
         window.__promptAnswer = 'Homework';
-        go.click();
+        byText('#v2RecoveryPick button', 'Restore from 2026-10-07').click();
         await until(() => document.getElementById('toastBox').textContent.includes('did not match'));
         eq('no restore on a wrong name', calls('POST', /\/v1\/backups\/restore$/).length, 0);
         ok('the choices stay open after a wrong name', !!byText('#v2RecoveryPick button', 'Restore from 2026-10-07'));
@@ -152,12 +161,13 @@
         await until(() => !document.getElementById('v2RecoveryPick'));
         // A problem in plain words; someone who does not own the machine cannot restore.
         window.__override['/v1/backups/readiness'] = answer({ status: 'stale', line: 'Its newest backup is from 2026-10-01 (8 days ago) — left out of the last 7 backups: its machine (Laptop runner) was asleep or offline.' }, { canRestore: false });
-        await v2LoadReadiness(true); openV2Agent('a1', 'advanced');
+        await v2ReadinessP;
+        await v2LoadReadinessPaint(true); openV2Agent('a1', 'advanced');
         await until(() => document.getElementById('v2RecoveryLine') && document.getElementById('v2RecoveryLine').textContent.includes('8 days ago'));
         ok('the problem in the warning colour', document.getElementById('v2RecoveryLine').classList.contains('warn'));
         ok('no Restore… for someone who does not own the machine', !document.getElementById('v2RecoveryBtn') && document.getElementById('v2RecoveryRow').textContent.includes("Only this machine's owner can restore it"));
       } finally {
-        v2Close(); v2RecoveryChoice = null; window.__promptAnswer = null; window.__answer = {};
+        v2Close(); window.__promptAnswer = null; window.__answer = {};
         delete window.__override['/v1/backups/readiness']; v2Readiness = null; v2ReadinessAt = 0;
       }
     },
@@ -183,7 +193,7 @@
         // With none of its own, the other install's is chosen (and restoring from it asks first: backupOtherKey).
         const none = { ...agent, status: 'not covered', line: 'None of this install\'s backups holds it. A copy made by another install, or under an earlier key, is from 2026-10-09.', restorable: [agent.restorable[0]] };
         delete none.ownLatest;
-        v2Close(); v2RecoveryChoice = null;
+        v2Close();
         window.__override['/v1/backups/readiness'] = answer(none);
         await v2LoadReadiness(true);
         openV2Agent('a1', 'advanced');
@@ -192,7 +202,7 @@
         await until(() => chosen());
         eq('with none of its own, the other install\'s is chosen', chosen(), '2026-10-09');
       } finally {
-        v2Close(); v2RecoveryChoice = null;
+        v2Close();
         delete window.__override['/v1/backups/readiness']; v2Readiness = null; v2ReadinessAt = 0;
       }
     },
@@ -243,6 +253,7 @@
         const said = document.getElementById('bkDrill').textContent;
         ok('the last drill and the schedule said: ' + said, said.includes('Last drill 2026-10-05 on the 2026-10-05 backup: passed — 12 agents checked, 12 restored') && said.includes('weekly, between 05:00 and 07:00'));
         const sel = document.getElementById('bkDrillEvery');
+        window.__answer['PUT /v1/backups/drill-schedule'] = [{ body: { every: 'off' } }];
         sel.value = 'off'; sel.dispatchEvent(new Event('change', { bubbles: true }));
         const put = await until(() => calls('PUT', /\/v1\/backups\/drill-schedule$/)[0]);
         eq('the setting is saved', put.body, { every: 'off' });
@@ -271,7 +282,7 @@
       const today = new Date().toISOString().slice(0, 10);
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 12 }];
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
-      window.__override['/v1/backups'] = { backups: [{ date: today, hasKey: true, complete: true }], keepDays: 14,
+      window.__override['/v1/backups'] = { backups: [{ date: today, hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14,
         missing: [{ agentId: 'a2', name: 'Soccer Schedule', host: 'Laptop runner' }, { agentId: 'b9', name: 'Garden Planner', host: 'Laptop runner' }] };
       window.__override['/v1/backups/readiness'] = { newestSet: today, newestFresh: true, staleDays: 2, canRestore: true,
         drill: { every: 'off', hours: { from: 5, to: 7 }, run: { status: 'idle' }, last: { at: today + 'T05:20:00Z', set: today, passed: false, checked: 12, failed: 1, restored: 11, database: 'ok', key: 'ok' } },

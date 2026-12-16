@@ -69,6 +69,8 @@
       } finally { delete window.__answer?.['PUT /v1/rebuild-policy']; }
     },
     mediaKeySavedIsNotVoiceReadiness: async () => {
+      window.__answer['PUT /v1/media-key'] = [{ body: { set: true } }];
+      window.__answer['DELETE /v1/media-key'] = [{ body: { set: false } }];
       // A stored fleet credential proves neither successful transcription nor application to a running agent.
       const account = myAccount, keys = fleetKeys, guide = setupOpen, confirmed = window.__confirmAnswer;
       const overrides = ['/v1/account', '/v1/media-key', '/v1/runtime/capabilities'];
@@ -211,7 +213,7 @@
       try {
         operatorSaved = 'Saved before'; box.value = 'Sent version'; syncOperatorBtn();
         window.__answer = { 'PUT /v1/operator-profile': [{ body: { content: 'Sent version', pushing: 0 } }] };
-        h.once(/\/v1\/operator-profile$/, 'PUT');
+        h.once('/v1/operator-profile', 'PUT');
         const saving = saveOperator();
         await until(() => h.held.length === 1);
         box.value = 'New draft typed during save';
@@ -226,7 +228,7 @@
         ok('and Save is off', $('operatorSaveBtn').disabled);
         // A read under way when typing starts: what is typed stays.
         window.__override['/v1/operator-profile'] = { content: 'From the server' };
-        h.once(/\/v1\/operator-profile$/);
+        h.once('/v1/operator-profile');
         const reading = loadOperator();
         await until(() => h.held.length === 1);
         box.value = 'Typed while it was read';
@@ -239,7 +241,7 @@
         operatorSaved = 'Before the save'; box.value = 'Saved again'; syncOperatorBtn();
         window.__answer = { 'PUT /v1/operator-profile': [{ body: { content: 'Saved again', pushing: 0 } }] };
         window.__override['/v1/operator-profile'] = { content: 'Before the save' };
-        h.once(/\/v1\/operator-profile$/, 'PUT');
+        h.once('/v1/operator-profile', 'PUT');
         const saving2 = saveOperator();
         await until(() => h.held.length === 1);
         await loadOperator();

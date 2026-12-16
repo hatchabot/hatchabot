@@ -69,7 +69,7 @@ export interface PendingConfirm {
   source?: 'chat' | 'agent' | 'guard';
   note?: string;
   risk?: 'routine' | 'disruptive' | 'careful';
-  /** Confirmed, and a restart cut its change off: never run again (HB-1053; Store.markInterruptedMgmtProposals). */
+  /** Confirmed, and a restart cut its change off: never run again (HB-1053; MgmtCardStore.markInterruptedMgmtProposals). */
   interrupted?: boolean;
   /** Such a card, filed again by its owner as this card (File it again). */
   refiledAs?: string;
@@ -79,11 +79,29 @@ export interface PendingConfirm {
   firstFiledAtMs?: number;
 }
 
+/**
+ * A new record the backing would not take (`PendingBacking.file`: the cards'
+ * open limit, counted in the insert's own statement, HB-1762). Nothing was
+ * written; its caller says why in its own words.
+ */
+export class FilingRefused extends Error {
+  constructor() {
+    super("The owner's list of changes waiting for them is full: confirm or cancel some first.");
+    this.name = 'FilingRefused';
+  }
+}
+
 /** Where records live when they must outlast the process and be listable
  *  per owner (the web's proposals). Absent = in memory (the Telegram bot). */
 export interface PendingBacking {
   get(id: string): PendingConfirm | undefined;
   put(rec: PendingConfirm): void;
+  /**
+   * A new record, written only when the backing's rule lets it, in one
+   * statement (the management cards' open limit); false when it was refused.
+   * Absent: a new record is a put.
+   */
+  file?(rec: PendingConfirm): boolean;
   /** Flip pending → status atomically; false if it was no longer pending. */
   resolve(id: string, status: PendingConfirm['status']): boolean;
   sweep(nowMs: number): number;
@@ -116,6 +134,7 @@ export class PendingStore {
     this.#genId = opts.genId ?? (() => 'c_' + randomBytes(6).toString('base64url'));
   }
 
+  /** A new record, pending. Throws FilingRefused when the backing would not take it (its `file`): nothing was written. */
   create(
     fields: Omit<PendingConfirm, 'id' | 'createdAtMs' | 'expiresAtMs' | 'status' | 'messageId'>,
     /** Per-record override — authoring proposals give the owner longer to
@@ -133,7 +152,9 @@ export class PendingStore {
       expiresAtMs: now + Math.max(ttlMs ?? 0, this.#ttlMs),
       status: 'pending',
     };
-    if (this.#backing) this.#backing.put(rec); else this.#map.set(rec.id, rec);
+    if (!this.#backing) this.#map.set(rec.id, rec);
+    else if (!this.#backing.file) this.#backing.put(rec);
+    else if (!this.#backing.file(rec)) throw new FilingRefused();
     return rec;
   }
 

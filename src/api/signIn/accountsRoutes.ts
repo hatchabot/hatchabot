@@ -2,7 +2,8 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { defaultMemoryCap, formatMemoryCap, memberMemoryMax, MEMORY_CAP_CEILING_BYTES } from '../../domain/memoryCap.js';
 import { passwordProblem, usernameProblem } from './accountsAuth.js';
-import { ownerIdOf, principalOf } from '../principal.js';
+import { trackedWork } from '../../util/appShutdown.js';
+import { internalPrincipal, ownerIdOf, principalOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
 import { addressBucket, isPublic, publicClientAddress } from '../trust.js';
 import { forwardedOnAppPort } from '../proxyListener.js';
@@ -54,19 +55,23 @@ export function registerAccountsRoutes(app: FastifyInstance, ctx: RouteContext):
   app.post<{ Body: { username?: string } }>('/v1/local-accounts/recover', async (req, reply) => {
     const mode = deps.authMode ?? 'password';
     if (mode === 'password') return reply.code(404).send({ error: 'Not found' });
-    const same = { ok: true };
     const started = Date.now();
-    const settle = async () => {
-      // Roughly constant time: a path that sends a message must not answer
-      // measurably later than one that found nothing.
-      const left = 900 - (Date.now() - started);
-      if (left > 0) await new Promise((r) => setTimeout(r, left));
-      return same;
-    };
-    // Anything at all is read as a username (String), so no body is ever refused: a refusal would say something.
     const username = String(req.body?.username ?? '').trim();
-    await recovery.ask(username, { fromPublic: isPublic(req), address: () => addressBucket(publicClientAddress(req)) });
-    return settle();
+    const asker = { fromPublic: isPublic(req), address: () => addressBucket(publicClientAddress(req)) };
+    void trackedWork(() => recovery.ask(username, asker)).catch(() => app.log.warn('Account recovery delivery failed.'));
+    const left = 900 - (Date.now() - started);
+    if (left > 0) await new Promise(resolve => setTimeout(resolve, left));
+    return { ok: true };
+  });
+
+  app.patch('/v1/account/recovery-destination', async (req, reply) => {
+    const parsed = z.object({ owner: z.string(), kind: z.enum(['telegram', 'discord']), id: z.string() }).strict().safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
+    const confirm = parsed.data;
+    const me = ownerIdOf(req);
+    if (internalPrincipal(req) || confirm.owner !== me) return reply.code(403).send({ error: 'Sign in to your own account to confirm its recovery destination.' });
+    if (!recovery.confirmDestination(me, confirm)) return reply.code(409).send({ error: 'The recovery destination changed. Refresh Settings.' });
+    return { confirmed: true };
   });
 
   // ---- CLI tokens (cliTokens.ts) -------------------------------------------
@@ -121,8 +126,7 @@ export function registerAccountsRoutes(app: FastifyInstance, ctx: RouteContext):
       email: me.email,
       /** Set by "That's me — link & approve" on a pairing card. */
       telegramUserId: store.accountTelegram(me.ownerId),
-      /** "That's me" on a Discord card: the identity every new Discord bot admits from its first build. */
-      discordUserId: store.identityOfUserAnywhere(me.ownerId, 'discord'),
+      ...recovery.settings(me.ownerId),
       /** True for the account that owns this machine (admin actions in the UI). */
       hostOwner: ownsLocalHost(req),
       /** This person's own choices (Settings): see OwnerPrefs. */

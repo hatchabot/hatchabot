@@ -18,7 +18,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -33,6 +33,12 @@ export const RECORD = join(ROOT, 'docs', 'live-test-runs.md');
  * (the `app.get(…)` / `case '…'` line above it), matches `near` (`touches`).
  * `endsOnRelease`: it installs what is public, not this checkout, so a run counts
  * only when it says it ended on the release under test (`resultOf`, `endedOn`).
+ * `fromInstall`: it runs the live install's own copy of its script, from the
+ * install's folder (`installFolder`), as the service's unit runs it there:
+ * the candidate gate and the restore drill read the `.env` beside them and
+ * the docker context written down beside the database it names, and run
+ * from this checkout they asked the checkout's Docker and data, not the
+ * install's (HB-1759).
  */
 const ROUTES = 'src/api/routes.ts';
 const CLI = 'src/cli.ts';
@@ -60,7 +66,7 @@ const PROVISION = ['src/orchestrator/provisioning', 'src/orchestrator/files/agen
  * an upgrade runs is in no test's area.
  */
 const INSTALL = ['install.sh', 'scripts/setup-host.sh', 'scripts/install-service.sh', 'scripts/systemd-quote.sh', 'scripts/with-docker.sh', 'scripts/build-bundle.sh',
-  'scripts/ensure-deps.sh', 'scripts/sqlite-driver.sh', 'scripts/link-cli.sh', 'scripts/first-run-link.sh', 'scripts/clean-install-test.sh', 'package.json', 'package-lock.json',
+  'scripts/ensure-deps.sh', 'scripts/sqlite-driver.sh', 'scripts/link-cli.sh', 'scripts/cli-launcher.sh', 'scripts/first-run-link.sh', 'scripts/clean-install-test.sh', 'package.json', 'package-lock.json',
   'scripts/upgrade.sh', 'scripts/upgrade-helpers.sh', 'scripts/service-env.sh', 'scripts/restart.sh', 'scripts/release-target.sh', 'scripts/release-manifest.sh',
   'scripts/follow-channel.sh', 'scripts/follow-tries.sh', 'scripts/follow-latest.sh', 'scripts/deploy-release.sh', 'scripts/uninstall.sh'];
 export const LIVE_TESTS = [
@@ -71,6 +77,14 @@ export const LIVE_TESTS = [
     needs: 'this machine\'s install (its private values: agents, people, bots, machines, .env secrets), gh signed in, and this checkout\'s pre-push hook (node scripts/privacy-check.mjs --install-hook)',
     proves: 'nothing GitHub serves — the files and their names, every commit (authors, messages) and tag since the 2026-10-09 scrub, ref names, release notes, issues — names a private value; no tag is from before 1.0 or off main; this checkout\'s pre-push runs the check',
     area: [],
+  },
+  {
+    name: 'capabilities', cmd: ['node', 'scripts/capability-scenario.mjs'], against: 'install', minutes: '1', aiTurns: false,
+    needs: 'a running owned agent with identifiable search settings; --agent <id> selects one',
+    proves: 'the health probe checks search installation and the activation evidence available on this release, memory, chat connections and routes, plugins and added commands',
+    area: ['src/openclaw/capabilityProbe.cjs', 'src/openclaw/capabilityRead.ts', 'src/openclaw/releaseLabel.mjs', 'src/openclaw/searchSelection.cjs', 'src/config/containerEnvironment.cjs',
+      'src/api/machine/healthRoutes.ts', 'src/orchestrator/health/capabilities.ts',
+      'src/orchestrator/health/healthChecks.ts', 'scripts/capability-scenario.mjs', LIB],
   },
   {
     name: 'runner-scenarios', cmd: ['node', 'scripts/runner-scenarios.mjs'], against: 'install', minutes: '20–40', aiTurns: false,
@@ -109,7 +123,7 @@ export const LIVE_TESTS = [
     name: 'browser', cmd: ['node', 'scripts/browser-scenarios.mjs'], against: 'install', minutes: '11–16', aiTurns: false,
     needs: 'room for 1 agent; internet from the agents; HATCHABOT_PUBLIC_URL (HTTPS) and --signin-key <file>.key or ~/.config/hatchabot/signin-live-test.key for the sign-in panel and kept-logins checks (otherwise SKIP)',
     proves: 'an agent\'s own browser: off by default, switched on it opens and reads a real page, holds none of the agent\'s files, refuses scripts and private addresses, can be signed in to a site through the sign-in panel (the agent then carries on signed in), keeps that sign-in through a restart with Keep its logins on and loses it after Forget logins, follows an agent restart, and is removed when switched off, its kept logins with it',
-    area: ['src/api/agents/rebuildServices.ts', 'src/orchestrator/console/browser.ts', 'src/orchestrator/console/agentBrowsers.ts', 'src/orchestrator/console/signInPanels.ts', 'src/orchestrator/console/browserPanel.ts', 'src/orchestrator/console/browserLogins.ts', 'docker/Dockerfile.browser', 'src/providers/browserContainer.ts', 'src/providers/localDockerProvider.ts', 'src/openclaw/seedScript.ts', 'src/domain/seedOutput.ts', 'src/openclaw/configWriter.ts', 'scripts/browser-scenarios.mjs', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs', LIB,
+    area: ['src/api/agents/rebuildServices.ts', 'src/orchestrator/console/browser.ts', 'src/orchestrator/console/agentBrowsers.ts', 'src/orchestrator/console/signInPanels.ts', 'src/orchestrator/console/browserPanel.ts', 'src/orchestrator/console/browserLogins.ts', 'docker/Dockerfile.browser', 'src/providers/browserContainer.ts', 'src/providers/localDockerProvider.ts', 'src/providers/dockerClient.ts', 'src/openclaw/seedScript.ts', 'src/domain/seedOutput.ts', 'src/openclaw/configWriter.ts', 'scripts/browser-scenarios.mjs', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs', LIB,
       { path: ROUTES, near: /browser/i }, { path: 'src/orchestrator/lifecycle/agentEdits.ts', near: /browser/i }, { path: 'src/api/console/browserRoutes.ts', near: /browser/i }, { path: 'src/orchestrator/lifecycle/rebuildQueue.ts', near: /browser/i }, { path: 'src/orchestrator/provisioning/', near: /browser/i }, { path: CLI, near: /case '(start|stop)'/ }],
   },
   {
@@ -149,7 +163,7 @@ export const LIVE_TESTS = [
       { path: 'src/orchestrator/channels/pairingChanges.ts', near: /function approve\b/ }, { path: 'src/orchestrator/provisioning/', near: /telegram/i }, { path: 'src/orchestrator/members/commandOwners.ts', near: /telegram/i }],
   },
   {
-    name: 'candidate-gate', cmd: ['bash', 'scripts/candidate-gate.sh'], defaultArgs: ['hatchabot-runtime:latest'], against: 'install', minutes: '5–10', aiTurns: 'two',
+    name: 'candidate-gate', cmd: ['bash', 'scripts/candidate-gate.sh'], defaultArgs: ['hatchabot-runtime:latest'], against: 'install', fromInstall: true, minutes: '5–10', aiTurns: 'two',
     needs: 'the image to check (default: this machine\'s default image)',
     proves: 'an agent on that image builds, answers, and keeps its memory search and tools; every plugin Hatchabot relies on is still on it, and a web search through its running gateway is answered by the provider it was built for; and whether one practice turn on its OpenClaw keeps its transcript where Practice reads it and is counted once, so Practice may move to that release (HB-1418; only a warning when not)',
     // The practice turn: the practice script, the usage reader it counts the agent's own calls with, and its check (HB-1418).
@@ -172,7 +186,7 @@ export const LIVE_TESTS = [
       'src/orchestrator/memory/memoryTurns.ts', { path: 'src/api/chat/memoryRoutes.ts', near: /'\/v1\/agents\/:id\/ask'/ }],
   },
   {
-    name: 'restore-drill', cmd: ['bash', 'scripts/restore-drill.sh'], against: 'install', minutes: '10–60', aiTurns: false,
+    name: 'restore-drill', cmd: ['bash', 'scripts/restore-drill.sh'], against: 'install', fromInstall: true, minutes: '10–60', aiTurns: false,
     needs: 'a nightly backup set (newest by default)',
     proves: 'the newest complete backup restores, every agent\'s archive into its own throwaway volume with no network, without touching the live system; its record lands under <backups>/drills',
     area: ['scripts/backup-volumes.sh', 'scripts/restore-drill.sh', 'scripts/backup-owner.sh', 'scripts/service-env.sh', 'src/orchestrator/backups/backupFiles.ts', 'src/orchestrator/backups/drills.ts', 'src/orchestrator/transfer/transfer.ts'],
@@ -382,6 +396,33 @@ async function installVersion() {
     return { version: j.version, openclaw: j.openclaw };
   } catch { return {}; }
 }
+/**
+ * The folder the live install runs from (HB-1759): HATCHABOT_PROD_DIR (this
+ * shell's, or ~/.config/hatchabot/env's), as scripts/deploy-release.sh puts
+ * each release there, else ~/hatchabot-prod, its default.
+ */
+export function installFolder(env = process.env, home = homedir()) {
+  return resolvePath(env.HATCHABOT_PROD_DIR?.trim() || join(home, 'hatchabot-prod'));
+}
+/**
+ * Why test `t` cannot run from the install's folder `dir` for the release
+ * the install answers (`version`), or undefined: its script is not there,
+ * or the folder holds another release than the one the install runs (a
+ * HATCHABOT_PROD_DIR naming another folder), whose `.env` and data would
+ * be another install's.
+ */
+export function installFolderProblem(t, dir, version) {
+  const script = t.cmd.find((a) => a.startsWith('scripts/'));
+  if (script && !existsSync(join(dir, script))) {
+    return `${dir} has no ${script}, so it is not the folder the live install runs from. Set HATCHABOT_PROD_DIR=<that folder> in ~/.config/hatchabot/env (or this shell), then run it again.`;
+  }
+  let held;
+  try { held = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version; } catch { held = undefined; }
+  if (!held || `v${String(held).replace(/^v/, '')}` !== version) {
+    return `${dir} holds ${held ? `v${String(held).replace(/^v/, '')}` : 'no release Hatchabot can read'}, but the live install answers ${version}, so it is not the folder the install runs from. Set HATCHABOT_PROD_DIR=<that folder> in ~/.config/hatchabot/env (or this shell), then run it again.`;
+  }
+  return undefined;
+}
 function checkoutVersion() {
   const exact = git('describe', '--tags', '--exact-match').stdout.trim();
   if (exact) return exact;
@@ -489,11 +530,15 @@ async function main() {
     const release = t.against === 'install' ? (await installVersion()) : { version: checkoutVersion() };
     if (!release.version) { console.error('Could not ask the live install for its version (HATCHABOT_URL / HATCHABOT_TOKEN).'); process.exit(2); }
     const argv = [...t.cmd, ...(t.args ?? []), ...own];
-    console.log(`▶ ${t.name} on ${release.version}${release.openclaw ? ` (OpenClaw ${release.openclaw})` : ''}: ${argv.join(' ')}`);
+    // The install's own copy, from its folder, as its service runs there (HB-1759).
+    const cwd = t.fromInstall ? installFolder() : ROOT;
+    const wrong = t.fromInstall ? installFolderProblem(t, cwd, release.version) : undefined;
+    if (wrong) { console.error(`✗ ${t.name} was not run: ${wrong}`); process.exit(2); }
+    console.log(`▶ ${t.name} on ${release.version}${release.openclaw ? ` (OpenClaw ${release.openclaw})` : ''}: ${argv.join(' ')}${t.fromInstall ? ` (in ${cwd})` : ''}`);
     const t0 = Date.now();
     let tail = '';
     const code = await new Promise((resolve) => {
-      const child = spawn(argv[0], argv.slice(1), { cwd: ROOT, stdio: ['inherit', 'pipe', 'pipe'] });
+      const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ['inherit', 'pipe', 'pipe'] });
       const keep = (c) => { tail = (tail + c).slice(-20_000); };
       child.stdout.on('data', (c) => { process.stdout.write(c); keep(String(c)); });
       child.stderr.on('data', (c) => { process.stderr.write(c); keep(String(c)); });

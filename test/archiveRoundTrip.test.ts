@@ -117,7 +117,7 @@ describe('archiving a pasted bot keeps a lease another agent took meanwhile (aud
     // Archived, its row gone: a spare now, its token kept.
     expect(pool.list().find((b) => b.username === 'kitchenbot')?.leasedTo).toBeUndefined();
     expect(pool.availableCount(w.owner)).toBe(1);
-    expect(await w.secrets.get('telegram/bot/kitchenbot')).toBe('bot-token-123');
+    expect(await w.secrets.get(pool.list()[0]!.secretRef)).toBe('bot-token-123');
   });
 
   it('a release named for another agent than the one leasing the bot keeps that lease: not spare, and its token cannot be removed', async () => {
@@ -129,7 +129,7 @@ describe('archiving a pasted bot keeps a lease another agent took meanwhile (aud
     expect(pool.list().find((b) => b.username === 'kitchenbot')?.leasedTo).toBe('garden');
     expect(pool.availableCount(w.owner)).toBe(0);
     await expect(pool.removeFromPool('kitchenbot')).rejects.toThrow(/leased to an agent/);
-    expect(await w.secrets.get('telegram/bot/kitchenbot')).toBe('bot-token-123');
+    expect(await w.secrets.get(pool.list()[0]!.secretRef)).toBe('bot-token-123');
   });
 
   it("a release named for the agent that holds the lease still ends it", async () => {

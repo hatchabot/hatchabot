@@ -12,6 +12,7 @@ export interface MockWebChatTurn {
 }
 
 interface ShellState {
+  runtimes: ReadonlyMap<string, { spec: import('./provider.js').RuntimeSpec }>;
   execLog: string[][];
   usage: Map<string, unknown>;
   webChatSessions: Map<string, unknown>;
@@ -285,9 +286,17 @@ const operations = {
   readCronStore: operation('container', record("[ ", "65cc1c809f29d2b210489d5b", /(?<=' )[a-z0-9_-]+(?= 2>\/dev\/null)/g)),
   pairingRequests: operation('container', record("node ", "8836b4d0bdb616be198aef10 18b089e0a22a3297c129d581 68a5fdddbd2320946e3d6e45")),
   consoleState: operation('container', record("node ", "ab68f15c829e519bc578df57")),
+  consoleConfigBatch: operation('container', record("( umask 077 &&", "cf8b55c7197a839b92b23784", /(?<=builtin printf %s ')\[(?:[^']|'\\'')*\](?=' >&3)/)),
   pendingDevices: operation('container', record("node ", "ffd96f4296fab86a610267b2")),
   readSessions: operation('container', record("if ", "7a7042e3d14bda925c7f3cbf", agentSlugInPath)),
-  rebuildHook: operation('container', "[ -x \"/home/node/.openclaw/on-rebuild.sh\" ] || exit 0; set -o pipefail; timeout 300 bash \"/home/node/.openclaw/on-rebuild.sh\" 2>&1 | tail -c 2000"),
+  hookKeys: operation('container', record('[ -x ', '1391d645259e0bd77cd99528'), (mock, _script, ref) => {
+    const spec = mock.runtimes.get(ref)?.spec;
+    const salt = 'fixture';
+    const keys = Object.values(spec?.env ?? {}).concat(spec?.workspace.configPatch.embed?.token ?? '').filter(Boolean)
+      .map(value => [createHash('sha256').update(salt).update(value).digest('hex'), value.length]);
+    return success(JSON.stringify({ salt, keys }));
+  }),
+  rebuildHook: operation('container', "[ -x \"/home/node/.openclaw/on-rebuild.sh\" ] || exit 0; set -o pipefail; timeout 300 bash \"/home/node/.openclaw/on-rebuild.sh\" 2>&1 | tail -c 8193"),
   readWorkspaceText: operation('container', /^cat "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+" 2>\/dev\/null \|\| true$/),
   readWorkspaceBytes: operation('container', /^cat "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+" 2>\/dev\/null \| base64$/),
   removeWorkspaceFile: operation('either', /^rm -f "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+"$/),
@@ -304,7 +313,7 @@ const operations = {
   readRestoreIdentities: operation('volume', record("node ", "0090a40e9cc396f7323d8cae")),
   keepTelegramAccount: operation('volume', record("node ", "50639f50da09f525b8691c44", /(?<=const keep = )(?:"[A-Za-z0-9_]+"|null)/g)),
   disableRestoredChannels: operation('volume', record("node ", "6002da98459299df745ca289")),
-  scrubAllowlist: operation('volume', record("node ", "e03a6f9478915bc3a631c2eb", jsonAssignment('targets'))),
+  scrubAllowlist: operation('volume', record("node ", "ede421233b3c5da299d91cea", jsonAssignment('targets'))),
   setDmPolicy: operation('volume', record("node ", "317bc7f76e81f696da4c0ddb", memberTarget)),
   grantRoomAccess: operation('volume', record("node ", "2b93d45842b7904d3be99c6b", memberTarget)),
   grantChannelAccess: operation('volume', record("node ", "a14ac16b71b9e93d1e466555", memberTarget)),
@@ -314,11 +323,12 @@ const operations = {
   contextStats: operation('either', record("set ", "6babcd31e5f4ce42ede4c2a3", transcriptInputs)),
   exportTranscript: operation('either', record("set ", "b5794830aa1dffb93e3a05ed", transcriptInputs)),
   recoverTranscript: operation('container', record("set ", "7e1ebdcbbeeb2dc9b8de129f efc96865d2088306b63249f8", transcriptInputs)),
+  launchRecordedRecovery: operation('container', record('receipt=', "41d98804e5adcb2684e298df", /(?<=recovered-turns\/)[a-f0-9]{64}|(?<=--agent )[a-z0-9_-]+|(?<=echo )[A-Za-z0-9+\/=]+(?= \| base64)/g)),
   launchRecovery: operation('container', record("nohup ", "43b3c7a96723dd39d1f3a76c", /(?<=--agent )[a-z0-9_-]+|(?<=echo )[A-Za-z0-9+\/=]+/g)),
   probeCronSession: operation('container', record("node ", "4d4e4307d86a566d3b2367c2", /(?<=\/agents\/)[a-z0-9_-]+(?=\/)|(?<=\.get\("agent:)[\w:-]+/g)),
-  readOwnerAllowFrom: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(JSON.stringify((c.commands&&c.commands.ownerAllowFrom)||[]))'"),
-  readTimezone: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(String(((c.agents||{}).defaults||{}).userTimezone||\"\"))'"),
-  readChannelCaps: operation('container', record("node ", "56df514d29863d9ac7de3571", /(?<=\x27 )(?:telegram|slack|discord)(?: (?:telegram|slack|discord))*$/g)),
+  readOwnerAllowFrom: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(JSON.stringify(c?.commands?.ownerAllowFrom||[]))'"),
+  readTimezone: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(String(c.agents?.defaults?.userTimezone||\"\"))'"),
+  readChannelCaps: operation('container', record("node ", "c0c6718560b6134e716c6365", /(?<=\x27 )channels\.(telegram|slack|discord)\.mediaMaxMb \1(?: channels\.(telegram|slack|discord)\.mediaMaxMb \2)*$/g)),
   readCloneMemory: operation('container', record("cd ", "a8dac1a6c5714d8ccb2f8bac", agentSlugInPath)),
   measureTransfer: operation('volume', record("s=$(du ", "3fcf883b3f48c11242b05f0f", /(?<=-le )\d+/g)),
   rewriteImportedPaths: operation('container', record("PAIRS=", "53135781f2fc1812a3e23f6e", rewriteInputs)),

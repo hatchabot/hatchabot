@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+import { readerHome } from './helpers/scriptEnv.js';
 import { agentsFilter, appSourceArg, pairingTargets, pickProfile } from '../src/cli.js';
 
 /**
@@ -14,7 +14,7 @@ import { agentsFilter, appSourceArg, pairingTargets, pickProfile } from '../src/
  * else), with a temporary HOME and a PATH holding nothing.
  */
 
-const sandbox = mkdtempSync(join(tmpdir(), 'hb-cli-audit-'));
+const sandbox = readerHome('hb-cli-audit-');
 const emptyPath = mkdtempSync(join(sandbox, 'bin-'));
 const work = mkdtempSync(join(sandbox, 'work-'));
 afterAll(() => rmSync(sandbox, { recursive: true, force: true }));
@@ -44,6 +44,30 @@ const profiles = [
   { id: 'p1', name: 'First source', mine: true, kind: 'api_key' },
   { id: 'p2', name: 'Default source', mine: true, kind: 'api_key', defaultSource: true },
 ];
+
+it.each([
+  ['telegram', 'telegram', '@currentbot detached. Its token could not be saved in its pool.'],
+  ['discord', 'channels/discord', 'could not be saved as a spare'],
+  ['slack', 'channels/slack', 'could not be saved as a spare'],
+])('%s remove reports a failed save from the detach answer', (kind, path, warning) => {
+  const result = cli([{ path: '/v1/agents', reply: agents },
+    { path: '/v1/agents/a2/' + path, method: 'DELETE', status: 202, reply: { released: 'currentbot', parked: false } }],
+  [kind, 'remove', 'a2', '--yes']);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain(warning);
+});
+
+it('prints the new agent ID before its first provisioning check when requested', () => {
+  const r = cli([
+    { path: '/v1/ai-profiles', reply: profiles },
+    { path: '/v1/hosts', reply: [{ id: 'local', kind: 'local' }] },
+    { path: '/v1/agents', method: 'POST', reply: { id: 'fixture-id' } },
+    { path: '/v1/agents/fixture-id', reply: { state: 'FAILED', stateReason: 'fixture failure' } },
+  ], ['create', 'Garden Notes', '--no-telegram', '--print-id']);
+  expect(r.stderr).toContain('fixture failure');
+  expect(r.status).toBe(1);
+  expect(r.stdout).toMatch(/created-id fixture-id\ncreating "Garden Notes"…\nFIXTURE_REQUEST .*"path":"\/v1\/agents\/fixture-id"/);
+});
 
 it('prints a Hatchabot launch link for the console worker check', () => {
   const result = cli([{ path: '/v1/agents', reply: agents }], ['console', 'a1']);

@@ -48,7 +48,7 @@ describe('a second factor is required of every password account at the public ad
   }, 30_000);
 
   it('a password alone cannot make a recovery code at the public address and use it to enrol (HB-0399)', async () => {
-    h = ctx.h = await publicApp();
+    h = ctx.h = await publicApp({ extra(app) { app.get('/v1/account', async () => ({ prefs: {} })); } });
     await h.addAccount('owner', { owner: true });
     const m = await h.addAccount('member');
     await h.sessions.publicAccess.evaluate();
@@ -59,6 +59,7 @@ describe('a second factor is required of every password account at the public ad
     expect(made.json.error).toMatch(/recovery code/);
     expect(made.json.recoveryCode).toBeUndefined();
     expect(h.store.localAccount(m.id)?.recoveryHash ?? null).toBeNull();
+    expect((await h.pub('/v1/account', { jar: thief })).json.ownerId).toBeUndefined();
     // Their password still works, and the account is as it was.
     expect((await h.signIn('member', m.password))).toBeTruthy();
     expect(h.store.listSecondFactors(m.id, { unconfirmed: true })).toEqual([]);
@@ -70,6 +71,11 @@ describe('a second factor is required of every password account at the public ad
     // vouches for may make the next one.
     const recovered = new Jar();
     expect((await h.pub('/v1/local-accounts/recover-with-code', { jar: recovered, body: { username: 'member', code: here.json().recoveryCode, password: 'another-password-of-theirs' } })).status).toBe(200);
+    const identity = await h.pub('/v1/account', { jar: recovered });
+    expect(identity.status).toBe(403);
+    expect(identity.json).toMatchObject({ secondFactor: 'enrol', ownerId: m.id });
+    expect(identity.json.prefs).toBeUndefined();
+    expect((await h.pub('/v1/agents', { jar: recovered })).json.ownerId).toBeUndefined();
     const next = await h.pub('/v1/local-accounts/me/recovery-code', { jar: recovered, body: { current: 'another-password-of-theirs' } });
     expect(next.status, JSON.stringify(next.json)).toBe(200);
     expect(next.json.recoveryCode).toBeTruthy();

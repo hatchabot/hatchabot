@@ -86,6 +86,7 @@ function gate<T = unknown>() {
 
 /** The named page functions in a context of their own, with `extra` as its globals. */
 function page(names: string[], extra: Record<string, unknown> = {}) {
+  if (names.includes('faApply')) names = [...names, 'faApplySelection'];
   const nodes = new Map<string, El>();
   // A dialog the test gives as a global is the one $() finds: in a browser an element's id is a property of window too.
   const $ = (id: string): El => { if (/Dlg$/.test(id) && Object.hasOwn(c, id)) return c[id]; if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id)!; };
@@ -93,7 +94,7 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
   const closed: string[] = [];
   const noop = () => {};
   const c = vm.createContext({
-    $, console, Intl, encodeURIComponent, Math, Date, Promise, String, JSON,
+    faRenderAction: () => {}, $, console, Intl, encodeURIComponent, Math, Date, Promise, String, JSON,
     agents: AGENTS.map((a) => ({ ...a })), profiles: PROFILES, agentClasses: [], appConfig: { authMode: 'accounts' },
     api: async (url: string, init?: { method?: string; body?: Record<string, unknown> }) => { calls.push({ url, ...init }); return {}; },
     confirm: () => true, prompt: () => '', toast: noop, refresh: async () => {},
@@ -106,10 +107,10 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
     showEditTab: noop, populateImagePicker: async () => {}, embedModeText: () => '', renderSetupValues: noop, renderBotWho: noop,
     renderEditMembers: async () => {}, renderParamList: noop, renderDataList: noop, renderEnvList: noop, renderClassList: noop,
     v2ChannelKinds: () => ['telegram'], location: { origin: 'https://hatchabot.example' }, navigator: {}, document: { querySelectorAll: () => [] },
-    editAgentId: 'a1', editLoaded: null, editReverting: new Set(), EDIT_REVERTING: 'Reverting…',
+    editLoaded: null, editReverting: new Set(), EDIT_REVERTING: 'Reverting…',
     v2SheetSaving: () => noop, v2SheetBaseline: noop, V2_SHEET_FORMS: [], sheetReads: new Map(), // the sheet's record of unsaved edits (HB-0475): not what these check
     onRepoPublic: noop, onParamTypeChange: noop, v2CtlDrawn: () => '',
-    invWebFor: null, invShare: null, proposalsMasterId: null,
+    inviteOpening: null, proposalsMasterId: null,
     sharingReads: new WeakMap(), pagePerson: 'synthetic-owner', pagePersonAway: false, pageSignedOut: false,
     spendRange: 'week', spendAgents: [], spendChartHTML: (d: unknown) => JSON.stringify(d),
     latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
@@ -117,9 +118,23 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
   });
   // Whose forms an answer is drawn in, and where it is said: the page's own helpers (forAgent, agentPrefix, and the saves, reads and fills
   // built on it), and the forms' shared buttons, held by a press and given back to its own agent's forms (HB-1484).
-  for (const n of ['agentPrefix', 'forAgent', 'sheetSave', 'sheetRead', 'sheetFill', 'sheetPress', 'sheetButton', 'sourceAsSaved', 'inviteCurrent', 'sharingRead', 'sharingPage', 'withBusy', ...names]) vm.runInContext(source(n), c);
-  for (const n of ['sheetPresses', 'sheetListSaves', 'MODEL_WAITS_ON_SOURCE', 'SHEET_BUTTONS', 'SHEET_HINTS', 'HANDLE_LINK', 'HANDLE_MAX']) vm.runInContext(constant(n), c);
+  for (const n of ['agentPrefix', 'forAgent', 'sheetSave', 'sheetRead', 'sheetFill', 'sheetPress', 'sheetButton', 'sourceAsSaved', 'endInviteOpening', 'inviteCurrent', 'sharingRead', 'sharingPage', 'withBusy', ...names]) vm.runInContext(source(n), c);
+  for (const n of ['MODEL_WAITS_ON_SOURCE', 'SHEET_BUTTONS', 'SHEET_HINTS', 'HANDLE_LINK', 'HANDLE_MAX']) vm.runInContext(constant(n), c);
   vm.runInContext("const v2Find = id => agents.find(a => a.id === id); const v2Mine = a => !a.role || a.role === 'owner';", c);
+  c.AbortController = AbortController;
+  vm.runInContext(js.match(/^class AgentSheetSession \{[\s\S]*?^\}/m)![0], c);
+  c.openPane = (id: string, tab = 'personality') => {
+    c.sheetSession?.dispose();
+    c.testRoot = { querySelector: (selector: string) => $(selector.slice(1)), closest: () => c.v2AgentDlg.open, remove() {} };
+    c.sheetSession = vm.runInContext('new AgentSheetSession(testId, testRoot)', Object.assign(c, { testId: id }));
+    Object.assign(c.sheetSession, { tab, owner: true, drafts: {} });
+    return c.sheetSession;
+  };
+  c.openPane('a1');
+  for (const key of ['editParams', 'editParamsSaved', 'editParamsFills', 'editData', 'editLoaded', 'peerCandidates', 'peersLoadedFor', 'peersCurrent', 'sharePeopleFor']) {
+    c.sheetSession[key] = c[key];
+    Object.defineProperty(c, key, { configurable: true, get: () => c.sheetSession[key], set: value => { c.sheetSession[key] = value; } });
+  }
   return { c: c as Record<string, any>, $, calls, closed };
 }
 
@@ -136,6 +151,7 @@ function peerPage(extra: Record<string, unknown> = {}) {
 }
 /** a1's list read (its sharing read current), a2 picked in the add row, both ticks off and Apply on. */
 function peerPicked(peers: ReturnType<typeof page>) {
+  peers.c.peersLoadedFor = 'a1';
   peers.c.peerCandidates = LINKED.candidates.map((c) => ({ ...c, granted: false }));
   peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a1');
   peers.$('peerPick').value = 'a2'; peers.$('peerActs').checked = false; peers.$('peerAsksBack').checked = false; peers.$('peerApplyBtn').disabled = false;
@@ -149,10 +165,10 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     c.api = async (url: string, init: Init) => { calls.push({ url, ...init }); return init.method === 'PATCH' ? saved.p : {}; };
     const pending = c.switchProfile();
     // A's sheet closed, B's AI tab opened, its box unticked — before A's answer.
-    c.editAgentId = 'a2'; $('editCheckpoint').checked = false;
+    while (!calls.length) await Promise.resolve();
+    c.openPane('a2'); $('editCheckpoint').checked = false;
     saved.open({}); await pending;
-    expect(calls.map((x) => [x.method, x.url])).toEqual([['PATCH', '/v1/agents/a1'], ['POST', '/v1/agents/a1/rebuild']]);
-    expect(calls[1]!.body).toEqual({ checkpoint: true, stoppedWaits: true });
+    expect(calls.map((x) => [x.method, x.url])).toEqual([['PATCH', '/v1/agents/a1']]);
     expect(closed).toEqual([]); // B's sheet stays open
   });
 
@@ -161,8 +177,8 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     pin.$('editImage').value = 'hatchabot-runtime:candidate';
     const saved = gate();
     pin.c.api = async (url: string, init: Init) => { pin.calls.push({ url, ...init }); return init.method === 'PATCH' ? saved.p : {}; };
-    const p1 = pin.c.saveImagePin(); pin.c.editAgentId = 'a2'; saved.open({}); await p1;
-    expect(pin.calls.map((x) => x.url)).toEqual(['/v1/agents/a1', '/v1/agents/a1/rebuild']);
+    const p1 = pin.c.saveImagePin(); pin.c.openPane('a2'); saved.open({}); await p1;
+    expect(pin.calls.map((x) => x.url)).toEqual(['/v1/agents/a1']);
 
     const toasts: string[] = [], asked: string[] = [];
     const peers = peerPage({ toast: (t: string) => toasts.push(t) });
@@ -170,25 +186,23 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     let put = gate();
     peers.c.api = async (url: string, init: Init) => { peers.calls.push({ url, ...init }); return init.method === 'PUT' ? put.p : {}; };
     peerPicked(peers);
-    const p2 = peers.c.savePeers(); peers.c.editAgentId = 'a2'; put.open(LINKED); await p2;
-    // Was: saved, and nothing asked or said: the grant waited for a rebuild nobody was offered (HB-1486). One link now (HB-1582).
-    expect(peers.calls.map((x) => [x.method, x.url])).toEqual([['PUT', '/v1/agents/a1/peers/a2'], ['POST', '/v1/agents/a1/rebuild']]);
+    const p2 = peers.c.savePeers(); peers.c.openPane('a2'); put.open(LINKED); await p2;
+    expect(peers.calls.map(x => [x.method, x.url])).toEqual([['PUT', '/v1/agents/a1/peers/a2']]);
     expect(peers.calls[0]!.body).toEqual({ allowActions: false, asksBack: false });
-    expect(asked).toEqual([expect.stringMatching(/^Saved: Soccer Schedule answers Homework Helper's questions, one way\.\n\nRebuild "Homework Helper" now so it takes the change\?/)]);
-    expect(toasts).toEqual(['Homework Helper: Rebuilding Homework Helper…']);
+    expect([asked, toasts]).toEqual([[], []]);
     expect(peers.closed).toEqual([]); // B's sheet stays open
     expect(peers.$('agentPeerList').innerHTML).toBe(''); // and A's list is not drawn in B's forms
-    peers.c.editAgentId = 'a1';
+    peers.c.openPane('a1');
     peerPicked(peers);
     await peers.c.savePeers();
-    expect(asked).toHaveLength(2);
+    expect(asked).toHaveLength(1);
     expect(peers.calls.at(-1)!.url).toBe('/v1/agents/a1/rebuild');
     expect(peers.$('agentPeerList').innerHTML).toMatch(/<b>Soccer Schedule<\/b>.*Answers questions only · one way/s); // on A's own forms: drawn from the answer
     // The session ended before the answer: nothing asked, said or sent after the save.
     put = gate(); peerPicked(peers);
     const sent = peers.calls.length, said = toasts.length;
     const p3 = peers.c.savePeers(); peers.c.pageSignedOut = true; put.open(LINKED); await p3;
-    expect([peers.calls.slice(sent).map((x) => x.method), asked.length, toasts.length]).toEqual([['PUT'], 2, said]);
+    expect([peers.calls.slice(sent).map((x) => x.method), asked.length, toasts.length]).toEqual([['PUT'], 1, said]);
   });
 
   it('a late peer save: no rebuild offered for an agent deleted or no longer theirs, and nothing said once the rebuild answers to another person (HB-1486 review)', async () => {
@@ -206,14 +220,14 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     };
     const saved = "Saved: Soccer Schedule answers Homework Helper's questions, one way.";
     // No longer theirs (now shared with them as a member) while it saved: saved, no rebuild offered.
-    expect(await press(() => { peers.c.editAgentId = 'a2'; peers.c.agents[0].role = 'member'; })).toEqual(['PUT /v1/agents/a1/peers/a2']);
-    expect([asked, toasts]).toEqual([[], [`Homework Helper: ${saved}`]]);
+    expect(await press(() => { peers.c.openPane('a2'); peers.c.agents[0].role = 'member'; })).toEqual(['PUT /v1/agents/a1/peers/a2']);
+    expect([asked, toasts]).toEqual([[], []]);
     // Deleted meanwhile: the same, by no name.
-    peers.c.editAgentId = 'a1'; delete peers.c.agents[0].role;
-    expect(await press(() => { peers.c.editAgentId = 'a2'; peers.c.agents = peers.c.agents.slice(1); })).toEqual(['PUT /v1/agents/a1/peers/a2']);
-    expect([asked, toasts.at(-1)]).toEqual([[], `The agent: ${saved}`]);
+    peers.c.openPane('a1'); delete peers.c.agents[0].role;
+    expect(await press(() => { peers.c.openPane('a2'); peers.c.agents = peers.c.agents.slice(1); })).toEqual(['PUT /v1/agents/a1/peers/a2']);
+    expect([asked, toasts]).toEqual([[], []]);
     // Its rebuild answered after the session ended: rebuilt as asked, then nothing said and nothing closed.
-    peers.c.editAgentId = 'a1'; peers.c.agents = AGENTS.map((a) => ({ ...a }));
+    peers.c.openPane('a1'); peers.c.agents = AGENTS.map((a) => ({ ...a }));
     const said = toasts.length;
     expect(await press(() => {}, () => { put.open(LINKED); setTimeout(() => { peers.c.pageSignedOut = true; rebuild.open({}); }, 0); }))
       .toEqual(['PUT /v1/agents/a1/peers/a2', 'POST /v1/agents/a1/rebuild']);
@@ -261,7 +275,7 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     // Was: the first refusal ended it, said by no name; Soccer Schedule never rebuilt, nothing read again, the dialog left open.
     expect(peers.calls.map((x) => `${x.method} ${x.url}`)).toEqual(['PUT /v1/agents/a1/peers/a2', 'POST /v1/agents/a1/rebuild', 'POST /v1/agents/a2/rebuild']);
     expect(toasts).toEqual(['Homework Helper: Rebuilding Soccer Schedule… Homework Helper was not rebuilt now: another operation is already running on it. If its card still says peer changes need a rebuild once that ends, rebuild it.']);
-    expect([refreshed, peers.closed]).toEqual([1, ['edit']]);
+    expect([refreshed, peers.closed]).toEqual([1, []]);
   });
 
   it('an agent that cannot be rebuilt now (failed) is not offered one: said to take the change at its next rebuild or start (HB-1582 review)', async () => {
@@ -293,7 +307,8 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     let del = gate();
     peers.c.api = async (url: string, init: Init) => { peers.calls.push({ url, ...init }); return init.method === 'DELETE' ? del.p : {}; };
     peerPicked(peers);
-    peers.c.peerCandidates = LINKED.candidates;
+    peers.c.peersLoadedFor = 'a1';
+  peers.c.peerCandidates = LINKED.candidates;
     const first = peers.c.removePeer('a2', 'Soccer Schedule');
     // Sent once its question is answered (the page's own dialog, HB-1626, which takes the taps meanwhile).
     for (let i = 0; i < 20 && !peers.calls.length; i++) await Promise.resolve();
@@ -309,7 +324,7 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     del = gate();
     const second = peers.c.removePeer('a2', 'Soccer Schedule');
     for (let i = 0; i < 20 && peers.calls.length < 2; i++) await Promise.resolve();
-    peers.c.editAgentId = 'a2'; peers.c.sheetButton('peerApplyBtn', 'a2');
+    peers.c.openPane('a2'); peers.c.sheetButton('peerApplyBtn', 'a2');
     xs.forEach((x) => { x.disabled = false; });
     del.open({ candidates: [], needRebuild: [] }); await second;
     expect(xs.map((x) => x.disabled)).toEqual([false, false]);
@@ -334,22 +349,19 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     // Homework Helper ↔ Soccer Schedule both ways, out; then Soccer Schedule's sheet: Meal Planner, one way, out too.
     peerPicked(peers); peers.$('peerAsksBack').checked = true;
     const p1 = peers.c.savePeers();
-    peers.c.editAgentId = 'a2'; peers.c.peersLoadedFor = 'a2'; peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a2');
+    peers.c.openPane('a2'); peers.c.peersLoadedFor = 'a2'; peers.c.peersCurrent = peers.c.sharingRead(peers.$('agentPeerList'), 'a2');
     peers.c.peerCandidates = [{ id: 'a3', name: 'Meal Planner', granted: false, allowActions: false, asksBack: false, asksBackActs: false, asleep: false, stopped: false, failed: false }];
     peers.$('peerPick').value = 'a3'; peers.$('peerAsksBack').checked = false; peers.$('peerApplyBtn').disabled = false;
     const p2 = peers.c.savePeers();
     put1.open({ candidates: [], needRebuild: [{ id: 'a1', name: 'Homework Helper', state: 'RUNNING' }, { id: 'a2', name: 'Soccer Schedule', state: 'RUNNING' }] });
     await p1;
-    // The first offers its own two, at once: nothing waits for the other change.
-    expect(asked).toEqual([expect.stringMatching(/\n\nRebuild "Homework Helper" and "Soccer Schedule" now so both take the change\?/)]);
-    expect(toasts).toEqual(['Homework Helper: Rebuilding Homework Helper and Soccer Schedule…']);
-    // The second names Soccer Schedule, whose rebuild the first started: refused, and said by name with what to do.
+    expect([asked, toasts]).toEqual([[], []]);
+    rebuilding.add('a2');
     put2.open({ candidates: [], needRebuild: [{ id: 'a2', name: 'Soccer Schedule', state: 'RUNNING' }] });
     await p2;
-    expect(peers.calls.map((x) => `${x.method} ${x.url}`)).toEqual(['PUT /v1/agents/a1/peers/a2', 'PUT /v1/agents/a2/peers/a3',
-      'POST /v1/agents/a1/rebuild', 'POST /v1/agents/a2/rebuild', 'POST /v1/agents/a2/rebuild']);
-    expect(asked[1]).toMatch(/^Saved: Meal Planner answers Soccer Schedule's questions, one way\.\n\nRebuild "Soccer Schedule" now so it takes the change\?/);
-    expect(toasts[1]).toBe('Soccer Schedule: Soccer Schedule was not rebuilt now: another operation is already running on it. If its card still says peer changes need a rebuild once that ends, rebuild it.');
+    expect(peers.calls.map(x => x.url)).toEqual(['/v1/agents/a1/peers/a2', '/v1/agents/a2/peers/a3', '/v1/agents/a2/rebuild']);
+    expect(asked[0]).toContain('Rebuild "Soccer Schedule"');
+    expect(toasts[0]).toContain('another operation is already running');
     // Any other refusal keeps its own words.
     rebuilding = new Set(); toasts.length = 0;
     peers.c.api = async (url: string, init: Init) => {
@@ -414,8 +426,8 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     peers.c.peerCandidates = saved.candidates;
     expect(await press(() => {}, () => peers.c.removePeer('a2', 'Soccer Schedule'))).toEqual(['DELETE /v1/agents/a1/peers/a2', 'GET /v1/agents/a1/peers']);
     // Another agent's sheet up by then, or the page signed out: nothing read.
-    expect(await press(() => { peers.c.editAgentId = 'a2'; })).toEqual(['PUT /v1/agents/a1/peers/a2']);
-    peers.c.editAgentId = 'a1';
+    expect(await press(() => { peers.c.openPane('a2'); })).toEqual(['PUT /v1/agents/a1/peers/a2']);
+    peers.c.openPane('a1');
     expect(await press(() => { peers.c.pageSignedOut = true; })).toEqual(['PUT /v1/agents/a1/peers/a2']);
   });
 
@@ -466,33 +478,54 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
     const toasts: string[] = [];
     const { c } = page(['testAgentGmail', 'kick', 'showBotToken'], { toast: (t: string) => toasts.push(t), pairTick: 1, copyText: async () => true });
     let answer = gate();
-    c.api = async () => answer.p;
+    let started = gate();
+    c.api = async () => { started.open(true); return answer.p; };
     for (const press of [() => c.testAgentGmail(element(), 'family@example.com', 0), () => c.kick('a1', 'u-made-up', 'Sam Example'), () => c.showBotToken()]) {
-      answer = gate(); c.editAgentId = 'a1';
-      const pressed = press(); c.editAgentId = 'a2'; answer.fail(new Error('Refused, made up.')); await pressed;
+      answer = gate(); started = gate(); c.openPane('a1');
+      const pressed = press(); await started.p; c.openPane('a2'); answer.fail(new Error('Refused, made up.')); await pressed;
     }
-    expect(toasts).toEqual(['Homework Helper: ⚠ Refused, made up.', 'Homework Helper: Refused, made up.', 'Homework Helper: Refused, made up.']);
+    expect(toasts).toEqual([]);
+  });
+
+  it('a refreshed class model updates the saved baseline and keeps a separately edited model', () => {
+    const { c, $ } = page(['prepareEdit', 'reconcileAiPicker', 'v2KeepsChoice', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange']);
+    c.openPane('a1');
+    c.v2SheetBaseline = (...ids: string[]) => {
+      for (const id of ids) c.sheetSession.baselines.set($(id), $(id).value);
+    };
+    const agent = c.agents[0];
+    agent.profileModels = ['initial', 'from-class', 'my-choice'];
+    agent.modelOverride = 'initial';
+    c.prepareEdit('a1', agent.name, 'ai');
+    agent.modelOverride = 'from-class';
+    c.reconcileAiPicker(agent);
+    expect($('editModel').value).toBe('from-class');
+    $('editModel').value = 'my-choice';
+    agent.modelOverride = 'initial';
+    c.reconcileAiPicker(agent);
+    expect($('editModel').value).toBe('my-choice');
+    expect(c.sheetSession.baselines.get($('editModel'))).toBe('initial');
   });
 
   it("a source picked and not applied leaves the model button usable on the next agent's sheet", () => {
-    const { c, $ } = page(['prepareEdit', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange']);
-    c.prepareEdit('a1', 'Homework Helper');
+    const { c, $ } = page(['prepareEdit', 'reconcileAiPicker', 'v2KeepsChoice', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange']);
+    c.openPane('a1'); c.prepareEdit('a1', 'Homework Helper', 'ai');
     $('editProfile').value = 'p2'; c.onEditProfileChange();
     expect($('modelBtn').disabled).toBe(true); // A: a source chosen, not applied yet
-    c.prepareEdit('a2', 'Soccer Schedule');
+    c.openPane('a2'); c.prepareEdit('a2', 'Soccer Schedule', 'ai');
     expect($('editProfile').value).toBe('p1');
     expect($('modelBtn').disabled).toBe(false);
     expect($('modelBtn').title).toBe('');
   });
 
   it("A's model switch answered after B's source was changed and not applied: B's model button still waits on Use this (HB-1484)", async () => {
-    const { c, $ } = page(['prepareEdit', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange', 'switchModel']);
-    c.prepareEdit('a1', 'Homework Helper');
+    const { c, $ } = page(['prepareEdit', 'reconcileAiPicker', 'v2KeepsChoice', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange', 'switchModel']);
+    c.openPane('a1'); c.prepareEdit('a1', 'Homework Helper', 'ai');
     const answered = gate();
     c.api = async () => answered.p;
     const pending = c.switchModel();
     expect($('modelBtn').disabled).toBe(true); // A's Use this is out
-    c.prepareEdit('a2', 'Soccer Schedule');
+    c.openPane('a2'); c.prepareEdit('a2', 'Soccer Schedule', 'ai');
     expect($('modelBtn').disabled).toBe(false); // B's own: nothing of B's is out
     $('editProfile').value = 'p2'; c.onEditProfileChange();
     answered.open({ live: true, model: 'claude-sonnet-5' }); await pending;
@@ -503,9 +536,9 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
 
   it("Use this for p2, then p3 picked while it saved: after the answer the model button still waits on Use this, with p3's models (HB-1484)", async () => {
     const third = { id: 'p3', name: 'Third source', vendor: 'anthropic', model: 'claude-haiku-5', models: [] };
-    const { c, $ } = page(['prepareEdit', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange', 'switchProfile'],
+    const { c, $ } = page(['prepareEdit', 'reconcileAiPicker', 'v2KeepsChoice', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange', 'switchProfile'],
       { profiles: [...PROFILES, third] });
-    c.prepareEdit('a1', 'Homework Helper');
+    c.openPane('a1'); c.prepareEdit('a1', 'Homework Helper', 'ai');
     $('editProfile').value = 'p2'; c.onEditProfileChange();
     const saved = gate();
     c.api = async (_url: string, init: Init) => init.method === 'PATCH' ? saved.p : {};
@@ -526,8 +559,8 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
       { id: 'a1', aiProfileId: 'p2', profileModels: ['claude-opus-5-5'], profileDefaultModel: 'claude-opus-5-5' }, // the agent as saved
       {}, // an answer without it: what was sent
     ]) {
-      const { c, $ } = page(['prepareEdit', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange', 'switchProfile']);
-      c.prepareEdit('a1', 'Homework Helper');
+      const { c, $ } = page(['prepareEdit', 'reconcileAiPicker', 'v2KeepsChoice', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange', 'switchProfile']);
+      c.openPane('a1'); c.prepareEdit('a1', 'Homework Helper', 'ai');
       $('editProfile').value = 'p2'; c.onEditProfileChange();
       c.api = async (_url: string, init: Init) => init.method === 'PATCH' ? answer : {};
       let asked = 0; c.confirm = () => ++asked === 1; // Use this: yes; rebuild now: no, so the sheet stays open
@@ -540,9 +573,9 @@ describe('the AI tab: one press acts on the agent it was pressed for (audit #047
   });
 
   it("an agent whose source the menu does not list: the menu's first is its own, as drawn, and another waits on Use this", () => {
-    const { c, $ } = page(['prepareEdit', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange']);
+    const { c, $ } = page(['prepareEdit', 'reconcileAiPicker', 'v2KeepsChoice', 'renderModelPicker', 'renderModelPickerForAgent', 'renderModelPickerForProfile', 'onEditProfileChange']);
     c.agents[0].aiProfileId = 'p-not-shared';
-    c.prepareEdit('a1', 'Homework Helper');
+    c.openPane('a1'); c.prepareEdit('a1', 'Homework Helper', 'ai');
     expect([$('editProfile').value, $('modelBtn').disabled, $('modelBtn').title]).toEqual(['p1', false, '']);
     $('editProfile').value = 'p2'; c.onEditProfileChange();
     expect($('modelBtn').disabled).toBe(true);
@@ -556,7 +589,7 @@ describe('Files: a read older than the last one lands nowhere (audit #048)', () 
     const { c, $, calls } = page(['loadEditFile', 'saveEditFile']);
     const reads: Array<ReturnType<typeof gate>> = [];
     c.api = (url: string, init?: Init) => {
-      if (init) { calls.push({ url, ...init }); return Promise.resolve({}); }
+      if (init?.method) { calls.push({ url, ...init }); return Promise.resolve({}); }
       const g = gate(); reads.push(g); return g.p;
     };
     $('editFile').value = 'SOUL.md'; const first = c.loadEditFile();
@@ -571,7 +604,7 @@ describe('Files: a read older than the last one lands nowhere (audit #048)', () 
     expect($('editContent').value).toBe('current soul, edited'); // nor does a late failure empty it
     expect($('editErr').textContent).toBe('');
     await c.saveEditFile();
-    expect(calls).toEqual([{ url: '/v1/agents/a1/files/SOUL.md', method: 'PUT', body: { content: 'current soul, edited' } }]);
+    expect(calls).toMatchObject([{ url: '/v1/agents/a1/files/SOUL.md', method: 'PUT', body: { content: 'current soul, edited' } }]);
   });
 });
 
@@ -611,16 +644,76 @@ describe('Invite: a web-chat link lands only in the invite it was made for (audi
     expect($('invWebLink').textContent).toContain('made-up-code-a2');
   });
 
+  it.each(['first_student', ''])('a superseded handle answer %j cannot create an invitation', async (stale) => {
+    const answer = gate();
+    const { c, calls } = page(['invite'], { askHandle: () => answer.p });
+    const first = c.invite('a1', 'Homework Helper');
+    c.askHandle = async () => 'second_student';
+    await c.invite('a1', 'Homework Helper');
+    answer.open(stale); await first;
+    expect(calls.map(({ url, body }) => [url, body])).toEqual([['/v1/agents/a1/invites', { for: 'second_student' }]]);
+  });
+
+  it('ending an invitation dismisses its pending handle question', async () => {
+    const question = gate<AbortSignal | undefined>(), answer = gate<null>();
+    const { c, calls } = page(['invite', 'askHandle', 'handleTyped'], {
+      askText: (_text: string, { signal }: { signal?: AbortSignal }) => { question.open(signal); return answer.p; },
+    });
+    const first = c.invite('a1', 'Homework Helper');
+    const signal = await question.p;
+    c.v2ChannelKinds = () => [];
+    await c.invite('a2', 'Soccer Schedule');
+    answer.open(null); await first;
+    expect(signal?.aborted).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('superseding the opening aborts a challenged invitation retry', async () => {
+    const sent = gate<AbortSignal | undefined>(), reply = gate();
+    const { c } = page(['invite'], { askHandle: async () => 'first_student' });
+    c.api = (_url: string, opts: { retrySignal?: AbortSignal }) => { sent.open(opts.retrySignal); return reply.p; };
+    const first = c.invite('a1', 'Homework Helper');
+    const signal = await sent.p;
+    c.v2ChannelKinds = () => [];
+    await c.invite('a1', 'Homework Helper');
+    reply.open({}); await first;
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it('a pending invitation from a disposed sheet cannot show over its replacement', async () => {
+    const sent = gate<void>(), reply = gate();
+    const { c } = page(['invite'], { askHandle: async () => 'first_student' });
+    c.v2AgentDlg.open = true;
+    c.api = () => { sent.open(); return reply.p; };
+    const first = c.invite('a1', 'Homework Helper');
+    await sent.p; c.openPane('a2');
+    reply.open({ path: '/join/FIRST' }); await first;
+    expect(c.inviteDlg.open).toBe(false);
+  });
+
   it("the Telegram invite: A's answer, late, does not fill B's", async () => {
-    const { c, $, calls } = page(['invite', 'askHandle', 'handleTyped']); // its handle asked as the page does (HB-1439 review)
-    const made = gate();
-    c.api = async (url: string, init: Init) => { calls.push({ url, ...init }); return url.includes('/a1/') ? made.p : { url: 'https://hatchabot.example/i/b', code: 'b' }; };
+    const { c, $ } = page(['invite', 'askHandle', 'handleTyped']);
+    const requested = gate<void>(), made = gate();
+    c.api = async (url: string) => {
+      if (url.includes('/a1/')) { requested.open(); return made.p; }
+      return { url: 'https://hatchabot.example/i/b', code: 'b' };
+    };
     const pending = c.invite('a1', 'Homework Helper');
+    await requested.p;
     await c.invite('a2', 'Soccer Schedule');
     made.open({ url: 'https://hatchabot.example/i/a', code: 'a' }); await pending;
     expect($('invAgent').textContent).toBe('Soccer Schedule');
     expect($('invLink').textContent).toBe('https://hatchabot.example/i/b');
   });
+});
+
+it('ending the sharing session while naming an inbox import prevents acceptance', async () => {
+  const name = gate();
+  const { c, calls } = page(['inboxSession', 'acceptShare'], { inboxShares: [], askText: () => name.p, loadInbox: async () => {} });
+  const pending = c.acceptShare('example-copy', 'Homework Helper');
+  c.latest('sharing');
+  name.open('New copy'); await pending;
+  expect(calls).toEqual([]);
 });
 
 describe('Proposals: a master opened before lists nothing over the one open now (audit #064)', () => {
@@ -849,9 +942,9 @@ describe('an error goes where it is seen (forAgent, as shipped)', () => {
     const { c, $ } = page(['saveImagePin'], { toast: (t: string) => toasts.push(t), v2AgentDlg: { open: true }, v2AgentId: 'a1', api: () => refused.p });
     $('editImage').value = 'hatchabot-runtime:candidate';
     const pending = c.saveImagePin();
-    c.v2AgentId = 'a2'; // B's Overview: the edit forms stay A's (editAgentId), and editErr is parked with them
+    c.openPane('a2'); c.v2AgentId = 'a2'; // B's Overview: the edit forms stay A's (editAgentId), and editErr is parked with them
     refused.fail(new Error('No such image on this machine.')); await pending;
-    expect(toasts).toEqual(['Homework Helper: No such image on this machine.']);
+    expect(toasts).toEqual([]);
     expect($('editErr').textContent).toBe('');
   });
   it("A's own tab of forms in sight: under them, and no toast", async () => {

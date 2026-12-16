@@ -147,10 +147,10 @@
         await until(() => frame.contentDocument && frame.contentDocument.getElementById('joinBtn'));
         return frame;
       };
-      const joined = { 'POST /v1/join': [{ status: 201, body: { agentName: 'Homework Helper', channel: 'telegram', botUsername: 'homework_helper_bot', channels: TG } }] };
+      const joined = () => ({ 'POST /v1/join': [{ status: 201, body: { agentName: 'Homework Helper', channel: 'telegram', botUsername: 'homework_helper_bot', channels: TG } }] });
       let frame;
       try {
-        frame = await open({ signedInAs: 'Robin' }, joined);
+        frame = await open({ signedInAs: 'Robin' }, joined());
         let d = frame.contentDocument;
         eq('both ways in', [d.getElementById('joinAsBtn')?.textContent, d.getElementById('joinBtn').textContent], ['Join as Robin', 'Join with Telegram only']);
         ok('the app only is the quieter one', d.getElementById('joinBtn').classList.contains('alt') && !d.getElementById('joinAsBtn').classList.contains('alt'));
@@ -164,7 +164,7 @@
         eq('the app only: the session is not asked for', [posted.name, posted.channel, 'asAccount' in posted], ['Robin', 'telegram', false]);
         frame.remove();
 
-        frame = await open({ signedInAs: 'Robin' }, joined);
+        frame = await open({ signedInAs: 'Robin' }, joined());
         d = frame.contentDocument;
         d.getElementById('joinAsBtn').click();
         await until(() => d.getElementById('card').textContent.includes("You're in"));

@@ -248,6 +248,7 @@ describe('Rehost — POST /v1/agents/:id/rehost', () => {
   function peerResponds(handlers: { preflight?: any; import?: any; importStatus?: number; landed?: any }) {
     return async (url: string) => {
       const u = String(url);
+      if (u.includes('/v1/moves/')) return Response.json({ state: 'unknown' });
       if (u.endsWith('/v1/agents/preflight')) return new Response(JSON.stringify(handlers.preflight ?? { ok: true, reasons: [] }), { status: 200 });
       if (u.endsWith('/v1/agents/restore')) return new Response(JSON.stringify(handlers.import ?? { id: 'r1', name: 'Kitchen', slug: 'kitchen', state: 'RUNNING' }), { status: handlers.importStatus ?? 201 });
       if (u.endsWith('/v1/agents')) return new Response(JSON.stringify(handlers.landed ?? [{ slug: 'kitchen', state: 'RUNNING' }]), { status: 200 });

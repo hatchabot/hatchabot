@@ -23,8 +23,8 @@ let worldNo = 0;
 async function makeWorld(existing?: Store) {
   // Ids unique per world: the busy flag is process-wide.
   const tag = ++worldNo;
-  const secrets = { put: async () => {}, get: async (_ref: string) => 'x', delete: async () => {} };
-  const { store, provider, f, register } = testWorld({ secrets, store: existing });
+  const { secrets, store, provider, f, register } = testWorld(existing ? { store: existing } : {});
+  vi.spyOn(secrets, 'get').mockResolvedValue('x');
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   for (const [id, ownerId] of [['p1', OWNER], ['p2', OWNER]] as const) {
     store.insertAIProfile({ id, ownerId, name: id, vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: `ai/${id}`, shared: true, createdAt: 'now' } as never);

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderSeedScript } from '../src/openclaw/seedScript.js';
@@ -22,9 +23,11 @@ import { as, makeWorld, seedRunningAgent } from './support/world.js';
 function stubDocker(kind: 'root' | 'rootless' | 'desktop') {
   const dir = mkdtempSync(join(tmpdir(), 'hb-rootless-'));
   const log = join(dir, 'argv.log');
+  const seedInput = join(dir, 'seed.gz');
   const stub = join(dir, 'docker');
   writeFileSync(stub, `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
+case "$*" in *seed.sh*) cat > "\${0%/*}/seed.gz";; esac
 case "$1 $2" in
   "info --format") echo '29.1.3|${kind === 'desktop' ? 'Docker Desktop' : 'Ubuntu 24.04.3 LTS'}|[name=seccomp,profile=builtin${kind === 'rootless' ? ' name=rootless name=cgroupns' : ''}]' ;;
   "network inspect") echo '172.17.0.1' ;;
@@ -36,7 +39,7 @@ exit 0
   const calls: string[] = [];
   const fetchImpl = (async (url: string | URL | Request) => { calls.push(String(url)); return new Response('ok', { status: 200 }); }) as typeof fetch;
   const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest', fetchImpl, platform: 'linux' });
-  return { provider, calls, argv: () => (existsSync(log) ? readFileSync(log, 'utf8') : '') };
+  return { provider, calls, seedInput, argv: () => (existsSync(log) ? readFileSync(log, 'utf8') : '') };
 }
 
 describe('the Docker provider under rootless Docker', () => {
@@ -57,7 +60,7 @@ describe('the Docker provider under rootless Docker', () => {
   });
 
   it('rootless: nothing to bind, the alias points at 10.0.2.2, health is probed on the published loopback port', async () => {
-    const { provider, calls, argv } = stubDocker('rootless');
+    const { provider, calls, argv, seedInput } = stubDocker('rootless');
     expect(await provider.rootless()).toBe(true);
     expect(await provider.hostGatewayAddress()).toBeUndefined();
     expect(await provider.hostAddressForAgents()).toBe('10.0.2.2');
@@ -68,9 +71,13 @@ describe('the Docker provider under rootless Docker', () => {
     await provider.ensureOpsJail({ agentId: 'a1', slug: 'kitchen', opsPort: 8091, consolePort: 19200 });
     expect(argv()).toContain('--add-host host.docker.internal:10.0.2.2');
     // The workspace seed is streamed in over stdin, as for a remote daemon: the one-shot cannot read this user's private tmp dir.
-    await provider.provision({ renderSeedScript, agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', slug: 'kitchen', workspace: { files: { 'SOUL.md': '# soul' }, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as never).catch(() => {});
+    await provider.provision({ renderSeedScript, agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', slug: 'kitchen', workspace: { files: { 'SOUL.md': '# soul' }, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as never);
+    const payload = JSON.parse(gunzipSync(readFileSync(seedInput)).toString('utf8'));
+    expect(payload.files).toEqual({ 'SOUL.md': '# soul' });
+    expect(payload.script).toContain("cp '/seed/workspace/SOUL.md'");
     const seedRun = argv().split('\n').find((l) => l.startsWith('run --rm') && l.includes('seed'));
-    expect(seedRun).toContain('tar xz -C /tmp/hatchabot-seed');
+    expect(seedRun).toContain('--tmpfs /seed:mode=1777');
+    expect(seedRun).toContain('run --rm -i');
     expect(seedRun).not.toContain('/seed:ro');
     // …and the agent container itself knows this machine by name (memory index failed: ENOTFOUND host.docker.internal).
     const agentRun = argv().split('\n').find((l) => l.startsWith('create') || (l.startsWith('run') && l.includes('--memory')));

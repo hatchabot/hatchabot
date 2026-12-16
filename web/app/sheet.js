@@ -2,139 +2,105 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: chanApplyNote, openV2Agent, openWebChat, V2_SHEET_FORMS, V2_TAB_FOR_EDIT, v2AgentId, v2Close, v2CtlDrawn, v2KeepsChoice,
-   v2RefreshSheet, v2RemoveTelegram, v2SheetBaseline, v2SheetNotes, v2SheetSaving, v2Tab, v2UsageCache, webChatForget,
-   webChatPutAway */
+/* offers: chanApplyNote, closeSheetFor, forgetUsageCache, openV2Agent, openWebChat, restorePaneFields,
+   scheduleSession, sheetSession, V2_SHEET_FORMS, V2_TAB_FOR_EDIT, v2AgentId, v2Close, v2KeepsChoice,
+   v2RefreshSheet, v2RemoveTelegram, v2SheetBaseline, v2SheetSaving */
 
 // ---- the settings sheet ----------------------------------------------------------------
 let v2AgentId = null, v2Tab = 'overview';
 const V2_TABS = [['overview', 'Overview'], ['personality', 'Personality'], ['ai', 'AI'], ['knowledge', 'Data'], ['files', 'Files'], ['messaging', 'Telegram'], ['channels', 'Discord'], ['slack', 'Slack'], ['sharing', 'Sharing'], ['schedule', 'Schedule'], ['usage', 'Usage'], ['advanced', 'Advanced']];
-/** Where each editDlg section lives in the sheet (so every old deep link,
+/** Where each edit section lives in the sheet (so every old deep link,
  *  e.g. "fill its Setup values", still lands in the right place). */
 const V2_TAB_FOR_EDIT = { def: 'personality', snap: 'personality', ai: 'ai', data: 'knowledge', conn: 'knowledge', peers: 'sharing', tg: 'messaging', env: 'advanced' };
-/** The editDlg sections each sheet tab embeds, with a heading for each. */
+/** The template sections each sheet tab mounts, with a heading for each. */
 const V2_EMBED = {
   personality: [['paneDef', ''], ['paneEditSnap', 'Snapshots']],
   ai: [['paneEditAi', '']],
   knowledge: [['paneEditData', 'Folders'], ['paneEditConn', 'Connections']],
   messaging: [['paneEditTg', '']],
-  sharing: [['paneEditPeers', 'Other agents it can ask']], // + the members block, moved in
+  sharing: [['paneEditPeers', 'Other agents it can ask']],
   advanced: [['paneEditEnv', 'Environment']],
-  schedule: [['cronBody', '']],
 };
-let v2EditFor = null;
-/** The agent the sheet's notes of unsaved edits (v2SheetNotes) are for. */
-let v2NotesFor = null;
-/** Put borrowed edit sections back in their dialog before the pane is redrawn,
- *  or setting innerHTML would destroy them (and every id the edit code uses). */
-/** [block id, the pane it lives in when parked] */
-const V2_MOVED = [['tgMembersBlock', 'paneEditTg'], ['imagePinRow', 'paneEditEnv'], ['embedModeRow', 'paneEditEnv'], ['memoryCapRow', 'paneEditEnv']];
-function v2ParkPanes() {
-  latest('sharingView');
-  // Blocks that live in one editDlg pane but belong in a different place here:
-  // members under Sharing (people, not plumbing), the image picker inside the
-  // Runtime row (one place to say what an agent runs).
-  for (const [blockId, home] of V2_MOVED) {
-    const el = $('v2Pane').querySelector('#' + blockId);
-    // Parked = out of sight in its home pane: it belongs only to the tab that borrows it (it appeared twice —
-    // members under both Telegram and Sharing, 2026-09-20).
-    if (el) { el.hidden = true; $(home).append(el); }
+let sheetSession = null;
+let scheduleSession = null, scheduleDraft = null;
+function leaveSchedule(keepFor) {
+  if (scheduleSession) {
+    scheduleDraft = scheduleSession.id === keepFor && scheduleSession.dirty ? scheduleSession.snapshot() : null;
+    scheduleSession.dispose();
+    scheduleSession = null;
   }
-  for (const el of $('v2Pane').querySelectorAll('section[id^="pane"], #editErr')) $('editDlg').append(el);
-  const cron = $('v2Pane').querySelector('#cronBody'); if (cron) $('cronDlg').append(cron);
-  const hb = $('v2Pane').querySelector('#healthDlgBody'); if (hb) $('healthDlg').append(hb);
+  if (scheduleDraft?.id !== keepFor) scheduleDraft = null;
 }
-function v2EmbedPanes(a, tab) {
-  // Another agent, whichever tab opens: the notes were the last one's (the one place they are
-  // cleared here), and its forms are filled again when one of their tabs opens (v2EditFor, the
-  // refill below). Kept on its Schedule tab, an edit left in them held this agent's redraw (HB-0475).
-  // The same agent's forms filled again (after a redraw for its state) are noted afresh by
-  // prepareEdit, and controls drawn over since drop out (v2SheetUnsaved).
-  if (v2NotesFor !== a.id) { v2SheetNotes.clear(); v2NotesFor = a.id; v2EditFor = null; }
+/** Clone only the controls used by this tab. Detached templates have no live IDs. */
+function mountSheetForms(a, tab) {
+  const s = sheetSession;
   if (tab === 'files') { void v2LoadFiles(a.id, v2FilesPath.get(a.id) ?? ''); return; }
-  const list = V2_EMBED[tab]; if (!list) return;
   if (tab === 'schedule') {
-    const slot = $('v2Pane').querySelector('[data-v2slot="cronBody"]');
-    if (!slot || a.state !== 'RUNNING') return;
-    prepareCrons(a.id, a.name);
-    slot.append($('cronBody'));
-    void loadCrons();
+    const slot = s.root.querySelector('[data-v2slot="cronBody"]');
+    if (slot) {
+      scheduleSession = prepareCrons(a, slot, scheduleDraft);
+      scheduleDraft = null;
+      void loadCrons(scheduleSession);
+    }
     return;
   }
-  const refilled = v2EditFor !== a.id;
-  if (refilled) {
-    prepareEdit(a.id, a.name);
-    v2EditFor = a.id;
-    void loadEditFile(); void loadSnapshots();
-  }
-  for (const [paneId, heading] of list) {
-    const slot = $('v2Pane').querySelector(`[data-v2slot="${paneId}"]`); if (!slot) continue;
+  const sections = V2_EMBED[tab];
+  if (!sections) return;
+  const template = $('sheetForms').content;
+  for (const slot of s.root.querySelectorAll('[data-v2slot]')) {
+    const id = slot.dataset.v2slot, heading = sections.find(([section]) => section === id)?.[1];
+    const section = template.querySelector('#' + id).cloneNode(true);
     if (heading) slot.insertAdjacentHTML('beforeend', html`<h4 class="v2sec">${heading}</h4>`);
-    const pane = $(paneId); pane.hidden = false; slot.append(pane);
-    // The one borrowed section with sub-sections of its own: card each one,
-    // the way ⚙ Settings does. Idempotent, so reopening the sheet is free.
-    if (paneId === 'paneEditTg') {
-      v2Sectionise(pane, (kid) => kid.classList?.contains('v2secstart'));
-      // Members live under Sharing (for every app); on the Telegram tab the
-      // card says so, and the block stays out of the way.
-      const mb = $('tgMembersBlock');
-      if (mb) mb.hidden = !$('v2Pane').querySelector('[data-v2slot="tgMembersBlock"]');
-    }
+    slot.append(section);
+    if (id === 'paneEditTg') v2Sectionise(section, kid => kid.classList?.contains('v2secstart'));
   }
-  for (const [blockId] of V2_MOVED) {
-    const blockSlot = $('v2Pane').querySelector(`[data-v2slot="${blockId}"]`);
-    if (!blockSlot) continue;
-    $(blockId).hidden = false;
-    blockSlot.append($(blockId));
-    if (blockId === 'tgMembersBlock') void renderEditMembers();
-    // Filled with its forms (prepareEdit), and again only for another agent's list or a pin changed
-    // elsewhere (Bulk actions, another page): the menu's baseline (its fill or its last save) is not
-    // the agent's pin, and nothing else is chosen. Placed on another tab of this agent, an image
-    // chosen and not pinned yet stays, unsaved, and the images are not read again.
-    if (blockId === 'imagePinRow' && !refilled) {
-      const sel = $('editImage'), pick = sel?.dataset, shown = sel ? v2SheetNotes.get(sel) : undefined;
-      const moved = shown !== undefined && sel.value === shown && shown !== (a.image ?? '');
-      // Loading for this agent: the load under way fills it.
-      if (pick && (pick.agent !== String(a.id) || (moved && !pick.loading))) void populateImagePicker(a.image ?? '');
-    }
-    // The runtime menus by the image's rule: refilled with their forms; on another tab of this
-    // agent, a choice not saved yet stays (and counts as unsaved), the rest follows the record.
-    if (blockId === 'embedModeRow') {
-      if (refilled || !v2KeepsChoice('editEmbedMode', a.embedMode || 'baked')) sheetFill(['editEmbedMode'], () => { $('editEmbedMode').value = a.embedMode || 'baked'; });
-      $('embedModeStatus').textContent = embedModeText(a);
-    }
-    if (blockId === 'memoryCapRow') fillMemoryCapRow(a, !refilled);
-  }
-  $('v2Pane').append($('editErr'));
-  if ($('v2BrowserState')) void v2LoadBrowser(a.id);
-  if (list.some(([p]) => p === 'paneEditConn')) void renderConnections();
-  if (list.some(([p]) => p === 'paneEditPeers')) void loadPeers();
+  s.root.append(template.querySelector('#editErr').cloneNode(true));
+  prepareEdit(a.id, a.name, tab);
+  if (s.field('v2BrowserState')) void v2LoadBrowser(a.id);
 }
 
 function openV2Agent(id, tab) {
   const a = v2Find(id); if (!a) return;
   if (skillsOpening && (skillsOpening.id !== id || (tab && tab !== 'advanced') || !v2Mine(a) || a.ops)) v2SkillsClose();
+  const open = $('v2AgentDlg').open;
+  if (!open || v2AgentId !== id) latest('agentSheet');
+  if (!open) leaveSheet();
+  if (open && sheetSession?.id === id && sheetSession.tab === (tab || v2Tab) && sheetSession.owner === v2Mine(a) && v2SheetSigOf(a) === sheetSession.signature) {
+    if (v2Tab === 'ai' || v2Tab === 'advanced') reconcileSheetControls(sheetSession, a);
+    return;
+  }
   if (v2AgentId !== id) v2Tab = 'overview';
   v2AgentId = id;
   if (tab) v2Tab = tab;
+  if (!open) $('v2AgentDlg').showModal();
   v2RenderSheet();
-  if (!$('v2AgentDlg').open) $('v2AgentDlg').showModal();
 }
 /** Switch settings without losing the tab or silently discarding edits. */
 async function v2SwitchAgent(id) {
   if (id === v2AgentId) return;
   const next = v2Find(id);
   if (!next || next.state === 'DELETED' || next.movedAway || next.migratedTo) { $('v2AgentSwitch').value = v2AgentId; return; }
-  if (v2SheetUnsaved() && !await askConfirm('Discard unsaved changes and switch agents?', { yes: 'Discard changes', danger: true })) {
-    $('v2AgentSwitch').value = v2AgentId;
-    return;
+  const session = sheetSession, tab = session.tab;
+  if (scheduleDraft || Object.keys(session.drafts).length || v2SheetUnsaved()) {
+    const discard = await session.confirm('Discard unsaved changes and switch agents?', { yes: 'Discard changes', danger: true });
+    if (session.lifetime.signal.aborted) return;
+    if (!discard) { $('v2AgentSwitch').value = session.id; return; }
   }
-  openV2Agent(id, v2Tab);
+  openV2Agent(id, tab);
   $('v2AgentSwitch')?.focus();
 }
-function v2Close() { v2SkillsClose(); v2ParkPanes(); if ($('v2AgentDlg').open) $('v2AgentDlg').close(); }
-/** The bar's markup as last drawn (v2RenderSheetBar). */
-let v2BarDrawn = '';
+function leaveSheet() {
+  leaveSchedule(null);
+  if (sheetSession) {
+    const root = sheetSession.root;
+    root.replaceWith(root.cloneNode(false));
+    sheetSession.dispose();
+    sheetSession = null;
+  }
+}
+/** An archived agent may still be open in the sheet when its archive completes. */
+function closeSheetFor(id) { if (sheetSession?.id === id) v2Close(); }
+function v2Close() { leaveSheet(); v2SkillsClose(); if ($('v2AgentDlg').open) $('v2AgentDlg').close(); }
 function v2RenderSheetBar() {
   const a = v2Find(v2AgentId);
   if (!a) { v2Close(); return; }
@@ -147,81 +113,103 @@ function v2RenderSheetBar() {
   $('v2AgentDlg').setAttribute('aria-label', `${a.name} — settings`);
   const st = v2Status(a);
   const chat = v2CanChat(a) && window.isSecureContext;
-  const cls = `v2sbar v2st-${st.cls}`;
-  // The icon is a real button (Enter and Space both work; it was a span, 2026-10-09).
-  // ‹ Back first: a phone's way home (CSS shows it there and hides the ✕).
-  const bar = html`<button type="button" class="v2pback v2sback" ${onAction('click', 'v2Close')} aria-label="Back to all agents" title="Back to all agents">${V2_BACK_SVG}</button>${v2Mine(a) ? html`<button type="button" class="v2iconbtn" title="Change its icon" aria-label="Change its icon" ${onAction('click', 'openV2Icon', [`${a.id ?? ''}`])}>${v2IconHTML(a, st)}</button>` : v2IconHTML(a, st)}
-    <div class="v2ttl"><div id="v2AgentName"><select id="v2AgentSwitch" aria-label="Agent settings" ${onAction('change', 'v2SwitchAgent', [{ $: 'value' }])}>${choices.map(x => html`<option value="${x.id}"${x.id === a.id ? ' selected' : ''}>${x.name}${!v2Mine(x) ? ' — shared with you' : ''}</option>`)}</select></div>${!v2Mine(a) ? html`<span>shared with you</span>` : ''}</div>
-    <span class="v2pill ${v2PillCls(st)}"${st.why.length ? html` title="${st.why.join(' · ')}"` : ''}>${st.glyph || '●'} ${st.label}</span>
-    ${/* Lifecycle buttons are the owner's: the server answers a member 404 (review, 2026-10-09). */ ''}
+  const bar = $('v2AgentBar');
+  const picking = document.activeElement === $('v2AgentSwitch');
+  bar.className = `v2sbar v2st-${st.cls}`;
+  // Back and Close belong to this opening. Updating a sibling during a press must leave them mounted.
+  if (sheetSession?.id !== a.id) {
+    bar.innerHTML = html`<button type="button" class="v2pback v2sback" ${onAction('click', 'v2Close')} aria-label="Back to all agents" title="Back to all agents">${V2_BACK_SVG}</button>
+      <div id="v2BarIdentity"></div><div id="v2BarStatus"></div><div id="v2BarActions"></div>
+      <button class="v2sclose" ${onAction('click', 'v2Close')} aria-label="Close">✕</button>`;
+  }
+  const identity = html`${v2Mine(a) ? html`<button type="button" class="v2iconbtn" title="Change its icon" aria-label="Change its icon" ${onAction('click', 'openV2Icon', [`${a.id ?? ''}`])}>${v2IconHTML(a, st)}</button>` : v2IconHTML(a, st)}
+    <div class="v2ttl"><div id="v2AgentName"><select id="v2AgentSwitch" aria-label="Agent settings" ${onAction('change', 'v2SwitchAgent', [{ $: 'value' }])}>${choices.map(x => html`<option value="${x.id}"${x.id === a.id ? ' selected' : ''}>${x.name}${!v2Mine(x) ? ' — shared with you' : ''}</option>`)}</select></div>${!v2Mine(a) ? html`<span>shared with you</span>` : ''}</div>`;
+  const status = html`<span class="v2pill ${v2PillCls(st)}"${st.why.length ? html` title="${st.why.join(' · ')}"` : ''}>${st.glyph || '●'} ${st.label}</span>`;
+  const actions = html`
     ${v2Mine(a) && a.state === 'STOPPED' && a.hibernatedAt && !a.dockerHold ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "wake"])} aria-label="Wake" title="Start it now — a Telegram message, opening its console or an ask would too">💤<span class="v2bw"> Wake</span></button>` : ''}
     ${v2Mine(a) && a.state === 'STOPPED' && !a.hibernatedAt && !v2DockerHeld(a) ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "start"])}>Start</button>` : ''}
     ${a.state === 'RUNNING' && v2Mine(a) && !a.ops && !v2ChannelKinds(a).some(k => k !== 'telegram') ? html`<button ${onAction('click', 'act', [`${a.id ?? ''}`, "hibernate"])} aria-label="Sleep" title="Stop it with its volume kept; it wakes on a Telegram message, its console or an ask">💤<span class="v2bw"> Sleep</span></button>` : ''}
     ${v2Mine(a) && a.state === 'FAILED' && !v2DockerHeld(a) ? html`<button class="primary" ${onAction('click', 'act', [`${a.id ?? ''}`, "provision"])}>Retry</button>` : ''}
     ${v2Mine(a) && a.state === 'ARCHIVED' ? html`<button ${onAction('click', 'openInspect', [`${a.id ?? ''}`, `${a.name ?? ''}`])} aria-label="Inspect">🔍<span class="v2bw"> Inspect</span></button><button ${onAction('click', 'v2Close restoreAgent', [[], [`${a.id ?? ''}`, `${a.name ?? ''}`]])} aria-label="Restore…" title="Bring it back from the archive">📤<span class="v2bw"> Restore…</span></button>` : ''}
     ${chat ? html`<button class="primary" ${onAction('click', 'v2Close openGateway', [[], [`${a.id ?? ''}`, `${a.slug ?? ''}`]])} aria-label="Chat" title="Talk to it here">💬<span class="v2bw"> Chat</span></button>` : ''}
-    ${!v2Mine(a) && a.webChat && a.state !== 'ARCHIVED' ? html`<button class="primary" ${onAction('click', 'v2Close openWebChat', [[], [`${a.id ?? ''}`]])} aria-label="Chat" title="Talk to it here — no chat app needed">💬<span class="v2bw"> Chat</span></button>` : ''}
-    <button class="v2sclose" ${onAction('click', 'v2Close')} aria-label="Close">✕</button>`;
-  // A poll draws the bar again every few seconds, and a picker drawn again shuts its open list
-  // under the finger. While the picker has the keyboard the bar is left alone unless something in
-  // it changed (the agent's state, a name): then it is drawn, and the keyboard put back on the
-  // picker. Skipping every poll while it was focused left the sheet as it was at the switch, the
-  // picker keeping the keyboard after one: a rebuild watched from there never ended.
-  const picking = document.activeElement === $('v2AgentSwitch');
-  if (picking && v2BarDrawn === String(bar) && $('v2AgentBar').className === cls) return;
-  $('v2AgentBar').className = cls;
-  v2BarDrawn = String(bar);
-  $('v2AgentBar').innerHTML = html`${bar}`;
-  if (picking) $('v2AgentSwitch').focus();
+    ${!v2Mine(a) && a.webChat && a.state !== 'ARCHIVED' ? html`<button class="primary" ${onAction('click', 'v2Close openWebChat', [[], [`${a.id ?? ''}`]])} aria-label="Chat" title="Talk to it here — no chat app needed">💬<span class="v2bw"> Chat</span></button>` : ''}`;
+  for (const [id, markup] of [['v2BarIdentity', identity], ['v2BarStatus', status], ['v2BarActions', actions]]) {
+    const part = $(id);
+    if (part.__html === String(markup)) continue;
+    part.innerHTML = html`${markup}`;
+    part.__html = String(markup);
+  }
+  if (picking && document.activeElement !== $('v2AgentSwitch')) $('v2AgentSwitch').focus();
 }
 function v2RenderSheet() {
   const a = v2Find(v2AgentId); if (!a) return v2Close();
   v2RenderSheetBar();
   const tabs = !v2Mine(a) ? [] : a.state === 'ARCHIVED' ? V2_TABS.filter(([k]) => k === 'overview' || k === 'files' || k === 'advanced') : V2_TABS;
   if (tabs.length && !tabs.some(([k]) => k === v2Tab)) v2Tab = 'overview';
-  $('v2Tabs').hidden = !tabs.length;
+  const row = $('v2Tabs');
+  row.hidden = !tabs.length;
   // A redraw (a tab chosen, a poll) keeps the keyboard where it was: on the same tab or button, by id.
   const was = document.activeElement, focusId = $('v2AgentDlg').contains(was) && was.id ? was.id : '';
   // Real tabs (2026-10-09): arrow keys between them (v2TabKeys on #v2Tabs), each controlling the pane.
-  $('v2Tabs').innerHTML = html`${tabs.map(([k, l]) => html`<button role="tab" id="v2tab-${k}" aria-selected="${String(k === v2Tab)}" aria-controls="v2Pane" tabindex="${k === v2Tab ? 0 : -1}" ${onAction('click', 'openV2Agent', [`${a.id ?? ''}`, `${k}`])}>${l}</button>`)}`;
-  v2ParkPanes();
-  v2SheetSig = v2SheetSigOf(a);
-  v2SheetDrawnState = a.state;
-  const pane = $('v2Pane');
+  const markup = html`${tabs.map(([k, l]) => html`<button role="tab" id="v2tab-${k}" aria-selected="${String(k === v2Tab)}" aria-controls="v2Pane" tabindex="${k === v2Tab ? 0 : -1}" ${onAction('click', 'openV2Agent', [`${a.id ?? ''}`, `${k}`])}>${l}</button>`)}`;
+  // Replacing an unchanged button between pointerdown and pointerup loses its click.
+  if (!sheetSession || row.__html !== String(markup)) {
+    row.innerHTML = html`${markup}`;
+    row.__html = String(markup);
+  }
+  leaveSchedule(v2Mine(a) ? a.id : null);
+  const drafts = sheetSession?.id === a.id && sheetSession.owner && v2Mine(a) ? sheetSession.drafts : {};
+  if (sheetSession && drafts === sheetSession.drafts) rememberPaneDraft(sheetSession);
+  const previous = $('v2Pane');
+  const pane = previous.cloneNode(false);
+  previous.replaceWith(pane);
+  const keepSheet = sheetSession?.id === a.id && sheetSession.owner === v2Mine(a);
+  const sheetLifetime = keepSheet ? sheetSession.sheetLifetime : undefined;
+  sheetSession?.dispose({ keepSheet });
+  sheetSession = new AgentSheetSession(a.id, pane, sheetLifetime);
+  sheetSession.tab = v2Tab;
+  sheetSession.signature = v2SheetSigOf(a);
+  sheetSession.controlSignature = sheetControlSignature(a, v2Tab);
+  sheetSession.drawnState = a.state;
+  sheetSession.drafts = drafts;
+  const kept = drafts[v2Tab];
+  delete drafts[v2Tab];
+  sheetSession.owner = v2Mine(a);
   if (tabs.length) { pane.setAttribute('role', 'tabpanel'); pane.setAttribute('aria-labelledby', `v2tab-${v2Tab}`); }
   else { pane.removeAttribute('role'); pane.removeAttribute('aria-labelledby'); }
   const texts = untrustedTexts('pane');
   pane.innerHTML = html`${v2Mine(a) ? renderV2Pane(a, v2Tab, texts) : v2MemberPane(a)}`;
   texts.fill(pane);
+  if (v2Mine(a)) mountSheetForms(a, v2Tab);
+  if (kept) {
+    if (kept.params) { sheetSession.editParams = kept.params; renderParamList(); }
+    if (kept.file && $('editFile') && $('editFile').value !== kept.file) {
+      $('editFile').value = kept.file;
+      void loadEditFile();
+    }
+    if (Object.hasOwn(kept.fields, 'editProfile')) {
+      $('editProfile').value = kept.fields.editProfile;
+      onEditProfileChange();
+    }
+    sheetSession.restoringFile = kept.file;
+    sheetSession.restoring = kept.fields;
+    restorePaneFields(sheetSession);
+    if ($('repoPublic')) onRepoPublic();
+  }
   if (focusId && $(focusId) && document.activeElement !== $(focusId)) $(focusId).focus();
-  if (v2Mine(a)) v2EmbedPanes(a, v2Tab);
   const g = $('v2GroupSel'); if (g) g.value = a.group || '';
-  if ($('editClass')) void renderClassPicker(a);
-  if ($('v2Chans')) void v2LoadChans(a.id);
-  if ($('v2UsageBody')) void v2LoadUsage(a.id);
-  if ($('v2BudgetRow')) void v2LoadBudgetRow(a.id);
-  if ($('v2RecBody')) void loadRecommended(a.id);
-  if ($('v2AppRow')) void v2LoadApp(a.id);
-  if ($('v2Access')) void v2LoadAccess(a.id);
-  if ($('v2RecoveryRow')) void v2PaintRecovery(a.id);
-  if ($('v2Voice')) void v2LoadVoice(a.id);
-  if ($('v2Skills')) void v2LoadSkills(a.id);
+  runPageHooks('sheetDrawn', a);
 }
 
 // Keep an open sheet current as the poll brings news (a pairing request, a
 // finished rebuild), but never repaint a pane someone is typing in.
-/** Tabs that load their own content (a volume listing, the channels, the
- *  usage read): repainted only when the agent itself changed, never on a
- *  plain poll — each repaint reloaded them, and an upload lost its progress. */
-const V2_SELF_LOADING = { files: 1, channels: 1, slack: 1, usage: 1 };
-let v2SheetSig = '';
-/** The state the open tab was drawn in. */
-let v2SheetDrawnState = null;
+
+
 /**
  * Each control in the sheet's edit sections with its value as filled or last saved (its
  * baseline): one whose value differs is an unsaved edit. A state redraw fills the edit sections
  * again, so it waits while there is one (HB-0444). Whatever fills a control does it through
- * sheetFill, which notes it as filled (v2SheetBaseline): prepareEdit, prepareCrons and each render
+ * sheetFill, which notes it as filled (v2SheetBaseline): prepareEdit and each render
  * or fill helper, and an answer drawn in by its handle's fill (HB-0644). A refill then moves the
  * baseline with it. A control the sheet draws itself (a Telegram token box) is compared with its
  * value as drawn. A save that does not draw its controls again notes what it sent, for the agent
@@ -229,7 +217,7 @@ let v2SheetDrawnState = null;
  * in afterwards (a model menu drawn for a class, a connection attached) read as an edit for good,
  * and the tab never redrew again (HB-0475).
  */
-let v2SheetNotes = new Map();
+
 const V2_CONTROLS = 'input, select, textarea';
 const v2CtlValue = (el) => el.type === 'checkbox' || el.type === 'radio' ? String(el.checked)
   : el.multiple ? [...el.selectedOptions].map(o => o.value).join('\n') : el.value;
@@ -237,33 +225,34 @@ const v2CtlValue = (el) => el.type === 'checkbox' || el.type === 'radio' ? Strin
 const v2CtlDrawn = (el) => el.type === 'checkbox' || el.type === 'radio' ? String(el.defaultChecked)
   : el.tagName === 'SELECT' ? ([...el.options].filter(o => o.defaultSelected).map(o => o.value).join('\n') || (el.multiple ? '' : el.options[0]?.value ?? ''))
   : el.defaultValue;
-/** The edit sections the sheet borrows, and the blocks it moves: what prepareEdit fills. */
+/** The template sections prepareEdit fills when they are mounted. */
 const V2_SHEET_FORMS = ['paneDef', 'paneEditSnap', 'paneEditAi', 'paneEditData', 'paneEditConn', 'paneEditTg', 'paneEditPeers', 'paneEditEnv',
   'tgMembersBlock', 'imagePinRow', 'embedModeRow', 'memoryCapRow'];
-/** The controls in `where`: ids or elements, of controls or of what holds them. A task's own switches are not edits. */
+/** The controls may be named by ID or by their containing element. */
 /**
  * A control whose value is an edit of the sheet's: not one whose change saves it (marked
  * data-saves: Group, Class, Browser, Who can reach it, the task triggers switch…), nor a
  * task's own switches in the list. The one rule for what is baselined (v2SheetControlsOf)
- * and what a person's change counts (v2SheetCounts).
+ * and what a person's change counts (v2SheetEdits).
  */
-const v2SheetEdits = (el) => !el.hasAttribute('data-saves') && !el.closest('#cronList');
+const v2SheetEdits = (el) => !el.hasAttribute('data-saves') && !el.closest('#cronBody');
 const v2SheetControlsOf = (where) => where.flatMap(w => { const el = typeof w === 'string' ? $(w) : w; return !el ? [] : el.matches(V2_CONTROLS) ? [el] : [...el.querySelectorAll(V2_CONTROLS)]; })
   .filter(v2SheetEdits);
 /** Each control's fills, counted (v2SheetBaseline): its form revision (HB-0644). A save's values are its baseline only while no fill came after the press. */
-const v2SheetFills = new WeakMap();
 /**
  * A menu the sheet fills from the record on a tab drawn again: whether a choice in it is not
  * saved yet (not its baseline, the value of its fill or its last save) and is not what the
  * record holds now. That one stays, and counts as unsaved; otherwise the menu is filled again.
  */
 function v2KeepsChoice(id, record) {
-  const el = $(id), note = el ? v2SheetNotes.get(el) : undefined;
+  const el = $(id), note = el ? sheetSession.baselines.get(el) : undefined;
   return note !== undefined && el.value !== note && el.value !== record;
 }
 /** What `where` holds now is as filled. Only sheetFill calls it (scripts/sheet-state.mjs), for whatever just filled it. */
 function v2SheetBaseline(...where) {
-  for (const el of v2SheetControlsOf(where)) { v2SheetNotes.set(el, v2CtlValue(el)); v2SheetFills.set(el, (v2SheetFills.get(el) || 0) + 1); }
+  if (!sheetSession) return;
+  for (const el of v2SheetControlsOf(where)) { sheetSession.baselines.set(el, v2CtlValue(el)); sheetSession.fills.set(el, (sheetSession.fills.get(el) || 0) + 1); }
+  restorePaneFields(sheetSession);
 }
 /**
  * Before a save sends them: what `where` holds now. Call what it returns with the agent saved,
@@ -275,82 +264,155 @@ function v2SheetBaseline(...where) {
  * whose success draws its controls again: that drawing notes them.
  */
 function v2SheetSaving(...where) {
-  const sent = v2SheetControlsOf(where).map(el => [el, v2CtlValue(el), v2SheetFills.get(el) || 0]);
+  const session = sheetSession;
+  const sent = v2SheetControlsOf(where).map(el => [el, v2CtlValue(el), session.fills.get(el) || 0]);
   return (forId) => {
-    if (editAgentId !== forId || (v2AgentId && v2AgentId !== forId)) return;
-    for (const [el, value, fills] of sent) if ((v2SheetFills.get(el) || 0) === fills) v2SheetNotes.set(el, value);
+    if (session?.id !== forId || session.lifetime.signal.aborted) return;
+    for (const [el, value, fills] of sent) if ((session.fills.get(el) || 0) === fills) session.baselines.set(el, value);
   };
+}
+/** Keep values across tabs within the same sheet. Nodes and requests belong only to their opening. */
+function rememberPaneDraft(session) {
+  const fields = { ...session.restoring };
+  let file = session.restoringFile;
+  for (const el of v2SheetControlsOf([session.root])) {
+    const value = v2CtlValue(el);
+    const key = draftFieldKey(el);
+    if (key === 'editContent' && !session.editLoaded) continue;
+    if (key && value !== (session.baselines.get(el) ?? v2CtlDrawn(el))) {
+      fields[key] = value;
+      if (key === 'editContent') file = session.editLoaded.file;
+    }
+  }
+  const params = session.tab === 'personality' && JSON.stringify(session.editParams) !== session.editParamsSaved ? session.editParams : null;
+  if (Object.keys(fields).length || params) session.drafts[session.tab] = {
+    fields, params, file: Object.hasOwn(fields, 'editContent') ? file : null,
+  };
+}
+function draftFieldKey(el) {
+  if (el.id) return el.id;
+  // A setup multichoice has one group ID and one data-opt value per checkbox.
+  if (el.hasAttribute('data-opt')) return JSON.stringify([el.closest('[id]').id, el.dataset.opt]);
+  return null;
+}
+function restorePaneFields(session) {
+  if (!session.active || !session.restoring) return;
+  for (const el of v2SheetControlsOf([session.root])) {
+    const id = draftFieldKey(el);
+    if (!id || !Object.hasOwn(session.restoring, id)) continue;
+    const value = session.restoring[id];
+    if (['peerPick', 'peerActs', 'peerAsksBack'].includes(id)) {
+      if (session.peersLoadedFor !== session.id) continue;
+      if (id === 'peerPick') {
+        delete session.restoring.peerPick;
+        el.value = value;
+        if (el.value) pickPeer();
+        else { delete session.restoring.peerActs; delete session.restoring.peerAsksBack; }
+        continue;
+      }
+    }
+    if (el.dataset.loading || (id === 'editContent' && (!session.editLoaded || session.editLoaded.file !== session.restoringFile))) continue;
+    if (el.type === 'checkbox' || el.type === 'radio') el.checked = value === 'true';
+    else if (el.multiple) { for (const option of el.options) option.selected = value.split('\n').includes(option.value); }
+    else el.value = value;
+    if (el.tagName === 'SELECT' && !el.multiple && el.value !== value) continue;
+    delete session.restoring[id];
+  }
 }
 function v2SheetUnsaved() {
   // Controls drawn over since (their tab's HTML replaced) are gone: their notes go with them. The
   // one place they go while the sheet is open (not at each fill); closing it lets all of them go.
-  for (const el of v2SheetNotes.keys()) if (!el.isConnected) v2SheetNotes.delete(el);
+  if (!sheetSession) return false;
   // Edit on a task fills its form with a press: its Save is armed until saved or cancelled. A
   // redraw of the Schedule tab starts the form afresh, so it counts while the form is in the sheet.
-  if (cronEditingId && $('v2Pane').contains($('cronBody'))) return true;
+  if (scheduleSession?.dirty) return true;
   // Setup fields added or removed with a press, not saved yet, in the forms filled for this sheet
   // (not left from an agent shown before, which its next fill replaces).
-  if (v2EditFor && v2EditFor === editAgentId && JSON.stringify(editParams) !== editParamsSaved) return true;
-  for (const [el, note] of v2SheetNotes) if (v2CtlValue(el) !== note) return true;
+  if (sheetSession?.tab === 'personality' && JSON.stringify(sheetSession.editParams) !== sheetSession.editParamsSaved) return true;
+  for (const el of v2SheetControlsOf([sheetSession.root])) if (v2CtlValue(el) !== (sheetSession.baselines.get(el) ?? v2CtlDrawn(el))) return true;
   return false;
 }
-const v2SheetSigOf = (a) => JSON.stringify([a.id, a.state, a.hibernatedAt ?? null, a.runtimeRef ?? null, a.botUsername ?? null, a.otherChannels ?? [], pairings[a.id] ?? []]);
+const v2SheetSigOf = (a) => JSON.stringify(v2Tab === 'overview' ? [a, pairings[a.id], profiles, hosts, agents.map(x => [x.id, x.group, x.sortOrder])] :
+  [a.state, a.runtimeRef, a.botUsername, a.otherChannels, pairings[a.id]]);
+function sheetControlSignature(a, tab) {
+  if (tab === 'ai') return JSON.stringify([a.aiProfileId, a.modelOverride, a.profileDefaultModel, a.profileModels, profiles]);
+  if (tab === 'advanced') return JSON.stringify([a.browser, a.keepsLogins]);
+}
+function reconcileSheetControls(session, a) {
+  if (!session.active || session.id !== a.id) return;
+  if (session.field('envList')) {
+    const env = JSON.stringify(a.envVars ?? []);
+    if (session.envSignature !== env) {
+      session.envSignature = env;
+      renderEnvList(a.envVars);
+    }
+  }
+  const signature = sheetControlSignature(a, session.tab);
+  if (signature === session.controlSignature) return;
+  session.controlSignature = signature;
+  if (session.field('editModel')) reconcileAiPicker(a);
+  const browser = session.field('v2BrowserControls');
+  if (browser) {
+    const focus = browser.contains(document.activeElement) && document.activeElement.id;
+    browser.innerHTML = html`${browserControls(a)}`;
+    if (focus) session.field(focus)?.focus();
+    void v2LoadBrowser(a.id);
+  }
+}
 function v2RefreshSheet() {
   if (!$('v2AgentDlg').open) return;
   const pane = $('v2Pane');
   const a = v2Find(v2AgentId);
-  const same = V2_SELF_LOADING[v2Tab] && a && v2Mine(a) && v2SheetSigOf(a) === v2SheetSig;
-  // A tab of edit sections was drawn for one state: "It is stopped — start it" stayed
-  // after Start from the bar. Redrawn, and its forms filled again, unless the person
-  // has an edit in them or a field in use: then the next poll asks again (HB-0444).
-  if (V2_EMBED[v2Tab] && a && a.state !== v2SheetDrawnState && !v2SheetUnsaved() && !(pane.contains(document.activeElement) && document.activeElement.matches('input, textarea, select'))) {
-    const top = pane.scrollTop;
-    v2EditFor = null;
-    v2RenderSheet();
-    pane.scrollTop = top;
+  if (!a || !sheetSession || v2Mine(a) !== sheetSession.owner) return v2RenderSheet();
+  if (sheetSession.tab === 'ai' || sheetSession.tab === 'advanced') reconcileSheetControls(sheetSession, a);
+  const signature = v2SheetSigOf(a);
+  if (signature === sheetSession.signature || sheetSession.pending.size || pendingQuestions.has(sheetSession.lifetime.signal) ||
+      v2SheetUnsaved() || (pane.contains(document.activeElement) && document.activeElement.matches(V2_CONTROLS))) {
+    v2RenderSheetBar();
     return;
   }
-  // Tabs holding the edit sections manage their own state; only repaint the bar.
-  const busy = V2_EMBED[v2Tab] || same || pane.querySelector('#healthDlgBody') || [...pane.querySelectorAll('input, textarea, select')].some(i => (i.value && i.tagName !== 'SELECT') || i === document.activeElement);
-  if (busy) v2RenderSheetBar(); else { const top = pane.scrollTop; v2RenderSheet(); pane.scrollTop = top; }
+  const top = pane.scrollTop;
+  const health = sheetSession.drawnState === a.state && sheetSession.field('v2HealthSlot');
+  const result = health && !health.hidden ? health.cloneNode(true) : null;
+  const focusedButton = result ? [...health.querySelectorAll('button')].indexOf(document.activeElement) : -1;
+  v2RenderSheet();
+  if (result && $('v2HealthSlot')) {
+    $('v2HealthSlot').replaceWith(result);
+    result.querySelectorAll('button')[focusedButton]?.focus();
+  }
+  $('v2Pane').scrollTop = top;
 }
+// Escape and the backdrop dispatch cancel before closing. Abort body reads in that same task.
+$('v2AgentDlg').addEventListener('cancel', leaveSheet);
 // The close event arrives a task later: reopened by then (close one agent,
 // open the next), it must not clear the agent now showing — that left the
 // sheet deaf to updates and its Usage tab on "Loading…" (2026-09-29).
-$('v2AgentDlg').addEventListener('close', () => { if ($('v2AgentDlg').open) return; v2ParkPanes(); endCronEdit(); v2AgentId = null; v2EditFor = null; v2NotesFor = null; v2SheetNotes.clear(); });
-// Only a person's change fires these; a form being filled does not. Counted by v2SheetEdits: one
-// whose change only shows or hides others (Group chats, the room picker) counts, its Save being a
-// separate press, so having an onchange says nothing.
-const v2SheetCounts = (el) => !!el?.matches?.(V2_CONTROLS) && v2SheetEdits(el);
-// One with no baseline (drawn by the sheet itself): compared with its value as drawn.
-for (const ev of ['input', 'change']) $('v2Pane').addEventListener(ev, (e) => {
-  if (v2SheetCounts(e.target) && !v2SheetNotes.has(e.target)) v2SheetNotes.set(e.target, v2CtlDrawn(e.target));
-});
-
+$('v2AgentDlg').addEventListener('close', () => { if ($('v2AgentDlg').open) return; leaveSheet(); v2AgentId = null; });
 // ---- Apps in agents (docs/apps-in-agents.md): the agent page's App row ----------------
 /** Which app it runs and from where, with Update, Roll back and Stop app (the machine's owner only). */
 // The page redraws on every refresh; what the app is changes only when someone acts, so a
 // reading is reused for 30 s (an action below reloads it).
 let v2AppCache = null;
-async function v2LoadApp(id, fresh = false) {
+async function v2LoadApp(id, fresh = false, session = sheetSession) {
+  if (!session?.active || session.id !== id) return;
   let r = !fresh && v2AppCache && v2AppCache.id === id && Date.now() - v2AppCache.at < 30_000 ? v2AppCache.r : null;
   if (!r) {
-    try { r = await api(`/v1/agents/${id}/app`); } catch (e) {
+    try { r = await session.request(`/v1/agents/${id}/app`); } catch (e) { if (session.lifetime.signal.aborted) return;
       // The re-read after an action: say so, or the row kept its pressed,
       // disabled "Updating…" until the sheet was reopened (audit 2026-10-23, B20).
       const el = $('v2AppRow');
-      if (fresh && el && v2AgentId === id) {
+      if (fresh && el && !session.lifetime.signal.aborted) {
         el.innerHTML = html`<div class="v2row"><div class="v2k">App</div><div class="v2v"><span class="sub">Couldn't read its app: ${e.message}</span><button ${onAction('click', 'v2LoadApp', [`${id ?? ''}`, true])}>Read again</button></div></div>`;
       }
       return;
     }
     v2AppCache = { id, at: Date.now(), r };
   }
-  const el = $('v2AppRow'); if (!el || v2AgentId !== id) return;
+  const el = $('v2AppRow'); if (!el || session.lifetime.signal.aborted) return;
   const a = v2Find(id); if (!a) return;
   const run = a.state === 'RUNNING', can = !!r.canChange;
   // `extra`: the button's other attributes, written here as html`…`.
-  const B = (label, call, extra = '') => html`<button ${call} ${extra}>${label}</button>`;
+  const B = paneButton;
   const row = (v) => html`<div class="v2row"><div class="v2k">App</div><div class="v2v">${v}<div id="v2AppOut" hidden style="flex-basis:100%"></div></div></div>`;
   // What its app wrote (an install's error) goes in as text once the row is placed (HB-1623).
   const texts = untrustedTexts('app');
@@ -376,20 +438,22 @@ async function v2LoadApp(id, fresh = false) {
 // for values too (v2AppAskValues), so the mark is on what it printed, not the box.
 function v2AppShow(text) { const o = $('v2AppOut'); if (o) { o.hidden = false; o.innerHTML = html`<pre class="sub" data-untrusted style="white-space:pre-wrap;max-height:260px;overflow:auto;margin:6px 0 0"></pre>`; setTextAsParsed(o.firstElementChild, text); } }
 async function v2AppUpdate(id, btn, values) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   // The sheet it was pressed in. Another agent's may be open by the time it answers: what
   // it says then goes in a toast with the agent's name, and its form for values stays out
   // of that sheet, where they were entered for this agent's update (HB-0587).
   // Here: its sheet, with the App row on screen (its Overview), where a value it needs is asked for.
-  const here = () => $('v2AgentDlg').open && v2AgentId === id && !!$('v2AppOut');
+  const here = () => $('v2AgentDlg').open && !session.lifetime.signal.aborted && !!$('v2AppOut');
   const name = agents.find(x => x.id === id)?.name || 'The agent';
   try {
     await withBusy(btn, async () => {
       toast('Updating its app: fetching the newest commit and running its tests…', 60000, 'progress');
-      const r = await api(`/v1/agents/${id}/app/update`, { method: 'POST', body: values ? { values } : {} });
+      const r = await session.request(`/v1/agents/${id}/app/update`, { method: 'POST', body: values ? { values } : {} });
       // "Its tests passed" only when it has tests and they ran (a manifest without any answers test: null).
       toast(agentPrefix(id) + (r.unchanged ? 'Already running the newest commit.' : r.refreshed?.length ? `Same commit; settings Hatchabot fills are up to date again: ${r.refreshed.join(', ')}.` : `Updated to ${String(r.app.sha).slice(0, 12)}${r.test?.ok ? ' — its tests passed.' : ' (it has no tests to run).'}`));
-    }, { busy: 'Updating… (tests first)', done: '⬆ Update', on: 'failed' });
-  } catch (e) {
+    }, { busy: 'Updating… (tests first)', done: '⬆ Update', on: 'failed', current: here });
+  } catch (e) { if (session.lifetime.signal.aborted) return;
     // A value it needs and has not got (a field made required, or one an older
     // version left blank): asked for here, since Update sends none (final
     // audit, 2026-10-22). Nothing changed.
@@ -412,7 +476,7 @@ async function v2AppUpdate(id, btn, values) {
     if (e.data?.held) void refresh(false).then(() => { if (here()) v2AppShow(said); });
     return;
   }
-  void v2LoadApp(id, true);
+  void v2LoadApp(id, true, session);
 }
 /** The values an update needs, asked for under the app's row; Update with them sends them. */
 function v2AppAskValues(id, needs) {
@@ -424,45 +488,53 @@ function v2AppAskValues(id, needs) {
     if (f.secret) return html`${label}<input type="password" id="${fid}" autocomplete="new-password" spellcheck="false" value="">`;
     return html`${label}<input type="${f.type === 'number' ? 'number' : f.type === 'email' ? 'email' : 'text'}" id="${fid}" value="">`;
   };
-  v2AppNeeds = needs;
+  sheetSession.appNeeds = needs;
   o.hidden = false;
   o.innerHTML = html`<div class="sub" style="margin:6px 0">Its new release needs ${needs.length === 1 ? 'a value' : 'values'} the app does not have yet. Fill ${needs.length === 1 ? 'it' : 'them'} in, then update:</div>
     ${needs.map(box)}
     <div id="v2AppValErr" class="err"></div>
     <div style="margin-top:8px"><button class="primary" id="v2AppUpdateWithBtn" ${onAction('click', 'v2AppUpdateWith', [`${id ?? ''}`, { $: 'el' }])}>⬆ Update with these</button></div>`;
 }
-let v2AppNeeds = [];
 function v2AppUpdateWith(id, btn) {
+  if (!sheetSession?.active || sheetSession.id !== id || !sheetSession.appNeeds) return;
+  const needs = sheetSession.appNeeds;
   const values = {};
-  for (const f of v2AppNeeds) {
+  for (const f of needs) {
     const el = $('v2AppV_' + f.key); if (!el) continue;
     if (f.type === 'bool') values[f.key] = el.checked ? 'true' : 'false';
     else if (f.secret) { if (el.value) values[f.key] = el.value; }
     else values[f.key] = el.value.trim();
   }
-  const empty = v2AppNeeds.filter(f => f.type !== 'bool' && !values[f.key]).map(f => f.key);
+  const empty = needs.filter(f => f.type !== 'bool' && !values[f.key]).map(f => f.key);
   if (empty.length) { $('v2AppValErr').textContent = `Fill in: ${empty.join(', ')}.`; return; }
   return v2AppUpdate(id, btn, values);
 }
 async function v2AppRollback(id, btn) {
-  if (!await askConfirm('Go back to the release before the last install or update?')) return;
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
+  if (!await session.confirm('Go back to the release before the last install or update?')) return;
   btn.disabled = true;
-  try { const r = await api(`/v1/agents/${id}/app/rollback`, { method: 'POST', body: {} }); toast(`Back on ${String(r.app.sha).slice(0, 12)}.`); }
-  catch (e) { toast(e.message, 10000); }
-  void v2LoadApp(id, true);
+  try { const r = await session.request(`/v1/agents/${id}/app/rollback`, { method: 'POST', body: {} }); toast(`Back on ${String(r.app.sha).slice(0, 12)}.`); }
+  catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 10000); }
+  void v2LoadApp(id, true, session);
 }
 async function v2AppRemove(id, name, btn) {
-  if (!await askConfirm(`Stop ${name}? Its scheduled commands are removed; its code and data stay in the agent, and Run an app from a repo brings it back.`, { yes: 'Stop', danger: true })) return;
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
+  if (!await session.confirm(`Stop ${name}? Its scheduled commands are removed; its code and data stay in the agent, and Run an app from a repo brings it back.`, { yes: 'Stop', danger: true })) return;
   btn.disabled = true;
-  try { const r = await api(`/v1/agents/${id}/app`, { method: 'DELETE' }); toast(`${name} stopped (${r.tasks} scheduled command${r.tasks === 1 ? '' : 's'} removed).`); }
-  catch (e) { toast(e.message, 10000); }
-  void v2LoadApp(id, true);
+  try { const r = await session.request(`/v1/agents/${id}/app`, { method: 'DELETE' }); toast(`${name} stopped (${r.tasks} scheduled command${r.tasks === 1 ? '' : 's'} removed).`); }
+  catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 10000); }
+  void v2LoadApp(id, true, session);
 }
 async function v2AppRetry(id, btn) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   btn.disabled = true;
-  try { await api(`/v1/agents/${id}/app/pending`, { method: 'POST', body: {} }); toast('Trying the install again — its tests run first.', 8000); }
-  catch (e) { toast(e.message, 10000); }
-  setTimeout(() => void v2LoadApp(id, true), 1500);
+  try { await session.request(`/v1/agents/${id}/app/pending`, { method: 'POST', body: {} }); toast('Trying the install again — its tests run first.', 8000); }
+  catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 10000); }
+  const retry = setTimeout(() => void v2LoadApp(id, true, session), 1500);
+  session.lifetime.signal.addEventListener('abort', () => clearTimeout(retry), { once: true });
 }
 
 // ---- Run an app from a repo: a new agent, or into an existing one -----------------------------
@@ -645,7 +717,7 @@ async function appGo() {
         await api(`/v1/agents/${agentId}/app`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
         if (here()) $('appDlg').close();
         toast(`${m.name} is installed and running.`);
-        if (v2AgentId === agentId) void v2LoadApp(agentId, true);
+        void v2LoadApp(agentId, true);
       }
     } catch (e) {
       // A half-made agent holds the name, so Create again said "name taken":
@@ -661,16 +733,19 @@ async function appGo() {
 }
 /** The Usage tab: the same page as ⋯ → Usage, inline. A read runs node in the
  *  container, so a sheet re-render within a minute reuses the last one. */
+function forgetUsageCache() { v2UsageCache = null; }
 let v2UsageCache = null;
 async function v2LoadUsage(id) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const fresh = v2UsageCache && v2UsageCache.id === id && Date.now() - v2UsageCache.at < 60_000;
   if (fresh) { $('v2UsageBody').innerHTML = html`${v2UsageCache.markup}`; void loadSpendCharts($('v2UsageBody')); return; }
   try {
-    const u = await api(`/v1/agents/${id}/usage`);
+    const u = await session.request(`/v1/agents/${id}/usage`);
     const markup = usageHTML(u, id);
     v2UsageCache = { id, at: Date.now(), markup };
-    if ($('v2UsageBody') && v2AgentId === id) { $('v2UsageBody').innerHTML = html`${markup}`; void loadSpendCharts($('v2UsageBody')); }
-  } catch (e) { if ($('v2UsageBody') && v2AgentId === id) $('v2UsageBody').innerHTML = html`<div class="sub">${e.message}</div>`; }
+    if ($('v2UsageBody') && !session.lifetime.signal.aborted) { $('v2UsageBody').innerHTML = html`${markup}`; void loadSpendCharts($('v2UsageBody')); }
+  } catch (e) { if (session.lifetime.signal.aborted) return; if ($('v2UsageBody') && !session.lifetime.signal.aborted) $('v2UsageBody').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 /** The Files tab: browse the agent's home (read-only), download a file or a folder. */
@@ -729,10 +804,12 @@ async function v2ReadUpTo(res, max) {
   }
 }
 async function v2OpenFile(id, folder, name, size) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const box = $('v2Files'); if (!box || box.dataset.agent !== id) return;
   const p = (folder ? folder + '/' : '') + name;
   const gen = (v2FilesGen.get(id) || 0) + 1; v2FilesGen.set(id, gen);
-  const stale = () => box.dataset.agent !== id || v2FilesGen.get(id) !== gen;
+  const stale = () => session.lifetime.signal.aborted || box.dataset.agent !== id || v2FilesGen.get(id) !== gen;
   const url = `/v1/agents/${id}/fs/file?path=${encodeURIComponent(p)}`;
   const back = html`<button ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, `${folder ?? ''}`])} title="Back to the folder">← Back</button>`;
   const bar = html`<div class="v2row"><div class="v2k">File</div><div class="v2v">${back}
@@ -748,7 +825,7 @@ async function v2OpenFile(id, folder, name, size) {
   // a player can neither ask for nor say it wants (a frame has no error for a 401). There the file
   // route is asked whether it may be read (check=1: answered without reading it), through api(),
   // which asks for the factor when it has lapsed. No read of its folder, and no second download.
-  const mayRead = () => api(`${url}&check=1`);
+  const mayRead = () => session.request(`${url}&check=1`);
   // A PDF: asked first, then the frame reads it from the server, sandboxed as it is served.
   if (V2_PDF_FILE.test(name) && appConfig.publicAddress) {
     try { await mayRead(); } catch (e) { said(e.message); return; }
@@ -780,7 +857,7 @@ async function v2OpenFile(id, folder, name, size) {
     return;
   }
   try {
-    const res = await sfFetch(`${url}&inline=1`);
+    const res = await sfFetch(`${url}&inline=1`, { signal: session.lifetime.signal });
     if (stale()) return;
     if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || res.statusText); }
     const { text, cut } = await v2ReadUpTo(res, V2_VIEW_MAX);
@@ -798,14 +875,16 @@ async function v2OpenFile(id, folder, name, size) {
 // after the one clicked into, and showed it under the newer path (#94).
 const v2FilesGen = new Map();
 async function v2LoadFiles(id, path) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const box = $('v2Files'); if (!box || box.dataset.agent !== id) return;
   v2FilesPath.set(id, path);
   const gen = (v2FilesGen.get(id) || 0) + 1; v2FilesGen.set(id, gen);
   const a = v2Find(id);
   const ws = a ? `.openclaw/agents/${a.slug}/agent` : '';
   let r;
-  try { r = await api(`/v1/agents/${id}/fs?path=${encodeURIComponent(path)}`); }
-  catch (e) { if (v2FilesGen.get(id) === gen && box.dataset.agent === id) box.innerHTML = html`<div class="sub" style="color:var(--bad)">${e.message}</div>`; return; }
+  try { r = await session.request(`/v1/agents/${id}/fs?path=${encodeURIComponent(path)}`); }
+  catch (e) { if (session.lifetime.signal.aborted) return; if (v2FilesGen.get(id) === gen && box.dataset.agent === id) box.innerHTML = html`<div class="sub" style="color:var(--bad)">${e.message}</div>`; return; }
   if (box.dataset.agent !== id || v2FilesGen.get(id) !== gen) return;
   const segs = (r.path || '').split('/').filter(Boolean);
   const crumb = [html`<a href="#" ${onAction('click', 'v2LoadFiles', [`${id ?? ''}`, ""], 'prevent')}>home</a>`]
@@ -842,31 +921,36 @@ async function v2LoadFiles(id, path) {
 
 /** Upload files (from a picker or a drop) into a folder of the agent's home; asks before replacing. */
 async function v2UploadFiles(id, path, files) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const list = [...(files || [])]; if (!list.length) return;
   const note = $('v2UploadNote'); if (note) { note.hidden = false; }
   const say = (t) => { if (note) note.textContent = t; };
   let done = 0;
   const failed = [];
   for (const f of list) {
+    if (session.lifetime.signal.aborted) return;
     say(`Uploading ${f.name} (${fmtBytes(f.size)})…`);
     const put = async (overwrite) => sfFetch(`/v1/agents/${id}/fs/file?path=${encodeURIComponent(path)}&name=${encodeURIComponent(f.name)}${overwrite ? '&overwrite=1' : ''}`,
-      { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: f }); // the session cookie is the auth
+      { signal: session.lifetime.signal, method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: f }); // the session cookie is the auth
     try {
       let res = await put(false);
+      if (session.lifetime.signal.aborted) return;
       if (res.status === 409) {
-        if (!await askConfirm(`${f.name} is already in this folder. Replace it?`, { yes: 'Replace', danger: true })) continue;
+        if (!await session.confirm(`${f.name} is already in this folder. Replace it?`, { yes: 'Replace', danger: true })) continue;
+        if (session.lifetime.signal.aborted) return;
         res = await put(true);
       }
       if (!res.ok) { const e = await res.json().catch(() => ({})); failed.push(`${f.name}: ${e.error || res.statusText}`); continue; }
       done++;
-    } catch (e) { failed.push(`${f.name}: ${e.message}`); }
+    } catch (e) { if (session.lifetime.signal.aborted) return; failed.push(`${f.name}: ${e.message}`); }
   }
   // The count and each file's reason, said after the folder is drawn again:
   // the redraw replaced the reason with a bare count (#118). Not when the
   // person has moved on to another folder meanwhile.
-  if (v2FilesPath.get(id) !== path) return;
+  if (session.lifetime.signal.aborted || v2FilesPath.get(id) !== path) return;
   await v2LoadFiles(id, path);
-  const after = $('v2UploadNote'); if (!after || $('v2Files')?.dataset.agent !== id || v2FilesPath.get(id) !== path) return;
+  const after = $('v2UploadNote'); if (session.lifetime.signal.aborted || !after || $('v2Files')?.dataset.agent !== id || v2FilesPath.get(id) !== path) return;
   after.hidden = false;
   after.innerHTML = html`${[`${done} of ${list.length} uploaded.`, ...failed].map((line, i) => i ? html`<br>${line}` : line)}`;
   if (failed.length) after.style.color = 'var(--bad)';
@@ -952,33 +1036,6 @@ async function openWebChat(id) {
   if (!ticket.ok() || person !== pagePerson || pagePersonAway || pageSignedOut) return;
   if (acc?.console === 'identity' && acc.session) return openGuestConsole(a, acc.session, ticket);
   return openWebChatPanel(id, acc?.console === 'needs-rebuild' ? acc.reason : '');
-}
-async function openGuestConsole(a, sessionKey, ticket) {
-  const person = pagePerson;
-  const problem = await consoleWorkerProblem(a.id);
-  if (!ticket.ok() || person !== pagePerson || pagePersonAway || pageSignedOut) return;
-  if (problem) {
-    if ($('consoleDlg').open) closeConsole();
-    toast(problem, 16000);
-    return;
-  }
-  const url = `/v1/agents/${a.id}/console-ui/chat?session=${encodeURIComponent(sessionKey)}`;
-  consoleUnloadAll(); consoleTabs = [];
-  consoleGuest = true;
-  consoleAgentId = null; // nothing of the owner's (settings, tabs) follows a guest's console
-  consoleGuestAgentId = a.id; // but their own conversation's unread mark does (HB-1139)
-  consoleUrl = url;
-  $('consoleTitle').textContent = a.name;
-  $('consoleGearBtn').style.display = 'none';
-  $('consoleApproveBtn').hidden = true;
-  $('consoleChans').innerHTML = '';
-  $('consoleProps').hidden = true;
-  $('consoleCover').hidden = true;
-  // Loaded: what its chat shows is read (and every 20 s, and on close: markConsoleSeen).
-  $('consoleFrame').addEventListener('load', () => { if (consoleGuest) markConsoleSeen(a.id); }, { once: true });
-  $('consoleFrame').src = url;
-  renderConsoleTabs();
-  $('consoleDlg').showModal();
 }
 /** A guest's conversation read in the chat here: their own seen mark, as the console's (HB-1139). */
 function webChatSeen(id) {
@@ -1288,11 +1345,24 @@ function v2NotRunning(a, what) {
 /** The pill colour for a status — the bar and anything else that shows one. */
 const v2PillCls = (st) => st.cls === 'ok' ? 'ok' : st.cls === 'blocked' ? 'bad' : st.cls === 'waiting' ? 'info' : 'warn';
 
+const paneButton = (label, call, extra = '') => html`<button ${call} ${extra}>${label}</button>`;
+function browserControls(a) {
+  return html`<label style="margin:0">Its own browser <select id="v2Browser" data-saves ${onAction('change', 'v2SetBrowserFrom', [`${a.id}`, { $: 'el' }])}>
+          <option value="off"${a.browser ? '' : ' selected'}>Off</option><option value="on"${a.browser ? ' selected' : ''}>On</option></select></label>
+        <span class="sub" id="v2BrowserState"></span>
+        ${a.browser && a.state === 'RUNNING' ? paneButton('Sign in to a site…', onAction('click', 'bpOpen', [`${a.id}`]), html`id="v2BrowserSignIn" title="See its browser and sign it in to a site yourself"`) : ''}
+        ${a.browser ? html`<label style="margin:0">Keep its logins <select id="v2BrowserKeep" data-saves ${onAction('change', 'v2SetKeepLoginsFrom', [`${a.id}`, { $: 'el' }])}>
+          <option value="off"${a.keepsLogins ? '' : ' selected'}>Off</option><option value="on"${a.keepsLogins ? ' selected' : ''}>On</option></select></label>` : ''}
+        ${a.keepsLogins ? paneButton('Forget logins', onAction('click', 'v2ForgetLogins', [`${a.id}`]), html`id="v2BrowserForget" title="Its browser starts again, signed in nowhere"`) : ''}
+        <div class="sub" id="v2BrowserSites" style="flex-basis:100%" hidden></div>
+        <div class="sub" style="flex-basis:100%">A Chromium of its own that it can open pages in, click and fill forms — for sites it must use, not for looking things up (web search is far cheaper: one browsing question can take 300K tokens). It runs beside the agent, with none of its files, up to 1 GB. <b>Sign in to a site</b> shows you its browser, to sign it in yourself (or past a cookie banner or a CAPTCHA); a sign-in lasts until the agent restarts. <b>Keep its logins</b> keeps them on this machine until you forget them, never in a backup or a download.</div>`;
+}
+
 /** `texts`: untrustedTexts for what others wrote in it, filled once it is placed (HB-1623). */
 function renderV2Pane(a, tab, texts) {
   const run = a.state === 'RUNNING', built = !!a.runtimeRef;
   // A button: its label text, its action (onAction) and other attributes, each html`…`.
-  const B = (label, call, extra = '') => html`<button ${call} ${extra}>${label}</button>`;
+  const B = paneButton;
   // forId: the row's one control, named by its key through a real <label> (2026-10-09: the selects had none). k is
   // text, v text or html`…`.
   const row = (k, v, forId) => html`<div class="v2row">${forId ? html`<label class="v2k" for="${forId}">${k}</label>` : html`<div class="v2k">${k}</div>`}<div class="v2v">${v}</div></div>`;
@@ -1322,7 +1392,7 @@ function renderV2Pane(a, tab, texts) {
         <span class="sub">It goes on without this page — close it if you like; a message here says how it ended.</span>`) : ''}
       ${(a.state === 'REBUILDING' || a.state === 'PROVISIONING') && !v2OpGoing(a) ? row('Working on', html`<span>${a.progress?.step || (a.state === 'REBUILDING' ? 'rebuilding' : 'setting up')}${a.progress?.at ? html` <span class="sub">· ${ago(a.progress.at)}</span>` : ''}</span>${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
         <span class="sub">Moving onto a new OpenClaw line runs its migrations and rebuilds the memory index — minutes on an agent with a long history.</span>`) : ''}
-      ${whyList.length ? html`<ul class="v2why" style="margin:0 0 10px">${whyList.map(w => html`<li>${w}${recOf.has(w) ? html` <button type="button" class="linkish" ${onAction('click', 'v2OpenRec', [`${a.id}`, `${recOf.get(w) ?? ''}`])}>Recommended →</button>` : ''}</li>`)}</ul>` : ''}
+      ${whyList.length ? html`<ul class="v2why" style="margin:0 0 10px">${whyList.map(w => html`<li>${w}${a.capabilityAlerts?.includes(w) && v2Mine(a) && (run || a.state === 'STOPPED') && !v2DockerHeld(a) ? B('Rebuild', onAction('click', 'rebuild', [a.id, { $: 'el' }])) : ''}${recOf.has(w) ? html` <button type="button" class="linkish" ${onAction('click', 'v2OpenRec', [`${a.id}`, `${recOf.get(w) ?? ''}`])}>Recommended →</button>` : ''}</li>`)}</ul>` : ''}
       ${row('Name & icon', html`<span>${a.name}</span>${B('Change icon', onAction('click', 'openV2Icon', [`${a.id}`]))}${a.state !== 'ARCHIVED' ? B('Rename…', goto('personality')) : ''}
         ${a.persona ? html`<span class="sub">${a.persona}</span>` : ''}`)}
       ${a.state !== 'ARCHIVED' ? row('AI', html`<span>${src?.name || 'unknown'}${a.model ? ' · ' + a.model : ''}</span>${B('Change…', goto('ai'))}`) : ''}
@@ -1342,7 +1412,7 @@ function renderV2Pane(a, tab, texts) {
       ${run ? row('Checks', html`${B('❤️ Check health', onAction('click', 'v2InlineHealth', [`${a.id}`, `${a.name}`]))}${B('💲 Usage', onAction('click', 'openUsage', [`${a.id}`, `${a.name}`]))}${B('Logs', onAction('click', 'openLogs', [`${a.id}`, `${a.name}`]))}${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}
         ${B('Stop', onAction('click', 'act', [`${a.id}`, "stop"]), html`title="Pause it. It keeps its Telegram bot — Archive hands that back."`)}
         <div id="v2HealthSlot" hidden style="flex-basis:100%"></div>`) : built ? row('Checks', html`${B('Logs', onAction('click', 'openLogs', [`${a.id}`, `${a.name}`]))}${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}`) : ''}
-      ${(run || a.state === 'STOPPED') && built && !v2DockerHeld(a) ? row('Rebuild', html`${B('↻ Rebuild', onAction('click', 'rebuild', [`${a.id}`]), html`class="primary" title="A fresh container on the current image. Its memory, files and members are kept."`)}
+      ${(run || a.state === 'STOPPED') && built && !v2DockerHeld(a) ? row('Rebuild', html`${B('↻ Rebuild', onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }]), html`class="primary" title="A fresh container on the current image. Its memory, files and members are kept."`)}
         <span class="sub">Takes about a minute. Do this after changing its image, its data folders, or the agents it can ask — and whenever Hatchabot says an update is waiting.</span>`) : ''}
       <div class="v2danger"><h4>Archive or delete</h4><div class="v2v">
         ${a.archiving ? html`<span class="sub">Archiving…</span>` : ''}
@@ -1356,7 +1426,7 @@ function renderV2Pane(a, tab, texts) {
     }
     case 'personality': return html`
       ${slot('paneDef')}
-      ${run ? html`<h4 class="v2sec">Memory</h4>${row('Conversation', html`${B('📝 Chat → Memory', onAction('click', 'checkpointAgent', [`${a.id}`, `${a.name}`]))}${B('📥 Recover context', onAction('click', 'recoverContext', [`${a.id}`, `${a.name}`]))}
+      ${run ? html`<h4 class="v2sec">Memory</h4>${row('Conversation', html`${B('📝 Chat → Memory', onAction('click', 'checkpointAgent', [`${a.id}`, `${a.name}`, { $: 'el' }]))}${B('📥 Recover context', onAction('click', 'recoverContext', [`${a.id}`, `${a.name}`, `${a.contextReset?.resetAt ?? ''}`, { $: 'el' }]))}
         <span class="sub">Save what matters from the current chat, or bring back earlier conversations after a reset.</span>`)}` : ''}
       ${slot('paneEditSnap')}`;
     case 'ai': return slot('paneEditAi');
@@ -1398,7 +1468,7 @@ function renderV2Pane(a, tab, texts) {
     case 'advanced': return html`
       ${row('Machine', html`<span>${host ? (host.kind === 'local' ? (host.hostname || host.name) : host.name) : '—'}</span>
         ${(run || a.state === 'STOPPED') && built && hosts.length > 1 && !v2DockerHeld(a) ? B('Move…', onAction('click', 'moveHostAgent', [`${a.id}`, `${a.name}`])) : ''}`)}
-      ${built ? row('Runtime', html`${(run || a.state === 'STOPPED') && !v2DockerHeld(a) ? B('Rebuild', onAction('click', 'rebuild', [`${a.id}`]), html`title="New container, memory kept"`) : ''}
+      ${built ? row('Runtime', html`${(run || a.state === 'STOPPED') && !v2DockerHeld(a) ? B('Rebuild', onAction('click', 'rebuild', [`${a.id}`, { $: 'el' }]), html`title="New container, memory kept"`) : ''}
         ${run && a.hasGateway ? B('OpenClaw console', onAction('click', 'v2Close openGateway', [[], [`${a.id}`, `${a.slug ?? ''}`]])) : ''}
         <div data-v2slot="imagePinRow" style="flex-basis:100%"></div>
         <div data-v2slot="embedModeRow" style="flex-basis:100%"></div>
@@ -1410,15 +1480,7 @@ function renderV2Pane(a, tab, texts) {
         <label style="margin:0">Files it may send or receive <select id="v2FilesCap" data-saves ${onAction('change', 'v2SetFilesCap', [`${a.id}`, { $: 'value' }])}>
           ${[...new Set(['', 5, 10, 25, 50, 100, ...(a.filesMaxMb ? [a.filesMaxMb] : [])])].map(v => html`<option value="${v}"${(a.filesMaxMb ?? '') === v ? ' selected' : ''}>${v ? `up to ${v} MB` : 'as the machine does'}</option>`)}</select></label>
         <div class="sub" style="flex-basis:100%">Each app still caps it at its own limit: Telegram 50 MB, a Discord server without boosts 10 MB. On Discord it limits only what it sends.</div>`) : ''}
-      ${built && a.state !== 'ARCHIVED' && !a.ops ? row('Browser', html`<label style="margin:0">Its own browser <select id="v2Browser" data-saves ${onAction('change', 'v2SetBrowserFrom', [`${a.id}`, { $: 'el' }])}>
-          <option value="off"${a.browser ? '' : ' selected'}>Off</option><option value="on"${a.browser ? ' selected' : ''}>On</option></select></label>
-        <span class="sub" id="v2BrowserState"></span>
-        ${a.browser && run ? B('Sign in to a site…', onAction('click', 'bpOpen', [`${a.id}`]), html`id="v2BrowserSignIn" title="See its browser and sign it in to a site yourself"`) : ''}
-        ${a.browser ? html`<label style="margin:0">Keep its logins <select id="v2BrowserKeep" data-saves ${onAction('change', 'v2SetKeepLoginsFrom', [`${a.id}`, { $: 'el' }])}>
-          <option value="off"${a.keepsLogins ? '' : ' selected'}>Off</option><option value="on"${a.keepsLogins ? ' selected' : ''}>On</option></select></label>` : ''}
-        ${a.keepsLogins ? B('Forget logins', onAction('click', 'v2ForgetLogins', [`${a.id}`]), html`id="v2BrowserForget" title="Its browser starts again, signed in nowhere"`) : ''}
-        <div class="sub" id="v2BrowserSites" style="flex-basis:100%" hidden></div>
-        <div class="sub" style="flex-basis:100%">A Chromium of its own that it can open pages in, click and fill forms — for sites it must use, not for looking things up (web search is far cheaper: one browsing question can take 300K tokens). It runs beside the agent, with none of its files, up to 1 GB. <b>Sign in to a site</b> shows you its browser, to sign it in yourself (or past a cookie banner or a CAPTCHA); a sign-in lasts until the agent restarts. <b>Keep its logins</b> keeps them on this machine until you forget them, never in a backup or a download.</div>`) : ''}
+      ${built && a.state !== 'ARCHIVED' && !a.ops ? row('Browser', html`<div id="v2BrowserControls" style="display:contents">${browserControls(a)}</div>`) : ''}
       ${(run || a.state === 'STOPPED') && built ? row('Backup', B('Download copy', onAction('click', 'downloadAgent', [`${a.id}`, `${a.name}`]), html`title="A complete private copy: keep it, do not share it"`)) : ''}
       ${built ? row('Recovery', html`<div id="v2RecoveryRow" data-agent="${a.id}" style="flex-basis:100%;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline"><span class="sub">Loading…</span></div>`) : ''}
       ${a.state !== 'ARCHIVED' ? slot('paneEditEnv') : ''}
@@ -1436,20 +1498,22 @@ function chanApplyNote(id) {
     : a.state === 'STOPPED' ? `It stays ${a.hibernatedAt ? 'asleep' : 'stopped'}; this applies when it next starts.` : 'It restarts to apply this.';
 }
 async function v2AddTelegram(id, withToken) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const body = {};
   if (withToken) {
     body.token = $('v2TgTokenIn').value.trim();
     if (!body.token) return toast('Paste the token from @BotFather first.');
   }
-  if (!await confirmRebuild(id, 'Connecting Telegram')) return;
+  if (!await confirmRebuild(id, 'Connecting Telegram', undefined, session.lifetime.signal)) return;
   try {
-    const r = await api(`/v1/agents/${id}/telegram`, { method: 'POST', body });
+    const r = await session.request(`/v1/agents/${id}/telegram`, { method: 'POST', body });
     // The token is used: out of the box, which then holds nothing unsaved, so the tab is
     // drawn again for the agent's new state (HB-0475).
     if (withToken && $('v2Chans')?.dataset.agent === id && $('v2TgTokenIn')) $('v2TgTokenIn').value = '';
     toast(r.atNextStart ? `Connected @${r.username}. It stays down, and answers there once it next starts (memory kept).` : `Connected @${r.username} — rebuilding so it answers there (memory kept).`, 6000);
     await refresh(false);
-  } catch (e) {
+  } catch (e) { if (session.lifetime.signal.aborted) return;
     // No spare to take: the box for a token of their own. Read from the answer, not its words: a spare that
     // went back to the pool while it was connected says "pool" too, and its "Try again" was never shown.
     if (e.data?.needsToken && !withToken) { $('v2TgToken').hidden = false; $('v2TgTokenIn').focus(); return; }
@@ -1457,10 +1521,31 @@ async function v2AddTelegram(id, withToken) {
   }
 }
 async function v2RemoveTelegram(id, name, bot) {
-  if (!await askConfirm(`Detach @${bot} from "${name}"?\n\nIt keeps everything it knows, and you keep talking to it here. People who reach it on Telegram lose access and get a goodbye message. The bot goes back to your pool for another agent. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })) return;
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
+  if (!await session.confirm(`Detach @${bot} from "${name}"?\n\n${chatDetachConsequences('telegram')} You can keep talking to it here. ${chanApplyNote(id)}`, { yes: 'Detach', danger: true })) return;
   try {
-    const r = await api(`/v1/agents/${id}/telegram`, { method: 'DELETE' });
-    toast(`@${bot} is back in your pool.${r?.atNextStart ? ' It stays down; this applies when it next starts.' : ''}`, 6000);
+    const r = await session.request(`/v1/agents/${id}/telegram`, { method: 'DELETE' });
+    const released = r.released ?? bot;
+    const outcome = r.parked === true ? `@${released} is back in its pool.`
+      : r.parked === false ? `@${released} detached. Its token could not be saved in its pool.` : `@${released} detached.`;
+    toast(`${outcome}${r.atNextStart ? ' It stays down; this applies when it next starts.' : ''}`, 6000);
     await refresh(false);
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }
+
+registerPageHooks('sheet', {
+  sessionEnded() { webChatPutAway(); },
+  accountChanged() { webChatForget(); },
+  sheetDrawn(a) {
+    if ($('v2UsageBody')) void v2LoadUsage(a.id);
+    if ($('v2AppRow')) void v2LoadApp(a.id);
+  },
+  accountDialogsClosing() { v2Close(); },
+});
+
+registerActions({
+  appConnPicked, appGo, appRead, openAppDlg, openV2Agent, openWebChat, v2AddTelegram, v2AppRemove,
+  v2AppRetry, v2AppRollback, v2AppUpdate, v2AppUpdateWith, v2Close, v2FilesSortBy, v2LoadApp,
+  v2LoadFiles, v2OpenFile, v2SwitchAgent, v2UploadFiles, webChatSend,
+});

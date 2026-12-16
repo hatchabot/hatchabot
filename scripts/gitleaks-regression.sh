@@ -19,16 +19,17 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="$(cd "$(dirname "${2:-$ROOT/.gitleaks.toml}")" && pwd)/$(basename "${2:-$ROOT/.gitleaks.toml}")"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
-# One letter, one digit, sixteen times: no two letters ever touch, so a random
-# value can never spell one of the generic rule's stopwords. Leaving out the
-# vowels was not enough: some stopwords have none ("src", "pdf", "xml"), and
-# one such draw went unreported and failed CI (2026-10-12).
+# The order is fresh, the counts are fixed: 16 letters once and 8 digits twice
+# in 32 positions give 4.5 bits/character on every draw (the rule requires 3.5).
+# Alternating consonants and digits keeps the value clear of the rule's stopwords.
 rnd() {
-  local letters digits out="" i
-  letters="$(LC_ALL=C tr -dc 'BCDFGHJKLMNPQRSTVWXZbcdfghjklmnpqrstvwxz' </dev/urandom | head -c 16 || true)"
-  digits="$(LC_ALL=C tr -dc '2346789' </dev/urandom | head -c 16 || true)"
-  for i in $(seq 0 15); do out="$out${letters:$i:1}${digits:$i:1}"; done
-  printf '%s' "$out"
+  python3 -I - <<'PYTHON'
+from random import SystemRandom
+
+letters = list("ghjklmnpqrstvwxz")
+SystemRandom().shuffle(letters)
+print("".join(letter + digit for letter, digit in zip(letters, "23456789" * 2)))
+PYTHON
 }
 
 mkdir -p "$WORK/src" "$WORK/test"

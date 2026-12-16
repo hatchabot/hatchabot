@@ -2,7 +2,8 @@ import type { Agent } from '../../domain/types.js';
 import { CURATED_SKILLS, selectedCuratedSkills } from '../../openclaw/skills.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { TurnRefused } from '../files/coreFileTurns.js';
 import { operationRefusal } from '../coordination/operations.js';
 import { mutateSkillFile, readSkillFile, SkillFileError, type SkillFileView } from './skillFiles.js';
@@ -95,7 +96,7 @@ export function createSkills(deps: SkillsDeps): Skills {
   // or touches a workspace file. The normal build applies the saved choice.
   const skillsEditable = (a: Agent) => !a.ops && !agentGone(a.id) &&
     ['RUNNING', 'STOPPED', 'FAILED'].includes(a.state) &&
-    !isBusy(a.id) && !isArchiving(a.id) && !operationRefusal(store, a.id);
+    !agentWorkRefusal(a.id, { busyStore: store, isArchiving });
   const skillsView = (a: Agent) => {
     const selected = selectedCuratedSkills(a.curatedSkills);
     const applied = a.appliedCuratedSkills === undefined ? null : selectedCuratedSkills(a.appliedCuratedSkills);
@@ -133,7 +134,7 @@ export function createSkills(deps: SkillsDeps): Skills {
     a.aiProfileId, a.appliedProfileAt, a.curatedSkills, a.appliedCuratedSkills,
     store.getHost(a.hostId), store.getAIProfile(a.aiProfileId),
   ]);
-  const skillFileBusy = (a: Agent) => isBusy(a.id) || isArchiving(a.id) || operationRefusal(store, a.id) ||
+  const skillFileBusy = (a: Agent) => agentWorkRefusal(a.id, { busyStore: store, isArchiving }) ||
     a.state === 'PROVISIONING' || a.state === 'REBUILDING';
   const skillFileFailure = (error: unknown): SkillRefusal => {
     if (error instanceof TurnRefused) return refused(error.status, error.message);
@@ -240,7 +241,7 @@ export function createSkills(deps: SkillsDeps): Skills {
   const skillStatusReads = coalescer<SkillsStatus, { context: string; provider: RuntimeProvider }>();
   const status: Skills['status'] = async (agent, caller) => {
     const unknown = (status: 'busy' | 'not_running' | 'unavailable') => ({ ok: true as const, body: { status, skills: [] as [] } });
-    const waiting = (a: Agent) => isBusy(a.id) || isArchiving(a.id) || operationRefusal(store, a.id) ||
+    const waiting = (a: Agent) => agentWorkRefusal(a.id, { busyStore: store, isArchiving }) ||
       a.state === 'PROVISIONING' || a.state === 'REBUILDING';
     if (waiting(agent)) return unknown('busy');
     if (agent.state !== 'RUNNING' || !agent.runtimeRef) return unknown('not_running');

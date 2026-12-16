@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: discordPool, loadBotInventory, loadPool, loadPoolPane, POOL_UI, removePoolBot, slackPool */
+/* offers: loadPool, loadPoolPane, POOL_UI */
 
 // ---- Telegram bots: the inventory and the bot pool (Settings → Messaging, Telegram) -------
 let botInvLast = null; // the last live census, for the BotFather comparison
@@ -161,17 +161,25 @@ async function recheckPoolBot(username, btn) {
  */
 async function revealInvToken(btn, username) {
   const out = btn.parentElement.querySelector('.invtok');
+  const request = openingRequest($('aiDlg'), out);
   if (out && !out.hidden && out.textContent) {
-    toast(await copyText(out.textContent) ? 'Token copied' : 'Select it and copy');
+    const copied = await request.copy(out.textContent);
+    if (request.ok()) toast(copied ? 'Token copied' : 'Select it and copy');
     return;
   }
-  await withBusy(btn, async () => {
+  await request.busy(btn, async () => {
     try {
-      const r = await api(`/v1/bots/${encodeURIComponent(username)}/token`);
+      const r = await api(`/v1/bots/${encodeURIComponent(username)}/token`, { requestSession: request, identifyOwner: true });
+      if (!request.ok() || !out.isConnected) return;
+      request.secret(out, () => {
+        out.textContent = '';
+        out.hidden = true;
+        btn.textContent = 'Show';
+      });
       out.textContent = r.token;
       out.hidden = false;
       btn.textContent = 'Copy';
-    } catch (e) { toast(e.message, 8000); }
+    } catch (e) { if (request.ok()) toast(e.message, 8000); }
   });
 }
 
@@ -204,7 +212,6 @@ const POOL_UI = {
   discord: { path: '/v1/discord-bots', pfx: 'dpool', label: 'Discord', room: 'server', rooms: 'servers', mark: 'discord', bg: '#5865f2' },
   slack: { path: '/v1/slack-apps', pfx: 'spool', label: 'Slack', room: 'channel', rooms: 'channels', mark: 'slack', bg: '#4a154b' },
 };
-let discordPool = [], slackPool = [];
 async function loadPoolPane(kind) {
   const U = POOL_UI[kind]; if (!U) return;
   const el = $(`${U.pfx}List`); if (!el) return;
@@ -212,7 +219,6 @@ async function loadPoolPane(kind) {
   try {
     const r = await api(U.path);
     const pool = r.bots ?? [];
-    if (kind === 'discord') discordPool = pool; else slackPool = pool;
     const inUse = r.inUse ?? [];
     const spare = pool.filter(b => !b.archivedFor);
     const ready = Number(r.availableBots ?? spare.filter(b => b.mine || b.shared).length);
@@ -228,7 +234,9 @@ async function loadPoolPane(kind) {
     ];
     const GROUPS = [
       ['Free — yours', b => b.free && b.mine && !b.kept, 'Ready for your next agent.'],
-      ['Kept for an archived agent', b => b.free && b.kept, 'Its agent takes it back on restore; another agent may take it first.'],
+      ['Kept for an archived agent', b => b.free && b.kept && !b.restoreOnly, 'Its agent takes it back on restore; another agent may take it first.'],
+      // A copy of its agent may answer on it (HB-1766): the server takes it for nothing else.
+      ['Kept for an archived agent’s restore alone', b => b.free && b.kept && b.restoreOnly, 'It may still answer for that agent elsewhere (a downloaded copy, or its other Docker), so no other agent takes it: only its restore.'],
       ['In use — yours', b => !b.free && b.mine, ''],
       ['Free — shared with you', b => b.free && !b.mine && !b.kept, 'Parked by someone else on this server; your next agent can take one.'],
       ['In use — someone else’s', b => !b.free && !b.mine, ''],
@@ -284,3 +292,10 @@ async function removePoolApp(kind, id, name) {
   try { await api(`${U.path}/${encodeURIComponent(id)}`, { method: 'DELETE' }); await loadPoolPane(kind); }
   catch (e) { toast(e.message, 10000); }
 }
+
+function removePoolBotAndList(username) { return removePoolBot(username).then(loadBotInventory); }
+
+registerActions({
+  addChannelPoolBot, addPoolBot, loadBotInventory, matchBotFather, recheckPoolApp, recheckPoolBot,
+  removePoolApp, removePoolBot, removePoolBotAndList, revealInvToken, setPoolOwnOnly,
+});

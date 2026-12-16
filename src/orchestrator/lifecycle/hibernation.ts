@@ -6,7 +6,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { listCrons } from '../schedules/crons.js';
-import type { AgentBusy } from './agentBusy.js';
+import type { AgentBusy } from '../coordination/agentWork.js';
 import type { AgentLifecycle } from './agentLifecycle.js';
 import { hibernateSweep, wakeAgent, wakeSweep, type HibernateDeps } from './hibernate.js';
 import { renderRefusalOf } from '../coordination/renderRefusals.js';
@@ -21,7 +21,7 @@ import { renderRefusalOf } from '../coordination/renderRefusals.js';
  * It was a deps object, a function and two intervals in `registerRoutes`
  * (src/api/routes.ts). The rule itself, and its Maps, stay in hibernate.ts;
  * this service keeps no state but its two timers, which `stop()` ends.
- * Busy is one answer for every notion of it (`agentBusy`, agentBusy.ts).
+ * Busy is one answer for every notion of it (`agentBusy`, coordination/agentWork.ts).
  */
 export interface Hibernation {
   /** What hibernate.ts's sleep, wake and sweeps are handed (the agent lifecycle's power reads it too). */
@@ -40,7 +40,7 @@ export interface HibernationDeps<Sessions> {
   secrets: SecretStore;
   providerFor: (hostId: string) => RuntimeProvider;
   trace: Trace;
-  /** Is anything at work on the agent (agentBusy.ts): it is neither put to sleep nor woken then. */
+  /** Is anything at work on the agent (coordination/agentWork.ts): it is neither put to sleep nor woken then. */
   agentBusy: AgentBusy;
   /** Brings what `agentBusy` reads up to date where that needs a look (the memory service's `history.settle`: a Recover context turn's process, HB-0887). */
   settle: (agentId: string) => Promise<void>;
@@ -94,7 +94,7 @@ export function createHibernation<Sessions>(deps: HibernationDeps<Sessions>): Hi
       return deps.newestActivity(sessions);
     },
     ownCrons: async (a) => (await listCrons(providerFor(a.hostId), a.runtimeRef!, a.slug)).map((c) => ({ enabled: c.enabled, system: c.system })),
-    // Every notion of busy at once (agentBusy.ts, HB-1622).
+    // Every notion of busy at once (coordination/agentWork.ts, HB-1622).
     isBusy: deps.agentBusy,
     settle: (id) => deps.settle(id),
     // Only when the machine rebuilds on its own: under "manual" it would never sleep.

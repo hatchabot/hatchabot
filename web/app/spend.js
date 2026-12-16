@@ -2,9 +2,8 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: dismissSpike, fmtTokens, loadBudgets, loadModelPrices, loadSpendChart, loadSpendCharts, niceTop,
-   openBudgets, spendPickOpen, usageHTML, v2LoadActivity, v2LoadBudgetRow, v2LoadMachine, v2MachineAlerts,
-   v2PaintMachine */
+/* offers: fmtTokens, loadSpendChart, loadSpendCharts, niceTop, openBudgets, usageHTML, v2LoadActivity,
+   v2MachineAlerts, v2PaintMachine */
 
 // ---- the home screen's foot: Activity and the machine line (Status retired, 2026-10-05) ----
 // Activity: the newest events, read with the list poll at most every 30 s;
@@ -95,12 +94,14 @@ function v2ToggleActOp(btn) {
   if (open) v2ActOpen.add(btn.dataset.op); else v2ActOpen.delete(btn.dataset.op);
 }
 let v2MachineInfo = null, v2MachineAt = 0, v2MachineBusy = false;
-async function v2LoadMachine(force = false) {
+async function v2LoadMachine(force = false, fleetHosts) {
   if (!myAccount?.hostOwner || v2MachineBusy || (!force && Date.now() - v2MachineAt < 60_000)) return;
-  v2MachineBusy = true;
+  const request = pageRequest();
+  v2MachineBusy = request;
   try {
     // The newest set only, with who it leaves out: the full list is every set's volumes (fourteenth review).
-    const [hs, b, rt] = await Promise.all([api('/v1/hosts').catch(() => null), api('/v1/backups?latest=1').catch(() => null), api('/v1/runtime').catch(() => null)]);
+    const [hs, b, rt] = await Promise.all([fleetHosts ?? readHosts().catch(() => null), api('/v1/backups?latest=1', { requestSession: request }).catch(() => null), api('/v1/runtime', { requestSession: request }).catch(() => null)]);
+    if (!request.ok()) return;
     // This install's own newest: one made by another install, or under an earlier key, would hide a stale or broken own set.
     const latest = (b?.backups ?? []).find(x => !x.foreign);
     const backup = b ? v2BackupOf(latest, b.missing ?? []) : null;
@@ -111,15 +112,18 @@ async function v2LoadMachine(force = false) {
     const was = v2MachineInfo, now = new Date().toISOString();
     const keptBackup = was?.backup?.latest ? v2BackupOf(was.backup.latest, was.backup.miss ?? []) : was?.backup ?? null;
     v2MachineInfo = {
-      hosts: Array.isArray(hs) ? hs : hs === null ? was?.hosts ?? [] : [], backup: b ? backup : keptBackup, runtime: rt ?? was?.runtime ?? null,
+      hosts: hs == null ? was?.hosts ?? [] : hosts, backup: b ? backup : keptBackup, runtime: rt ?? was?.runtime ?? null,
       // When each part was last read, and which are kept from an earlier read.
-      at: { hosts: hs === null ? was?.at?.hosts : now, backup: b ? now : was?.at?.backup, runtime: rt ? now : was?.at?.runtime },
-      kept: { hosts: hs === null && !!was?.hosts?.length, backup: !b && !!was?.backup, runtime: !rt && !!was?.runtime },
+      at: { hosts: hs == null ? was?.at?.hosts : now, backup: b ? now : was?.at?.backup, runtime: rt ? now : was?.at?.runtime },
+      kept: { hosts: hs == null && !!was?.hosts?.length, backup: !b && !!was?.backup, runtime: !rt && !!was?.runtime },
     };
     v2PaintMachine();
     renderV2(); // the Hatchabot agent's tile carries the machine's alerts
   } catch { /* the line stays as it was */ }
-  finally { v2MachineBusy = false; v2MachineAt = Date.now(); }
+  finally {
+    if (v2MachineBusy === request) v2MachineBusy = false;
+    if (request.ok()) v2MachineAt = Date.now();
+  }
 }
 /** The machine line's backup, from this install's newest set (`latest`, none yet when absent) and who it left out. */
 function v2BackupOf(latest, miss) {
@@ -148,7 +152,7 @@ function v2BackupWarn(latest, ageDays, miss) {
 }
 function v2PaintMachine() {
   const el = $('v2Machine'); if (!el) return;
-  if (!v2MachineInfo) { el.hidden = true; return; }
+  if (!v2MachineInfo) { el.hidden = true; el.textContent = ''; delete el.__html; return; }
   // A part kept from an earlier read says so, at its end (HB-1304).
   const kept = (part) => { const k = v2KeptSince(part); return k ? html` · <span class="sub">${k}</span>` : ''; };
   const parts = v2MachineInfo.hosts.map(h => {
@@ -407,16 +411,18 @@ const bgStepState = (v) => v ? `next at ${bgMoney(v.next)}` : '';
  */
 const bgInput = (btn, id) => (btn?.parentElement?.querySelector(`[id="${id}"]`)) || $(id);
 async function saveStep(key, btn) {
+  const session = btn?.closest?.('#v2Pane') ? sheetSession : null;
+  const request = session ? session.request.bind(session) : api;
   const raw = bgInput(btn, 'bgStep_' + key)?.value.trim();
   const every = raw === '' ? null : Number(raw);
   if (every !== null && !(every >= 1 && every <= 100000)) return toast('A step is from $1 to $100,000 — or empty the box to stop the alerts.');
   try {
-    const r = await api(key === 'machine' ? '/v1/spend-alert/machine' : `/v1/agents/${key}/spend-alert`, { method: 'PUT', body: { every } });
+    const r = await request(key === 'machine' ? '/v1/spend-alert/machine' : `/v1/agents/${key}/spend-alert`, { method: 'PUT', body: { every } });
     toast(r.message || 'Saved.', 6000);
     if ($('budgetsBody') && $('budgetsDrawer')?.open) void loadBudgets(['bgStep_' + key]);
     if ($('v2BudgetRow')) void v2LoadBudgetRow($('v2BudgetRow').dataset.agent, ['bgStep_' + key]);
     await refresh(false);
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (session?.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }
 function renderBudgets(d) {
   const month = bgMonthName(d.month);
@@ -439,36 +445,39 @@ function renderBudgets(d) {
     <p class="sub mp-note">US dollars at API list prices, the same as the cost badges — on a Claude plan it is an equivalent, not a bill. <b>Tell me every $…</b>: a message (at most one an hour per agent) and a line under Alerts each time this month's spend passes another step — at $100, $200, $300 … for 100; it counts from when you set it, and starts again each month. A model with no known price shows "no price known", not $0, and a limit cannot be enforced on what it costs. <b>Monthly limit</b>: you hear at 80% and at 100% (under Alerts, and once on your Hatchabot agent's chat). <b>Cheaper model</b> moves it at 100% to the cheapest model its AI source offers until the 1st — it keeps answering; raise the budget to switch it back sooner (change its model yourself and the budget leaves it alone). <b>Pause it</b> stops the agent at 100% until the 1st — raise the budget or start it to bring it back sooner (started by hand, it runs on until the 1st); anyone who writes to it on Telegram gets one reply saying so. Empty a box and Save to remove a budget.</p>`;
 }
 async function saveBudget(key, btn) {
+  const session = btn?.closest?.('#v2Pane') ? sheetSession : null;
+  const request = session ? session.request.bind(session) : api;
   const raw = bgInput(btn, 'bgUsd_' + key)?.value.trim();
   const usd = raw === '' ? null : Number(raw);
   if (usd !== null && !(usd >= 1 && usd <= 100000)) return toast('A budget is from $1 to $100,000 a month — or empty the box to remove it.');
   const at = bgInput(btn, 'bgAt_' + key)?.value;
   const atLimit = ['pause', 'cheaper'].includes(at) ? at : 'warn';
   try {
-    const r = await api(key === 'machine' ? '/v1/budgets/machine' : `/v1/agents/${key}/budget`, { method: 'PUT', body: { usd, atLimit } });
+    const r = await request(key === 'machine' ? '/v1/budgets/machine' : `/v1/agents/${key}/budget`, { method: 'PUT', body: { usd, atLimit } });
     toast(r.message || 'Saved.', 6000);
     const row = ['bgUsd_' + key, 'bgAt_' + key];
     if ($('budgetsBody') && $('budgetsDrawer')?.open) void loadBudgets(row);
     if ($('v2BudgetRow')) void v2LoadBudgetRow($('v2BudgetRow').dataset.agent, row);
     await refresh(false);
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (session?.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }
 /**
  * The agent sheet's Usage tab: its budget, editable in place. `saved`: as loadBudgets. Its reads are turns as
  * loadBudgets' are, and only the newest is drawn: the step saved, then the limit, and the first read landing last
  * showed the limit's old value (HB-1308). The rows saved by the reads the newest replaced show what the server keeps too.
  */
-let v2BudgetRowSaved = [];
 async function v2LoadBudgetRow(id, saved = []) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const el = $('v2BudgetRow'); if (!el || el.dataset.agent !== id) return;
   const mine = latest('budgetRow');
-  v2BudgetRowSaved = [...new Set([...v2BudgetRowSaved, ...saved])];
+  session.budgetRowSaved = [...new Set([...(session.budgetRowSaved ?? []), ...saved])];
   try {
-    const d = await api('/v1/budgets');
-    if (!mine.ok()) return;
+    const d = await session.request('/v1/budgets');
+    if (session.lifetime.signal.aborted || !mine.ok()) return;
     const a = (d.agents || []).find((x) => x.id === id);
-    const was = v2BudgetRowSaved;
-    v2BudgetRowSaved = [];
+    const was = session.budgetRowSaved;
+    session.budgetRowSaved = [];
     if (!a || $('v2BudgetRow')?.dataset.agent !== id) return;
     const keep = bgDrafts(el, was);
     el.innerHTML = html`<div class="bg-rows">
@@ -479,9 +488,10 @@ async function v2LoadBudgetRow(id, saved = []) {
       ${a.chatNote && (a.budget || a.alertEvery) ? html`<div class="sub bg-hi" style="margin-top:8px;font-weight:400">${a.chatNote}</div>` : ''}
       <div class="sub" style="margin-top:8px">${a.budget && !(a.unpriced?.model && !a.spent) ? html`${bgState(a.budget)} · ` : ''}${bgSpentCost(a)} in ${bgMonthName(d.month)} so far, ${bgLastCost(a)} last month, about ${bgRateCost(a)} a month at its pace now (API prices${a.billing === 'plan' ? '; on your Claude plan an equivalent' : ''}).${a.alertEvery || a.budget || a.unpriced?.model ? '' : ` Every $${Math.max(1, Math.round(a.suggested / 4))} would tell you a few times a month.`} <a href="#" ${onAction('click', 'openBudgets', [], 'prevent')}>All budgets</a></div>`;
     keep(el);
+    restorePaneFields(session);
   } catch (e) {
-    if (!mine.ok()) return;
-    v2BudgetRowSaved = [];
+    if (session.lifetime.signal.aborted || !mine.ok()) return;
+    session.budgetRowSaved = [];
     el.innerHTML = html`<div class="sub">${e.message}</div>`;
   }
 }
@@ -525,21 +535,24 @@ function billedNow(line, u) {
   if (!line) return '';
   return `${line} — by the source it runs now${u.earlierSource ? ', though its total includes time on an earlier AI source' : ''}`;
 }
-let usageAgentId = null; // whose Usage window is open
 async function openUsage(id, name) {
-  usageAgentId = id;
+  $('usageDlg').dataset.agentId = id;
   $('usageAgent').textContent = name;
   $('usageBody').innerHTML = 'Loading…';
   $('usageDlg').showModal();
   await loadUsage();
 }
 async function loadUsage() {
-  if (!usageAgentId) return;
-  const forId = usageAgentId;
+  const dlg = $('usageDlg'), id = dlg.dataset.agentId;
+  if (!dlg.open || !id) return;
+  const read = latest('agentUsage'), body = $('usageBody');
+  const current = () => dlg.open && read.ok();
   try {
-    const u = await api(`/v1/agents/${forId}/usage`);
-    if (usageAgentId === forId) renderUsage(u);
-  } catch (e) { if (usageAgentId === forId) $('usageBody').innerHTML = html`<div class="sub">${e.message}</div>`; }
+    const u = await api(`/v1/agents/${id}/usage`);
+    if (!current()) return;
+    body.innerHTML = html`${usageHTML(u, id)}`;
+    void loadSpendCharts(body, current);
+  } catch (e) { if (current()) body.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 // ---- Spend over time (GET /v1/usage/spend): the same chart for all agents and for one ----
 // Stacked bars of what each slice cost at API prices — cache writes, cache
@@ -558,21 +571,29 @@ function setSpendRange(r, btn) {
   const box = btn?.closest('.spendchart');
   if (box) void loadSpendChart(box);
 }
-async function loadSpendCharts(root) { for (const el of (root || document).querySelectorAll('.spendchart:not([data-lazy])')) void loadSpendChart(el); }
+async function loadSpendCharts(root, usageCurrent) {
+  for (const el of (root || document).querySelectorAll('.spendchart:not([data-lazy])')) {
+    // Range changes on this same element also belong to the totals that created it.
+    if (usageCurrent) el.usageCurrent = usageCurrent;
+    void loadSpendChart(el);
+  }
+}
 // Each read of a chart is a turn of that chart's (latest, kept on its element): a slow week's answer after the
 // day's replaced it, and a fleet-wide total came back under one picked agent's name (audit #065).
 /** `reread`: the poll's; a chart already drawn stays when it fails, with a note (HB-0474). */
 async function loadSpendChart(el, reread = false) {
+  const session = el?.closest?.('#v2Pane') ? sheetSession : null;
+  const request = session ? session.request.bind(session) : api;
   const agent = el.dataset.agent, source = el.dataset.source;
   const gen = latest('spendChart', el);
-  const current = () => el.isConnected && gen.ok();
+  const current = () => el.isConnected && gen.ok() && (!el.usageCurrent || el.usageCurrent());
   try {
     const sel = source ? `&source=${encodeURIComponent(source)}` : !agent && spendAgents.length ? `&agents=${encodeURIComponent(spendAgents.join(','))}` : '';
     // The page's zone: day bars start at its midnight, as their labels read (audit, 2026-10-20).
     let tz = ''; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch {}
-    const d = await api(`/v1/usage/spend?range=${spendRange}${agent ? `&agent=${encodeURIComponent(agent)}` : sel}${tz ? `&tz=${encodeURIComponent(tz)}` : ''}`);
+    const d = await request(`/v1/usage/spend?range=${spendRange}${agent ? `&agent=${encodeURIComponent(agent)}` : sel}${tz ? `&tz=${encodeURIComponent(tz)}` : ''}`);
     if (current()) { el._spend = { d, agent, source }; drawSpendChart(el); }
-  } catch (e) {
+  } catch (e) { if (session?.lifetime.signal.aborted) return;
     if (!current()) return;
     // The poll's read failed: the chart drawn stays, with a note (HB-0474); drawn again, it goes.
     if (reread && el.querySelector('svg')) { el.querySelector('.spendstale')?.remove(); el.insertAdjacentHTML('beforeend', html`<div class="sub spendstale">Not read again just now: ${e.message}</div>`); return; }
@@ -802,6 +823,7 @@ function modelPieSlices(models) {
 // The fleet chart's agents: all (empty) or the ones ticked; remembered per browser.
 let spendAgents = (() => { try { const v = JSON.parse(localStorage.getItem('hb-spend-agents') || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } })();
 let spendPickOpen = false;
+function noteSpendPickOpen(open) { spendPickOpen = open; }
 function spendSaveAgents(el) {
   try { localStorage.setItem('hb-spend-agents', JSON.stringify(spendAgents)); } catch {}
   const box = el.closest('.spendchart'); if (box) void loadSpendChart(box);
@@ -819,7 +841,6 @@ function spendPickOne(cb) {
   spendAgents = ids;
   spendSaveAgents(cb);
 }
-function renderUsage(u) { $('usageBody').innerHTML = html`${usageHTML(u, usageAgentId)}`; void loadSpendCharts($('usageBody')); }
 function usageHTML(u, agentId) {
   // Skill practice counts as the agent's own calls (HB-0933): an agent that has only practised has used something.
   const practice = u.practice && u.practice.runs ? u.practice : null;
@@ -864,7 +885,7 @@ async function dismissSpike(agentId, at) {
   try {
     await api('/v1/usage/alerts/dismiss', { method: 'POST', body: agentId ? { agentId, at } : {} });
     void loadFleetUsage();
-    if (v2UsageCache) v2UsageCache = null;
+    forgetUsageCache();
   } catch (e) { toast(e.message, 8000); }
 }
 async function loadFleetUsage() {
@@ -1008,3 +1029,26 @@ function renderFleetUsage(f) {
     ${planStar ? html`<div class="sub" style="margin-top:12px">* Claude plan use priced at API rates — not money you pay.</div>` : ''}`;
   void loadSpendCharts($('fleetUsageBody'));
 }
+
+function pricesToggled(el) { if (el.open) return loadModelPrices(); }
+function budgetsToggled(el) { if (el.open) return loadBudgets(); }
+
+function dismissSpikeRow(agentId, at, el) { return dismissSpike(agentId, at).then(() => { el.closest('div').remove(); }); }
+
+registerPageHooks('spend', {
+  sheetDrawn(a) {
+    if ($('v2BudgetRow')) void v2LoadBudgetRow(a.id);
+  },
+  fleetReceived(fleetHosts) { void v2LoadActivity(); void v2LoadMachine(false, fleetHosts); },
+  accountLeaving() {
+    v2MachineInfo = null; v2MachineBusy = false; v2MachineAt = 0;
+    v2PaintMachine();
+  },
+});
+
+registerActions({
+  budgetsToggled, dismissSpike, dismissSpikeRow, loadAudit, loadFleetUsage, loadUsage, noteSpendPickOpen,
+  openAudit, openBudgets, openFleetUsage, openModelPrices, openUsage, pricesToggled, saveBudget,
+  saveStep, setContextCap, setSpendRange, spendPickAll, spendPickClose, spendPickOne, v2FoldActivity,
+  v2ToggleActOp,
+});

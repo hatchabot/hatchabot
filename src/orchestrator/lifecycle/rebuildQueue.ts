@@ -5,15 +5,16 @@ import type { ChannelProvisioner } from '../../channels/channel.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
-import type { Store } from '../../store/store.js';
+import type { BudgetPauseRow, Store } from '../../store/store.js';
 import { coalescer, semaphore, underWay } from '../../util/queues.js';
-import { AgentBusyError, isBusy } from '../coordination/busy.js';
+import { AgentBusyError } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { claimFirstContact } from '../members/claim.js';
-import { beginOperation, currentBootId, handleFor, KIND_LABEL, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, currentBootId, handleFor, kindLabel, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { rebuildAgent } from '../provisioning/rebuild.js';
 import { renderRefusalOf } from '../coordination/renderRefusals.js';
 import { runProvisionSteps } from '../provisioning/setup.js';
-import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import type { JudgedImage, ProvisionDeps } from '../provisioning/provisionDeps.js';
 import type { OpsDoor } from '../../ops/opsServer.js';
 import { contextStats } from '../memory/transcript.js';
 
@@ -42,6 +43,20 @@ interface RebuildOptions {
   resume?: { opId: string; was: Agent };
   /** Start accepts its budget override in the same transaction as the new operation. */
   acceptStart?: () => boolean;
+  /**
+   * A budget's resume (budgets.ts resumeStillAuthorized), judged again at the
+   * rebuild's turn under the write lock: false, and it is not run (HB-1717).
+   * And at its end, as `atTurn('rebuilt')`, in the transaction that says
+   * RUNNING: false, it is stopped again (rebuild.ts keepRunning, HB-1763).
+   */
+  atTurn?: (at?: 'rebuilt') => boolean;
+  pause?: BudgetPauseRow;
+  /**
+   * The image a source switch's check judged it on (rebuild.ts judgedImage,
+   * HB-1763): kept on the operation, so a rebuild a restart puts back in the
+   * queue is judged on it too.
+   */
+  judgedImage?: JudgedImage;
 }
 
 export interface RebuildQueue {
@@ -106,8 +121,12 @@ export interface RebuildQueueDeps {
   embedder: () => ProvisionDeps['embedder'];
   /** The management agents' door, for a build of one (the process's listener, src/ops/opsServer.ts). */
   opsDoor: OpsDoor;
-  /** A new agent "from a repo": its app goes in once its setup has it running. */
-  runPendingApp: (agentId: string) => Promise<void>;
+  /**
+   * A new agent "from a repo": its app goes in once its setup has it running
+   * (a failed one too: setup's end is a retry), and once a rebuild has it
+   * running (`failedToo` false: a failed one waits for Try again, HB-1737).
+   */
+  runPendingApp: (agentId: string, opts?: { failedToo?: boolean }) => Promise<void>;
   /** The chat ids a Telegram bot has already seen, so the owner's claim waits for a new one. */
   priorChatIdsOf: (username: string) => string[];
   /** A delete of the agent is under way (it marks itself before it waits for a setup). */
@@ -241,7 +260,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     if (running) { after(running); return; }
     // Another holder has the agent (an import, a move, a change): asked again
     // when it lets go, for up to SETUP_WAITS_FOR_BUSY_MS, rather than failed.
-    if (isBusy(agentId)) {
+    if (agentWorkRefusal(agentId)) {
       if (Date.now() - since < SETUP_WAITS_FOR_BUSY_MS) { after(waitAWhile(2_000)); return; }
       store.setAgentPendingAction(agentId, null); // a held token stays held, for the Retry
       store.setAgentState(agentId, 'FAILED', 'Setup could not start: the agent was busy with another change for 30 minutes. Tap Retry.');
@@ -274,8 +293,8 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
   // may be queued (the owner, 2026-09-24 — six agents moving to 2026.9 at once
   // all re-indexed memory through one engine). Raising it wakes waiters;
   // lowering it lets the running ones finish and admits fewer after.
-  const rebuildGate = semaphore(REBUILD_CONCURRENCY);
-  const checkpointGate = semaphore(CHECKPOINT_CONCURRENCY);
+  const rebuildGate = semaphore(REBUILD_CONCURRENCY, 'rebuildGate');
+  const checkpointGate = semaphore(CHECKPOINT_CONCURRENCY, 'checkpointGate');
   /** Queued, not yet started: the app says "waiting its turn" rather than spinning silently. */
   const rebuildQueued = underWay();
   /**
@@ -291,7 +310,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
   const staleRebuild = (was: Agent, now: Agent | undefined, opId: string, run: { calledOff: boolean }): string | undefined => {
     if (run.calledOff) return 'called off by delete or archive';
     if (!now || now.state === 'DELETED' || now.state === 'ARCHIVED') return 'deleted or archived';
-    { const onDisk = store.activeOperationFor(was.id); if (onDisk && onDisk.id !== opId) return `${KIND_LABEL[onDisk.kind] ?? onDisk.kind} is not over`; }
+    { const onDisk = store.activeOperationFor(was.id); if (onDisk && onDisk.id !== opId) return `${kindLabel(onDisk.kind)} is not over`; }
     if (now.migratedTo && !was.migratedTo) return 'moved to another Hatchabot';
     if (now.hostId !== was.hostId || now.runtimeRef !== was.runtimeRef) return 'moved to another machine';
     if (was.state === 'RUNNING' && now.state === 'STOPPED') return now.hibernatedAt ? 'put to sleep' : 'stopped by its owner';
@@ -329,6 +348,12 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         checkpoint: !!opts.checkpoint,
         was: { state: agent.state, hostId: agent.hostId, runtimeRef: agent.runtimeRef, migratedTo: agent.migratedTo ?? null },
         ...(opts.recoverOn ? { recoverOn: opts.recoverOn } : {}),
+        ...(opts.judgedImage ? { judgedImage: opts.judgedImage } : {}),
+        // Whether a budget's resume asked for it (its `atTurn`): the boot judges the end of one a
+        // restart cut off by its budget pause, and only of one that was (HB-1763 review 2). Always
+        // written, so an operation without it is an older release's.
+        budgetResume: !!opts.atTurn,
+        ...(opts.pause ? { budgetPause: { agentId, scope: opts.pause.scope, month: opts.pause.month, pausedAt: opts.pause.pausedAt } } : {}),
       }, { queued: true });
       const accept = opts.acceptStart;
       const queuedOp = accept ? store.transact(() => accept() ? enqueue() : undefined, 'immediate') : enqueue();
@@ -337,15 +362,9 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     }
     // Its own place in the queue, let go of at its turn, or however it ends before.
     const queued = rebuildQueued.enter(agentId);
-    const run = { calledOff: false };
+    const run = { calledOff: false, checkpointSlot: opts.checkpoint ? checkpointGate : undefined };
     const task = async () => {
-      // The checkpoint slot first, then the rebuild slot, and the checkpoint
-      // slot goes back as soon as the checkpoint turn ends: holding both for
-      // the whole rebuild left rebuild slots idle behind two checkpoints
-      // (night review, 2026-09-27).
-      let checkpointHeld = false;
-      if (opts.checkpoint) { await checkpointGate.acquire(); checkpointHeld = true; }
-      const releaseCheckpoint = () => { if (checkpointHeld) { checkpointHeld = false; checkpointGate.release(); } };
+      if (run.checkpointSlot) await checkpointGate.acquire();
       await rebuildGate.acquire();
       queued();
       try {
@@ -357,35 +376,55 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
           return;
         }
         const budgetStopped = opts.resume && now?.state === 'STOPPED' && store.openBudgetPauses(agentId).some(p => p.kind === 'pause');
-        const stale = staleRebuild(agent, now, op.id, run) ?? (budgetStopped ? 'paused by its budget' : undefined);
+        // A budget's resume that queued it, judged as it is at its turn: a
+        // budget lowered, or a pause put in its place, while it waited keeps
+        // the agent stopped. Before, only a pending budget stop was looked
+        // for, and the rebuild started it over its budget (HB-1717).
+        const withdrawn = !budgetStopped && !!opts.atTurn && !store.transact(opts.atTurn, 'immediate');
+        const stale = staleRebuild(agent, now, op.id, run) ?? (budgetStopped ? 'paused by its budget'
+          : withdrawn ? 'its budget pause is in force again' : undefined);
         if (stale) {
           trace(agentId)('rebuild.skipped', { why: stale });
           // Stopped or put to sleep while it waited: what it was to carry is
           // not lost, its next start does it (HB-0411).
-          if (budgetStopped || stoppedWhileQueued(agent, now)) oweRebuild(agentId);
+          if (budgetStopped || withdrawn || stoppedWhileQueued(agent, now)) oweRebuild(agentId);
           op.rolledBack(`Not rebuilt: ${stale}.`);
           return;
         }
         op.start();
+        // The same resume judged again at the rebuild's end (HB-1763): whether it was in force then.
+        const atTurn = opts.atTurn;
+        const keepRunning = atTurn && (() => atTurn('rebuilt'));
         let rebuilt: Agent;
         try {
           rebuilt = await rebuildAgent(
             {
               store, operations, secrets, provider: providerFor(now!.hostId), channel: deps.channel,
-              log: trace(agentId), checkpointMemory: opts.checkpoint, afterCheckpoint: releaseCheckpoint, embedder: deps.embedder(), opsDoor: deps.opsDoor,
+              log: trace(agentId), checkpointMemory: opts.checkpoint, checkpointTurn: run, embedder: deps.embedder(), opsDoor: deps.opsDoor,
+              ...(keepRunning ? { keepRunning } : {}), ...(opts.judgedImage ? { judgedImage: opts.judgedImage } : {}),
             },
-            agentId,
+            agentId, op,
           );
         } catch (err) {
-          op.fail(err);
+          if (!(err instanceof AgentBusyError) && store.getAgent(agentId)?.state === 'REBUILDING') {
+            if (['hook-attempted', 'hook-pending'].includes(op.get().step ?? '')) store.updateOperation(op.id, { status: 'interrupted' });
+            else op.hold('The rebuild could not record its result. Try again to check its container.', {
+              actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry',
+            });
+          } else op.fail(err);
           throw err;
         }
         const refused = rebuilt.state === 'RUNNING' || rebuilt.state === 'STOPPED' ? renderRefusalOf(agentId) : undefined;
-        if (rebuilt.state === 'FAILED') op.fail(rebuilt.stateReason ?? 'The rebuild failed.');
+        if (rebuilt.state === 'FAILED') {
+          if (op.get().status !== 'failed') op.fail(rebuilt.stateReason ?? 'The rebuild failed.');
+        }
         else if (refused) op.fail(`Not rebuilt: ${refused} ${rebuilt.state === 'RUNNING' ? 'It keeps running' : 'It stays stopped'} as it was.`);
-        else op.done('Rebuilt.');
+        else {
+          const outcome = op.get().params.rebuildOutcome;
+          op.done(typeof outcome === 'string' ? outcome : 'Rebuilt.');
+        }
       } finally {
-        releaseCheckpoint();
+        if (run.checkpointSlot) checkpointGate.release();
         rebuildGate.release();
       }
     };
@@ -393,14 +432,25 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
       .then(() => checkContextAfterRebuild(agentId, startedAt))
       // A rebuilt agent has a new network namespace: its browser follows it.
       .then(() => { if (store.getAgent(agentId)?.browser) void browsersNow(agentId); })
+      // Running again: the app install waiting for it goes in now, as at
+      // setup's end and after a start (HB-1737), not only at the next restart.
+      // Not awaited: the rebuild is over, and its place in the queue goes now.
+      .then(() => {
+        if (store.getAgent(agentId)?.state === 'RUNNING') {
+          void trackedWork(() => runPendingApp(agentId, { failedToo: false })).catch((err) => logError({ err, agentId }, 'app install failed'));
+        }
+      })
       .catch((err) => logError({ err, agentId }, 'rebuild task failed'))
       .finally(() => {
         if (current()) inflight.forget(agentId);
         queued();
         // However it ended (a throw before its turn), the record is not left queued.
         const row = store.getOperation(op.id);
-        if (row && (row.status === 'queued' || row.status === 'running') && row.bootId === currentBootId()) op.fail('The rebuild did not run.');
-      })), run);
+        if (row && (row.status === 'queued' || row.status === 'running') && row.bootId === currentBootId()) {
+          if (row.step === 'rebuilt' || (row.step && store.getAgent(agentId)?.state === 'REBUILDING')) store.updateOperation(op.id, { status: 'interrupted' });
+          else op.fail('The rebuild did not run.');
+        }
+      })), run).catch(err => logError({ err, agentId }, 'could not record rebuild outcome'));
     return true;
   };
 

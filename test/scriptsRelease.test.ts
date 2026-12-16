@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ghProjection } from './helpers/ghProjection.js';
-import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -29,13 +28,13 @@ const PUBLISH_TOML = (exclude = '"publish.toml", "backlog.md"') => `name = "exam
 const CHANGELOG = (v: string, body = '### Fixed\n- An agent no longer stalls.\n') => `# Changelog\n\n## [${v}] — 2026-10-10\n\n${body}\n## [9.8.6] — 2026-10-09\n\n- Older.\n`;
 
 function world() {
-  const root = mkdtempSync(join(tmpdir(), 'hb-release-')); dirs.push(root);
+  const root = readerHome('hb-release-'); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(home);
   const bin = join(root, 'bin'); mkdirSync(bin);
   const log = join(root, 'gh.log');
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
 set -eu -o pipefail
-echo "gh $*" >> "${log}"
+echo "gh $*" >> ${shellWord(log)}
 ${ghProjection}
 [ "$1 $2" = "run list" ] || exit 1
 ci="\${HB_CI:-success}"
@@ -63,7 +62,7 @@ case "$ci" in
   no-conclusion) conclusion="" ;;
   wrong-commit) sha=$(other_sha) ;;
   late:*|running:*)
-    count="${root}/polls-$ci"
+    count=${shellWord(`${root}/polls-`)}"$ci"
     n=$(cat "$count" 2>/dev/null || echo 0)
     echo $((n+1)) > "$count"
     if [ "$n" -ge 2 ]; then
@@ -85,7 +84,7 @@ case "$ci" in
     fi ;;
   *) conclusion="$ci" ;;
 esac
-echo "$sha" >> "${root}/reported-heads"
+echo "$sha" >> ${shellWord(`${root}/reported-heads`)}
 jq -n --arg sha "$sha" --arg status "$status" --arg conclusion "$conclusion" \
   '[{databaseId:4242, headSha:$sha, status:$status, conclusion:$conclusion}]' | project "$@"
 `, { mode: 0o755 });

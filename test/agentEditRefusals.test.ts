@@ -26,9 +26,12 @@ import { quietOperations } from './helpers/quietOperations.js';
  *   (400s) → the runtime check (400) → an operation, for a switch (409) →
  *   busy, for a switch (409) → shared memory off (400) → the source gone
  *   (409) → then, in the source's hold and the limits turn: the cap's docker
- *   update (502), the agent gone (404) and the swap's (502), and the
+ *   update (502), the agent gone (404) and the swap's (502), a switch's
+ *   image read again and moved (409, SWITCH_IMAGE_MOVED), and the
  *   transaction's own (no agent 404, moving 409, folder on a runner 400,
- *   triggers busy 409, busy 409, runner 400, no source 409).
+ *   triggers busy 409, busy 409, runner 400, a switch's agent moved or
+ *   repinned during its check 409 (SWITCH_RUNTIME_MOVED), no source 409).
+ *   The two switch refusals are tested in test/judgedImage.test.ts (HB-1772).
  *
  * The data is made up.
  */
@@ -172,6 +175,42 @@ describe('PATCH /v1/agents/:id refuses, each with its words', () => {
     expect(said(await w.patch(id, {}))).toEqual({ status: 400, error: 'Nothing to update' });
     // `runsHere` must be true to count; sharedMemory true counts (and changes nothing).
     expect((await w.patch(id, { sharedMemory: true })).statusCode).toBe(200);
+  });
+
+  it.each(['held', 'running', 'busy', 'none'])('checks the requester after adoption during a source switch model check (%s)', async state => {
+    const w = await world();
+    const id = await runningAgent(w);
+    addSource(w, 'p2', { kind: 'subscription', model: 'claude-opus-5-5' });
+    w.provider.imageOpenclawVersion = '2026.9.8';
+    const pause = gate();
+    const info = w.provider.currentImageInfo.bind(w.provider);
+    w.provider.currentImageInfo = async image => { pause.reach(); await pause.held; return info(image); };
+    const patch = Promise.resolve(w.patch(id, { aiProfileId: 'p2' }));
+    await pause.reached;
+    try {
+      // Exercise the independent delivery check even with admission already held.
+      w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(MEMBER, id);
+      expect(w.store.getAgent(id)?.ownerId).toBe(MEMBER);
+      if (state === 'busy') markBusy(id);
+      if (state === 'held' || state === 'running') {
+        const op = moving(w, id);
+        w.store.updateOperation(op.id, { status: state, outcome: 'Private recovery detail.' });
+      }
+    } finally { pause.open(); }
+    const r = await patch;
+    clearBusy(id);
+    expect([r.statusCode, r.json()]).toEqual([404, { error: 'Not found' }]);
+    expect(w.store.getAgent(id)?.aiProfileId).toBe('p1');
+  });
+
+  it('keeps the words and id from the same operation read on edit', async () => {
+    const w = await world();
+    const id = await runningAgent(w);
+    const op = moving(w, id);
+    const first = w.store.activeOperationFor(id);
+    vi.spyOn(w.store, 'activeOperationFor').mockReturnValueOnce(first).mockReturnValue(undefined);
+    const r = await w.patch(id, { browser: true });
+    expect([r.statusCode, r.json()]).toEqual([409, { error: 'Move to another machine is under way — wait for it to finish.', operation: op.id }]);
   });
 
   it('a browser, triggers or image change while an operation is not over: 409 with the operation; others are not refused for it', async () => {
@@ -373,6 +412,21 @@ describe('PATCH /v1/agents/:id refuses inside its holds (the source, the limits 
     // Nothing of what follows a stored change: no write, no trace, no rebuild, nothing asked of the agent or its bot.
     expect(pick(w.log, 'tx{', 'event:*', 'exec:*', 'operation:*', 'owe', 'secret:*', 'shell', 'volume')).toEqual([]);
     expect((await w.f.inject({ method: 'DELETE', url: '/v1/ai-profiles/p2', headers: as() })).statusCode).toBe(200);
+  });
+
+  it('refuses a folder replacement when a retained mount was removed during its limits turn', async () => {
+    const w = await world(), id = await runningAgent(w);
+    const retained = folder('retained'), removed = folder('removed'), added = folder('added');
+    w.store.setAgentSharedPaths(id, [retained, removed]);
+    const hold = holdDockerUpdate(w.provider);
+    const replacing = Promise.resolve(w.patch(id, { memoryCap: '4g', sharedPaths: [added, retained, removed] }));
+    await hold.reached;
+    try {
+      expect((await w.patch(id, { removeSharedPath: removed })).statusCode).toBe(200);
+    } finally { hold.open(); }
+    expect((await replacing).statusCode).toBe(409);
+    expect(w.store.getAgent(id)!.sharedPaths).toEqual([retained]);
+    expect(w.store.getAgent(id)!.memoryCap).toBeUndefined();
   });
 
   it('the source is held from the cap\'s docker call until the change is stored', async () => {

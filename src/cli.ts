@@ -1,4 +1,5 @@
 #!/usr/bin/env -S npx tsx
+import { adoptionNotice } from './domain/localOwner.js';
 /**
  * hatchabot — command-line companion to the web app, speaking the same /v1
  * HTTP API. Exists for the things a browser is clumsy at: scripting, remote
@@ -17,6 +18,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { spareDetachOutcome, telegramDetachOutcome } from './domain/detachOutcome.js';
 
 // Flags > environment > ~/.config/hatchabot/env (KEY=VALUE lines, chmod 600 —
 // keeps the password out of shell history and .bashrc).
@@ -132,10 +134,11 @@ Commands:
                                (default: all of yours). --rebuild applies now,
                                else each shows "rebuild to apply".
   create <name> [--persona <text>] [--profile <id|name>] [--host <id>]
-         [--no-telegram] [--timeout <min>]
+         [--no-telegram] [--timeout <min>] [--print-id]
                                Create an agent and wait for it to boot (up to
                                15 min). Without --profile it gets your ⭐
-                               default AI source, as in the app.
+                               default AI source, as in the app. --print-id writes
+                               "created-id <id>" before waiting for it to boot.
                                Prompts for a BotFather token if the bot pool
                                is empty. --no-telegram: no bot at all; talk
                                to it in the web app instead.
@@ -162,7 +165,10 @@ Commands:
                                retypes the name unless --yes). A bot you gave
                                it is parked in your Bot pool for the next
                                agent; --no-recycle forgets it instead (one
-                               leased from the pool goes back there anyway)
+                               leased from the pool goes back there anyway).
+                               A Discord or Slack bot kept for it while it
+                               was archived goes back to your spare bots even
+                               with --no-recycle: remove it there
   archive <agent> [--yes]      Park an agent and hand its Telegram bot back for
                                another agent to use. Keeps memory, members and
                                settings; members are told in the chat.
@@ -297,8 +303,8 @@ Commands:
   telegram remove <agent> [--yes]
   discord add|remove <agent> [--yes]     discord bots
   slack add|remove <agent> [--yes]       slack apps
-                               Take its bot away: the bot goes back to your pool,
-                               the agent keeps everything and becomes web-only
+                               Detach the app and try to save its bot for reuse.
+                               The agent keeps its memory.
   logs <agent> [-n <lines>]    Recent runtime output
   events <agent> [-n <count>]  The setup log: what Hatchabot did to it and when
                                (each step of a setup, rebuild or move)
@@ -863,7 +869,7 @@ export function pairingTargets<T extends { state?: string; role?: string; botUse
   return list.filter((a) => a.state === 'RUNNING' && (!a.role || a.role === 'owner') && (!!a.botUsername || !!a.otherChannels?.length));
 }
 
-const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'publisher-copy-matches']);
+const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'print-id', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'publisher-copy-matches']);
 const VALUE_FLAGS = new Set(['ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort']);
 
 export function parseArgs(argv: string[]) {
@@ -1596,7 +1602,9 @@ async function main() {
       process.exitCode = 1;
       return;
     }
-    const store = new Store(new Database(dbPath));
+    const { offlineAdoptionLock } = await import('./store/instanceLock.js');
+    using instanceLock = (sub === 'create' || sub === 'add') && flags.has('host-owner') ? offlineAdoptionLock(dbPath) : undefined;
+    const store = new Store(new Database(dbPath), undefined, { instanceLock });
     const rows = store.listLocalAccounts();
     if (sub === 'list') {
       if (!rows.length) {
@@ -1663,15 +1671,17 @@ async function main() {
       }
       const { randomBytes, randomUUID } = await import('node:crypto');
       const id = `acct-${randomUUID()}`;
-      store.insertLocalAccount({ id, username, pwHash: '', pwSalt: '', hostOwner: owner, disabled: false, createdAt: new Date().toISOString() });
-      // The owner inherits what an earlier password-mode install made, as account #1 does in the app.
-      if (owner) store.adoptLocalOwnerData(id);
-      store.recordAccount(id, username.includes('@') ? username : undefined);
       const code = randomBytes(16).toString('base64url');
       const expiresAt = new Date(Date.now() + 48 * 3600_000).toISOString();
-      store.setLocalAccountClaim(id, code, expiresAt);
       const days = Math.min(Math.max(Math.floor(Number(flags.get('token-days') ?? 1)) || 1, 1), 90);
-      const token = flags.has('cli-token') ? store.createCliToken(id, 'command line', days) : undefined;
+      const { token, adoption } = store.transact(() => {
+        if (owner && store.listLocalAccounts().some(a => a.hostOwner)) throw new Error('This installation already has its owner.');
+        store.insertLocalAccount({ id, username, pwHash: '', pwSalt: '', hostOwner: owner, disabled: false, createdAt: new Date().toISOString() });
+        const adoption = owner ? store.adoptLocalOwnerData(id) : undefined;
+        store.recordAccount(id, username.includes('@') ? username : undefined);
+        store.setLocalAccountClaim(id, code, expiresAt);
+        return { adoption, token: flags.has('cli-token') ? store.createCliToken(id, 'command line', days) : undefined };
+      });
       // The port as the service listens on it (servicePort): an empty PORT gave
       // http://localhost:/, and one with a note the note (review of HB-1529).
       const base = (process.env.HATCHABOT_PUBLIC_URL ?? dotenv.HATCHABOT_PUBLIC_URL ?? `http://localhost:${servicePort(dotenv)}`).replace(/\/$/, '');
@@ -1679,10 +1689,12 @@ async function main() {
       const mode = process.env.HATCHABOT_AUTH ?? dotenv.HATCHABOT_AUTH ?? 'password';
       if (flags.has('json')) {
         console.log(JSON.stringify({ id, username, hostOwner: owner, claimUrl: link, claimExpiresAt: expiresAt,
+          ...(adoption && { ...adoption, adoptionNotice: adoptionNotice(adoption) }),
           ...(token ? { cliToken: token.token, cliTokenExpiresAt: token.expiresAt } : {}), authMode: mode }));
       } else {
         console.log(`Created ${username}${owner ? ' (host owner)' : ''}. They choose a password here — once, within 48 hours:`);
         console.log(`  ${link}`);
+        if (adoption) console.log(adoptionNotice(adoption));
         if (token) console.log(`CLI token (expires ${token.expiresAt.slice(0, 10)}):\n  ${token.token}`);
       }
       if (mode !== 'accounts') console.error(`note: this install signs in with "${mode}", so accounts are not used yet — set HATCHABOT_AUTH=accounts in .env and restart.`);
@@ -2107,6 +2119,7 @@ async function main() {
         telegram: flags.has('no-telegram') ? false : undefined,
       });
       const created: any = await res.json();
+      if (flags.has('print-id')) console.log(`created-id ${created.id}`);
       console.log(`creating "${name}"…`);
       let a = await pollAgent(created.id);
       if (a.pendingAction?.type === 'bot_token') {
@@ -2147,11 +2160,16 @@ async function main() {
         // Moved to another Hatchabot: the server leaves its bot to the peer that has it now.
         if (typeof a.migratedTo === 'string' && a.migratedTo) console.log(`note: bot @${bot} is left to "${a.name}" on ${a.migratedTo}, where it was moved: it is not parked for another agent here.`);
         // Held while Hatchabot's Docker had none of this machine's agents (HB-1733 review 2): the server leaves its bot out of the pool.
-        else if (a.dockerHold) console.log(`note: bot @${bot} is not parked for another agent: "${a.name}"'s container may still answer on it from the other Docker; stop that container there first (docker --context <it> stop <its container>).`);
+        else if (a.dockerHold && !a.dockerHold.emptyHere) console.log(`note: bot @${bot} is not parked for another agent: "${a.name}"'s container may still answer on it from the other Docker; stop that container there first (docker --context <it> stop <its container>).`);
         else if (a.exportedAt && a.state !== 'RUNNING') console.log(`note: bot @${bot} is left to the copy of "${a.name}" that was downloaded, which may answer on it: it is not parked for another agent here.`);
-        else if (a.botPooled) console.log(`note: bot @${bot} goes back to the Bot pool it came from.`);
-        else if (flags.has('no-recycle')) console.log(`note: bot @${bot} is forgotten, not parked: save its token first (hatchabot token ${a.id}) if you want it for another agent.`);
-        else console.log(`note: bot @${bot} is parked in your Bot pool for the next agent (--no-recycle forgets it instead).`);
+        // "Rebuild here, empty" chosen, no rebuild since (HB-1741): its bot is parked as for one not held, but
+        // its container on the other Docker may still answer on it (S14 review 1 #3).
+        else {
+          const stop = a.dockerHold?.emptyHere ? ' If its container may still run on the other Docker, stop it there first (docker --context <it> stop <its container>): its bot goes to the pool for another agent.' : '';
+          if (a.botPooled) console.log(`note: bot @${bot} goes back to the Bot pool it came from.${stop}`);
+          else if (flags.has('no-recycle')) console.log(`note: bot @${bot} is forgotten, not parked: save its token first (hatchabot token ${a.id}) if you want it for another agent.`);
+          else console.log(`note: bot @${bot} is parked in your Bot pool for the next agent (--no-recycle forgets it instead).${stop}`);
+        }
       }
       if (!flags.has('yes')) {
         const typed = await askLine(`This permanently erases "${a.name}" and everything it remembers. Copies in this machine's nightly backups are removed as they age out (14 days).\nType the agent's name to confirm: `);
@@ -2572,6 +2590,8 @@ async function main() {
         if (!version) fail('Could not determine the latest OpenClaw version from npm — pass one with --version <X>.');
         console.log(`No --version given; using the latest stable on npm: ${version}`);
       }
+      const { buildRelease, needsSharedEmbedder } = await import('./openclaw/releaseLabel.mjs');
+      version = buildRelease(version) ?? fail('Name a complete OpenClaw release to build.');
       const candidate = flags.has('candidate');
       const script = join(repoDir(), 'scripts', 'build-runtime-image.sh');
       if (!existsSync(script)) fail(`Build script not found at ${script} — run this on the Hatchabot host.`);
@@ -2587,7 +2607,9 @@ async function main() {
       // the rule the app's build ends with (defaultRefusal), an engine-free
       // image with the shared memory service off and agents it would strand,
       // not the pins, as its tag names the new image by then (HB-1450).
-      const env: NodeJS.ProcessEnv = { ...process.env, OPENCLAW_VERSION: version, NO_LATEST: '1', ...(flags.has('no-engine') ? { EMBED_ENGINE: 'none' } : {}) };
+      // --no-engine is the CLI's way to ask for a lite image (EMBED_ENGINE=none is the script's, docs/features.md).
+      const engine = flags.has('no-engine') || needsSharedEmbedder(version) ? 'none' : 'baked';
+      const env: NodeJS.ProcessEnv = { ...process.env, OPENCLAW_VERSION: version, NO_LATEST: '1', EMBED_ENGINE: engine };
       // The daemon is the service's, as doctor asks it (serviceDockerEnv): the
       // one .env names, or the default, never one this shell points at. A
       // shell's DOCKER_CONTEXT, DOCKER_TLS_VERIFY and DOCKER_CERT_PATH were
@@ -2611,7 +2633,9 @@ async function main() {
       if (pinned.context && pinned.unchecked) console.log(`⚠ ${uncheckedContextWords(pinned.context, pinned.unchecked)}`);
       // The name the script writes (baseBuildTag, held to its dry run): -lite, -plus-… and -custom-… included.
       const dockerfileVersion = (() => { try { return /^ARG OPENCLAW_VERSION=(\S+)/m.exec(readFileSync(join(repoDir(), 'docker', 'Dockerfile.runtime'), 'utf8'))?.[1]; } catch { return undefined; } })();
-      const fleetDefault = env.HATCHABOT_IMAGE || 'hatchabot-runtime:latest';
+      // The fleet default by the catalogue's rule, as the service reads it: empty is the default too (HB-1731).
+      const { fleetDefaultImage } = await import('./config/fleetImage.js');
+      const fleetDefault = fleetDefaultImage(env);
       const repo = baseBuildRepo(fleetDefault, env);
       const built = `${repo}:${baseBuildTag(env, dockerfileVersion) ?? version}`;
       // With HATCHABOT_IMAGE pinned to a version tag or a digest (or the
@@ -2677,7 +2701,7 @@ async function main() {
         const latest = `${repo}:latest`;
         const notMoved = movesDefault ? 'Then Hatchabot did not make it the fleet default' : `Then Hatchabot did not move ${latest} to it`;
         const stays = `\nIt stays a candidate: ${built}, with ${latest} untouched.`;
-        const after = await check(new URLSearchParams({ tag: built, version, built: '1' }), `\n${notMoved}.${stays}`);
+        const after = await check(new URLSearchParams({ tag: built, version, engine, built: '1' }), `\n${notMoved}.${stays}`);
         if (after) fail(`${notMoved}: ${after}${stays}`);
         try {
           execFileSync('docker', ['tag', built, latest], { stdio: ['ignore', 'ignore', 'pipe'], env });
@@ -2722,6 +2746,7 @@ async function main() {
       // it). A bare name means the derived tag from deriveTag — imported, not
       // re-spelled, so the tag scheme has exactly one definition.
       const { deriveTag } = await import('./orchestrator/machines/derivedImage.js');
+      const { cliImageRelease } = await import('./openclaw/compatibility.js');
       const { imageRepository } = await import('./domain/imageRepository.js');
       // "2026.9.8" is the base image of that OpenClaw version; another bare name is a derived image's.
       // Both in the fleet's own names, as the server has them: its default's
@@ -2733,7 +2758,8 @@ async function main() {
         if (ref.includes(':')) return ref;
         const r = await (fleet ??= api(ctx, '/v1/images').then((x) => x.json() as Promise<{ base?: string; images?: Array<{ name: string; tag: string }> }>));
         const repo = imageRepository(r.base || 'hatchabot-runtime:latest');
-        if (/^\d{4}\.\d+\.\d+(-[\w.-]+)?$/.test(ref)) return `${repo}:${ref}`;
+        const release = cliImageRelease(ref);
+        if (release) return `${repo}:${release}`;
         return r.images?.find((i) => i.name === ref)?.tag ?? deriveTag(ref, repo);
       };
       const sub = rest[0];
@@ -3494,11 +3520,11 @@ async function main() {
       const a = await resolveAgent(ctx, rest[1] ?? fail('usage: hatchabot telegram remove <agent> [--yes]'));
       if (!a.botUsername) fail(`"${a.name}" has no Telegram bot.`);
       if (!flags.has('yes')) {
-        const typed = await askLine(`Detach @${a.botUsername} from "${a.name}"?\nIt keeps everything it knows and becomes web-only; people who reach it on Telegram lose access and get a goodbye. The bot goes back to your pool.\nType y to confirm: `);
+        const typed = await askLine(`Detach @${a.botUsername} from "${a.name}"?\nPeople lose Telegram access. Hatchabot tries to send a goodbye and save the bot in its pool. All outstanding invites expire, including web-chat invites.\nType y to confirm: `);
         if (!/^y(es)?$/i.test(typed.trim())) fail('not confirmed — nothing changed');
       }
       const r: any = await (await api(ctx, `/v1/agents/${a.id}/telegram`, { method: 'DELETE' })).json();
-      console.log(`@${r.released ?? a.botUsername} is back in your pool. "${a.name}" ${r.atNextStart ? 'stays down, and is web-only when it next starts' : 'is rebuilding as a web-only agent'} — talk to it in the app; a bot can be attached again later.`);
+      console.log(`${telegramDetachOutcome(r, a.botUsername)} "${a.name}" ${r.atNextStart ? 'stays down until its next start' : 'is rebuilding'}. You can still talk to it in the app.`);
       return;
     }
     case 'discord':
@@ -3509,7 +3535,7 @@ async function main() {
         const r: any = await (await api(ctx, poolPath)).json();
         const spare = r.bots ?? [], used = r.inUse ?? [];
         if (!spare.length && !used.length) { console.log(`No ${Label} bots: none parked, none in use.`); return; }
-        for (const b of spare) console.log(`spare  ${b.botName ?? b.applicationId}${b.shared ? '  (shared)' : ''}${b.archivedFor ? '  (kept for an archived agent)' : ''}${b.servers?.length ? `  in ${b.servers.map((g: any) => g.name || g.id).join(', ')}` : `  not in any ${app_ === 'slack' ? 'channel' : 'server'}`}${b.warnings?.length ? `  ⚠ ${b.warnings.length}` : ''}`);
+        for (const b of spare) console.log(`spare  ${b.botName ?? b.applicationId}${b.shared ? '  (shared)' : ''}${b.archivedFor ? `  (kept for an archived agent${b.restoreOnly ? ': its restore alone' : ''})` : ''}${b.servers?.length ? `  in ${b.servers.map((g: any) => g.name || g.id).join(', ')}` : `  not in any ${app_ === 'slack' ? 'channel' : 'server'}`}${b.warnings?.length ? `  ⚠ ${b.warnings.length}` : ''}`);
         for (const b of used) console.log(`in use ${b.botName ?? b.applicationId}  → ${b.agentName}${b.shared ? '  (house bot)' : ''}`);
         return;
       }
@@ -3522,12 +3548,13 @@ async function main() {
         return;
       }
       if (!flags.has('yes')) {
-        const typed = await askLine(`Detach ${Label} from "${a.name}"?\nIt keeps everything it knows; people who reach it on ${Label} lose access. Its bot is parked under Settings → ${Label} for another agent. It restarts to apply this. [y/N] `);
+        const typed = await askLine(`Detach ${Label} from "${a.name}"?\nIt keeps everything it knows; people who reach it on ${Label} lose access. Hatchabot tries to save it as a spare under Settings → Messaging. It restarts to apply this. [y/N] `);
         if (!/^y(es)?$/i.test(typed.trim())) fail('not confirmed — nothing changed');
       }
       const r: any = await (await api(ctx, `/v1/agents/${a.id}/channels/${app_}`, { method: 'DELETE' })).json();
       if (r.error) fail(r.error);
-      console.log(`"${a.name}" is off ${Label}${r.parked ? '; its bot is parked for another agent' : ''}. ${r.atNextStart ? 'It stays down, and this applies when it next starts.' : 'It is rebuilding.'}`);
+      console.log([`"${a.name}" is off ${Label}.`, spareDetachOutcome(r),
+        r.atNextStart ? 'It stays down, and this applies when it next starts.' : 'It is rebuilding.'].filter(Boolean).join(' '));
       return;
     }
     case 'skip-telegram': {

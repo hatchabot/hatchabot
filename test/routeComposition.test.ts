@@ -8,6 +8,10 @@ import * as docs from '../src/orchestrator/files/docsSync.js';
 import * as apps from '../src/orchestrator/apps/appsAndSources.js';
 import * as definition from '../src/orchestrator/definition/agentDefinition.js';
 import * as sources from '../src/orchestrator/sources/aiSources.js';
+import { routeFactoryStartup } from '../src/api/bootFactories.js';
+import { currentBootId } from '../src/orchestrator/coordination/operations.js';
+import * as machines from '../src/orchestrator/machines/machines.js';
+import * as connections from '../src/orchestrator/google/connectionsAndAccess.js';
 import * as backups from '../src/orchestrator/backups/backups.js';
 import * as lifecycle from '../src/orchestrator/lifecycle/agentLifecycle.js';
 import * as reach from '../src/orchestrator/reach/reach.js';
@@ -147,7 +151,8 @@ const areas = areaBuilders();
 
 const inputs = new Set(['serviceIntervals', 'databaseDir', 'fleetDefaultImage', 'join', 'resolve', 'upEveryMs',
   'consultLimitsFromEnv', 'askTimeoutFromEnv', 'consoleSessionWatch', 'iconCompleterFor', 'serviceRestart',
-  'reportVersion', 'latePorts', 'late.assertFilled', 'late.fill', 'shutdown.onStop', 'shutdown.onDispose',
+  'reportVersion', 'latePorts', 'late.assertFilled', 'factoryStartup.assertComplete', 'late.fill', 'shutdown.onStop', 'shutdown.onDispose',
+  'createAgentSettings', 'createBackups', 'createMachines', 'createConnectionsAndAccess',
   'shutdown.stopServices', 'shutdown.stopServiceOnce', 'lifecycleStop.add']);
 
 function builderViolations(source: string, name = 'buildRouteServices', file = routesPath, discovered = areas): string[] {
@@ -181,7 +186,7 @@ it('keeps the entry point and its startup sequence limited to wiring and boot ac
   const wiring = new Set(['BlockStatement', 'ReturnStatement', 'VariableDeclaration', 'VariableDeclarator',
     'Identifier', 'ExpressionStatement', 'AwaitExpression', 'CallExpression', 'MemberExpression', 'ArrowFunctionExpression']);
   for (const [name, calls] of Object.entries({
-    registerInstallSignIn: ['buildSignInServices', 'registerSignInPrelude', 'registerPublicAccess', 'registerAuth'],
+    registerInstallSignIn: ['withSignInAdmission', 'buildSignInServices', 'registerSignInPrelude', 'registerPublicAccess', 'registerAuth'],
     registerRoutes: ['withRouteShutdown', 'startRoutes'],
     startRoutes: ['loadHeldTokens', 'registerCompression', 'shutdown.assertRunning', 'buildRouteServices', 'registerFeatures', 'startRouteBackgroundWork', 'services.acceptProviders'],
   })) {
@@ -286,6 +291,49 @@ it.each(['snapshot construction', 'interrupted image recovery'])('leaves the que
   } finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); await w.f.close(); w.db.close(); }
 });
 
+it.each([true, false])('orders Google and image recovery when their factories are built before snapshots (snapshots throw: %s)', async failSnapshots => {
+  const w = testWorld();
+  const makeBackups = vi.spyOn(backups, 'createBackups');
+  const makeMachines = vi.spyOn(machines, 'createMachines');
+  const makeGoogle = vi.spyOn(connections, 'createConnectionsAndAccess');
+  try {
+    // Obtain the actual services' inputs from route composition on this store.
+    const handle = await w.register();
+    const backupDeps = makeBackups.mock.calls[0]![0];
+    const machineDeps = makeMachines.mock.calls[0]![0];
+    const googleDeps = makeGoogle.mock.calls[0]![0];
+    await handle.stop();
+    w.store.upsertDerivedImage({ name: 'fixture', tag: 'fixture:latest', base: 'base', dockerfile: '', createdBy: 'owner' });
+    const imageRecovery = vi.spyOn(w.store, 'failInterruptedImageBuilds');
+    w.store.insertOperation({ id: 'build', kind: 'base-build', agentId: null, hostId: 'h1', bootId: 'previous',
+      params: { tag: 'candidate', latest: 'fleet:latest' }, requestedAt: 'then', updatedAt: 'then', status: 'interrupted' });
+    const read = w.store.connections.connectionCleanups.bind(w.store.connections);
+    let buildAtFirstCleanup: ReturnType<typeof w.store.getOperation>;
+    const tokens = vi.spyOn(w.store.connections, 'connectionCleanups').mockImplementationOnce((...args) => {
+      buildAtFirstCleanup = w.store.getOperation('build');
+      return read(...args);
+    });
+    const factoryStartup = routeFactoryStartup();
+    const google = factoryStartup.createConnectionsAndAccess({ ...googleDeps, shutdown: undefined, sweepEveryMs: 60_000 });
+    const machine = factoryStartup.createMachines(machineDeps);
+    try {
+      expect(w.store.getDerivedImage('fixture')?.status).toBe('BUILDING');
+      expect(tokens).not.toHaveBeenCalled();
+      if (failSnapshots) {
+        vi.spyOn(snapshots, 'createAgentSnapshots').mockImplementation(() => { throw Error('snapshot failure'); });
+        expect(() => factoryStartup.createBackups(backupDeps)).toThrow('snapshot failure');
+        expect(w.store.getDerivedImage('fixture')?.status).toBe('BUILDING');
+        expect(tokens).not.toHaveBeenCalled();
+      } else {
+        factoryStartup.createBackups(backupDeps).stop();
+        expect(w.store.getDerivedImage('fixture')?.status).toBe('FAILED');
+        expect(imageRecovery).toHaveBeenCalledBefore(tokens);
+        expect(buildAtFirstCleanup).toMatchObject({ bootId: currentBootId(), step: 'checking-tags' });
+      }
+    } finally { google.stop(); machine.stop(); }
+  } finally { vi.restoreAllMocks(); await w.f.close(); w.db.close(); }
+});
+
 it('builds snapshots, recovers images, checks token cleanups, subscribes to key retirement and reopens merges in order', async () => {
   const w = testWorld();
   const snapshot = vi.spyOn(snapshots, 'createAgentSnapshots');
@@ -344,10 +392,10 @@ it("forwards only the agent ID from automatic rebuilds, only power's start check
       Reflect.apply(automatic.mock.calls[0]![0].kickRebuild, undefined, [agent.id, opts]);
       expect.soft(kick.mock.calls).toEqual([[agent.id]]);
       kick.mockClear();
-      // Power's start passes its budget check to the queue, and nothing else (HB-1705).
-      const acceptStart = () => true;
-      Reflect.apply(starts.mock.calls[0]![0].kickRebuild, undefined, [agent.id, acceptStart]);
-      expect.soft(kick.mock.calls).toEqual([[agent.id, { acceptStart }]]);
+      // Power's start passes its budget check to the queue, and a budget resume's check at its turn, and nothing else (HB-1705, HB-1717).
+      const acceptStart = () => true, atTurn = () => true;
+      Reflect.apply(starts.mock.calls[0]![0].kickRebuild, undefined, [agent.id, { acceptStart, atTurn, resume: opts.resume }]);
+      expect.soft(kick.mock.calls).toEqual([[agent.id, { acceptStart, atTurn }]]);
       kick.mockClear();
       recover.mock.calls[0]![0].kickRebuild(agent.id, opts);
       expect(kick.mock.calls).toEqual([[agent.id, opts]]);
@@ -363,18 +411,19 @@ it('supplies usage with a start that carries only its budget authorization, and 
   vi.spyOn(power, 'createPower').mockImplementation(deps => ({ ...buildPower(deps), startStopped: start }));
   const buildUsage = usage.createUsageAndBudgets;
   const opts = { ownerAsked: true };
+  const pause = { agentId: agent.id, month: '2026-01', scope: 'household', kind: 'pause', pausedAt: '2026-01-02' };
   const authorized = () => true;
   vi.spyOn(usage, 'createUsageAndBudgets').mockImplementation(deps => {
-    Reflect.apply(deps.startStopped, undefined, [agent, { ...opts, authorized }]);
+    Reflect.apply(deps.startStopped, undefined, [agent, { ...opts, authorized, pause }]);
     return buildUsage(deps);
   });
   const recover = vi.spyOn(recovery, 'createOperationsResume');
   try {
     const handle = await w.register();
     try {
-      expect(start.mock.calls).toEqual([[agent, { authorized }]]);
+      expect(start.mock.calls).toEqual([[agent, { authorized, pause }]]);
       Reflect.apply(recover.mock.calls[0]![0].startStopped, undefined, [agent, opts, 'extra']);
-      expect(start.mock.calls).toEqual([[agent, { authorized }], [agent, opts]]);
+      expect(start.mock.calls).toEqual([[agent, { authorized, pause }], [agent, opts]]);
     } finally { await handle.stop(); }
   } finally { vi.restoreAllMocks(); await w.f.close(); w.db.close(); }
 });

@@ -8,7 +8,7 @@ import { Jar, PUBLIC_HOST, PUBLIC_URL, publicApp, type PublicApp } from './helpe
 import { SoftAuthenticator } from './helpers/softAuthenticator.js';
 import { base32Decode, totp } from '../src/api/signIn/totp.js';
 import { verifyAssertion, verifyRegistration, WebAuthnError } from '../src/api/signIn/webauthn.js';
-import { WS_SAMPLE_KEY } from './support/fixtures.js';
+import { acceptConsoleEcho, openConsoleEcho } from './helpers/consoleEcho.js';
 import { until } from './helpers/until.js';
 import { Store } from '../src/store/store.js';
 
@@ -364,40 +364,24 @@ describe('the public pass and a password change (HB-1245)', () => {
 /** A stand-in for an agent's gateway: upgrades, then echoes. */
 async function fakeGateway(): Promise<number> {
   const server = createServer((_req, res) => res.end('ok'));
-  server.on('upgrade', (_req, socket) => {
-    extra.push(socket as Socket); // http's sockets stay half-open: closed by hand when the test ends
-    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
-    socket.on('data', (d) => socket.write(Buffer.concat([Buffer.from('echo:'), d]))); socket.on('error', () => {});
-    socket.on('end', () => socket.destroy());
+  server.on('upgrade', (req, socket, head) => {
+    extra.push(socket as Socket); // Upgraded sockets are closed by hand when the test ends.
+    acceptConsoleEcho(req, socket, head);
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   extra.push(server);
   return (server.address() as { port: number }).port;
 }
 
-interface Open { s: Socket; state: { got: string; closed: boolean } }
+type Open = Awaited<ReturnType<typeof openConsoleEcho>>;
 
 async function openConsole(port: number, agent: string, cookie: string): Promise<Open> {
-  const s = connect(port, '127.0.0.1');
-  extra.push(s);
-  const state = { got: '', closed: false };
-  s.on('data', (d) => { state.got += d.toString(); }); s.on('error', () => {}); s.on('close', () => { state.closed = true; });
-  await new Promise((r) => s.once('connect', r));
-  s.write(`GET /v1/agents/${agent}/ui/ HTTP/1.1\r\nHost: ${PUBLIC_HOST}\r\nX-Forwarded-For: 203.0.113.7\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_SAMPLE_KEY}\r\nCookie: ${cookie}\r\n\r\n`);
-  // Each of these waits for what it says, and fails naming it (HB-1631): a socket that is let in answers 101,
-  // one that is not is closed. They gave up quietly after a second or two, which a loaded machine can take.
-  await until(`the console of ${agent} to answer 101, or close`, () => state.got.includes('101') || state.closed);
-  return { s, state };
+  const console = await openConsoleEcho(port, `/v1/agents/${agent}/ui/`, {
+    host: PUBLIC_HOST, 'x-forwarded-for': '203.0.113.7', cookie,
+  });
+  extra.push(console.socket);
+  return console;
 }
-
-/** The socket echoes what is sent on it (the fake gateway does): false when it closes instead. */
-const alive = async (o: Open): Promise<boolean> => {
-  if (o.state.closed) return false;
-  const before = o.state.got.length;
-  o.s.write('ping');
-  await until('the console socket to echo ping, or close', () => o.state.got.length > before || o.state.closed);
-  return !o.state.closed && o.state.got.length > before;
-};
 
 const closedSoon = async (o: Open): Promise<boolean> => until('the console socket to close', () => o.state.closed);
 
@@ -432,15 +416,15 @@ describe('an open console socket ends when what let it in ends', () => {
     const pubSock = await openConsole(h.port, 'b1', jb.header());
     const privSock = await openConsole(privPort, 'b1', await privLogin('bob', bob.password));
     const ownerSock = await openConsole(privPort, 'a1', await privLogin('owner', owner.password));
-    expect(await alive(pubSock)).toBe(true);
-    expect(await alive(privSock)).toBe(true);
-    expect(await alive(ownerSock)).toBe(true);
+    expect(await pubSock.alive()).toBe(true);
+    expect(await privSock.alive()).toBe(true);
+    expect(await ownerSock.alive()).toBe(true);
     expect(h.routes!.services.consoles.gateway.socketCount()).toBe(3);
 
     expect((await h.pub('/v1/logout/everywhere', { body: {}, jar: jb })).status).toBe(200);
     expect(await closedSoon(pubSock)).toBe(true);
     expect(await closedSoon(privSock)).toBe(true);
-    expect(await alive(ownerSock)).toBe(true);
+    expect(await ownerSock.alive()).toBe(true);
     expect(h.routes!.services.consoles.gateway.socketCount()).toBe(1);
   }, 30_000);
 
@@ -450,13 +434,13 @@ describe('an open console socket ends when what let it in ends', () => {
     // The owner signs Bob out.
     const jb = await h.signIn('bob', bob.password, { totpSecret: bob.totpSecret });
     const s1 = await openConsole(h.port, 'b1', jb.header());
-    expect(await alive(s1)).toBe(true);
+    expect(await s1.alive()).toBe(true);
     expect((await h.app.inject({ method: 'POST', url: `/v1/security/sign-out/${bob.id}`, headers: { cookie: ownerCookie }, payload: {} })).statusCode).toBe(200);
     expect(await closedSoon(s1)).toBe(true);
     // Bob changes his password at the private address: his sessions end, his open console too.
     const jb2 = await signInAgain(h, 'bob', bob.password, bob.totpSecret!);
     const s2 = await openConsole(h.port, 'b1', jb2.header());
-    expect(await alive(s2)).toBe(true);
+    expect(await s2.alive()).toBe(true);
     const bobCookie = await privLogin('bob', bob.password);
     expect((await h.app.inject({ method: 'POST', url: '/v1/local-accounts/me/password', headers: { cookie: bobCookie }, payload: { current: bob.password, password: 'a-new-password-for-bob' } })).statusCode).toBe(200);
     expect(await closedSoon(s2)).toBe(true);
@@ -465,11 +449,11 @@ describe('an open console socket ends when what let it in ends', () => {
     const jd2 = await signInAgain(h, 'dana', dana.password, dana.totpSecret!);
     const s3 = await openConsole(h.port, 'd1', jd.header());
     const s4 = await openConsole(h.port, 'd1', jd2.header());
-    expect(await alive(s3)).toBe(true);
-    expect(await alive(s4)).toBe(true);
+    expect(await s3.alive()).toBe(true);
+    expect(await s4.alive()).toBe(true);
     expect((await h.pub('/v1/logout', { body: {}, jar: jd })).status).toBe(200);
     expect(await closedSoon(s3)).toBe(true);
-    expect(await alive(s4)).toBe(true);
+    expect(await s4.alive()).toBe(true);
     void privPort;
   }, 40_000);
 
@@ -478,7 +462,7 @@ describe('an open console socket ends when what let it in ends', () => {
     const ownerCookie = await privLogin('owner', owner.password);
     const jd = await h.signIn('dana', dana.password, { totpSecret: dana.totpSecret });
     const s1 = await openConsole(h.port, 'd1', jd.header());
-    expect(await alive(s1)).toBe(true);
+    expect(await s1.alive()).toBe(true);
     // The owner resets Dana's second factor (a lost phone, or a suspicion): what she proved with it is void.
     expect((await h.app.inject({ method: 'POST', url: `/v1/second-factor/reset/${dana.id}`, headers: { cookie: ownerCookie }, payload: {} })).statusCode).toBe(200);
     expect(await closedSoon(s1)).toBe(true);
@@ -491,7 +475,7 @@ describe('an open console socket ends when what let it in ends', () => {
     expect((await h.app.inject({ method: 'POST', url: '/v1/second-factor/totp/confirm', headers: { cookie: danaCookie }, payload: { id, code: totp(base32Decode(secret)) } })).statusCode).toBe(200);
     const jd2 = await h.signIn('dana', dana.password, { totpSecret: base32Decode(secret) });
     const s2 = await openConsole(h.port, 'd1', jd2.header());
-    expect(await alive(s2)).toBe(true);
+    expect(await s2.alive()).toBe(true);
     expect((await h.app.inject({ method: 'DELETE', url: `/v1/second-factor/${id}`, headers: { cookie: danaCookie }, payload: { current: dana.password } })).statusCode).toBe(200);
     expect(await closedSoon(s2)).toBe(true);
     // Each change of someone's factors is on the security record, with where it was made.
@@ -527,13 +511,13 @@ describe('an open console socket ends when what let it in ends', () => {
     };
     // Gina removes her factor herself, at the private address: she may go on without one, but not on what she proved with it.
     const s1 = await openConsole(h.port, 'g1', (await signIn(0)).header());
-    expect(await alive(s1)).toBe(true);
+    expect(await s1.alive()).toBe(true);
     expect((await h.app.inject({ method: 'DELETE', url: '/v1/second-factor/f-gina', headers: { cookie: await priv('gina') }, payload: {} })).statusCode).toBe(200);
     expect(await closedSoon(s1)).toBe(true);
     // She adds one again; the owner resets it.
     h.store.insertSecondFactor({ id: 'f-gina-2', ownerId: 'user-gina', kind: 'totp', data: _sealForTest(h.secret, secrets.gina) });
     const s2 = await openConsole(h.port, 'g1', (await signIn(1)).header());
-    expect(await alive(s2)).toBe(true);
+    expect(await s2.alive()).toBe(true);
     const reset = await h.app.inject({ method: 'POST', url: '/v1/second-factor/reset/user-gina', headers: { cookie: await priv('owner') }, payload: {} });
     expect(reset.statusCode, reset.body).toBe(200);
     expect(await closedSoon(s2)).toBe(true);
@@ -544,14 +528,14 @@ describe('an open console socket ends when what let it in ends', () => {
     const jb = await h.signIn('bob', bob.password, { totpSecret: bob.totpSecret });
     const idle = await openConsole(h.port, 'b1', jb.header());
     const used = await openConsole(h.port, 'b1', jb.header());
-    expect(await alive(idle)).toBe(true);
+    expect(await idle.alive()).toBe(true);
     const realNow = Date.now;
     try {
       Date.now = () => realNow() + 6 * 60_000;
-      expect(await alive(used)).toBe(true); // the browser sent something: not idle
+      expect(await used.alive()).toBe(true); // the browser sent something: not idle
       expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1);
       expect(await closedSoon(idle)).toBe(true);
-      expect(await alive(used)).toBe(true);
+      expect(await used.alive()).toBe(true);
     } finally { Date.now = realNow; }
   }, 30_000);
 
@@ -562,7 +546,7 @@ describe('an open console socket ends when what let it in ends', () => {
     // Bob is disabled (as `hatchabot accounts disable` does, in another process): the timer's sweep finds it.
     const jb = await h.signIn('bob', bob.password, { totpSecret: bob.totpSecret });
     const s1 = await openConsole(h.port, 'b1', jb.header());
-    expect(await alive(s1)).toBe(true);
+    expect(await s1.alive()).toBe(true);
     h.store.rawDb().prepare('UPDATE local_accounts SET disabled = 1 WHERE id = ?').run(bob.id);
     expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1);
     expect(await closedSoon(s1)).toBe(true);
@@ -573,7 +557,7 @@ describe('an open console socket ends when what let it in ends', () => {
     h.store.rawDb().prepare('UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?').run(gw.p, 'gw-token', 'c1');
     const jc = await h.signIn('carol', carol.password, { totpSecret: carol.totpSecret });
     const s2 = await openConsole(h.port, 'c1', jc.header());
-    expect(await alive(s2)).toBe(true);
+    expect(await s2.alive()).toBe(true);
     h.store.rawDb().prepare(`UPDATE agents SET state = 'DELETED' WHERE id = 'c1'`).run();
     const del = await h.app.inject({ method: 'DELETE', url: `/v1/local-accounts/${carol.id}`, headers: { cookie: ownerCookie } });
     expect(del.statusCode, del.body).toBe(200);
@@ -584,7 +568,7 @@ describe('an open console socket ends when what let it in ends', () => {
     const { h, bob } = await consoleWorld();
     const jb = await h.signIn('bob', bob.password, { totpSecret: bob.totpSecret });
     const s1 = await openConsole(h.port, 'b1', jb.header());
-    expect(await alive(s1)).toBe(true);
+    expect(await s1.alive()).toBe(true);
     const real = h.sessions.principalFromCookieHeader;
     h.sessions.principalFromCookieHeader = () => { throw new Error('database is gone'); };
     try { expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1); } finally { h.sessions.principalFromCookieHeader = real; }
@@ -656,18 +640,18 @@ describe('a second factor given before a reset or a removal', () => {
     const { h, owner, dana, privLogin } = await consoleWorld();
     const old = await h.signIn('dana', dana.password, { totpSecret: dana.totpSecret });
     const s1 = await openConsole(h.port, 'd1', old.header());
-    expect(await alive(s1)).toBe(true);
+    expect(await s1.alive()).toBe(true);
     expect((await h.app.inject({ method: 'POST', url: `/v1/second-factor/reset/${dana.id}`, headers: { cookie: await privLogin('owner', owner.password) }, payload: {} })).statusCode).toBe(200);
     expect(await closedSoon(s1)).toBe(true);
     const fresh = await enrolAt(h, await privLogin('dana', dana.password), dana.password);
     // Re-enrolled: the old cookie still opens nothing.
     const s2 = await openConsole(h.port, 'd1', old.header());
-    expect(s2.state.got).not.toContain('101');
+    expect(s2.state.upgraded).toBe(false);
     expect(await closedSoon(s2)).toBe(true);
     // A fresh proof with the new factor, on the same sign-in: it opens.
     expect((await h.pub('/v1/second-factor/verify', { jar: old, body: { code: totp(fresh, Date.now() + 30_000) } })).status).toBe(200);
     const s3 = await openConsole(h.port, 'd1', old.header());
-    expect(await alive(s3)).toBe(true);
+    expect(await s3.alive()).toBe(true);
     // The generation moving by any road (here, as another process would) closes it at the next judgement.
     h.store.bumpSecondFactorGeneration(dana.id);
     expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1);
@@ -772,14 +756,14 @@ describe('smaller things', () => {
     if (left < 20_000) await new Promise((r) => setTimeout(r, left + 50));
     for (let i = 0; i < 12; i++) opened.push(await openConsole(h.port, 'b1', jb.header()));
     // (openConsole sends X-Forwarded-For 203.0.113.7: its own address's count.)
-    expect(opened.filter((o) => o.state.got.includes('101')).length).toBe(8);
+    expect(opened.filter((o) => o.state.upgraded).length).toBe(8);
   }, 45_000);
 
   it('an agent that no longer belongs to the caller closes its console (the same standing check that opened it)', async () => {
     const { h, owner, bob } = await consoleWorld();
     const jb = await h.signIn('bob', bob.password, { totpSecret: bob.totpSecret });
     const s1 = await openConsole(h.port, 'b1', jb.header());
-    expect(await alive(s1)).toBe(true);
+    expect(await s1.alive()).toBe(true);
     h.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(owner.id, 'b1');
     expect(h.routes!.services.consoles.gateway.revalidateConsoleSockets()).toBe(1);
     expect(await closedSoon(s1)).toBe(true);

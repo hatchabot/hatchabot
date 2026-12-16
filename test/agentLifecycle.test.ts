@@ -3,6 +3,7 @@ import { envMap } from '../src/doctor.js';
 import { clearLiveSettings, readSetting } from '../src/config/liveSettings.js';
 import { AppShutdown } from '../src/util/appShutdown.js';
 import * as setup from '../src/orchestrator/provisioning/setup.js';
+import * as rebuild from '../src/orchestrator/provisioning/rebuild.js';
 import { gate } from './support/patchWorld.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
@@ -12,7 +13,7 @@ import { join } from 'node:path';
 import type { Agent } from '../src/domain/types.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { clearBusy, isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
+import { clearBusy, isBusy, markBusy, whileBusy } from '../src/orchestrator/coordination/busy.js';
 import type { HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { createAgentLifecycle, type AgentLifecycle, type AgentLifecycleDeps } from '../src/orchestrator/lifecycle/agentLifecycle.js';
 import { createPower, type PowerDeps } from '../src/orchestrator/lifecycle/power.js';
@@ -25,6 +26,7 @@ import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { semaphore } from '../src/util/queues.js';
 import { createDefaultAliases } from '../src/orchestrator/lifecycle/defaultAliases.js';
 import { until } from './helpers/until.js';
+import { MemSecrets } from './helpers/memSecrets.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
@@ -71,10 +73,10 @@ function world(over: Partial<Inputs> = {}): World {
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'm', secretRef: 'ai/p1', createdAt: 'now' } as never);
   const events: World['events'] = [];
   const calls: string[] = [];
-  const secrets = { put: async () => {}, get: async () => 'x', delete: async () => {} } as never;
+  const secrets = new MemSecrets({ map: new Map([['ai/p1', 'made-up-ai-key']]) });
   const providerFor = (hostId: string) => { if (hostId !== 'h1') throw new Error(`no host ${hostId}`); return provider; };
   const trace = (agentId?: string) => (event: string, detail: Record<string, unknown>) => { events.push({ agentId, event, detail }); };
-  const hibernateDeps: HibernateDeps = {
+  const hibernateDeps: HibernateDeps = { afterWake: () => {},
     store, secrets, providerFor,
     lastActiveFor: async () => undefined,
     ownCrons: async () => [],
@@ -113,9 +115,7 @@ function world(over: Partial<Inputs> = {}): World {
     noteSelfRestart: () => {},
     swapViewOf: async () => ({}),
     defaultAliasesFor: async () => new Set<string>(),
-    lastActiveFor: async () => undefined,
-    lastActivityFor: async () => undefined,
-    unreadFor: async () => false,
+    conversations: { sessionsFor: async () => undefined, newestActivity: () => undefined, lastActivityFor: async () => undefined, unreadFrom: () => false },
     botDisplayNameFor: async () => undefined,
     warmLocalModels: async () => [],
     peakSinceClear: () => undefined,
@@ -126,7 +126,7 @@ function world(over: Partial<Inputs> = {}): World {
   const queue = createRebuildQueue(inputs);
   const rebuilds = createAutoRebuilds({ ...inputs, kickRebuild: queue.kickRebuild, isInFlight: queue.isInFlight,
     queueAtOnce: queue.atOnce, queueCounts: queue.counts, setQueueAtOnce: queue.setAtOnce });
-  const power = createPower({ ...inputs, kickRebuild: (id, acceptStart) => queue.kickRebuild(id, { acceptStart }), isInFlight: queue.isInFlight,
+  const power = createPower({ ...inputs, kickRebuild: (id, start) => queue.kickRebuild(id, { acceptStart: start.acceptStart, atTurn: start.atTurn }), isInFlight: queue.isInFlight,
     rebuildNeedOf: rebuilds.rebuildNeedOf, isArchiving: activity.isArchiving });
   const records = createAgentRecords({ ...inputs, kickProvision: queue.kickProvision, provisionWhenFree: queue.provisionWhenFree,
     inFlight: queue.inFlight, callOff: queue.callOff }, activity);
@@ -134,14 +134,20 @@ function world(over: Partial<Inputs> = {}): World {
   built.push(life);
   const agent = (id: string, o: Partial<Agent> = {}): Agent => {
     const full = `${id}-${tag}`;
+    const runtimeRef = `docker://${full}`;
     store.insertAgent({
-      id: full, ownerId: OWNER, name: id, slug: full, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: `docker://${full}`,
+      id: full, ownerId: OWNER, name: id, slug: full, state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef,
       persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now', ...o,
     } as never);
     if (o.migratedTo) store.setAgentMigratedTo(full, o.migratedTo);
     // Its container on the mock machine, in the state the record says.
     if (o.runtimeRef !== undefined || !('runtimeRef' in o)) {
-      (provider as unknown as { runtimes: Map<string, unknown> }).runtimes.set(`docker://${full}`, { spec: { agentId: full, slug: full }, phase: (o.state ?? 'RUNNING') === 'RUNNING' ? 'running' : 'stopped', purged: false });
+      provider.runtimes.set(runtimeRef, {
+        instanceRef: `${runtimeRef}#original`,
+        spec: { agentId: full, slug: full, workspace: { files: {}, configPatch: { agentId: full, authMode: 'api-key' } }, env: {} },
+        phase: (o.state ?? 'RUNNING') === 'RUNNING' ? 'running' : 'stopped',
+        purged: false,
+      });
     }
     return store.getAgent(full)!;
   };
@@ -459,12 +465,13 @@ describe('start, stop, sleep and wake', () => {
     try {
       // Another rebuild holds the one slot, so this one waits its turn.
       w.life.queue.kickRebuild(w.agent('first').id);
-      await tick();
+      await until('the first rebuild holds the slot', () => held.running() === 1);
       const a = w.agent('a', { state: 'STOPPED' });
       w.life.queue.oweRebuild(a.id);
       const r = await w.life.power.startStopped(w.store.getAgent(a.id)!, { ownerAsked: true });
       expect(r).toMatchObject({ ok: true, rebuilding: true });
       expect(w.events.find((e) => e.event === 'rebuild.on_start')?.detail).toEqual({ reasons: ['a change made while it was down'] });
+      expect(w.life.queue.isQueued(a.id)).toBe(true);
       // While that rebuild waits its turn, Start is refused in its own words.
       expect(w.life.power.startRefusal(w.store.getAgent(a.id))).toBe('It is being rebuilt; it starts by itself when that is done.');
     } finally { held.releaseAll(); }
@@ -483,10 +490,10 @@ describe('start, stop, sleep and wake', () => {
     expect(w.life.power.startRefusal(w.store.getAgent(z.id))).toBeTruthy();
     await archived;
     expect(w.life.records.isArchiving(z.id)).toBe(false);
-    markBusy(a.id);
-    expect(w.life.power.startRefusal(a)).toBe('Another operation is already running on this agent.');
-    expect(w.life.power.startRefusal(a, true)).toBeUndefined();
-    clearBusy(a.id);
+    await whileBusy(a.id, 'start', async reservation => {
+      expect(w.life.power.startRefusal(a)).toBe('Another operation is already running on this agent.');
+      expect(w.life.power.startRefusal(a, reservation)).toBeUndefined();
+    });
     beginOperation(quietOperations(w.store), 'move-host', a.id, {});
     expect(w.life.power.startRefusal(a)).toMatch(/./);
     expect(w.life.power.startRefusal(a)).not.toBe('Another operation is already running on this agent.');
@@ -707,18 +714,63 @@ describe('the agent caps', () => {
 });
 
 describe('the agent list', () => {
+  it('omits a replaced Telegram bot’s observed name while a sibling machine waits', async () => {
+    const pause = gate();
+    const readName = vi.fn(async () => 'Garden helper');
+    const w = world({ botDisplayNameFor: readName, swapViewOf: async a => {
+      if (a.name === 'slow') { pause.reach(); await pause.held; }
+      return {};
+    } });
+    const garden = w.agent('garden');
+    const bind = (accountId: string) => w.store.insertChannel({ id: accountId, accountId, agentId: garden.id, kind: 'telegram',
+      secretRef: 'fixture/' + accountId, deepLink: 'https://example.invalid/' + accountId, createdAt: 'now' });
+    bind('first');
+    const list = () => w.life.list.view(OWNER, { all: false, machineOwner: () => true });
+    expect((await list())?.[0]?.botDisplayName).toBe('Garden helper');
+    readName.mockClear();
+    w.agent('slow');
+    const pending = list();
+    await pause.reached;
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(readName).toHaveBeenCalledWith(garden.id, 'fixture/first');
+      w.store.deleteChannelForAgent(garden.id);
+      bind('second');
+    } finally { pause.open(); }
+    const tile = (await pending)?.find(r => r.id === garden.id);
+    expect(tile).toMatchObject({ botUsername: 'second', deepLink: 'https://example.invalid/second' });
+    expect(tile?.botDisplayName).toBeUndefined();
+  });
+
   it('lists the viewer\'s agents with their progress and queue mark, and skips a machine that does not answer', async () => {
     const w = world();
     const a = w.agent('a', { state: 'STOPPED' });
     w.life.queue.oweRebuild(a.id);
     const tiles = await w.life.list.view(OWNER, { all: false, machineOwner: () => true });
-    expect(tiles.map((t) => t.id)).toEqual([a.id]);
-    expect(tiles[0]).toMatchObject({ state: 'STOPPED', role: 'owner' });
+    expect(tiles?.map((t) => t.id)).toEqual([a.id]);
+    expect(tiles?.[0]).toMatchObject({ state: 'STOPPED', role: 'owner' });
     expect(w.life.list.hostKnownAway('h1')).toBe(false);
     (w.provider as unknown as { awake: boolean }).awake = false;
     await w.life.list.view(OWNER, { all: false, machineOwner: () => true });
     expect(w.life.list.hostKnownAway('h1')).toBe(true);
   });
+});
+
+it('a rebuild that ends with the agent running asks for the app install waiting for it, leaving a failed one for Try again; one that ends stopped does not (HB-1737)', async () => {
+  const asked: Array<[string, unknown]> = [];
+  const w = world({ runPendingApp: async (id, opts) => { asked.push([id, opts]); } });
+  const up = w.agent('rebuilt-up'), down = w.agent('rebuilt-down');
+  vi.spyOn(rebuild, 'rebuildAgent').mockImplementation(async (_deps, id) => {
+    if (id === down.id) w.store.setAgentState(id, 'STOPPED');
+    return w.store.getAgent(id)!;
+  });
+  for (const a of [up, down]) {
+    expect(w.life.queue.kickRebuild(a.id)).toBe(true);
+    await w.life.queue.inFlight(a.id);
+  }
+  await until('the waiting install asked for after the rebuild', () => asked.length > 0);
+  await tick();
+  expect(asked).toEqual([[up.id, { failedToo: false }]]);
 });
 
 it('keeps the owner watch when setup completes during stop and drains its detached app install', async () => {
@@ -754,7 +806,7 @@ it('hands list and capacity only their declared inputs', () => {
   const listInputs = list.mock.calls[0]![0];
   expect(Object.keys(listInputs).sort()).toEqual([
     'store', 'providerFor', 'channel', 'publicAgent', 'rebuildNeedOf', 'isQueued', 'progressOf', 'noteSelfRestart',
-    'swapViewOf', 'defaultAliasesFor', 'lastActiveFor', 'lastActivityFor', 'unreadFor', 'botDisplayNameFor',
+    'swapViewOf', 'defaultAliasesFor', 'conversations', 'botDisplayNameFor',
     'warmLocalModels', 'peakSinceClear', 'capHitsSince', 'machineBudgetView',
   ].sort());
   expect(Object.keys(listInputs.channel)).toEqual(['pool']);

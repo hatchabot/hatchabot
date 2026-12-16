@@ -19,7 +19,7 @@ import { forgetReservation, freeWithin, isReserved, reserve, waitersFor, whenFre
  * late (its finally run twice, or after the agent had passed to another)
  * freed whoever held the agent then.
  */
-export { AgentBusyError, heldFor, PURPOSES, type Purpose, type Reservation } from './reservations.js';
+export { AgentBusyError, BUSY_MESSAGE, heldFor, ownsReservation, PURPOSES, type Purpose, type Reservation } from './reservations.js';
 
 /**
  * Mark the agent busy for `purpose`, for a holder that cannot put its work

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { redactConsoleIdentities, redactConsoleRecord } from '../../domain/consoleIdentityShape.js';
 import { credentialValuesFromEnv, redactSecrets } from '../../domain/redact.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -160,7 +161,7 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
       if (!FAILURE_EVENT.test(e.event) || Date.parse(e.at) < since) continue;
       const detail = e.detail ? Object.fromEntries(Object.entries(e.detail).filter(([k]) => !PERSON_KEYS.has(k))) : undefined;
       // Bounded, not clipped to show: a report masks it whole, then clips it (#210).
-      const text = detail && Object.keys(detail).length ? boundInput(redactSecrets(JSON.stringify(detail)), 1000) : undefined;
+      const text = detail && Object.keys(detail).length ? boundInput(redactSecrets(redactConsoleIdentities(JSON.stringify(detail))), 1000) : undefined;
       const key = `${e.agentId} ${e.event} ${text ?? ''}`;
       const had = seen.get(key);
       if (had) { had.n++; continue; }
@@ -177,10 +178,10 @@ export function createProblemReports(deps: ProblemReportsDeps): ProblemReports {
           try { logs = await waitAtMost(() => providerFor(a.hostId).logs(a.runtimeRef!, 60), 15_000); } catch { /* no logs */ }
         }
         facts.agent = { name: a.name, state: a.state, ...(a.stateReason ? { reason: a.stateReason } : {}), ...(a.model ? { model: a.model } : {}),
-          ...(a.image ? { image: a.image } : {}), ...(host && host.kind !== 'local' ? { onRunner: true } : {}), ...(logs ? { logs: redactSecrets(logs) } : {}) };
+          ...(a.image ? { image: a.image } : {}), ...(host && host.kind !== 'local' ? { onRunner: true } : {}), ...(logs ? { logs: redactSecrets(redactConsoleIdentities(logs)) } : {}) };
       }
     }
-    return facts;
+    return redactConsoleRecord(facts);
   };
   /**
    * What a public report must not carry, as this app knows it (security audit, 2026-10-09):

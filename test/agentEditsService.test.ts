@@ -3,8 +3,10 @@ import { MACHINE_OWNER_ONLY } from '../src/api/routeContext.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { AgentEditBody, createAgentEdits, type AgentEditsDeps, type EditCaller } from '../src/orchestrator/lifecycle/agentEdits.js';
 import { patchWorld, runningAgent, type PatchWorld } from './support/patchWorld.js';
-import { rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { ok, deferred, dirs, closers, world } from './helpers/agentRoutesWorld.js';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { quietOperations } from './helpers/quietOperations.js';
 
 /**
@@ -64,6 +66,27 @@ describe('the agent edits service', () => {
     const out = await edits.check(w.store.getAgent(id)!, { image: 'hatchabot-runtime:trial' }, { ...caller, ownsLocalHost: () => false }, async () => { went = true; return 'went'; });
     expect(out).toEqual({ ok: false, status: 403, error: MACHINE_OWNER_ONLY });
     expect(went).toBe(false);
+  });
+
+  it('requires folder step-up before applying an edit and while committing its additions', async () => {
+    let applying = false;
+    const { w, id, edits, caller } = await service({
+      withSourceHold: async (_source, change) => { applying = true; return change(); },
+      agentGone: () => false,
+    });
+    const folder = mkdtempSync(join(tmpdir(), 'shared-'));
+    dirs.push(folder);
+    const refusal = { ok: false as const, status: 401, error: 'Second factor required', extra: { secondFactor: 'step-up' } };
+    const ask = { sharedPaths: [folder] };
+    for (const expiresDuringApply of [false, true]) {
+      applying = false;
+      const result = await edits.edit(w.store.getAgent(id)!, ask, {
+        ...caller, stepUp: () => !expiresDuringApply || applying ? refusal : undefined,
+      });
+      expect(result).toEqual(refusal);
+      expect(applying).toBe(expiresDuringApply);
+      expect(w.store.getAgent(id)!.sharedPaths ?? []).toEqual([]);
+    }
   });
 
   it('a refusal is a value with what goes beside its words; nothing it was handed runs', async () => {

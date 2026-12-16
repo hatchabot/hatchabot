@@ -1,3 +1,4 @@
+import { isPublishedRelease } from '../../openclaw/compatibility.js';
 import { trackedWork } from '../../util/appShutdown.js';
 import type { Host } from '../../domain/types.js';
 import { parseByteSize, type RuntimeProvider } from '../../providers/provider.js';
@@ -132,7 +133,7 @@ export function createImageInstalls(deps: ImageInstallsDeps): ImageInstalls {
         // A runner on another CPU pulls the published image of the same OpenClaw
         // instead (installRuntimeImage): the one this release's manifest names,
         // by digest (#47, 2026-10-10); by tag only for a release made before manifests.
-        const found = version && /^\d{4}\.\d+\.\d+(?:-\d+)?$/.test(version) ? await publishedRuntimeImage(version) : undefined;
+        const found = version && isPublishedRelease(version) ? await publishedRuntimeImage(version) : undefined;
         const published = found && !('problem' in found) ? found : undefined;
         const unpublished = found && 'problem' in found ? found.problem : undefined;
         const r = signal.aborted ? { ok: false, stopped: true as const, error: stoppedWith() }

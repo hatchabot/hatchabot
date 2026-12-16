@@ -2,12 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { envSettings } from '../src/config/envCatalog.js';
 import { setLiveSetting } from '../src/config/liveSettings.js';
 import { createAppConfig } from '../src/orchestrator/reach/appConfig.js';
+import { createCapacity } from '../src/orchestrator/lifecycle/capacity.js';
 
 /**
  * What GET /v1/config says of the install's settings (HB-1650): who runs a
  * hosted install, its notice, the agent cap the page counts against, and the
  * Google sign-in project. Each is read at every request, with the same
- * default and parse as before. Names and keys are made up.
+ * default and parse as before, the agent cap with the parse its enforcement
+ * reads (HB-1730). Names and keys are made up.
  */
 
 afterEach(() => vi.unstubAllEnvs());
@@ -54,14 +56,26 @@ describe('the app config', () => {
     expect(pub).not.toHaveProperty('notice');
   });
 
-  it('gives the page the agent cap as a number, read at each request: unset is 0, the rest as Number reads it (kept as before)', () => {
+  it('gives the page the agent cap the create path enforces, read at each request: a positive number, else 0, no cap (HB-1730)', () => {
     unsetAll();
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_MEMBER', undefined);
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', undefined);
     const config = appConfig();
     const cap = () => config.view(false).maxAgentsPerAccount;
+    // Whether creating one more agent is refused for an account with `live` agents (capacity.ts, the claim the create route makes).
+    const refused = (live: number) => {
+      const agents = Array.from({ length: live }, (_, i) => ({ id: `a${i}`, state: 'RUNNING' }));
+      const capacity = createCapacity({ store: { listAgents: () => agents, countLiveAgents: () => live } as never });
+      const problem = capacity.claim('request', 'owner', () => true);
+      capacity.release('request');
+      return problem !== undefined;
+    };
     expect(cap()).toBe(0);
-    for (const [raw, page] of [['3', 3], [' 3 ', 3], ['2.5', 2.5], ['0', 0], ['', 0], ['-1', -1], ['abc', NaN], ['Infinity', Infinity]] as const) {
+    for (const [raw, page] of [['3', 3], [' 3 ', 3], ['2.5', 2.5], ['0', 0], ['', 0], ['-1', 0], ['abc', 0], ['Infinity', 0]] as const) {
       vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', raw);
       expect(cap(), JSON.stringify(raw)).toBe(page);
+      // The page says "at the limit" (create.js: a cap, and live >= cap) exactly where a create is refused.
+      for (const live of [0, 1, 2, 3, 4]) expect(refused(live), `${JSON.stringify(raw)} with ${live}`).toBe(page > 0 && live >= page);
     }
     // Strangers at the public address are not told the cap.
     vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '3');

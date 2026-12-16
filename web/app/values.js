@@ -2,20 +2,14 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: editParams, editParamsFills, editParamsSaved, onParamTypeChange, renderParamList, renderSetupValues */
+/* offers: onParamTypeChange, renderParamList, renderSetupValues */
 
 // ---- setup fields (template parameters) — author side ----------------------
 // The fields a shared copy's importer is asked to fill in. Edited as a local
 // array; Save PATCHes the whole list ({parameters: null} clears it).
 
-let editParams = [];
-/** The setup fields as filled or last saved: a list that differs holds an unsaved edit. */
-let editParamsSaved = '[]';
-/** Fills of the setup fields, counted (prepareEdit): a save's list is the saved one only while no fill came after the press, as v2SheetSaving. */
-let editParamsFills = 0;
-
 function renderParamList() {
-  $('paramList').innerHTML = editParams.length ? html`${editParams.map((p, i) => html`<div class="pair"><span class="grow">${p.label || p.key} <code>{{${p.key}}}</code>
+  $('paramList').innerHTML = sheetSession.editParams.length ? html`${sheetSession.editParams.map((p, i) => html`<div class="pair"><span class="grow">${p.label || p.key} <code>{{${p.key}}}</code>
         <span class="sub">${p.type}${(p.type === 'choice' || p.type === 'multichoice') && p.options?.length ? ' (' + p.options.join(', ') + ')' : ''}
           · ${p.target === 'env' ? `env: ${p.key.toUpperCase()}` : p.target === 'datasource' ? 'data repo' : p.target === 'agents' ? 'AGENTS.md' : 'SOUL.md'}${p.required ? html` · <b>required</b>` : ''}${p.default != null && p.default !== '' ? ' · default: ' + String(p.default) : ''}</span></span>
         <button class="danger" ${onAction('click', 'removeSetupField', [(i)])}>×</button></div>`)}` : '<div class="sub">None declared — sharing still asks for any <code>{{placeholder}}</code> it finds in the files.</div>';
@@ -29,8 +23,8 @@ function onParamTypeChange() {
 function addSetupField() {
   const key = $('paramKey').value.trim();
   if (!/^[a-z][a-z0-9_]{0,31}$/.test(key)) { toast('Key must start with a-z, then a-z 0-9 _ only (max 32 chars)'); return; }
-  if (editParams.some(p => p.key === key)) { toast(`{{${key}}} is already declared`); return; }
-  if (editParams.length >= 24) { toast('Max 24 setup fields'); return; }
+  if (sheetSession.editParams.some(p => p.key === key)) { toast(`{{${key}}} is already declared`); return; }
+  if (sheetSession.editParams.length >= 24) { toast('Max 24 setup fields'); return; }
   const type = $('paramType').value;
   const target = $('paramTarget').value;
   if (target === 'env' && type !== 'text') { toast('Env-var fields must be type "text" — the value is a credential, not a choice.'); return; }
@@ -50,8 +44,8 @@ function addSetupField() {
     if (!options.length) { toast('Choice fields need options (comma-separated)'); return; }
     f.options = options;
   }
-  editParams.push(f);
-  // The field is in the list now, which holds it until Save fields (editParamsSaved): what
+  sheetSession.editParams.push(f);
+  // The field is in the list now, which holds it until Save fields (sheetSession.editParamsSaved): what
   // is left in the boxes above it (a type, a target) is no edit of its own.
   sheetFill(['setupFieldsRow'], () => {
     $('paramKey').value = ''; $('paramLabel').value = ''; $('paramDefault').value = '';
@@ -62,16 +56,17 @@ function addSetupField() {
 
 // A press fires no input or change event: an edit all the same, and the list against
 // editParamsSaved says so, so the sheet's state redraw holds off (HB-0444).
-function removeSetupField(i) { editParams.splice(i, 1); renderParamList(); }
+function removeSetupField(i) { sheetSession.editParams.splice(i, 1); renderParamList(); }
 
 async function saveSetupFields() {
+  const session = sheetSession;
   $('editErr').textContent = '';
-  const f = sheetSave().hold('paramSaveBtn'), sent = JSON.stringify(editParams), n = editParams.length, fills = editParamsFills;
+  const f = sheetSave().hold('paramSaveBtn'), sent = JSON.stringify(session.editParams), n = session.editParams.length, fills = session.editParamsFills;
   try {
-    await api(`/v1/agents/${f.id}`, { method: 'PATCH', body: { parameters: n ? editParams : null } });
+    await f.request(`/v1/agents/${f.id}`, { method: 'PATCH', body: { parameters: n ? session.editParams : null } });
     // Filled again meanwhile (the sheet closed and opened, or another agent and back): the list
     // shown is that fill's, and it is the baseline; the one sent noted under it held the sheet for good.
-    f.draw(() => { if (editParamsFills === fills) editParamsSaved = sent; });
+    f.draw(() => { if (session.editParamsFills === fills) session.editParamsSaved = sent; });
     f.say(n ? `Saved ${n} setup field${n > 1 ? 's' : ''} — shared copies now ask for them` : 'Setup fields cleared');
     await refresh(false);
   } catch (e) { f.fail(e); }
@@ -152,7 +147,7 @@ async function saveSetupValues() {
   const a = agents.find(x => x.id === f.id);
   if (!a) return;
   try {
-    const r = await api(`/v1/agents/${f.id}/params`, { method: 'PUT', body: { values: collectSetupValues(a) } });
+    const r = await f.request(`/v1/agents/${f.id}/params`, { method: 'PUT', body: { values: collectSetupValues(a) } });
     // Said, not hidden: a description changed meanwhile that these values could not fill in (HB-0567).
     f.say(r?.warning ? `Values applied, but ⚠ ${r.warning}` : 'Values applied — SOUL/AGENTS re-rendered (snapshot taken first).', r?.warning ? 12000 : undefined);
     await refresh(false);
@@ -165,11 +160,15 @@ async function resetSetupValues() {
   const f = sheetSave();
   const a = agents.find(x => x.id === f.id);
   if (!a) return;
-  if (!await askConfirm('Reset every setup value to its declared default and re-render the files?\n\nA snapshot is taken first.', { yes: 'Reset', danger: true })) return;
+  if (!await f.confirm('Reset every setup value to its declared default and re-render the files?\n\nA snapshot is taken first.', { yes: 'Reset', danger: true })) return;
   try {
-    const r = await api(`/v1/agents/${f.id}/params`, { method: 'PUT', body: { reset: true } });
+    const r = await f.request(`/v1/agents/${f.id}/params`, { method: 'PUT', body: { reset: true } });
     f.say(r?.warning ? `Reset to defaults, but ⚠ ${r.warning}` : 'Reset to defaults.', r?.warning ? 12000 : undefined);
     await refresh(false);
     f.draw(() => renderSetupValues(agents.find(x => x.id === f.id)));
   } catch (e) { f.fail(e); }
 }
+
+registerActions({
+  addSetupField, onParamTypeChange, removeSetupField, resetSetupValues, saveSetupFields, saveSetupValues,
+});

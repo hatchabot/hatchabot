@@ -23,12 +23,16 @@ import { reconcileAgents, reconcileEventLog } from '../src/orchestrator/lifecycl
 import { clearBusy } from '../src/orchestrator/coordination/busy.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import {
-  beginOperation, markInterrupted, newBootForTests, operationRefusal, setStepHookForTests, SimulatedCrash, STEPS, handleFor,
+  beginOperation, currentBootId, markInterrupted, newBootForTests, operationRefusal, setStepHookForTests, SimulatedCrash, STEPS, handleFor,
 } from '../src/orchestrator/coordination/operations.js';
 import { recoverOperation, resumeOperations, retryHeldOperations, startOperationRetryLoop, type ResumeContext } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { Store } from '../src/store/store.js';
-import { MemSecrets, makeWorld, seedRunningAgent, viaGlobalFetch } from './support/world.js';
-import { rmSync } from 'node:fs';
+import { MemSecrets, makeWorld, seedRunningAgent, viaGlobalFetch, as } from './support/world.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { ConsoleAccess } from '../src/orchestrator/console/consoleAccess.js';
+import { testWorld } from './helpers/testWorld.js';
 import { dirs, closers, world } from './helpers/agentRoutesWorld.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
@@ -78,7 +82,7 @@ describe('the operation record', () => {
     const store = new Store(new Database(':memory:'));
     const old = new Date(Date.now() - 100 * 86_400_000).toISOString();
     const row = (i: number, at: string, status: 'succeeded' | 'held' = 'succeeded') => ({
-      id: `op_${i}`, agentId: 'a1', kind: 'import', requestedAt: at, params: {}, status, bootId: 'b', updatedAt: at,
+      id: `op_${i}`, agentId: 'a1', kind: 'import' as const, requestedAt: at, params: {}, status, bootId: 'b', updatedAt: at,
     });
     store.insertOperation(row(0, old, 'held'));
     for (let i = 1; i <= 60; i++) store.insertOperation(row(i, new Date(Date.now() - (100 + i) * 86_400_000).toISOString()));
@@ -111,12 +115,12 @@ async function moveWorld(running = true) {
   }
   const up = { h1: true, h2: true };
   const byHost: Record<string, MockProvider> = { h1: w.provider, h2: target };
-  const ctx: ResumeContext = {
+  const ctx: ResumeContext = { afterStart: () => {},
     store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {},
     providerForHost: (h) => byHost[h],
     answers: async (p: RuntimeProvider) => (p === target ? up.h2 : up.h1),
   };
-  const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {}, sourceHostId: 'h1' };
+  const deps = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {}, sourceHostId: 'h1' };
   const running2 = async () => [
     (await w.provider.status(ref)).phase === 'running',
     (await target.status(ref)).phase === 'running',
@@ -309,6 +313,19 @@ describe('move-host: killed at every step, then a restart', () => {
   });
 });
 
+describe('move-host: what follows a start, after a restart (HB-1756)', () => {
+  it.each([['state-copied', 'h1'], ['host-flipped', 'h2']] as const)('cut off at "%s", the boot\'s pass leaves it running on %s and hands it to what follows a start, once', async (key, where) => {
+    const m = await moveWorld();
+    crashAt(key);
+    await expect(moveAgentToHost(m.deps, m.id, 'h2')).rejects.toBeInstanceOf(SimulatedCrash);
+    reboot(m.id);
+    const started: Array<[string, string | undefined, string | undefined]> = [];
+    await resumeOperations({ ...m.ctx, afterStart: (id) => { const a = m.w.store.getAgent(id); started.push([id, a?.state, a?.hostId]); } });
+    expect(m.w.store.getAgent(m.id)).toMatchObject({ state: 'RUNNING', hostId: where });
+    expect(started).toEqual([[m.id, 'RUNNING', where]]);
+  });
+});
+
 describe('move-host: undone after a restart, and its source will not start again (HB-0416)', () => {
   const over = (m: Awaited<ReturnType<typeof moveWorld>>) => {
     const op = m.w.store.listOperations([m.id])[0]!;
@@ -495,17 +512,23 @@ async function migrateWorld() {
   store.setAgentState('a1', 'RUNNING');
   const channel = { kind: 'telegram' } as any;
   const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel, sleep: async () => {}, peerFetch: viaGlobalFetch };
-  const ctx: ResumeContext = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, channel, sleep: async () => {}, peerFetch: viaGlobalFetch, providerForHost: (h) => (h === 'h1' ? provider : undefined) };
+  const ctx: ResumeContext = { afterStart: () => {}, store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, channel, sleep: async () => {}, peerFetch: viaGlobalFetch, providerForHost: (h) => (h === 'h1' ? provider : undefined) };
   // The other server: did the import reach it, and does it answer now?
+  const moveId = store.moveReceipts.offerMove('peer-owner');
   const peer = { received: false, answers: 'yes' as 'yes' | 'no' | 'down' };
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any, init?: any) => {
     const u = String(url);
     const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
-    if (u.endsWith('/v1/agents/preflight')) return json({ ok: true, reasons: [] });
+    if (u.includes('/moves/') && init?.method === 'DELETE' && peer.answers !== 'down') {
+      return json({ closedForMs: 86_400_000, state: peer.received ? 'landed' : 'failed', move: u.split('/').at(-1), ownerId: 'peer-owner' });
+    }
+    if (u.includes('/moves/')) return peer.answers === 'down'
+      ? new Response(null, { status: 503 }) : json({ state: 'unknown' });
+    if (u.endsWith('/v1/agents/preflight')) return json({ ok: true, reasons: [], ownerId: 'peer-owner', moveId });
     if (u.includes('/v1/agents/restore')) { peer.received = true; return json({ id: 'remote1', name: 'Test Agent', state: 'RUNNING' }, 201); }
     if (u.endsWith('/v1/agents') && (init?.method ?? 'GET') === 'GET') {
       if (peer.answers === 'down') throw new Error('connect ECONNREFUSED');
-      return json(peer.received && peer.answers === 'yes' ? [{ slug: 'test-agent', state: 'RUNNING' }] : []);
+      return json(peer.received && peer.answers === 'yes' ? [{ slug: 'test-agent', state: 'RUNNING', ownerId: 'peer-owner', botUsername: 'testagentbot' }] : []);
     }
     throw new Error(`unexpected fetch ${u}`);
   });
@@ -514,6 +537,169 @@ async function migrateWorld() {
 }
 
 describe('migrate: killed at every step, then a restart', () => {
+  it.each([['running', 'outcome'], ['stopped', 'outcome'], ['running', 'start reply'], ['running', 'rollback receipt'], ['running', 'unavailable verification'], ['running', 'pending handoff'], ['running', 'later Stop']])('a move undone after two restarts preserves its %s source after losing the %s and hands off its start once', async (state, cut) => {
+    const w = await makeWorld();
+    const dir = mkdtempSync(join(tmpdir(), 'hb-move-'));
+    const path = join(dir, 'move.sqlite');
+    let db: Database.Database | undefined;
+    try {
+      const id = await seedRunningAgent(w);
+      if (state === 'stopped') expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/stop`, headers: as() })).statusCode).toBe(200);
+      const startSource = w.provider.start.bind(w.provider);
+      const start = vi.spyOn(w.provider, 'start');
+      w.store.insertPeer({ ...PEER, ownerId: w.owner, createdAt: 'now' });
+      await w.secrets.put(PEER.secretRef, 'fixture');
+      const moveId = w.store.moveReceipts.offerMove('peer-owner');
+      const peerFetch = async (url: string) => Response.json(url.endsWith('/preflight') ? { ok: true, ownerId: 'peer-owner', moveId }
+        : url.includes('/restore') ? { id: 'copy', state: 'RUNNING' } : { state: 'failed', move: url.split('/').at(-1), ownerId: 'peer-owner', closedForMs: 86_400_000 });
+      const deps = { ...w, afterStart: vi.fn(), operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, peerFetch };
+      crashAt(cut === 'rollback receipt' ? 'answered' : 'exported');
+      await expect(migrateAgent(deps, id, PEER)).rejects.toBeInstanceOf(SimulatedCrash);
+      reboot(id);
+      await w.db!.backup(path);
+      db = new Database(path);
+      const context = (store: Store): ResumeContext => ({ ...deps, store, operations: quietOperations(store), providerForHost: () => w.provider });
+      let ctx = context(new Store(db));
+      const op = ctx.store.listOperations([id])[0]!;
+      // The first recovery undoes the export, then dies before recording the result.
+      if (cut === 'start reply') {
+        start.mockImplementationOnce(async ref => { await startSource(ref); throw new SimulatedCrash(); });
+      } else if (cut === 'unavailable verification') {
+        start.mockImplementationOnce(async ref => {
+          await startSource(ref);
+          vi.spyOn(w.provider, 'status').mockResolvedValueOnce({ phase: 'unknown' });
+        });
+      } else if (cut === 'pending handoff') {
+        deps.afterStart.mockImplementationOnce(() => { throw new SimulatedCrash(); });
+      } else crashAt(cut === 'rollback receipt' ? '#rolled_back' : '#failed');
+      await resumeOperations(ctx);
+      expect(ctx.store.getOperation(op.id)?.status).toBe('interrupted');
+      if (cut === 'pending handoff') {
+        expect(ctx.store.getOperation(op.id)?.params.undoStart).toBe('pending');
+        deps.afterStart.mockClear();
+      }
+      if (cut === 'later Stop') {
+        await w.provider.stop(ctx.store.getAgent(id)!.runtimeRef!);
+        ctx.store.setAgentState(id, 'STOPPED');
+      }
+      db.close();
+      reboot(id);
+      db = new Database(path);
+      ctx = context(new Store(db));
+      if (cut === 'pending handoff') {
+        const app = testWorld({ store: ctx.store, machine: w });
+        const routes = await app.register();
+        const sync = vi.spyOn(ConsoleAccess.prototype, 'syncWhenUp');
+        try {
+          await routes.resumeOperations();
+          expect(sync).toHaveBeenCalledWith(id);
+          expect(ctx.store.getOperation(op.id)?.params.undoStart).toBe('handed-off');
+          expect(start).toHaveBeenCalledTimes(1);
+        } finally { await routes.stop(); await app.f.close(); }
+        return;
+      }
+      if (cut === 'rollback receipt') ctx.store.deletePeer(w.owner, PEER.id);
+      await resumeOperations(ctx);
+      expect(ctx.store.getOperation(op.id)).toMatchObject(cut === 'rollback receipt'
+        ? { status: 'rolled_back', outcome: expect.stringContaining('running again') }
+        : { status: 'failed', outcome: expect.stringContaining('before anything was sent') });
+      const finalState = cut === 'later Stop' ? 'stopped' : state;
+      expect(ctx.store.getAgent(id)?.state).toBe(finalState.toUpperCase());
+      expect((await w.provider.status(ctx.store.getAgent(id)!.runtimeRef!)).phase).toBe(finalState);
+      expect(start).toHaveBeenCalledTimes(state === 'running' ? 1 : 0);
+      expect(deps.afterStart).toHaveBeenCalledTimes(state === 'running' ? 1 : 0);
+    } finally { db?.close(); await w.f.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each(['never requested', 'legacy unrecorded start', 'lost reply', 'refused start'])('recovery holds a legacy refusal until it can confirm arrival (earlier start: %s)', async previousStart => {
+    const m = await migrateWorld();
+    crashAt('answered');
+    await expect(migrateAgent(m.deps as any, 'a1', PEER)).rejects.toBeInstanceOf(SimulatedCrash);
+    reboot('a1');
+    const op = m.store.listOperations(['a1'])[0]!;
+    if (previousStart === 'lost reply' || previousStart === 'legacy unrecorded start') await m.provider.start(String(op.params.runtimeRef));
+    m.store.updateOperation(op.id, { params: { ...op.params, noReceipts: true, refusal: 'refused', undoConfirmed: true,
+      ...(previousStart === 'never requested' || previousStart === 'legacy unrecorded start' ? {} : { undoStart: 'requested' }) } });
+    let delivered = false;
+    let unblock!: () => void, reached!: () => void;
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    const firstCall = new Promise<void>(resolve => { reached = resolve; });
+    const ctx = { ...m.ctx, peerFetch: async (url: string) => {
+      reached();
+      await blocked;
+      return url.includes('/v1/moves/') ? new Response('', { status: 404 })
+        : Response.json(delivered ? [{ slug: op.params.slug, state: 'RUNNING', ownerId: op.params.destinationOwnerId, botUsername: op.params.accountId }] : []);
+    } };
+    const start = vi.spyOn(m.provider, 'start');
+    const recovery = resumeOperations(ctx);
+    await firstCall;
+    try { expect(await m.localRunning()).toBe(false); }
+    finally { unblock(); await recovery; }
+    expect(m.store.getOperation(op.id)?.status).toBe('held');
+    expect(start).not.toHaveBeenCalled();
+    expect(await m.localRunning()).toBe(false);
+    delivered = true;
+    await retryHeldOperations(ctx);
+    expect(m.store.getOperation(op.id)?.status).toBe('succeeded');
+    expect(await m.localRunning()).toBe(false);
+  });
+
+  it('HB-1836: an unverified stop prevents the first remote recovery call', async () => {
+    const m = await migrateWorld();
+    crashAt('answered');
+    await expect(migrateAgent(m.deps as any, 'a1', PEER)).rejects.toBeInstanceOf(SimulatedCrash);
+    reboot('a1');
+    const op = m.store.listOperations(['a1'])[0]!;
+    m.store.updateOperation(op.id, { params: { ...op.params, undoStart: 'requested' } });
+    vi.spyOn(m.provider, 'status').mockResolvedValue({ phase: 'unknown' });
+    const remote = vi.fn(m.ctx.peerFetch!);
+    await resumeOperations({ ...m.ctx, peerFetch: remote });
+    expect(remote).not.toHaveBeenCalled();
+    expect(m.store.getOperation(op.id)).toMatchObject({ status: 'held', outcome: expect.stringMatching(/confirm the runtime stopped/i) });
+  });
+
+  it('an unfinished start revalidates after a reboot with the clock set back', async () => {
+    const m = await migrateWorld();
+    crashAt('answered');
+    await expect(migrateAgent(m.deps as any, 'a1', PEER)).rejects.toBeInstanceOf(SimulatedCrash);
+    const op = m.store.listOperations(['a1'])[0]!;
+    const now = Date.now();
+    m.store.updateOperation(op.id, { params: { ...op.params, undoStart: 'requested', undoAuthority: {
+      move: op.params.moveId, ownerId: op.params.destinationOwnerId, bootId: currentBootId(),
+      closedUntil: now + 60_000, monotonicDeadline: performance.now() + 60_000,
+    } } });
+    await m.provider.start(String(op.params.runtimeRef));
+    reboot('a1');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(now - 300_000);
+      m.peer.answers = 'down';
+      const remote = vi.fn(m.ctx.peerFetch!);
+      await resumeOperations({ ...m.ctx, peerFetch: remote });
+      expect(remote).toHaveBeenCalled();
+      expect(m.store.getOperation(op.id)?.status).toBe('held');
+      expect(await m.localRunning()).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['ownerId', 'move', 'expired'])('HB-1836: a cached closure with the wrong %s keeps recovery stopped', async field => {
+    const m = await migrateWorld();
+    crashAt('answered');
+    await expect(migrateAgent(m.deps as any, 'a1', PEER)).rejects.toBeInstanceOf(SimulatedCrash);
+    reboot('a1');
+    const op = m.store.listOperations(['a1'])[0]!;
+    const proof = { move: op.params.moveId, ownerId: op.params.destinationOwnerId, closedUntil: Date.now() + 86400000,
+      bootId: currentBootId(), monotonicDeadline: performance.now() + 86400000 };
+    m.store.updateOperation(op.id, { params: { ...op.params, undoConfirmed: true,
+      undoAuthority: field === 'expired' ? { ...proof, closedUntil: Date.now() - 1 } : { ...proof, [field]: 'different' } } });
+    m.peer.answers = 'down';
+    const remote = vi.fn(m.ctx.peerFetch!);
+    await resumeOperations({ ...m.ctx, peerFetch: remote });
+    expect(remote.mock.calls[0]?.[1]?.method).toBe('GET');
+    expect(m.store.getOperation(op.id)?.status).toBe('held');
+    expect(await m.localRunning()).toBe(false);
+  });
+
   for (const key of keysOf('migrate', '#succeeded')) {
     it(`at "${key}": the other server's answer decides, and two copies never run`, async () => {
       const m = await migrateWorld();
@@ -619,10 +805,61 @@ describe('migrate: killed at every step, then a restart', () => {
     await resumeOperations(m.ctx);
     const op = m.store.listOperations(['a1'])[0]!;
     await expect(recoverOperation(m.ctx, op.id, 'nonsense')).rejects.toThrow(/not one of this operation's choices/);
-    const after = await recoverOperation(m.ctx, op.id, 'start-here');
+    await expect(recoverOperation(m.ctx, op.id, 'delivery-blocked')).rejects.toThrow(/not one of this operation/);
+    const cancel = vi.mocked(globalThis.fetch);
+    cancel.mockClear();
+    const held = await recoverOperation(m.ctx, op.id, 'start-here');
+    expect(cancel.mock.calls[0]?.[1]?.method).toBe('DELETE');
+    expect(held).toMatchObject({ status: 'held', outcome: expect.stringMatching(/revoke.*token.*queued/i) });
+    expect(await m.localRunning()).toBe(false);
+    expect(held.outcome).toContain('It is running on Test Peer');
+    expect(held.outcome).not.toMatch(/(?:delete|remove).*copy/i);
+    await retryHeldOperations(m.ctx);
+    expect(m.store.getOperation(op.id)).toMatchObject({ outcome: held.outcome, recovery: held.recovery });
+    await retryHeldOperations({ ...m.ctx, peerFetch: async (url) => Response.json({
+      move: url.split('/').at(-1), ownerId: 'peer-owner', state: 'failed', closedForMs: 500,
+    }) });
+    expect(m.store.getOperation(op.id)).toMatchObject({ status: 'held', outcome: held.outcome, recovery: held.recovery });
+    vi.spyOn(m.provider, 'status').mockResolvedValueOnce({ phase: 'unknown' });
+    await retryHeldOperations(m.ctx);
+    expect(m.store.getOperation(op.id)).toMatchObject({ outcome: held.outcome, recovery: held.recovery });
+    const after = await recoverOperation(m.ctx, op.id, 'delivery-blocked');
     expect(after.status).toBe('rolled_back');
     expect(m.store.getAgent('a1')!.state).toBe('RUNNING');
     await expect(recoverOperation(m.ctx, op.id, 'start-here')).rejects.toThrow(/not waiting on you/);
+  });
+
+  it('a pending manual confirmation is withdrawn when the retry finds a live import', async () => {
+    const m = await migrateWorld();
+    crashAt('answered');
+    await expect(migrateAgent(m.deps as any, 'a1', PEER)).rejects.toBeInstanceOf(SimulatedCrash);
+    reboot('a1');
+    m.peer.answers = 'down';
+    await resumeOperations(m.ctx);
+    const op = m.store.listOperations(['a1'])[0]!;
+    await recoverOperation(m.ctx, op.id, 'start-here');
+    const ctx = { ...m.ctx, peerFetch: async () => Response.json({ state: 'running' }) };
+    await retryHeldOperations(ctx);
+    expect(m.store.getOperation(op.id)?.status).toBe('held');
+    await expect(recoverOperation(ctx, op.id, 'delivery-blocked')).rejects.toThrow(/not one of this operation/);
+    expect(await m.localRunning()).toBe(false);
+  });
+
+  it('held: started here again on the owner\'s word, it has what follows a start (HB-1756)', async () => {
+    const m = await migrateWorld();
+    crashAt('answered');
+    await expect(migrateAgent(m.deps as any, 'a1', PEER)).rejects.toBeInstanceOf(SimulatedCrash);
+    reboot('a1');
+    m.peer.answers = 'down';
+    const afterStart = vi.fn();
+    const ctx = { ...m.ctx, afterStart };
+    await resumeOperations(ctx);
+    expect(afterStart).not.toHaveBeenCalled();
+    const op = m.store.listOperations(['a1'])[0]!;
+    m.peer.received = false;
+    m.peer.answers = 'no';
+    expect((await recoverOperation(ctx, op.id, 'start-here')).status).toBe('rolled_back');
+    expect(afterStart.mock.calls).toEqual([['a1']]);
   });
 
   it('the 10-minute question leaves alone a held move the owner settled while it was asking about another (audit, 2026-10-20)', async () => {
@@ -636,6 +873,8 @@ describe('migrate: killed at every step, then a restart', () => {
     const listed = m.store.operationsWithStatus(['held']);
     expect(listed).toHaveLength(1);
     const op = listed[0]!;
+    m.peer.received = false;
+    m.peer.answers = 'no';
     expect((await recoverOperation(m.ctx, op.id, 'start-here')).status).toBe('rolled_back');
     const real = m.store.operationsWithStatus.bind(m.store);
     vi.spyOn(m.store, 'operationsWithStatus').mockImplementation((s) => (s.length === 1 && s[0] === 'held' ? listed : real(s)));
@@ -652,6 +891,7 @@ describe('migrate: killed at every step, then a restart', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: any) => {
       const u = String(url);
       if (u.endsWith('/v1/agents/preflight')) return new Response(JSON.stringify({ ok: true, reasons: [] }), { status: 200 });
+      if (u.includes('/moves/') && m.store.getAgent('a1')?.state === 'RUNNING') return Response.json({ state: 'unknown' });
       throw new Error('connection reset');
     });
     await expect(migrateAgent(m.deps as any, 'a1', PEER)).rejects.toThrow(/couldn't confirm/);
@@ -670,7 +910,7 @@ async function importWorlds() {
     store.insertHost({ id: 'h1', ownerId: owner, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'not-a-key');
-    return { store, secrets, provider, deps: { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as any, sleep: async () => {} } };
+    return { store, secrets, provider, deps: { afterStart: () => {}, store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as any, sleep: async () => {} } };
   };
   const src = await mk('o');
   src.store.insertAgent({ id: 'a1', ownerId: 'o', name: 'Test Agent', slug: 'test-agent', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: 'helps', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
@@ -687,7 +927,7 @@ async function importWorlds() {
   src.provider.stateStore.set(runtimeRef, Buffer.from('remembered'));
   const { data } = await exportAgent(src.deps, 'a1');
   const dst = await mk('importer');
-  const ctx: ResumeContext = { store: dst.store, operations: quietOperations(dst.store), opsDoor: NO_OPS_DOOR, secrets: dst.secrets, channel: dst.deps.channel, sleep: async () => {}, providerForHost: () => dst.provider };
+  const ctx: ResumeContext = { afterStart: () => {}, store: dst.store, operations: quietOperations(dst.store), opsDoor: NO_OPS_DOOR, secrets: dst.secrets, channel: dst.deps.channel, sleep: async () => {}, providerForHost: () => dst.provider };
   return { data, dst, ctx };
 }
 
@@ -696,14 +936,14 @@ describe('import: killed at every step, then a restart', () => {
     it(`at "${key}": ${key === '#succeeded' ? 'it was done — kept' : 'undone, never started half-made'}`, async () => {
       const { data, dst, ctx } = await importWorlds();
       crashAt(key);
-      await expect(importAgent(dst.deps, data, { ownerId: 'importer' })).rejects.toBeInstanceOf(SimulatedCrash);
+      await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' })).rejects.toBeInstanceOf(SimulatedCrash);
       const op = dst.store.operationsWithStatus(['running'])[0]!;
       const id = op.agentId!;
       reboot(id);
       // Boot order: interrupted rows first, then reconcile (which must leave
       // the half-made agent alone), then the recovery.
       markInterrupted(quietOperations(dst.store));
-      await reconcileAgents(dst.store, new Map([['mock', dst.provider]]), () => {});
+      await reconcileAgents(dst.store, new Map([['mock', dst.provider]]), () => {}, { markedRunning: () => {} });
       const midway = dst.store.getAgent(id)!.state;
       expect(midway).toBe(key === '#succeeded' ? 'RUNNING' : 'PROVISIONING');
       await resumeOperations(ctx);
@@ -724,7 +964,7 @@ describe('import: killed at every step, then a restart', () => {
       expect([...dst.secrets.map.keys()].filter((k) => k.startsWith('agent-env/'))).toEqual([]);
       // Never a half-made agent left to start, and "import again" works.
       expect(dst.store.listAllActiveAgents()).toHaveLength(0);
-      const again = await importAgent(dst.deps, data, { ownerId: 'importer' });
+      const again = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' });
       expect(again.state).toBe('RUNNING');
     });
   }
@@ -732,7 +972,7 @@ describe('import: killed at every step, then a restart', () => {
   it('a half-made copy whose machine does not answer is held, refused, and undone on Try again', async () => {
     const { data, dst, ctx } = await importWorlds();
     crashAt('started');
-    await expect(importAgent(dst.deps, data, { ownerId: 'importer' })).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' })).rejects.toBeInstanceOf(SimulatedCrash);
     const id = dst.store.operationsWithStatus(['running'])[0]!.agentId!;
     reboot(id);
     const destroy = dst.provider.destroy.bind(dst.provider);
@@ -787,9 +1027,12 @@ describe('a rebuild cut off after its container came up (HB-0301)', () => {
     const w = await world();
     await w.agent('resume', { state: 'REBUILDING' });
     w.store.setPendingSchedules('resume', [{ name: 'Daily', message: 'report', everyMs: 3_600_000 }]);
-    const op = beginOperation(quietOperations(w.store), 'rebuild', 'resume', {});
+    const op = beginOperation(quietOperations(w.store), 'rebuild', 'resume', { buildRevision: 'replacement' });
+    const runtime = w.provider.runtimes.get(w.store.getAgent('resume')!.runtimeRef!)!;
+    runtime.spec.buildRevision = 'replacement';
+    op.step('replacing', { replacementRef: runtime.instanceRef });
     newBootForTests();
-    await resumeOperations({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} });
+    await resumeOperations({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} });
     expect(w.store.getAgent('resume')?.state).toBe('RUNNING');
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringMatching(/rest of its rebuild ran again/) });
     expect(w.store.getPendingSchedules('resume')).toHaveLength(0);
@@ -800,10 +1043,13 @@ describe('a rebuild cut off after its container came up (HB-0301)', () => {
     const w = await world();
     await w.agent('held', { state: 'REBUILDING' });
     w.store.setPendingSchedules('held', [{ name: 'Daily', message: 'report', everyMs: 3_600_000 }]);
-    const op = beginOperation(quietOperations(w.store), 'rebuild', 'held', {});
+    const op = beginOperation(quietOperations(w.store), 'rebuild', 'held', { buildRevision: 'replacement' });
+    const runtime = w.provider.runtimes.get(w.store.getAgent('held')!.runtimeRef!)!;
+    runtime.spec.buildRevision = 'replacement';
+    op.step('replacing', { replacementRef: runtime.instanceRef });
     // What resumeOne leaves when putting it right threw (a runner that did not answer).
     handleFor(quietOperations(w.store), op.id).hold('Putting it right after a restart failed: no answer', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
-    const ctx = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
+    const ctx = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
     await recoverOperation(ctx, op.id, 'retry');
     expect(w.store.getAgent('held')?.state).toBe('RUNNING');
     expect(w.store.getOperation(op.id)?.status).toBe('succeeded');
@@ -815,7 +1061,7 @@ describe('a rebuild cut off after its container came up (HB-0301)', () => {
     await w.agent('setup', { state: 'PROVISIONING' });
     const op = beginOperation(quietOperations(w.store), 'provision', 'setup', {});
     handleFor(quietOperations(w.store), op.id).hold('Putting it right after a restart failed: no answer', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
-    const ctx = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
+    const ctx = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel as never, providerForHost: () => w.provider, sleep: async () => {} };
     await recoverOperation(ctx, op.id, 'retry');
     expect(w.store.getAgent('setup')?.state).toBe('RUNNING');
     expect(w.store.getOperation(op.id)?.status).toBe('succeeded');

@@ -242,6 +242,8 @@ export async function pinDockerContext(env: NodeJS.ProcessEnv, log: ContextPinLo
         // that is gone after all fails every call, which takes nothing for
         // "absent".
         pinTo(recorded);
+        // Missing at an earlier ask, back now: none is missing any more (HB-1734).
+        missing = undefined;
         log.info({ context: recorded, recorded: true, ...when, ...('name' in kept ? {} : { unchecked: kept.error }) }, 'docker.context_pinned');
         unchecked = !('name' in kept);
         if (unchecked) return 'held';
@@ -255,10 +257,14 @@ export async function pinDockerContext(env: NodeJS.ProcessEnv, log: ContextPinLo
       // current one, and the record is kept for a later start to find it
       // again. Rewritten, a short absence moved Hatchabot for good (HB-1732
       // review).
-      log.warn({ record, context: recorded, error: kept.error, ...when }, 'docker.context_recorded_missing');
+      // Said once: asked again at each later ask while none is pinned, it would say so every few seconds.
+      if (missing !== recorded) log.warn({ record, context: recorded, error: kept.error, ...when }, 'docker.context_recorded_missing');
       missing = recorded;
       away = true;
-      recorded = undefined;
+      // Kept: while nothing is pinned (the client named no current context
+      // either), each later ask looks for it first, so a run that pinned
+      // nothing goes back to it once the client has it, not to whichever
+      // context became current meanwhile (HB-1734).
     }
     const now = await inspect();
     if (!('name' in now)) {

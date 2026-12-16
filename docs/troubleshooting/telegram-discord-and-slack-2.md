@@ -46,11 +46,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### A Discord or Slack spare just parked is gone from its list, or turns up as someone else's
 - **Symptom:** a Discord bot or Slack app parked (Settings → Messaging → Discord or Slack → **Add to pool**) is answered as parked, then is not in the list, or is listed later as another account's spare; or **Use a parked bot** with it answers `That Discord app is already connected to another agent on this machine.`
-- **Check:** the machine owner (who set this machine up) holds the same bot's token and pasted it into their own agent's Set up…: that agent now wears the bot (their list shows it under "In use"), and a connect by the machine owner takes out any spare of that bot without telling its parker. Or the bot was on an agent whose **Change bot** was running when the token was pasted (the farewell messages to the agent's people take a few seconds; HB-1752).
-- **Cause:** a pasted token connects a bot the machine owner holds even when someone else parked it; the clean-up after the connect takes out that spare, token and all, and the parker's list loses it (their Remove then parks it as the machine owner's). The other cause is the Change bot window, where the old bot is neither worn nor parked for a few seconds, so a pasted token of it moves it (HB-1752, open). A park and a connect at the very same moment can race too, but only with a secret store whose writes wait; the one Hatchabot ships writes at once, so this is not what you will see. A park now asks again just before it writes, and is refused (`That bot is connected to …` or `That bot is already parked.`); a connect asks again just before its row is written; and its clean-up takes out only the caller's own spare (any, for the machine owner), leaving anyone else's with a line on the agent's timeline.
+- **Check:** the machine owner (who set this machine up) holds the same bot's token and pasted it into their own agent's Set up…: that agent now wears the bot (their list shows it under "In use"), and a connect by the machine owner takes out any spare of that bot without telling its parker. Or, on a version without the fix for HB-1752, the bot was on an agent whose **Change bot** was running when the token was pasted (the farewell messages to the agent's people take a few seconds).
+- **Cause:** a pasted token connects a bot the machine owner holds even when someone else parked it; the clean-up after the connect takes out that spare, token and all, and the parker's list loses it (their Remove then parks it as the machine owner's). The other cause, on older versions, was the Change bot window: the old bot was neither worn nor parked while its farewell messages went out, so a pasted token of it moved it. Now Change bot parks the old bot as the agent moves to the new one and sends the farewell after, so that paste is refused with `That bot is already parked.` (HB-1752). A park and a connect at the very same moment can race too, but only with a secret store whose writes wait; the one Hatchabot ships writes at once, so this is not what you will see. A park now asks again just before it writes, and is refused (`That bot is connected to …` or `That bot is already parked.`); a connect asks again just before its row is written; and its clean-up takes out only the caller's own spare (any, for the machine owner), leaving anyone else's with a line on the agent's timeline.
 - **Fix:** park it again once the agent that wears it lets it go (Remove parks it itself, as its wearer's); or ask that agent's owner.
-- **Fixed in:** — (unreleased, HB-1751).
-- **Code:** `src/orchestrator/channels/spareBots.ts` — `park`; `src/orchestrator/channels/botChanges.ts` — `connectApp`; `src/orchestrator/health/eventLabels.ts` — `channel.spare_left`; `test/channelChanges.test.ts`
+- **Fixed in:** — (unreleased, HB-1751, HB-1752).
+- **Code:** `src/orchestrator/channels/spareBots.ts` — `park`; `src/orchestrator/channels/botChanges.ts` — `connectApp`, `swapApp`; `src/orchestrator/channels/discordPool.ts` — `stageDiscordPark`; `src/orchestrator/health/eventLabels.ts` — `channel.spare_left`; `test/channelChanges.test.ts`
 
 ### A shared Discord bot is listed by a long number, not its name, and a shared Telegram bot's Re-check names nobody
 - **Symptom:** Settings → Messaging → Discord, or an agent's Set up… → **Use a parked bot**, shows a shared (house) Discord bot by its id, a long number, where the machine owner sees a name, and the servers it is in (a shared Slack app's channels too) by their ids; ↻ **Re-check** on a free shared Telegram bot says `@name answers.` with no "as …".
@@ -59,3 +59,124 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** nothing to do: the bot works the same. Its servers are listed by their ids (in Discord, with Developer Mode on, right-click a server → Copy Server ID to compare). The machine owner can tell you which bot it is.
 - **Fixed in:** — (unreleased, HB-1748, HB-1749).
 - **Code:** `src/orchestrator/channels/discordPool.ts` — `publicDiscordBot`; `src/orchestrator/channels/spareBots.ts` — `recheckTelegram`, `viewerOf`; `src/domain/botWearer.ts` — `mayNameWearer`, `wearerViewer`
+
+### A spare Discord or Slack bot says "kept for an archived agent" after that agent was deleted, and is never offered
+- **Symptom:** you archived an agent with a Discord or Slack bot (the bot was parked for it), then deleted the archived agent. The bot stays in your spare bots as `(kept for an archived agent)` (`hatchabot discord bots` or `hatchabot slack apps`), it is not counted as free, and a new agent never gets it.
+- **Check:** `hatchabot discord bots` (or `slack apps`) marks the bot `(kept for an archived agent)`, and no archived agent of yours is left that it could be for.
+- **Cause:** archiving parks the bot for the agent, so it comes back with it; deleting the archived agent left the bot parked for it, and nothing let it go.
+- **Fix:** upgrade. Deleting the archived agent then offers every bot kept for it to the next agent, even with `hatchabot delete … --no-recycle` (where a kept bot came from is not recorded, and one from your own spare bots could not be got back): remove it from the spare bots if you want it gone. If a downloaded copy of the agent, or its other Docker, may answer on the bot, the bot is the copy's: the delete forgets it here, its token too, unless you ask (`?recycleBot=1`). Each start after the upgrade offers a bot an earlier delete left, unless that agent was downloaded. Before upgrading: in ⚙ Settings → Messaging, delete the bot from Discord's (or Slack's) spare bots and add it again. Deleting it discards its stored token, so have the token first: for Discord, the Developer Portal → your application → Bot → Reset Token; for Slack, the app's settings at api.slack.com/apps (OAuth & Permissions for the bot token, Basic Information → App-Level Tokens for the app token).
+- **Fixed in:** — (unreleased, HB-1661).
+- **Code:** `src/orchestrator/lifecycle/agentRecords.ts` — `discordBotsArchivedFor`, `copyElsewhere`, `botMayAnswerElsewhere`; `src/store/agentCleanup.ts` — `AGENT_CLEANUP`, `forgetAgentRows`; `test/channelRoutes.test.ts`; `test/agentCleanup.test.ts`
+
+### Two agents answer on one Discord bot or Slack app after you archived an agent whose downloaded copy runs elsewhere
+- **Symptom:** an agent was downloaded (or moved by file) while it stood stopped and imported on another Hatchabot, or Hatchabot held it while its Docker had none of this machine's agents; then the original here was archived. Its Discord bot or Slack app is kept for it, and another of your agents here was put on that bot by picking it by name in **Set up… → Use a parked bot** (or in a swap) or by pasting its token there, or the archived agent was restored here while the copy still ran. Both answer in the same server or workspace, or the copy stops getting messages. Its people were also told the agent no longer answered there, though the copy did. A kept bot is never offered on its own: only a pick by name, a pasted token of it or a Restore puts it on an agent.
+- **Check:** `hatchabot discord bots` (or `slack apps`) lists the bot as `(kept for an archived agent)`, or as in use by the other agent; the archived agent's page says a copy was downloaded, or its trail has the 🐳 hold.
+- **Cause:** an archive kept the agent's Discord bot and Slack app for its Unarchive and told its people it no longer answered there, with no look at a downloaded copy or its other Docker; and any of the owner's agents could take a kept bot by name ("another agent may take it first") or by its pasted token.
+- **Fix:** upgrade. From this release such an archive still keeps both for the agent's restore, token and all, but tells nobody; Settings → Messaging lists them under *Kept for an archived agent's restore alone*, Set up… does not offer them, and a pick of one by name, or a pasted token of one, is refused ("only that agent takes it back, when it is restored"). Its trail says `bot.kept_for_restore`. Its Unarchive wears them again (refused while the hold stands); its delete forgets them with their tokens. Already doubled: give the other agent another bot (Remove Discord or Slack from it, then Set up… with a new one), or stop the copy elsewhere before you restore the original here.
+- **Fixed in:** — (unreleased, HB-1766).
+- **Code:** `src/orchestrator/channels/botChanges.ts` — `parkArchivedChannels`, `KEPT_FOR_RESTORE`; `src/orchestrator/channels/discordPool.ts` — `restoreOnly`; `src/orchestrator/channels/chatBots.ts` — `parkedBotToTake`; `src/orchestrator/lifecycle/archive.ts` — `archiveAgent`, `OthersElsewhere`; `test/channelRoutes.test.ts`; `test/archive.test.ts`
+
+### A pool bot stays leased to an agent you deleted, so the pool has one free bot fewer
+- **Symptom:** Settings → Bot pool counts one free bot fewer than you expect, and a bot in it is never given to a new agent. The journal says `pool.deleted_leases_kept` at each start.
+- **Check:** `hatchabot bots` lists the bot against an agent that is not on your home screen any more (you deleted it), and no agent of yours uses that bot; the journal's `pool.deleted_leases_kept` line names it (`some`) and counts them all.
+- **Cause:** the delete meant to take the bot out of the pool, because a downloaded copy, a move or the agent's container on its other Docker may answer on it, and that retire failed (the database refused it at that moment: the trail says `bot.retire_failed`). The lease stayed on the deleted agent; an older release could leave one too. Nothing looked at it again.
+- **Fix:** upgrade, then restart Hatchabot. At each start, a lease on a deleted agent that had a copy downloaded or moved to another Hatchabot is retired as the delete meant: taken out of the pool with its token (`pool.deleted_lease_settled`), or left and said (`pool.deleted_lease_left`) when another live agent's channel names it. So is a lease its archive or delete marked as left to a copy or to its other Docker (from the release that fixes HB-1781): a restored agent that then ran, or one held for its other Docker whose hold went with the delete, no longer leaves it kept. Any other lease on a deleted agent (one an older release left on an agent with no copy on record) is kept as it is and counted (`pool.deleted_leases_kept`), never freed: Hatchabot cannot tell that nothing answers on it. It costs one place in the pool, and the app does not offer to remove it yet (Settings → Bot pool shows it in use): if you need the place, make another bot at @BotFather and add it to the pool. When the bot is one a person added to the pool themselves, it also stops the machine's owner deleting that person's account in the app ("… still has 1 spare bot. Remove that first."), as the account still owns a pool bot nobody can remove.
+- **Fixed in:** — (unreleased, HB-1767, HB-1781).
+- **Code:** `src/channels/telegramPool.ts` — `settleDeletedLeases`, `removeFromPool`, `markLeftToCopy`; `src/orchestrator/lifecycle/archive.ts` — `leaveBotToCopy`; `src/index.ts`; `src/store/store.ts` — `accountLeftovers`; `test/agentCleanup.test.ts`; `test/archive.test.ts`; `test/start.test.ts`
+
+### A restored agent answers on the same Telegram bot as the copy you downloaded, or as its other Docker
+- **Symptom:** you archived an agent whose Telegram bot came from the pool, after downloading a copy of it to run elsewhere (or while it is held on its other Docker), and later restored it. The restored agent answers on the same Telegram bot as the copy, so a message to that bot reaches one or the other.
+- **Check:** the agent's trail at the archive says `bot.retire_failed`; `hatchabot bots` lists the bot as leased to the restored agent; the copy (or its other Docker) runs with the same bot.
+- **Cause:** the archive meant to take the bot out of the pool, because the copy may answer on it, and that retire failed (the database refused it at that moment). The lease stayed on the agent, and the restore's setup, asking the pool for a bot for the agent, was given back the one the agent already held.
+- **Fix:** upgrade, then restart Hatchabot before you restore the agent. Archive and Delete mark a failed retirement when the channel detaches. Each start also marks the lease an archive left on an archived agent, its bot the one that archive recorded, or every lease of an agent archived by a release from before archives were recorded (`pool.archived_leases_marked`, with how many), which covers one an older release left. A restore never wears a marked lease. It retires it then (the journal says `pool.left_lease_retired`) or, refused again, keeps it out of use (`pool.left_lease_kept`), and leases another free bot from the pool. With none free, the agent comes back on the web app only, and its Setup log says no Telegram bot was free, so it carried on without one: attach a bot from its settings. If a restored agent already shows the copy’s bot on its Telegram card, stop the copy or use **Change bot…** to move the local agent onto a spare. When a handoff is recorded, Hatchabot retires the copy’s bot after the replacement commits. On an older install with no handoff record, check Settings → Messaging → Telegram after the change and remove the old bot if it appears as a spare. The machine’s owner can remove a shared house bot.
+- **Fixed in:** — (unreleased, HB-1781).
+- **Code:** `src/orchestrator/lifecycle/archive.ts` — `leaveBotToCopy`; `src/channels/telegramPool.ts` — `markLeftToCopy`, `provision`, `settleDeletedLeases`, `removeFromPool`; `src/orchestrator/lifecycle/agentRecords.ts` — `restore`; `test/archive.test.ts`; `test/poolFlows.test.ts`
+
+### Bulk detach removed one chat app but another is still connected
+
+- **Symptom:** after **Bulk actions → Detach chat app → All chat apps**, an agent still answers on one app, or a detached bot is missing from the spares.
+- **Check:** read the reason beside the agent's name in Bulk actions. A partial result lists what detached and what remains. If the result says unconfirmed, open the agent’s sheet once the connection returns to check which apps remain. Check Settings → Messaging for the bot. A pool bot returns to its own pool, which may be the household’s shared pool. Discord bots and Slack apps go to the spare list with their servers or channels.
+- **Cause:** each app has its own detach request. One can succeed before another is refused, for example when the agent's machine cannot confirm that its runtime stopped. Running agents stop work to rebuild after each detach. A long rebuild can hold up the next app. Stopped and sleeping agents apply the change at their next start. A pasted Telegram token is forgotten if saving it fails. If parking a Discord bot or Slack app fails, the result says it could not be saved as a spare. Goodbyes are best effort. Detaching Telegram, alone or under All, expires every outstanding invite for that agent, including web-chat invites.
+- **Fix:** follow the reason shown. Let an active rebuild finish, or bring the machine back online if it could not confirm the stop. Select the affected agent and the remaining app, then apply Detach again. For a moved copy, see the recovery steps below. If the token could not be saved, add the bot again with its credentials. Send a fresh invite to anyone who still needs one.
+- **Fixed in:** — (unreleased, HB-1802).
+- **Code:** `web/app/bulk.js` — `faDetachApps`, `faApply`. `src/orchestrator/channels/botChanges.ts` — `removeTelegram`, `removeApp`.
+
+### Detach says the agent was moved to another machine
+
+- **Symptom:** the source machine skips the agent in Bulk actions or refuses Detach on its sheet.
+- **Check:** compare the destination in the result with the machine now running the agent.
+- **Cause:** the source still has a stopped copy. Detaching there used to release the source copy’s bots, even when its Telegram bot still served the destination.
+- **Fix:** A personal Telegram bot travels with the agent. A shared house bot travels only when the machine owner makes the copy. Detach it on the named destination. Discord and Slack stay on the source copy. Detach one on the destination only if you connected it there separately. To use it there, open Messaging → Set up on the destination. Use **Runs here again** on the source only if the move was undone.
+- **Fixed in:** — (unreleased, HB-1805).
+- **Code:** `src/api/chat/channelRoutes.ts`; `src/api/agentChecks.ts` — `movedAway`; `web/app/bulk.js` — `faDetachApps`.
+
+### A detached Telegram bot is missing from the pool
+
+- **Symptom:** Telegram is detached but the bot is missing from Settings → Messaging. Older versions said it was back in the pool.
+- **Check:** read the detach result and check the bot's own pool, including the household's shared pool. A failed save of a pasted token records `channel.recycle_failed` on the agent's timeline.
+- **Cause:** detaching the bot and saving a pasted token are separate outcomes. If the save fails, Hatchabot can forget its local token and still accept the detach.
+- **Fix:** resolve the storage error shown on the timeline. Use the bot's token from @BotFather to add it to the pool again. Detaching Telegram also expires every outstanding invite for the agent, including web-chat invites. Send a new invite to anyone waiting to join.
+- **Fixed in:** — (unreleased, HB-1806).
+- **Code:** `src/orchestrator/channels/botChanges.ts` — `removeTelegram`; `web/app/sheet.js` — `v2RemoveTelegram`; `web/app/bulk.js` — `faDetachApps`.
+
+### A spare bot or app could not be saved
+
+- **Symptom:** Detach finishes but says the bot or app could not be saved as a spare, or adding a checked bot directly in Settings fails.
+- **Check:** look for the bot in Settings → Messaging. For a detach, check the agent’s timeline for `channel.park_failed` (Discord or Slack) or `channel.recycle_failed` (Telegram).
+- **Cause:** the spare row could not be written. Earlier versions could leave a credential under the spare key until the next start swept it. Archive could also say it parked the app after reporting a failed save.
+- **Fix:** address the storage error shown in the log. After upgrading, a refused save preserves the previous spare and a concurrent Remove takes effect. If Settings says another account already parked the bot, that account keeps its spare. Settings and the pool CLI also refuse to re-stock a Telegram bot while Add is connecting it. Let Add finish and check the agent’s Telegram card. A failed Discord or Slack park can leave an older spare holding its original token. If a copy or the other Docker may still answer, Archive reserves that spare for Restore. Default Delete removes it. If the reservation fails, the channel stays attached and the owner can retry the action after fixing the storage error. If a spare is missing, add it again in Settings with its credentials. SQLite commits the spare and its credential together.
+- **Fixed in:** — (unreleased, HB-1807, HB-1809).
+- **Code:** `src/store/chatSecrets.ts` — `withSpareSecret`, `retireChatSecrets`. `src/secrets/localSecretStore.ts` — `putWithRow`. `src/orchestrator/channels/discordPool.ts` — `parkDiscordBot`. `src/channels/telegramPool.ts` — `addToPool`.
+
+### Initial setup reports a missing Telegram credential or says the bot is already in the pool
+
+- **Symptom:** Setup fails after the owner pasted a bot token. The error says the bot is in the pool, or an older install reports a missing secret when starting the agent.
+- **Check:** Look for the handle in Settings → Messaging → Telegram. Telegram treats upper- and lower-case spellings as the same bot. For a missing secret, check whether another agent tried to add that handle while setup was running.
+- **Cause:** Stocking won the claim before setup attached the bot. Earlier releases could delete the credential setup had just written or let setup attach a bot the pool could still give to someone else. Setup and Add also wrote the same key. A refused Add could delete the credential setup needed.
+- **Fix:** If the pool won, its owner can remove the available spare, then the agent’s owner can press Retry. Hatchabot keeps the pasted token for that retry. If an older release already lost the credential, upgrade and paste the bot token again.
+- **Fixed in:** — (unreleased, HB-1807, HB-1811).
+- **Code:** `src/channels/telegramSpare.ts` — `parkTelegramSpare`, `telegramPoolAllowsSetup`. `src/orchestrator/provisioning/setup.ts` — `runProvisionSteps`.
+
+### Telegram shows a bot in use after Add or Change bot was interrupted
+
+- **Symptom:** after a restart, the pool lists a bot against an agent whose Telegram card shows another bot or no bot. Members who received a Change bot message may open the announced handle and get no answer from this agent. Once reassigned, that handle could reach a different agent.
+- **Check:** compare the Telegram card on the agent with Settings → Messaging → Telegram. After recovery, the journal entry `pool.unused_leases_returned` counts the unused leases returned on that start.
+- **Cause:** Add or Change bot acquired a pool bot before saving the channel row. Change bot sends the new handle to members before stopping the old bot, so a restart can leave those members with an outdated link.
+- **Fix:** upgrade and restart Hatchabot. Recovery keeps bots that a live channel, copy, move, Docker hold or unfinished archive may still use. Any earlier export keeps the lease reserved, even if the export was web-only and the bot was added later. Agents already on the machine when this protection was installed also keep their leases because earlier releases could erase export history. As the owner, check which handle the agent’s Telegram card shows. Start the agent if it is stopped. Use Add or Change bot again if needed, verify the agent replies on the handle shown, and send that link to the members who received the earlier message. Recovery sends no farewell or correction from the unused bot.
+- **Restore:** if the journal shows `pool.archived_leases_unmarked`, correct the database problem and restart Hatchabot. An archived agent with a pool lease waits for the startup check before Restore can proceed. If an older Restore already put the agent back on a copy’s bot and Change bot says the agent would not stop, the Telegram card and its credential still work. Retry when its machine answers.
+- **During Add:** if Archive is saving the conversation, wait for Archive to finish. Once Add holds the agent, Delete, Archive and detaching an attached chat app report it busy. A moved source names the destination where the owner can add the bot.
+- **Fixed in:** — (unreleased, HB-1791).
+- **Code:** `src/channels/telegramPool.ts` — `settleDeletedLeases`, `#returnUnusedLeases`, `returnUnused`. `src/orchestrator/channels/botChanges.ts` — `addTelegram`, `swapTelegram`. `test/telegramPoolRaces.test.ts`.
+
+### A moved agent or a retired house bot refuses a token reveal
+
+- **Symptom:** the old agent card refuses to show a Telegram token after a move, or a former borrower cannot reveal a retired house bot’s token.
+- **Check:** check the move destination on the agent card. For a house bot, sign in as the account that set up this machine and check the bot inventory.
+- **Cause:** the source agent has moved away. The account that owns the machine retains ownership of a shared credential after the spare row goes.
+- **Fix:** use the destination agent for a moved personal bot. For a house credential still held here, use the machine owner’s bot inventory. A borrower’s Download or Move copy lists Telegram as omitted. Connect a bot on the destination to use Telegram there.
+- **Fixed in:** — (unreleased, HB-1811).
+- **Code:** `src/api/chat/channelRoutes.ts`, `src/orchestrator/channels/chatBots.ts` — `botSecretRefs`; `src/channels/telegramSpare.ts` — `telegramCredentialOwner`.
+
+### A refused Telegram attachment or settings edit points to a different operation
+- **Check:** the owner saw a refusal while attaching Telegram or editing agent settings. The operation in Alerts changed as the request ran, and the refusal identified a different operation or omitted its ID.
+- **Cause:** the service read the active operation once for the explanation and again for its ID.
+- **Fix:** refresh Alerts to see the current operation. Upgrade to the release containing HB-1663 so both fields come from the same record.
+- **Fixed in:** — (pending release, S13 review).
+- **Code:** `src/orchestrator/channels/botChanges.ts` — `refuseAgentWork`; `src/orchestrator/lifecycle/agentEdits.ts` — `refusedOnDisk`
+
+### A Start, source switch or pasted bot request finishes after the first account takes ownership
+
+- **Check:** the request began before the first account adopted the agent. Compare the time of the handover with the Start card, settings change or Telegram attachment. The former owner may have seen recovery details or connected a bot after the handover.
+- **Cause:** the request used the ownership it checked before waiting for Telegram or the runtime.
+- **Fix:** sign in as the current owner, check Alerts and the agent’s Telegram bot, and retry the intended change. Upgrade to the release containing HB-1663. The shared check reads the current owner with the operation, and attachment checks ownership again before connecting the bot.
+- **Fixed in:** — (pending release, HB-1663).
+- **Code:** `src/orchestrator/coordination/agentWork.ts` — `agentWorkRefusal`; `src/orchestrator/channels/botChanges.ts` — `addTelegram`; `src/orchestrator/lifecycle/power.ts` — `startStopped`; `src/orchestrator/lifecycle/agentEdits.ts` — `refusedOnDisk`
+
+### New agent shows an old count of ready Telegram bots
+
+- **Symptom:** a bot was parked or taken, and New agent briefly shows the previous number ready.
+- **Check:** compare the count in New agent with Settings → Messaging → Telegram. In the browser's network panel, check whether an earlier pool request finished after a later one.
+- **Cause:** overlapping refreshes each saved their result when it arrived. A slow reply could put the old count back. Discarding every reply with a newer request pending could also leave the count stuck.
+- **Fix:** refresh the page and reopen New agent. With the fix, each successful read updates the count until a newer answer arrives. An open New agent form updates its count, pool choice and empty-stock message. Setup reads stock again after a park even if a refresh replaced the card. Closing Setup cancels a pending second-factor retry for its token.
+- **Fixed in:** — (unreleased, HB-1672).
+- **Code:** `web/app/setup.js` — `refreshPoolCount`, `wizardAddBot`; `scripts/ui/held-reads.js` — `poolCountKeepsNewestReply`, `poolCountKeepsParkedBot`.

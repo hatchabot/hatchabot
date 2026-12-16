@@ -113,7 +113,7 @@ describe('confirming an agent-filed change', () => {
     });
     // A card the agent filed, waiting for Confirm.
     const now = Date.now();
-    store.putMgmtProposal({
+    store.mgmtCards.putMgmtProposal({
       id: 'c1', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'run_backup',
       resolved: { name: 'run_backup', args: {} } as never, summary: '💾 Back up every agent',
       createdAtMs: now, expiresAtMs: now + 3600_000, status: 'pending', source: 'agent',

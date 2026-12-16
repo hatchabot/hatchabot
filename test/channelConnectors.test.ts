@@ -1,13 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { SLACK_BOT_TOKEN as BOT, SLACK_APP_TOKEN as APP, DISCORD_BOT_TOKEN as DTOKEN } from './support/fixtures.js';
+import { describe, expect, it, vi } from 'vitest';
 import { slackAppIdFromAppToken, slackConnector } from '../src/channels/slack.js';
 import { DISCORD_BOT_PERMISSIONS, discordConnector } from '../src/channels/discord.js';
 import { ConnectorError } from '../src/channels/connector.js';
 
 /** The real connectors against canned platform replies. No network. */
-
-const BOT = 'xoxb-test-not-a-real-token-0000';
-const APP = 'xapp-1-A0APPID123-test-not-a-real-token';
-const DTOKEN = 'TESTtestTESTtestTESTtest.test00.not-a-real-token-not-a-real';
+vi.mock(import('../src/channels/credentialPatterns.js'), async () => ({
+  credentialPatterns: (await import('./support/fixtures.js')).fixtureCredentialPatterns,
+}));
 
 type Route = (url: string, init?: RequestInit) => { status?: number; body: unknown; headers?: Record<string, string> };
 function fakeFetch(route: Route) {
@@ -35,7 +35,7 @@ async function refusal(p: Promise<unknown>): Promise<string> {
 describe('Slack', () => {
   it('reads the app id from an app-level token', () => {
     expect(slackAppIdFromAppToken(APP)).toBe('A0APPID123');
-    expect(slackAppIdFromAppToken('xapp-garbage')).toBeUndefined();
+    expect(slackAppIdFromAppToken('made-up-app-garbage')).toBeUndefined();
   });
 
   it('accepts a matching pair and says where it lives', async () => {
@@ -51,6 +51,15 @@ describe('Slack', () => {
     const { f, calls } = fakeFetch(slackOk);
     const msg = await refusal(slackConnector(f as never).verify({ botToken: APP, appToken: BOT }));
     expect(msg).toMatch(/bot token/i);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses a malformed app token even when its app ID is readable and its bot token is valid', async () => {
+    const { f, calls } = fakeFetch(slackOk);
+    const appToken = APP + '!';
+    expect(slackAppIdFromAppToken(appToken)).toBe('A0APPID123');
+    const message = await refusal(slackConnector(f as never).verify({ botToken: BOT, appToken }));
+    expect(message).toMatch(/app-level token/i);
     expect(calls).toHaveLength(0);
   });
 

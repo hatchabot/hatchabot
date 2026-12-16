@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import type { Agent, AIProfile } from '../../domain/types.js';
 import type { ModelLedgerStore } from '../../store/modelLedgerStore.js';
+import type { MgmtCardStore } from '../../store/mgmtCardStore.js';
 import type { ModelChangeRow, Store } from '../../store/store.js';
 import type { PendingConfirm } from '../../mgmt/pendingStore.js';
 import { HOUR_FIELDS, type HourField, type WindowModelStats } from './usage.js';
 import { modelKey, modelOption, priceMix, type TokenMix } from '../../domain/modelOptions.js';
 import { scoreAgent, type StoredProfile } from './modelScorecard.js';
-import { runningModelOf } from './tokenHealth.js';
+import { runningModelOf, type RunningModelStore } from './tokenHealth.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { hourDays, machineTz, monthKey } from './budgets.js';
 
@@ -38,6 +39,8 @@ const HOUR = 3_600_000;
  */
 export type LedgerStorage<Ledger extends keyof ModelLedgerStore, Support extends keyof Store = never> =
   { modelLedger: Pick<ModelLedgerStore, Ledger> } & Pick<Store, Support>;
+/** The management cards' operations a ledger function takes beside it (MgmtCardStore, src/store/mgmtCardStore.ts). */
+export type CardStorage<Cards extends keyof MgmtCardStore> = { mgmtCards: Pick<MgmtCardStore, Cards> };
 
 /** A verdict is due this long after a change … */
 export const VERDICT_AFTER_DAYS = 7;
@@ -289,7 +292,12 @@ export function recordChanges(store: LedgerStorage<'addModelChange', 'getAgent' 
   return out;
 }
 
-export function recordChange(store: LedgerStorage<'addModelChange', 'getAgent' | 'modelProfiles'>, c: ChangeMeta & { agentId: string; from?: string; to: string; profileId?: string; at?: string; id?: string; approx?: boolean }, now = Date.now()): ModelChangeRow | undefined {
+/**
+ * Record one change. `oncePerProposal` (the start-up backfill's): not when any
+ * change from the same card is in the ledger, looked at in the insert's own
+ * statement (HB-1715).
+ */
+export function recordChange(store: LedgerStorage<'addModelChange', 'getAgent' | 'modelProfiles'>, c: ChangeMeta & { agentId: string; from?: string; to: string; profileId?: string; at?: string; id?: string; approx?: boolean; oncePerProposal?: boolean }, now = Date.now()): ModelChangeRow | undefined {
   const agent = store.getAgent(c.agentId);
   if (!agent) return undefined;
   const at = c.at ?? new Date(now).toISOString();
@@ -306,7 +314,7 @@ export function recordChange(store: LedgerStorage<'addModelChange', 'getAgent' |
     before: beforeFigures(stored, c.from, at),
     outcome: 'pending',
   };
-  return store.modelLedger.addModelChange(row) ? row : undefined;
+  return store.modelLedger.addModelChange(row, c.oncePerProposal ? { oncePerProposal: true } : {}) ? row : undefined;
 }
 
 // ---- verdicts ----------------------------------------------------------------
@@ -338,6 +346,10 @@ export function evaluateModelChanges(
       const i = history.findIndex((h) => h.id === c.id);
       const next = i >= 0 ? history[i + 1] : ledger.nextModelChange(c.id);
       if (c.outcome === 'not-enough-data' && (age > RECHECK_DAYS * DAY || next)) continue;
+      // What each verdict below is decided from: written only while the row
+      // is still so, so another evaluator's verdict, or a change recorded
+      // since that ends this one's period, is not overwritten (HB-1715).
+      const decidedFrom = { outcome: c.outcome, ...(c.outcomeAt ? { outcomeAt: c.outcomeAt } : {}), ...(next ? { nextId: next.id } : {}) };
       const stored = profiles.get(agentId);
       // A backfilled change had only the 30-day totals (or nothing) for the old
       // model; once hour buckets are stored, its before is the hours before it.
@@ -349,7 +361,7 @@ export function evaluateModelChanges(
       // turns from the next model's. That is unknown, not "0 turns" (B06, 2026-10-22).
       if (next && hourOf(next.at) <= hourOf(c.at)) {
         if (c.outcome !== 'not-enough-data') {
-          ledger.setModelChangeOutcome(c.id, 'not-enough-data', undefined, [`changed again to ${next.to} within the hour, too soon to tell its turns apart`], nowIso);
+          ledger.setModelChangeOutcome(c.id, 'not-enough-data', undefined, [`changed again to ${next.to} within the hour, too soon to tell its turns apart`], nowIso, decidedFrom);
         }
         continue;
       }
@@ -361,11 +373,12 @@ export function evaluateModelChanges(
         // No reading since the change (asleep, stopped, or not sampled yet): only a week on is that itself the answer.
         if (age < VERDICT_AFTER_DAYS * DAY && !ended) continue;
         if (stored && !hasHours(stored.profile) && age < RECHECK_DAYS * DAY) continue; // the new reader has not run yet
-        if (c.outcome !== 'not-enough-data') ledger.setModelChangeOutcome(c.id, 'not-enough-data', undefined, ['no reading of the agent since the switch (asleep or stopped)'], nowIso);
+        if (c.outcome !== 'not-enough-data') ledger.setModelChangeOutcome(c.id, 'not-enough-data', undefined, ['no reading of the agent since the switch (asleep or stopped)'], nowIso, decidedFrom);
         continue;
       }
       const v = judge(c.before as ModelFigures | undefined, after);
-      ledger.setModelChangeOutcome(c.id, v.outcome, after, v.reasons, nowIso);
+      // Only a verdict that was written is news: two evaluators never both file it.
+      if (!ledger.setModelChangeOutcome(c.id, v.outcome, after, v.reasons, nowIso, decidedFrom)) continue;
       if (v.outcome === 'worse') worse.push({ ...c, outcome: 'worse', after, reasons: v.reasons, outcomeAt: nowIso });
     }
   }
@@ -376,7 +389,7 @@ export function evaluateModelChanges(
 
 export interface GuardDeps {
   /** The claim and its card are one transaction on the Store's connection, which the ledger shares. */
-  store: LedgerStorage<'listModelChanges' | 'claimModelChangeGuard', 'getAgent' | 'getAIProfile' | 'listMgmtProposals' | 'transact' | 'putMgmtProposal'>;
+  store: LedgerStorage<'listModelChanges' | 'claimModelChangeGuard', 'getAgent' | 'getAIProfile' | 'transact'> & CardStorage<'listMgmtProposals' | 'putMgmtProposal'>;
   /** "Something is waiting" on the owner's Telegram (or Discord) through their manager's bot. */
   push?: (ownerId: string, headline: string, detail?: string) => void;
   log?: (event: string, detail: Record<string, unknown>) => void;
@@ -420,23 +433,30 @@ export function fileGuardProposals(deps: GuardDeps): string[] {
   const ledger = store.modelLedger;
   const now = deps.now ?? Date.now();
   const filed: string[] = [];
-  // Only those still to look at: the newest 500 worse ones held every pass even once each had its answer (HB-1001).
-  for (const c of ledger.listModelChanges({ outcomes: ['worse'], unguarded: true, limit: 500 })) {
-    if (c.guardProposalId || !c.from) continue;
-    if (c.via === 'guard') { ledger.claimModelChangeGuard(c.id, 'none:was-a-switch-back'); continue; }
-    if (now - Date.parse(c.outcomeAt ?? c.at) > RECHECK_DAYS * DAY) { ledger.claimModelChangeGuard(c.id, 'none:too-old'); continue; }
+  /**
+   * One change's answer: no card (the reason claimed, or a card already
+   * waiting), or its card, claimed and written. Each look it decides from
+   * (the agent, its model and source, a set_model card waiting) runs in the
+   * claim's transaction, under the writer lock: a model changed or a card
+   * filed by another process after a look and before the claim was not seen,
+   * and the guard filed a card the owner should not have had (HB-1715).
+   */
+  const decide = (c: ModelChangeRow): { id: string; agent: Agent; back: string } | undefined => {
+    const none = (why: string) => { ledger.claimModelChangeGuard(c.id, `none:${why}`); return undefined; };
+    if (c.via === 'guard') return none('was-a-switch-back');
+    if (now - Date.parse(c.outcomeAt ?? c.at) > RECHECK_DAYS * DAY) return none('too-old');
     const agent = store.getAgent(c.agentId);
     const profile = agent && store.getAIProfile(agent.aiProfileId);
-    if (!agent || !profile || agent.state === 'DELETED' || agent.state === 'ARCHIVED' || agent.migratedTo) { ledger.claimModelChangeGuard(c.id, 'none:agent-gone'); continue; }
-    if (modelKey(effectiveModel(agent, profile)) !== modelKey(c.to)) { ledger.claimModelChangeGuard(c.id, 'none:moved-on'); continue; }
+    if (!agent || !profile || agent.state === 'DELETED' || agent.state === 'ARCHIVED' || agent.migratedTo) return none('agent-gone');
+    if (modelKey(effectiveModel(agent, profile)) !== modelKey(c.to)) return none('moved-on');
     // The old model as the source offers it: "anthropic/claude-x" and "claude-x" are one model (HB-1000).
-    const offers = [profile.model, ...(profile.models ?? [])], from = c.from, fromKey = modelKey(from);
+    const offers = [profile.model, ...(profile.models ?? [])], from = c.from!, fromKey = modelKey(from);
     const back = profile.vendor === 'local' ? undefined : offers.find((m) => m === from) ?? offers.find((m) => modelKey(m) === fromKey);
-    if (!back) { ledger.claimModelChangeGuard(c.id, 'none:not-offered'); continue; }
+    if (!back) return none('not-offered');
     // A set_model card already waiting for this agent: let the owner deal with that one first.
-    const waiting = store.listMgmtProposals<PendingConfirm>(agent.ownerId, now)
+    const waiting = store.mgmtCards.listMgmtProposals<PendingConfirm>(agent.ownerId, now)
       .some((p) => p.status === 'pending' && p.tool === 'set_model' && p.resolved?.agentId === agent.id);
-    if (waiting) continue;
+    if (waiting) return undefined;
     const id = 'c_' + randomBytes(6).toString('base64url');
     const summary = guardCardText(agent.name, c, back);
     const rec: PendingConfirm = {
@@ -450,18 +470,22 @@ export function fileGuardProposals(deps: GuardDeps): string[] {
     // stopped every later pass filing the card at all: when the card could
     // not be written (B07, 2026-10-22), and when the process ended between
     // the two (HB-0956). A card that cannot be written undoes the claim.
-    let claimed: boolean;
+    if (!ledger.claimModelChangeGuard(c.id, id)) return undefined;
+    store.mgmtCards.putMgmtProposal(rec);
+    return { id, agent, back };
+  };
+  // Only those still to look at: the newest 500 worse ones held every pass even once each had its answer (HB-1001).
+  for (const c of ledger.listModelChanges({ outcomes: ['worse'], unguarded: true, limit: 500 })) {
+    if (c.guardProposalId || !c.from) continue;
+    let card: ReturnType<typeof decide>;
     try {
-      claimed = store.transact(() => {
-        if (!ledger.claimModelChangeGuard(c.id, id)) return false;
-        store.putMgmtProposal(rec);
-        return true;
-      });
+      card = store.transact(() => decide(c), 'immediate');
     } catch (err) {
-      deps.log?.('model.guard_failed', { agentId: agent.id, changeId: c.id, error: String((err as Error)?.message ?? err).slice(0, 200) });
+      deps.log?.('model.guard_failed', { agentId: c.agentId, changeId: c.id, error: String((err as Error)?.message ?? err).slice(0, 200) });
       continue;
     }
-    if (!claimed) continue;
+    if (!card) continue;
+    const { id, agent, back } = card;
     filed.push(id);
     // The model the card switches to, as the card and its push name it (HB-1499).
     deps.log?.('model.guard_proposed', { agentId: agent.id, changeId: c.id, confirmId: id, from: c.to, to: back });
@@ -642,12 +666,14 @@ export interface ModelCheck {
   warnings: string[];
 }
 
+/** What assessModelChange reads of the store: the agent's stored profile, and the source its container runs (runningModelOf); nothing else. */
+export type ModelCheckStore = RunningModelStore & Pick<Store, 'modelProfiles'>;
 /**
  * What the card for "this agent → that model" should say: the scorecard's
  * evidence, and — for a downgrade — the risks: thin evidence, heavy tool use,
  * recent errors. The owner still decides; the card states the risk plainly.
  */
-export function assessModelChange(store: Store, agent: Agent, profile: AIProfile | undefined, to: string, now = Date.now()): ModelCheck {
+export function assessModelChange(store: ModelCheckStore, agent: Agent, profile: AIProfile | undefined, to: string, now = Date.now()): ModelCheck {
   const stored = store.modelProfiles([agent.id]).get(agent.id) as { profile: StoredProfile; at: string } | undefined;
   // While a switch of source waits for its rebuild, what its container runs
   // (the source it was built with, and its model), as the scorecard has it
@@ -715,12 +741,12 @@ export function assessModelChange(store: Store, agent: Agent, profile: AIProfile
  */
 export function backfillModelLedger(
   store: LedgerStorage<'modelChangeForProposal' | 'getModelChange' | 'listModelChanges' | 'addModelChange',
-    'confirmedModelProposals' | 'modelProfiles' | 'getAgent' | 'getAIProfile'>,
+    'modelProfiles' | 'getAgent' | 'getAIProfile'> & CardStorage<'confirmedModelProposals'>,
   now = Date.now(),
 ): number {
   const ledger = store.modelLedger;
   let added = 0;
-  const cards = store.confirmedModelProposals();
+  const cards = store.mgmtCards.confirmedModelProposals();
   const lastCardFor = new Map<string, { id: string; model: string; atMs: number; ownerId: string }>();
   const profiles = store.modelProfiles([...new Set(cards.map((c) => (c.record as PendingConfirm).resolved?.agentId).filter(Boolean))]) as Map<string, { profile: StoredProfile; at: string }>;
   for (const card of cards) {
@@ -742,11 +768,14 @@ export function backfillModelLedger(
     }
     lastCardFor.set(agentId, { id: card.id, model, atMs, ownerId: card.ownerId });
     if (ledger.modelChangeForProposal(card.id) || ledger.getModelChange(`mcb_${card.id}`)) continue;
+    // Looked at again in the insert's own statement (HB-1715): a live
+    // recording of the card that another process commits after the look
+    // above gave the card two rows.
     const row = recordChange(store, {
       id: `mcb_${card.id}`, agentId, from, to: model, at: new Date(atMs).toISOString(),
       by: rec.source === 'agent' ? 'agent' : rec.source === 'guard' ? 'hatchabot' : 'owner',
       via: 'backfill', source: 'model', why: rec.note, proposalId: card.id,
-      profileId: store.getAgent(agentId)?.aiProfileId,
+      profileId: store.getAgent(agentId)?.aiProfileId, oncePerProposal: true,
     }, now);
     if (row) added++;
   }

@@ -32,7 +32,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** OpenClaw falls back only to providers that hold a key, so never to DuckDuckGo, and it auto-detects only those too, so an agent with no key had no search unless one was named. An empty Brave key failed every agent's search until someone changed it.
 - **Fix:** upgrade. Agents now move to DuckDuckGo with no rebuild when the fleet key runs out, and back when its quota returns; Hatchabot messages you. It checks every 6 hours, hourly near the limit, so **Test search** moves them at once if you see this first. An agent with a search key of its own (such as `BRAVE_API_KEY` in its Environment) is not moved: replace that key or remove it and rebuild. A fleet key you replace reaches agents at their next rebuild, and they use DuckDuckGo until then, even if the old key still works; Settings says how many. An agent with no key gets DuckDuckGo at its next rebuild, or within minutes while it runs. A provider other than DuckDuckGo set by hand in `tools.web.search.provider` is left alone. If both fail from this machine, DuckDuckGo may be turning its address away for now.
 - **Fixed in:** `v2.172.0`
-- **Code:** `src/orchestrator/settings/webSearch.ts` — `createSearchWatch`, `probeBrave`, `applySearchScript`; `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/ops/opsWeb.ts` — `makeOpsWeb`
+- **Code:** `src/orchestrator/settings/webSearch.ts` — `createSearchWatch`, `probeBrave`; `src/openclaw/applySearch.ts` — `applySearchScript`; `src/openclaw/configWriter.ts` — `buildConfigCommands`; `src/ops/opsWeb.ts` — `makeOpsWeb`
 
 ### The manager's web search shows titles and links but no descriptions
 - **Check:** no Brave key is set, so `web_search` uses DuckDuckGo, and every result's third line is empty.
@@ -96,3 +96,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade to the fix. Unused bodies are cancelled, including Brave's first HTTP 429 before retry. The original status is kept even if cancellation fails.
 - **Fixed in:** `v2.200.0`.
 - **Code:** `src/providers/releaseManifest.ts` — `defaultFetchText`; `src/orchestrator/settings/webSearch.ts` — `probeBrave`; `test/releaseManifestInstall.test.ts`; `test/webSearch.test.ts`
+
+### “Brave search isn't loaded” or another feature is missing from a running agent
+
+- **Symptom:** Alerts names the agent's search, memory, browser, chat app or command. Open its Overview to see the piece and its **Rebuild** button.
+- **Check:** run **Check all**. The check runs as the agent’s own user (the image’s node user). The Setup log shows when the difference appeared or cleared. For search, Advanced → **Test web search** can separately confirm which provider answers an actual query.
+- **Cause:** the gateway reported settings or plugins different from those this agent needs, a chat app was disconnected or routed elsewhere, or an added command could not be found on its PATH. After a fleet key rotation, an agent still holding the earlier key stays on DuckDuckGo until Rebuild. The search watcher preserves manual provider settings.
+- **Fix:** press **Rebuild** beside the alert. For a chat connection that stays down, check its bot in Chat apps. For a command installed through chat, check the agent's install instructions and rebuild hook. Hatchabot clears the alert when a read confirms the difference is gone.
+- **When an alert looks wrong:** an earlier finding stays visible until the gateway can answer again. An unreadable plugin list, config reply, route list or tool directory gives no new finding. A complete plugin list can establish that Brave is missing. Reinstalling it clears the installation alert as soon as the package is listed. A gateway-reported load error has a separate alert. OpenClaw 2026.9.8 omits search providers from its loaded list even when searches work, so activation stays unknown and an earlier load error can remain visible. Competing keys leave the automatic provider unknown. A partial tool inventory also keeps prior tool findings. This check spends no query. Memory compares the configured provider for this agent. It does not probe embedding readiness.
+- **Fixed in:** — unreleased (HB-1602).
+- **Code:** `src/orchestrator/health/capabilities.ts` — `checkCapabilities`; `src/openclaw/capabilityProbe.cjs` — `observe`; `web/app/operations.js` — `agentAttention`.

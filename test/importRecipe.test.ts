@@ -86,7 +86,7 @@ describe('a pinned image in a downloaded copy', () => {
   it('no decision yet: stops before creating anything, with the recipe to show', async () => {
     const dst = await installation('me');
     dst.provider.publishedBases.add(BASE);
-    const e = await decision(importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true }));
+    const e = await decision(importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
     expect(e.mayBuild).toBe(true);
     expect(e.problem).toBeUndefined();
     expect(e.recipe?.lines).toContain('ffmpeg');
@@ -97,7 +97,7 @@ describe('a pinned image in a downloaded copy', () => {
   it('the owner says build: built here, pinned, and listed among this machine\'s images', async () => {
     const dst = await installation('me');
     dst.provider.publishedBases.add(BASE);
-    const agent = await importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true, image: 'build' });
+    const agent = await importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(agent.state).toBe('RUNNING');
     expect(dst.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(dst.provider.pulled).toEqual([BASE]);
@@ -110,7 +110,7 @@ describe('a pinned image in a downloaded copy', () => {
     const dst = await installation('me');
     dst.provider.image = `${REPO}:latest`;
     dst.provider.publishedBases.add(`${REPO}:2026.7.1-2`);
-    const agent = await importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true, image: 'build' });
+    const agent = await importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.store.getAgent(agent.id)?.image).toBe(`${REPO}:derived-media`);
     expect(dst.store.getDerivedImage('media')).toMatchObject({ status: 'READY', tag: `${REPO}:derived-media`, base: `${REPO}:2026.7.1-2` });
     expect(dst.provider.built[0]!.labels['org.hatchabot.derived']).toBe('media');
@@ -119,14 +119,14 @@ describe('a pinned image in a downloaded copy', () => {
   it('someone who does not own the machine cannot build, even asking to', async () => {
     const dst = await installation('me');
     dst.provider.publishedBases.add(BASE);
-    const e = await decision(importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: false, image: 'build' }));
+    const e = await decision(importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: false, image: 'build' }));
     expect(e.mayBuild).toBe(false);
     expect(dst.provider.built).toEqual([]);
   });
 
   it('drop: the default image, nothing built', async () => {
     const dst = await installation('me');
-    const agent = await importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', image: 'drop' });
+    const agent = await importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', image: 'drop' });
     expect(dst.store.getAgent(agent.id)?.image).toBeUndefined();
     expect(dst.provider.built).toEqual([]);
   });
@@ -134,7 +134,7 @@ describe('a pinned image in a downloaded copy', () => {
   it('the same image already here: used as it is, no question asked', async () => {
     const dst = await installation('me');
     dst.provider.tags.push({ tag: 'hatchabot-runtime:derived-media', imageId: 'local' });
-    const agent = await importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true });
+    const agent = await importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(dst.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(dst.provider.built).toEqual([]);
   });
@@ -142,8 +142,8 @@ describe('a pinned image in a downloaded copy', () => {
   it('the same image here, imported by someone who is not the machine\'s owner: asked, never pinned (night review)', async () => {
     const dst = await installation('me');
     dst.provider.tags.push({ tag: 'hatchabot-runtime:derived-media', imageId: 'local' });
-    await expect(importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: false })).rejects.toThrow(/machine's owner/);
-    const agent = await importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: false, image: 'drop' });
+    await expect(importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: false })).rejects.toThrow(/machine's owner/);
+    const agent = await importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: false, image: 'drop' });
     expect(dst.store.getAgent(agent.id)?.image ?? null).toBeNull();
   });
 
@@ -151,25 +151,25 @@ describe('a pinned image in a downloaded copy', () => {
     const TAG = 'hatchabot-runtime:derived-media';
     const absent = await installation('me');
     absent.provider.publishedBases.add(BASE);
-    expect((await decision(importAgent(absent.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true }))).message)
+    expect((await decision(importAgent(absent.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true }))).message)
       .toBe(`This agent is pinned to the image ${TAG}, which this machine does not have. Build it here from the recipe in the file, or run it on the default image.`);
     // This machine's own image of it, imported by someone who is not its owner. Was: "which this machine does not have".
     const own = await installation('me');
     own.provider.tags.push({ tag: TAG, imageId: 'local' });
-    expect((await decision(importAgent(own.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: false }))).message)
+    expect((await decision(importAgent(own.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: false }))).message)
       .toBe(`This agent is pinned to the image ${TAG}, which this machine has. It can't be pinned to it here (only this machine's owner can pin an agent to a particular image), so it can only run on the default image.`);
     // Another image of that name: a record here of other lines.
     const other = await installation('me');
     other.provider.tags.push({ tag: TAG, imageId: 'local' });
     other.store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: 'RUN false', createdBy: 'me' });
     other.store.setDerivedImageStatus('media', 'READY');
-    expect((await decision(importAgent(other.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true }))).message)
+    expect((await decision(importAgent(other.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true }))).message)
       .toBe(`This agent is pinned to the image ${TAG}, and this machine already has an image of that name. It can't be built here (a different image here already has the name ${TAG}), so it can only run on the default image.`);
     // That record and no image of that name: the record has the name (HB-1515 review). Was: "which this machine does not have. It can't be built here (a different image here already has the name …)".
     const kept = await installation('me');
     kept.store.upsertDerivedImage({ name: 'media', tag: TAG, base: BASE, dockerfile: 'RUN false', createdBy: 'me' });
     kept.store.setDerivedImageStatus('media', 'FAILED');
-    expect((await decision(importAgent(kept.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true }))).message)
+    expect((await decision(importAgent(kept.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true }))).message)
       .toBe(`This agent is pinned to the image ${TAG}, which this machine does not have. It can't be built here (the name ${TAG} is kept here for a different derived image, in Settings → Advanced → Runtime images), so it can only run on the default image.`);
   });
 
@@ -195,7 +195,7 @@ describe('a pinned image in a downloaded copy', () => {
     const dst = await installation('me');
     dst.provider.publishedBases.add(BASE);
     const file = tamper(await derivedFile(), edit);
-    const e = await decision(importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }));
+    const e = await decision(importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }));
     expect(e.problem).toMatch(why);
     expect(dst.provider.built).toEqual([]);
     expect(dst.store.listAgents('me')).toEqual([]);
@@ -210,11 +210,11 @@ describe('a pinned image in a downloaded copy', () => {
     expect(JSON.parse(gunzipSync(theirs).toString('utf8')).image).toMatchObject({ tag: 'example-runtime:derived-media', recipe: { base: 'example-runtime:2026.7.1-2' } });
     const dst = await installation('me');
     dst.provider.publishedBases.add(BASE);
-    const asked = await decision(importAgent(dst.deps as never, theirs, { ownerId: 'me', mayBuild: true }));
+    const asked = await decision(importAgent(dst.deps as never, theirs, { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
     expect(asked.image).toBe('hatchabot-runtime:derived-media');
     expect(asked.recipe).toMatchObject({ tag: 'hatchabot-runtime:derived-media', base: BASE });
     expect(asked.problem).toBeUndefined();
-    const agent = await importAgent(dst.deps as never, theirs, { ownerId: 'me', mayBuild: true, image: 'build' });
+    const agent = await importAgent(dst.deps as never, theirs, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(dst.provider.pulled).toEqual([BASE]);
     expect(dst.provider.built[0]).toMatchObject({ tag: 'hatchabot-runtime-check:derived-media', dockerfile: expect.stringMatching(new RegExp(`^FROM ${BASE}\n`)) });
@@ -225,14 +225,14 @@ describe('a pinned image in a downloaded copy', () => {
     const there = await installation('me');
     there.provider.image = 'example-runtime:latest';
     there.provider.publishedBases.add('example-runtime:2026.7.1-2');
-    const moved = await importAgent(there.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true, image: 'build' });
+    const moved = await importAgent(there.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(there.store.getAgent(moved.id)?.image).toBe('example-runtime:derived-media');
     expect(there.provider.pulled).toEqual(['example-runtime:2026.7.1-2']);
 
     // A plain version pin is the image of that name here: pinned, nothing built.
     const plain = await installation('me');
     plain.provider.tags.push({ tag: BASE, imageId: 'local' });
-    const pinned = await importAgent(plain.deps as never, tamper(await derivedFile(), (i) => { i.tag = 'example-runtime:2026.7.1-2'; i.recipe = { base: 'example-runtime:2026.7.1-2', packages: [], channels: [] }; }), { ownerId: 'me', mayBuild: true });
+    const pinned = await importAgent(plain.deps as never, tamper(await derivedFile(), (i) => { i.tag = 'example-runtime:2026.7.1-2'; i.recipe = { base: 'example-runtime:2026.7.1-2', packages: [], channels: [] }; }), { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(plain.store.getAgent(pinned.id)?.image).toBe(BASE);
     expect(plain.provider.built).toEqual([]);
     // One whose recipe lays something on it is not that image by its name: asked (HB-1183 review).
@@ -240,7 +240,7 @@ describe('a pinned image in a downloaded copy', () => {
       const other = await installation('me');
       other.provider.tags.push({ tag: BASE, imageId: 'local' });
       const file = tamper(await derivedFile(), (i) => { i.tag = 'example-runtime:2026.7.1-2'; i.recipe = { base: 'example-runtime:2026.7.1-2', packages: [], channels: [], ...laid }; });
-      const e = await decision(importAgent(other.deps as never, file, { ownerId: 'me', mayBuild: true }));
+      const e = await decision(importAgent(other.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
       expect(e.problem, JSON.stringify(laid)).toBe(`an image here already has the name ${BASE}, and nothing here says it is this one`);
     }
 
@@ -248,7 +248,7 @@ describe('a pinned image in a downloaded copy', () => {
     // mock lists (docker lists this fleet's repository alone): renamed, asked.
     const outside = await installation('me');
     outside.provider.tags.push({ tag: 'example-runtime:derived-media', imageId: 'local' });
-    const renamed = await decision(importAgent(outside.deps as never, theirs, { ownerId: 'me', mayBuild: true }));
+    const renamed = await decision(importAgent(outside.deps as never, theirs, { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
     expect(renamed.image).toBe('hatchabot-runtime:derived-media');
     expect(outside.store.listAgents('me')).toEqual([]);
   });
@@ -258,7 +258,7 @@ describe('a pinned image in a downloaded copy', () => {
     dst.provider.publishedBases.add(BASE);
     dst.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: BASE, dockerfile: 'RUN apt-get install -y imagemagick', createdBy: 'me' });
     dst.store.setDerivedImageStatus('media', 'FAILED', 'earlier failure');
-    const e = await decision(importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true, image: 'build' }));
+    const e = await decision(importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }));
     // Its record, no image of that name: the record has the name (HB-1515 review).
     expect(e.problem).toBe('the name hatchabot-runtime:derived-media is kept here for a different derived image, in Settings → Advanced → Runtime images');
     expect(dst.store.getDerivedImage('media')?.dockerfile).toContain('imagemagick');
@@ -268,10 +268,10 @@ describe('a pinned image in a downloaded copy', () => {
     const dst = await installation('me');
     dst.provider.image = `hatchabot-runtime@sha256:${'ab'.repeat(32)}`;
     dst.provider.publishedBases.add(BASE);
-    const asked = await decision(importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true }));
+    const asked = await decision(importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
     expect(asked.image).toBe('hatchabot-runtime:derived-media');
     expect(asked.recipe).toMatchObject({ tag: 'hatchabot-runtime:derived-media', base: BASE });
-    const agent = await importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true, image: 'build' });
+    const agent = await importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(dst.provider.pulled).toEqual([BASE]);
     expect(dst.provider.tagged).toEqual([['built-hatchabot-runtime-check:derived-media', 'hatchabot-runtime:derived-media']]);
@@ -292,17 +292,17 @@ describe('a pinned image in a downloaded copy', () => {
     };
     // Renamed into a name here whose image has other lines (imagemagick, not ffmpeg): someone else's, never pinned.
     const other = await machine('RUN apt-get update && apt-get install -y imagemagick');
-    const e = await decision(importAgent(other.deps as never, theirs, { ownerId: 'me', mayBuild: true }));
+    const e = await decision(importAgent(other.deps as never, theirs, { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
     expect(e.image).toBe('hatchabot-runtime:derived-media');
     expect(e.problem).toBe('a different image here already has the name hatchabot-runtime:derived-media');
     // A file in this fleet's own names is held to the same check.
-    const ours = await decision(importAgent(other.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true }));
+    const ours = await decision(importAgent(other.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
     expect(ours.problem).toBe('a different image here already has the name hatchabot-runtime:derived-media');
     expect(other.store.listAgents('me')).toEqual([]);
     expect(other.provider.built).toEqual([]);
     // The same lines on the same base: that image, pinned as it is.
     const same = await machine('RUN apt-get update && apt-get install -y ffmpeg');
-    const agent = await importAgent(same.deps as never, theirs, { ownerId: 'me', mayBuild: true });
+    const agent = await importAgent(same.deps as never, theirs, { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(same.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(same.provider.built).toEqual([]);
   });
@@ -324,18 +324,18 @@ describe('a pinned image in a downloaded copy', () => {
     const noRecipe = (file: Buffer) => tamper(file, (i) => { delete i.recipe; i.problem = 'its recipe was changed and has not built'; });
     // A file with no recipe (one its source could not make), onto someone else's image of that name: asked.
     const other = await withMine();
-    expect((await decision(importAgent(other.deps as never, noRecipe(theirs), { ownerId: 'me', mayBuild: true }))).problem).toBe(NOTHING_SAYS);
+    expect((await decision(importAgent(other.deps as never, noRecipe(theirs), { afterStart: () => {}, ownerId: 'me', mayBuild: true }))).problem).toBe(NOTHING_SAYS);
     // A derived name with no record here, whatever its recipe lays on: asked.
     for (const lines of ['', 'RUN true']) {
       const leftover = await installation('me');
       leftover.provider.tags.push({ tag: 'hatchabot-runtime:derived-media', imageId: 'leftover' });
       const file = tamper(theirs, (i) => { i.recipe.lines = lines; i.recipe.packages = []; });
-      expect((await decision(importAgent(leftover.deps as never, file, { ownerId: 'me', mayBuild: true }))).problem, lines).toBe(NOTHING_SAYS);
+      expect((await decision(importAgent(leftover.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true }))).problem, lines).toBe(NOTHING_SAYS);
     }
     expect(other.store.listAgents('me')).toEqual([]);
     // In this fleet's own names, a file with no recipe is pinned by name, as before.
     const own = await withMine();
-    const kept = await importAgent(own.deps as never, noRecipe(await derivedFile()), { ownerId: 'me', mayBuild: true });
+    const kept = await importAgent(own.deps as never, noRecipe(await derivedFile()), { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(own.store.getAgent(kept.id)?.image).toBe('hatchabot-runtime:derived-media');
   });
 
@@ -351,18 +351,18 @@ describe('a pinned image in a downloaded copy', () => {
     const file = await derivedFile();
     for (const status of ['FAILED', 'BUILDING'] as const) {
       const asked = await mine(status);
-      const e = await decision(importAgent(asked.deps as never, file, { ownerId: 'me', mayBuild: true }));
+      const e = await decision(importAgent(asked.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
       expect([e.problem, e.recipe?.tag, e.mayBuild], status).toEqual([undefined, 'hatchabot-runtime:derived-media', true]);
       expect(asked.store.listAgents('me')).toEqual([]);
     }
     const failed = await mine('FAILED');
-    const rebuilt = await importAgent(failed.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    const rebuilt = await importAgent(failed.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(failed.store.getAgent(rebuilt.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(failed.provider.built.length).toBe(1);
     expect(failed.store.getDerivedImage('media')?.status).toBe('READY');
     // Its last build is the image: pinned, nothing built.
     const ready = await mine('READY');
-    const kept = await importAgent(ready.deps as never, file, { ownerId: 'me', mayBuild: true });
+    const kept = await importAgent(ready.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(ready.store.getAgent(kept.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(ready.provider.built).toEqual([]);
   });
@@ -372,7 +372,7 @@ describe('a pinned image in a downloaded copy', () => {
       const dst = await installation('me');
       dst.provider.tags.push({ tag: `hatchabot-runtime:${tag}`, imageId: 'local', ...here });
       const file = tamper(await derivedFile(), (i) => { i.tag = `example-runtime:${tag}`; i.recipe = { base: `example-runtime:${tag}`, packages: [], channels: [] }; });
-      const r = await importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true }).then((a) => dst.store.getAgent(a.id)?.image, (e: unknown) => (e instanceof ImageDecisionNeeded ? `asked: ${e.problem}` : e));
+      const r = await importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true }).then((a) => dst.store.getAgent(a.id)?.image, (e: unknown) => (e instanceof ImageDecisionNeeded ? `asked: ${e.problem}` : e));
       return r;
     };
     const asked = (tag: string) => `asked: an image here already has the name hatchabot-runtime:${tag}, and nothing here says it is this one`;
@@ -397,20 +397,20 @@ describe('a pinned image in a downloaded copy', () => {
     for (const has of [true, false]) {
       // Asked before: "only this machine's owner can pin…" with its :latest here, else told only the owner can build it.
       const member = await machine(has);
-      const agent = await importAgent(member.deps as never, await latestFile(), { ownerId: 'me' });
+      const agent = await importAgent(member.deps as never, await latestFile(), { afterStart: () => {}, ownerId: 'me' });
       expect(member.store.getAgent(agent.id)?.image ?? null, `:latest here: ${has}`).toBeNull();
       expect(member.provider.built).toEqual([]);
     }
     // The owner is asked as before: a build with none here, the image of that name with one (pinned by it, HB-1183 review).
     const owner = await machine(false);
-    expect((await decision(importAgent(owner.deps as never, await latestFile(), { ownerId: 'me', mayBuild: true }))).image).toBe('hatchabot-runtime:latest');
+    expect((await decision(importAgent(owner.deps as never, await latestFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true }))).image).toBe('hatchabot-runtime:latest');
     const ownerHas = await machine(true);
-    const pinned = await importAgent(ownerHas.deps as never, await latestFile(), { ownerId: 'me', mayBuild: true });
+    const pinned = await importAgent(ownerHas.deps as never, await latestFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(ownerHas.store.getAgent(pinned.id)?.image).toBe('hatchabot-runtime:latest');
     // A member's import of this fleet's own :latest, not renamed, is asked as before.
     const own = await machine(true);
     const ours = tamper(await derivedFile(), (i) => { i.tag = 'hatchabot-runtime:latest'; i.recipe = { base: BASE, packages: [], channels: [] }; });
-    expect((await decision(importAgent(own.deps as never, ours, { ownerId: 'me' }))).mayBuild).toBe(false);
+    expect((await decision(importAgent(own.deps as never, ours, { afterStart: () => {}, ownerId: 'me' }))).mayBuild).toBe(false);
   });
 
   it("the test machine's default image is the one its provider names, as a real machine's is (HB-1557)", async () => {
@@ -439,33 +439,33 @@ describe('a pinned image in a downloaded copy', () => {
     };
     for (const base of [true, false]) {
       const dst = await machine({ base });
-      const e = await decision(importAgent(dst.deps as never, await fileWith(['curl']), { ownerId: 'me', mayBuild: true }));
+      const e = await decision(importAgent(dst.deps as never, await fileWith(['curl']), { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
       expect(e.problem, `base here: ${base}`).toBe('a different image here already has the name hatchabot-runtime:derived-media');
       expect(dst.provider.built).toEqual([]);
       // The same packages: this machine's image, as before.
       const same = await machine({ base });
-      const agent = await importAgent(same.deps as never, await fileWith(['jq']), { ownerId: 'me', mayBuild: true });
+      const agent = await importAgent(same.deps as never, await fileWith(['jq']), { afterStart: () => {}, ownerId: 'me', mayBuild: true });
       expect(same.store.getAgent(agent.id)?.image, `base here: ${base}`).toBe('hatchabot-runtime:derived-media');
       expect(same.provider.built).toEqual([]);
     }
     // Its base gone: an image from before the stamp is taken by name, as before; one stamped from other lines is not.
     const unstamped = await machine({ base: false, stamp: null });
-    const agent = await importAgent(unstamped.deps as never, await fileWith(['jq']), { ownerId: 'me', mayBuild: true });
+    const agent = await importAgent(unstamped.deps as never, await fileWith(['jq']), { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(unstamped.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     const other = await machine({ base: false, stamp: recipeStamp(BASE, 'RUN false', ['jq']) });
-    expect((await decision(importAgent(other.deps as never, await fileWith(['jq']), { ownerId: 'me', mayBuild: true }))).problem).toBe('a different image here already has the name hatchabot-runtime:derived-media');
+    expect((await decision(importAgent(other.deps as never, await fileWith(['jq']), { afterStart: () => {}, ownerId: 'me', mayBuild: true }))).problem).toBe('a different image here already has the name hatchabot-runtime:derived-media');
   });
 
   it('a failed build rolls the whole import back', async () => {
     const dst = await installation('me');
     dst.provider.publishedBases.add(BASE);
     dst.provider.buildFails = true;
-    await expect(importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow(TransferError);
     expect(dst.store.listAgents('me').filter((a) => a.state !== 'DELETED')).toEqual([]);
     expect(dst.store.getDerivedImage('media')).toBeUndefined(); // no record for an image that never existed
     // Nothing left holding the slug: importing again (on the default) works.
-    const agent = await importAgent(dst.deps as never, await derivedFile(), { ownerId: 'me', image: 'drop' });
+    const agent = await importAgent(dst.deps as never, await derivedFile(), { afterStart: () => {}, ownerId: 'me', image: 'drop' });
     expect(agent.slug).toBe('kitchen');
   });
 });
@@ -501,7 +501,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     const file = await jqFile();
     expect(JSON.parse(gunzipSync(file).toString('utf8')).image.recipe).toMatchObject({ base: JQ_BASE, packages: ['jq'], lines: LINES, inputs: label({ packages: ['jq'] }), layers: expect.stringMatching(/^sha256:/) });
     const dst = await plainMachine();
-    const agent = await importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    const agent = await importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(dst.provider.pulled).toEqual([]);
     expect(dst.provider.built.map((b) => b.dockerfile)).toEqual([`FROM hatchabot-runtime:latest\nUSER root\nRUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*\n${LINES}\nUSER node\n`]);
@@ -511,7 +511,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     const again = (await exportAgent(dst.deps as never, agent.id)).data;
     expect(JSON.parse(gunzipSync(again).toString('utf8')).image.recipe).toMatchObject({ packages: ['jq'], lines: LINES, inputs: label({ packages: ['jq'] }) });
     const third = await plainMachine();
-    const moved = await importAgent(third.deps as never, again, { ownerId: 'me', mayBuild: true, image: 'build' });
+    const moved = await importAgent(third.deps as never, again, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(third.store.getAgent(moved.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(third.store.getDerivedImage('media')).toMatchObject({ status: 'READY', basePackages: ['jq'], dockerfile: LINES });
   });
@@ -532,33 +532,33 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     const machine = async (config: string) => { const dst = await plainMachine(); dst.provider.tags[0]!.config = config; return dst; };
     const builtOn = (dst: Awaited<ReturnType<typeof plainMachine>>) => dst.provider.built.map((b) => b.dockerfile.split('\n')[0]);
     const same = await machine(RUNS);
-    await importAgent(same.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(same.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(builtOn(same)).toEqual(['FROM hatchabot-runtime:latest']);
     // Its :latest, built FROM that OpenClaw with only a USER root (its label and all), runs otherwise.
     const root = await machine(ROOT);
-    const refused = await importAgent(root.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }).then(() => 'imported', (e: Error) => e.message);
+    const refused = await importAgent(root.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }).then(() => 'imported', (e: Error) => e.message);
     expect(refused).toContain(`no image on this machine runs as hatchabot-runtime:derived-media's base ${JQ_BASE} does: hatchabot-runtime:latest here is built the same way and runs otherwise (its user, entrypoint, command, environment, volumes, working folder or the rest of how it runs), so one of them was built by hand. Build that base the same way on this machine, or run it on this machine's default image`);
     expect(root.provider.built).toEqual([]);
     // A file from before it, or from an older Hatchabot, says nothing of it: built on its :latest, as before.
     const older = tamper(file, (i) => { delete i.recipe.config; });
     const before = await machine(ROOT);
-    await importAgent(before.deps as never, older, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(before.deps as never, older, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(builtOn(before)).toEqual(['FROM hatchabot-runtime:latest']);
     // A later release's id (another version) is not compared here: built on its :latest, as a file without one is.
     const later = tamper(file, (i) => { i.recipe.config = `v2:${L('7')}`; });
     const v2 = await machine(ROOT);
-    await importAgent(v2.deps as never, later, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(v2.deps as never, later, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(builtOn(v2)).toEqual(['FROM hatchabot-runtime:latest']);
     // A file whose run settings are not an id is refused, as its layers are; one of this release's form without its version too.
     for (const bad of [tamper(file, (i) => { i.recipe.config = 'USER root'; }), tamper(file, (i) => { i.recipe.config = L('5'); })]) {
-      const got = await importAgent((await machine(RUNS)).deps as never, bad, { ownerId: 'me', mayBuild: true, image: 'build' }).then(() => 'imported', (e: Error) => e.message);
+      const got = await importAgent((await machine(RUNS)).deps as never, bad, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }).then(() => 'imported', (e: Error) => e.message);
       expect(got).toContain('how its base runs is not valid');
     }
   });
 
   it("after a Rebuild here the image still travels: its record's base packages are among what its base was built from (HB-0986 review)", async () => {
     const dst = await plainMachine();
-    const agent = await importAgent(dst.deps as never, await jqFile(), { ownerId: 'me', mayBuild: true, image: 'build' });
+    const agent = await importAgent(dst.deps as never, await jqFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     // As a Rebuild here leaves it: the base's labels and its own, and no packages label.
     const rebuilt = dst.provider.tags.find((x) => x.tag === 'hatchabot-runtime:derived-media')!;
     rebuilt.buildInputs = label();
@@ -568,7 +568,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     // A third machine whose only image is that OpenClaw with jq: it stands for the base.
     const third = await installation('me');
     third.provider.tags = [{ tag: 'hatchabot-runtime:latest', imageId: 'jq', openclawVersion: '2026.7.1-2', buildInputs: label({ packages: ['jq'] }), extraPackages: ['jq'], layers: [L('5')] }];
-    const moved = await importAgent(third.deps as never, again, { ownerId: 'me', mayBuild: true, image: 'build' });
+    const moved = await importAgent(third.deps as never, again, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(third.store.getAgent(moved.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(third.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual(['FROM hatchabot-runtime:latest']);
   });
@@ -576,7 +576,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
   it("the cap is on the owner's lines alone", async () => {
     const long = tamper(await jqFile(), (i) => { i.recipe.lines = `${LINES}\nRUN echo too long`; });
     const dst = await plainMachine();
-    await expect(importAgent(dst.deps as never, long, { ownerId: 'me', mayBuild: true, image: 'build' })).rejects.toThrow(/malformed .*\(image\.recipe\.lines\)/);
+    await expect(importAgent(dst.deps as never, long, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' })).rejects.toThrow(/malformed .*\(image\.recipe\.lines\)/);
     expect(recipeProblem({ tag: 'hatchabot-runtime:derived-media', base: 'hatchabot-runtime:latest', packages: ['jq'], channels: [], lines: `${LINES}\nRUN echo too long` })).toBe('its Dockerfile lines are too long');
     expect(dst.provider.built).toEqual([]);
   });
@@ -585,7 +585,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     const dst = await plainMachine();
     dst.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: 'hatchabot-runtime:latest', basePackages: ['jq'], dockerfile: LINES, createdBy: 'me' });
     dst.store.setDerivedImageStatus('media', 'READY');
-    const agent = await importAgent(dst.deps as never, await jqFile(), { ownerId: 'me', mayBuild: true, image: 'build' });
+    const agent = await importAgent(dst.deps as never, await jqFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(dst.store.getDerivedImage('media')).toMatchObject({ status: 'READY', base: 'hatchabot-runtime:latest', basePackages: ['jq'] });
     // On a base built another way (another OpenClaw), it is someone else's image.
@@ -593,7 +593,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     other.provider.tags[0]!.buildInputs = label({ openclaw: '2026.7.1-1' });
     other.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: 'hatchabot-runtime:latest', basePackages: ['jq'], dockerfile: LINES, createdBy: 'me' });
     other.store.setDerivedImageStatus('media', 'READY');
-    const e = await decision(importAgent(other.deps as never, await jqFile(), { ownerId: 'me', mayBuild: true, image: 'build' }));
+    const e = await decision(importAgent(other.deps as never, await jqFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }));
     expect(e.problem).toMatch(/is kept here for a different derived image/);
     expect(other.provider.built).toEqual([]);
   });
@@ -606,13 +606,13 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
       return dst;
     };
     const other = await machine(['curl']);
-    const e = await decision(importAgent(other.deps as never, file, { ownerId: 'me', mayBuild: true }));
+    const e = await decision(importAgent(other.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
     expect(e.problem).toBe(`a different image here already has the name ${JQ_BASE}`);
     // Built the same way but without the jq: it stands for the base, and is still not that image.
     const fewer = await machine([]);
-    expect((await decision(importAgent(fewer.deps as never, file, { ownerId: 'me', mayBuild: true }))).problem).toBe(`a different image here already has the name ${JQ_BASE}`);
+    expect((await decision(importAgent(fewer.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true }))).problem).toBe(`a different image here already has the name ${JQ_BASE}`);
     const same = await machine(['jq']);
-    const agent = await importAgent(same.deps as never, file, { ownerId: 'me', mayBuild: true });
+    const agent = await importAgent(same.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(same.store.getAgent(agent.id)?.image).toBe(JQ_BASE);
     expect(same.provider.built).toEqual([]);
   });
@@ -633,14 +633,14 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
       return dst;
     };
     const ours = await machine();
-    const agent = await importAgent(ours.deps as never, file, { ownerId: 'me', mayBuild: true });
+    const agent = await importAgent(ours.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true });
     expect(ours.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(ours.provider.built).toEqual([]);
     expect(ours.store.getDerivedImage('media')).toMatchObject({ status: 'READY', base: OLD });
     // Still asked: the image is not this record's build (another stamp), the record's lines are not the file's, or the base it was built on ran another OpenClaw.
     for (const o of [{ stamp: recipeStamp(OLD, 'RUN false', ['jq']) }, { lines: 'RUN false' }, { openclaw: '2026.7.1-1' }]) {
       const dst = await machine(o);
-      const e = await decision(importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true }));
+      const e = await decision(importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true }));
       expect(e.problem, JSON.stringify(o)).toBe('a different image here already has the name hatchabot-runtime:derived-media');
       expect(dst.provider.built).toEqual([]);
     }
@@ -651,7 +651,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
       for (const inputs of [label({ packages: ['jq'], openclaw: '2026.7.1-1' }), label({ packages: ['jq'], engine: 'none' })]) {
         const crafted = tamper(file, (i) => { i.recipe.inputs = inputs; i.recipe.layers = chainId(layers); });
         const dst = await machine({ layers: ABC });
-        const got = await importAgent(dst.deps as never, crafted, { ownerId: 'me', mayBuild: true }).then((a) => dst.store.getAgent(a.id)?.image, (err) => err);
+        const got = await importAgent(dst.deps as never, crafted, { afterStart: () => {}, ownerId: 'me', mayBuild: true }).then((a) => dst.store.getAgent(a.id)?.image, (err) => err);
         expect(got, `${layers.length} ${inputs}`).toBeInstanceOf(ImageDecisionNeeded);
         expect((got as ImageDecisionNeeded).problem).toBe('a different image here already has the name hatchabot-runtime:derived-media');
         expect(dst.provider.built).toEqual([]);
@@ -661,7 +661,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     for (const [layers, pinned] of [[[L('a')], false], [[L('a'), L('b')], false], [ABC, true]] as const) {
       const bare = tamper(file, (i) => { delete i.recipe.inputs; i.recipe.layers = chainId([...layers]); });
       const dst = await machine({ layers: ABC });
-      const got = await importAgent(dst.deps as never, bare, { ownerId: 'me', mayBuild: true }).then((a) => dst.store.getAgent(a.id)?.image, (err) => err);
+      const got = await importAgent(dst.deps as never, bare, { afterStart: () => {}, ownerId: 'me', mayBuild: true }).then((a) => dst.store.getAgent(a.id)?.image, (err) => err);
       if (pinned) expect(got).toBe('hatchabot-runtime:derived-media');
       else expect((got as ImageDecisionNeeded).problem, String(layers.length)).toBe('a different image here already has the name hatchabot-runtime:derived-media');
       expect(dst.provider.built).toEqual([]);
@@ -684,7 +684,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
       src.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: BASE, dockerfile: 'RUN true', createdBy: 'o' });
       src.store.setDerivedImageStatus('media', 'READY');
     });
-    await importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual([`FROM ${BASE}`]);
     expect(dst.store.getDerivedImage('media')).toMatchObject({ status: 'READY', base: BASE });
   });
@@ -692,7 +692,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
   it("what a base was built from names no image: a file from another fleet's names finds the same base (HB-1183)", async () => {
     const theirs = tamper(await jqFile(), (i) => { i.tag = 'example-runtime:derived-media'; i.recipe.base = 'example-runtime:2026.7.1-2-plus-jq'; });
     const dst = await plainMachine();
-    const agent = await importAgent(dst.deps as never, theirs, { ownerId: 'me', mayBuild: true, image: 'build' });
+    const agent = await importAgent(dst.deps as never, theirs, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(dst.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual(['FROM hatchabot-runtime:latest']);
     expect(dst.store.getDerivedImage('media')).toMatchObject({ status: 'READY', base: 'hatchabot-runtime:latest', basePackages: ['jq'] });
@@ -701,7 +701,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
   it("an image an import builds is stamped with the base its record here names, as a Rebuild here stamps it (HB-1516)", async () => {
     const theirs = tamper(await jqFile(), (i) => { i.tag = 'example-runtime:derived-media'; i.recipe.base = 'example-runtime:2026.7.1-2-plus-jq'; });
     const dst = await plainMachine();
-    await importAgent(dst.deps as never, theirs, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(dst.deps as never, theirs, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     const rec = dst.store.getDerivedImage('media')!;
     expect(rec).toMatchObject({ base: 'hatchabot-runtime:latest', basePackages: ['jq'] });
     // Was: stamped with the file's base, hatchabot-runtime:2026.7.1-2-plus-jq, which no record here names.
@@ -722,7 +722,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
   ])("a file whose lines build an image that %s gets nothing: the import is rolled back, saying why in full (HB-1032)", async (_what, makes, why) => {
     const dst = await plainMachine();
     makes(dst.provider);
-    const e = await importAgent(dst.deps as never, await jqFile(), { ownerId: 'me', mayBuild: true, image: 'build' }).catch((err) => err);
+    const e = await importAgent(dst.deps as never, await jqFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }).catch((err) => err);
     expect(e).toBeInstanceOf(TransferError);
     expect(e.message).toBe(`Import failed and was rolled back — fix the cause and import again. (the image hatchabot-runtime:derived-media could not be built here: the rebuild failed: ${why})`);
     expect(e.message.length).toBeLessThanOrEqual(600);
@@ -743,7 +743,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     expect(JSON.parse(gunzipSync(file).toString('utf8')).image.recipe.layers).toBeUndefined();
     const dst = await installation('me');
     dst.provider.tags = [{ ...MOVED }, { tag: BASE, imageId: 'old', openclawVersion: '2026.7.1-2', buildInputs: label(), layers: [L('5')] }];
-    await importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual([`FROM ${BASE}`]);
   });
 
@@ -753,12 +753,12 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     (dst.deps as { log?: (event: string) => void }).log = (event) => {
       if (event === 'import.image_build') dst.provider.tags = [{ ...dst.provider.tags[0]!, imageId: 'promoted', layers: [L('b')] }];
     };
-    await expect(importAgent(dst.deps as never, await jqFile(), { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(dst.deps as never, await jqFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow("(the image hatchabot-runtime:derived-media could not be built here: this machine's images changed just now — try again)");
     expect(dst.provider.built).toEqual([]);
     // Unchanged between the two, it builds.
     const steady = await plainMachine();
-    await importAgent(steady.deps as never, await jqFile(), { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(steady.deps as never, await jqFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(steady.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual(['FROM hatchabot-runtime:latest']);
   });
 
@@ -777,7 +777,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     (promoted.deps as { log?: (event: string) => void }).log = (event) => {
       if (event === 'import.image_build') promoted.provider.tags = promoted.provider.tags.map((t) => (t.tag === BASE ? { tag: BASE, imageId: 'promoted', openclawVersion: '2026.9.8' } : t));
     };
-    await expect(importAgent(promoted.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(promoted.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow("(the image hatchabot-runtime:derived-media could not be built here: this machine's images changed just now — try again)");
     expect(promoted.provider.built).toEqual([]);
     // The images not read at the build: said so, not taken for a change.
@@ -785,11 +785,11 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     (unread.deps as { log?: (event: string) => void }).log = (event) => {
       if (event === 'import.image_build') unread.provider.listImageTags = async () => { throw new Error('made-up daemon hiccup'); };
     };
-    await expect(importAgent(unread.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(unread.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow("(the image hatchabot-runtime:derived-media could not be built here: this machine's images could not be read just now — try again)");
     // Unchanged between the two, it builds on it.
     const steady = await machine();
-    await importAgent(steady.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(steady.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(steady.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual([`FROM ${BASE}`]);
   });
 
@@ -818,12 +818,12 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     (late.deps as { log?: (event: string) => void }).log = (event) => {
       if (event === 'import.image_build') late.provider.tags.push({ tag: 'hatchabot-runtime:by-hand', imageId: 'by-hand', openclawVersion: '2026.7.1-2', buildInputs: label({ openclaw: '2026.9.8' }), layers: [L('h')] });
     };
-    await expect(importAgent(late.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(late.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow("(the image hatchabot-runtime:derived-media could not be built here: this machine's images changed just now — try again)");
     expect([late.provider.built, late.provider.pulled]).toEqual([[], []]);
     // Nothing came: the published image of the OpenClaw it judged is pulled and built on.
     const steady = await machine();
-    await importAgent(steady.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(steady.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(steady.provider.pulled).toEqual(['hatchabot-runtime:2026.9.8']);
     expect(steady.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual(['FROM hatchabot-runtime:2026.9.8']);
     // The published image of it pulled meanwhile (another import or move, Install image): built on, not refused.
@@ -831,7 +831,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     (pulled.deps as { log?: (event: string) => void }).log = (event) => {
       if (event === 'import.image_build') pulled.provider.ensureBaseImage('hatchabot-runtime:2026.9.8').catch(() => undefined);
     };
-    await importAgent(pulled.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(pulled.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(pulled.provider.pulled).toEqual(['hatchabot-runtime:2026.9.8']);
     expect(pulled.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual(['FROM hatchabot-runtime:2026.9.8']);
     // Under that name, an image of another OpenClaw is refused.
@@ -839,7 +839,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     (other.deps as { log?: (event: string) => void }).log = (event) => {
       if (event === 'import.image_build') other.provider.tags.push({ tag: 'hatchabot-runtime:2026.9.8', imageId: 'renamed', openclawVersion: '2026.7.1-2', buildInputs: label({ openclaw: '2026.9.8' }), layers: [L('r')] });
     };
-    await expect(importAgent(other.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(other.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow("(the image hatchabot-runtime:derived-media could not be built here: this machine's images changed just now — try again)");
     expect(other.provider.built).toEqual([]);
   });
@@ -864,13 +864,13 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
       return dst;
     };
     const read = await machine();
-    await expect(importAgent(read.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' })).rejects.toThrow(/would run it on 2026\.7\.1-2/);
+    await expect(importAgent(read.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' })).rejects.toThrow(/would run it on 2026\.7\.1-2/);
     // The check's own read fails once (the first read is the image's name here).
     const busy = await machine();
     let reads = 0;
     const list = busy.provider.listImageTags.bind(busy.provider);
     busy.provider.listImageTags = async () => { if (++reads === 2) throw new Error('docker busy'); return list(); };
-    await expect(importAgent(busy.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(busy.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow("This machine's images could not be read just now. Try the import again.");
     expect([reads, busy.provider.built, busy.store.listAgents('me')]).toEqual([2, [], []]);
   });
@@ -896,11 +896,24 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     ];
     dst.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: 'hatchabot-runtime:2026.9.8', dockerfile: 'RUN true', createdBy: 'me' });
     dst.store.setDerivedImageStatus('media', 'FAILED', 'an earlier failure');
-    await importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    await importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
     expect(dst.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual(['FROM hatchabot-runtime:2026.9.8']);
   });
 
-  it('an older OpenClaw is judged by the image it will be built on here, not by its base by name (HB-0986 review)', async () => {
+  it('checks the default image’s own build inputs when the archive pin is dropped', async () => {
+    const manifest = JSON.parse(gunzipSync(await jqFile()).toString('utf8'));
+    manifest.openclawVersion = '2026.9.8';
+    const dst = await plainMachine();
+    dst.provider.tags[0]!.openclawVersion = 'nightly';
+    await expect(importAgent(dst.deps as never, gzipSync(Buffer.from(JSON.stringify(manifest))), {
+      ownerId: 'me', image: 'drop', afterStart: () => {},
+    })).rejects.toThrow('this machine would run it on 2026.7.1-2, which cannot read it');
+    expect(dst.store.listAllActiveAgents()).toHaveLength(0);
+  });
+
+  it.each([
+    ['2026.9.8', undefined], ['nightly', undefined], ['nightly', '2026.7.1'],
+  ])('judges the selected base label %s with its own build release %s', async (version, builtFrom) => {
     // A base from before the label: the file has its layers, not what it was built from.
     const saved = await exported('hatchabot-runtime:derived-media', (src) => {
       src.provider.tags.push(
@@ -919,10 +932,17 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     // Here, the name is a hand-made build of an older OpenClaw; the image of those very layers is :latest.
     const dst = await installation('me');
     dst.provider.tags = [
-      { tag: 'hatchabot-runtime:latest', imageId: 'same', openclawVersion: '2026.9.8', layers: [L('1')] },
+      { tag: 'hatchabot-runtime:latest', imageId: 'same', openclawVersion: version, buildInputs: builtFrom && label({ openclaw: builtFrom }), layers: [L('1')] },
       { tag: 'hatchabot-runtime:2026.9.8', imageId: 'hand', openclawVersion: '2026.7.1-2', layers: [L('2')] },
     ];
-    const agent = await importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' });
+    const imported = importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
+    if (builtFrom) {
+      await expect(imported).rejects.toThrow('this machine would run it on 2026.7.1, which cannot read it');
+      expect(dst.store.listAllActiveAgents()).toHaveLength(0);
+      expect(dst.provider.built).toEqual([]);
+      return;
+    }
+    const agent = await imported;
     expect(dst.store.getAgent(agent.id)?.image).toBe('hatchabot-runtime:derived-media');
     expect(dst.provider.built.map((b) => b.dockerfile.split('\n')[0])).toEqual(['FROM hatchabot-runtime:latest']);
   });
@@ -930,11 +950,11 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
   it('nothing here is built that way: the import says so, and builds nothing', async () => {
     const dst = await installation('me');
     dst.provider.tags = [{ tag: 'hatchabot-runtime:latest', imageId: 'mock-image', openclawVersion: '2026.9.8', buildInputs: label({ openclaw: '2026.9.8', engine: 'none' }) }];
-    await expect(importAgent(dst.deps as never, await jqFile(), { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(dst.deps as never, await jqFile(), { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow("Import failed and was rolled back — fix the cause and import again. (the image hatchabot-runtime:derived-media could not be built here: no image on this machine is built the way hatchabot-runtime:derived-media's base is: hatchabot-runtime:latest runs OpenClaw 2026.9.8, not 2026.7.1-2; an image built there from Settings would not be either (it would have slack and discord built in, not none), so run it on this machine's default image)");
     // A base with the messaging plugins a build from Settings bakes (docker/Dockerfile.runtime): one is offered.
     const file = tamper(await jqFile(), (i) => { i.recipe.inputs = label({ packages: ['jq'], channels: ['slack', 'discord'] }); });
-    await expect(importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }))
+    await expect(importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }))
       .rejects.toThrow("Import failed and was rolled back — fix the cause and import again. (the image hatchabot-runtime:derived-media could not be built here: no image on this machine is built the way hatchabot-runtime:derived-media's base is: hatchabot-runtime:latest runs OpenClaw 2026.9.8, not 2026.7.1-2. Build an image of OpenClaw 2026.7.1-2 with jq on this machine (Settings → Advanced → Runtime images), then try again, or run it on this machine's default image)");
     expect(dst.provider.built).toEqual([]);
     expect(dst.store.getDerivedImage('media')).toBeUndefined();
@@ -947,11 +967,11 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     dst.provider.tags = [{ tag: 'hatchabot-runtime:latest', imageId: 'mock-image', openclawVersion: '2026.7.1-2', buildInputs: label() }];
     const byHand = { packages: ['jq'], byHand: ['node', 'plugins'] as BuildInputs['byHand'], node: `node:24-slim@${L('e')}`, plugins: ['duckduckgo=@openclaw/duckduckgo-plugin', 'brave=@openclaw/brave-plugin'] };
     const file = tamper(await jqFile(), (i) => { i.recipe.inputs = label(byHand); });
-    const e = await importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' }).then(() => undefined, (err: unknown) => err as Error);
+    const e = await importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }).then(() => undefined, (err: unknown) => err as Error);
     expect(e?.message).toBe("Import failed and was rolled back — fix the cause and import again. (the image hatchabot-runtime:derived-media could not be built here: no image on this machine is built the way hatchabot-runtime:derived-media's base is: the base was built with node set by hand (node:24-slim@sha256:eeeeeeeeeeee…), and hatchabot-runtime:latest was not. Build an image of OpenClaw 2026.7.1-2 with jq on this machine with 2 settings set by hand, as its base was (scripts/build-runtime-image.sh), then try again, or run it on this machine's default image)");
     // Where it fits, it is named.
     const one = tamper(await jqFile(), (i) => { i.recipe.inputs = label({ ...byHand, byHand: ['node'] }); });
-    const named = await importAgent(dst.deps as never, one, { ownerId: 'me', mayBuild: true, image: 'build' }).then(() => undefined, (err: unknown) => err as Error);
+    const named = await importAgent(dst.deps as never, one, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' }).then(() => undefined, (err: unknown) => err as Error);
     expect(named?.message).toMatch(/ with node set by hand to node:24-slim@sha256:eeeeeeeeeeee…, as its base was \(scripts\/build-runtime-image\.sh\), then try again, or run it on this machine's default image\)$/);
     expect(named!.message.length).toBeLessThanOrEqual(600);
     expect(dst.provider.built).toEqual([]);
@@ -961,7 +981,7 @@ describe("an imported image's base, found by what it was built from (HB-0986)", 
     // Saved by an OpenClaw newer than the one the recipe's base runs.
     const file = gzipSync(Buffer.from(JSON.stringify({ ...JSON.parse(gunzipSync(await jqFile()).toString('utf8')), openclawVersion: '2026.9.8' })));
     const dst = await plainMachine();
-    await expect(importAgent(dst.deps as never, file, { ownerId: 'me', mayBuild: true, image: 'build' })).rejects.toThrow(/saved by OpenClaw 2026\.9\.8; this machine would run it on 2026\.7\.1-2/);
+    await expect(importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' })).rejects.toThrow(/saved by OpenClaw 2026\.9\.8; this machine would run it on 2026\.7\.1-2/);
     expect(dst.provider.built).toEqual([]);
   });
 });

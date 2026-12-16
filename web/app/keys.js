@@ -29,16 +29,24 @@ async function loadMediaKey() {
 /** Show a fleet key, then copy it — the same two presses as a bot token. Machine owner only; each reveal is logged. */
 async function revealFleetKey(kind, btn) {
   const out = $('fleetkey-' + kind);
+  const request = openingRequest($('aiDlg'), out);
   if (out.style.display !== 'none' && out.textContent) {
-    toast(await copyText(out.textContent) ? 'Copied.' : 'Select it and copy by hand.');
+    const copied = await request.copy(out.textContent);
+    if (request.ok()) toast(copied ? 'Copied.' : 'Select it and copy by hand.');
     return;
   }
-  await withBusy(btn, async () => {
+  await request.busy(btn, async () => {
     try {
-      const r = await api(kind === 'media' ? '/v1/media-key/reveal' : '/v1/search-key/reveal');
+      const r = await api(kind === 'media' ? '/v1/media-key/reveal' : '/v1/search-key/reveal', { requestSession: request, identifyOwner: true });
+      if (!request.ok() || !out.isConnected) return;
+      request.secret(out, () => {
+        out.textContent = '';
+        out.style.display = 'none';
+        btn.textContent = 'Show';
+      });
       out.textContent = r.key; out.style.display = '';
       btn.textContent = 'Copy';
-    } catch (e) { toast(e.message, 10000); }
+    } catch (e) { if (request.ok()) toast(e.message, 10000); }
   });
 }
 async function saveMediaKey() {
@@ -204,7 +212,7 @@ async function testAgentSearch() {
   out.textContent = 'Searching…';
   let said;
   try {
-    const r = await api(`/v1/agents/${f.id}/search-test`, { method: 'POST' });
+    const r = await f.request(`/v1/agents/${f.id}/search-test`, { method: 'POST' });
     said = `${r.ok ? '✓' : '⚠'} ${r.detail}`;
   } catch (e) { said = `⚠ ${e.message}`; }
   finally { f.done(); }
@@ -226,3 +234,8 @@ async function removeSearchKey() {
   try { await api('/v1/search-key', { method: 'DELETE' }); loadSearchKey(); }
   catch (e) { toast(e.message, 10000); }
 }
+
+registerActions({
+  removeMediaKey, removeSearchKey, revealFleetKey, saveMediaKey, saveSearchKey, saveSearchPrice,
+  setSearchMode, testAgentSearch, testFleetSearch,
+});

@@ -2,8 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: deleteDerivedImage, imageOptionsHtml, loadRuntime, loadRuntimeImages, populateImagePicker,
-   rebuildDerivedImage, rtCapsOpen, showDerivedLog */
+/* offers: imageOptionsHtml, loadRuntime, populateImagePicker */
 
 // ---- Runtime images dialog ---------------------------------------------------
 let rtData = null, rtBuildPoll = null;
@@ -92,6 +91,7 @@ function renderRuntimeList() {
   if (slot) { slot.append($('runtimeCaps')); $('rtCapsHome').hidden = true; }
 }
 let rtCapsOpen = false;
+function noteRtCapsOpen(open) { rtCapsOpen = open; }
 async function toggleImageDetails(tag, key) {
   const pre = $('rtHist_' + key);
   if (!pre.hidden) { pre.hidden = true; return; }
@@ -383,7 +383,7 @@ async function populateImagePicker(current) {
     sel.innerHTML = html`<option value="${pin}">Loading images…</option>`; sel.value = pin;
     sel.dataset.agent = String(r.id); sel.dataset.loading = '1';
   });
-  const options = await imageOptionsHtml(pin);
+  const options = await imageOptionsHtml(pin, r.signal);
   r.fill([sel], () => {
     sel.innerHTML = html`${options}`;
     sel.value = pin;
@@ -391,11 +391,11 @@ async function populateImagePicker(current) {
   });
 }
 /** The <option>s (html`…`) of every runtime image on this machine, the fleet default first; `pin` is pre-selected. */
-async function imageOptionsHtml(pin) {
+async function imageOptionsHtml(pin, signal) {
   const listed = new Set(), parts = [];
   const opt = (value, label) => { listed.add(value); return html`<option value="${value}"${value === pin ? html` selected` : ''}>${label}</option>`; };
   try {
-    const d = await api('/v1/runtime/images');
+    const d = await api('/v1/runtime/images', { signal });
     parts.push(opt('', `Fleet default${d.default ? ` — ${d.default}` : ''}${d.defaultInfo?.openclawVersion ? ` (OpenClaw ${d.defaultInfo.openclawVersion})` : ''}`));
     const base = (d.tags ?? []).filter(t => t.exists && !t.isDefault && !t.derived);
     const derived = (d.tags ?? []).filter(t => t.exists && t.derived);
@@ -568,3 +568,33 @@ async function pollDerivedBuild(name) {
     ended = (await following.ended) === true;
   } finally { derivedBuilding.delete(name); if (ended) loadDerivedImages(); }
 }
+
+/** The Derived images drawer, unfolded: its toggle event loads it and remembers it, as a click on it does. */
+function unfoldDerivedDrawer() {
+  const d = $('advPart-derived');
+  if (d && !d.open) d.open = true;
+}
+/**
+ * ↻ on a derived row of the Runtime images list: its build is followed only with the Derived images
+ * drawer unfolded (derivedPanelShown), so it is unfolded first, or its "✓ Built" never came (HB-1525).
+ */
+function rebuildDerivedImageAndList(name) {
+  unfoldDerivedDrawer();
+  return rebuildDerivedImage(name).then(loadRuntimeImages);
+}
+/** Log on a derived row of the Runtime images list: the log is shown in the Derived drawer, so it is unfolded first, and the log scrolled into view (HB-1525 review). */
+function showDerivedLogFromList(name) {
+  unfoldDerivedDrawer();
+  return showDerivedLog(name).then(() => {
+    const pre = $('derivedBuildOut');
+    if (pre && !pre.hidden) pre.scrollIntoView?.({ block: 'nearest' });
+  });
+}
+function deleteDerivedImageAndList(name) { return deleteDerivedImage(name).then(loadRuntimeImages); }
+
+registerActions({
+  askMgmtForImage, deleteDerivedImage, deleteDerivedImageAndList, deleteImageTag, discardTrial,
+  noteRtCapsOpen, promoteImage, rebuildDerivedImage, rebuildDerivedImageAndList, renderTryList,
+  runTryOnAgents, showDerivedLog, showDerivedLogFromList, toggleDerivedLines, toggleImageDetails,
+  tryOnAgent, tryPick, tryPickAll,
+});

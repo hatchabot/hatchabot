@@ -43,7 +43,7 @@ const frames = (bs: Buffer[]) => new FrameReader(1 << 26).push(Buffer.concat(bs)
 const texts = (bs: Buffer[]) => frames(bs).filter((f) => f.opcode === 1).map((f) => JSON.parse(f.payload.toString()));
 const closeOf = (bs: Buffer[]) => {
   const c = frames(bs).find((f) => f.opcode === 0x8);
-  return c ? { code: c.payload.readUInt16BE(0), reason: c.payload.subarray(2).toString() } : undefined;
+  return c ? { code: c.payload.length ? c.payload.readUInt16BE(0) : 1005, reason: c.payload.subarray(2).toString() } : undefined;
 };
 const wire = (v: unknown, masked: boolean) => encodeFrame(1, Buffer.from(JSON.stringify(v)), masked);
 /** Pings from the browser adding up to exactly `total` bytes on the wire (each 6–131 bytes). */
@@ -1058,6 +1058,27 @@ describe('what is held for a message not finished is not kept for ever, nor with
     browser.s.destroy(); gateway.s.destroy();
   });
 
+  it.each([false, true])('delivers an empty gateway Close as 1005 with an empty reason (queued output %s)', async queued => {
+    const browser = socket(), gateway = socket();
+    if (queued) browser.stall();
+    spliceGuest(browser.s, gateway.s, { identity: 'fixture-guest' });
+    const before = queued ? wire({ type: 'event', event: 'chat', payload: { text: 'q'.repeat(40_000) } }, false) : Buffer.alloc(0);
+    const emptyClose = encodeFrame(8, Buffer.alloc(0), false);
+    gateway.feed(Buffer.concat([before, emptyClose]));
+    await tick();
+    expect(frames(gateway.sent).map(f => [f.opcode, f.payload.length])).toEqual([[8, 0]]);
+    if (queued) {
+      gateway.s.destroy();
+      await tick();
+      expect(Buffer.concat(browser.sent).length).toBeLessThan(before.length);
+      browser.catchUp();
+      for (let i = 0; i < 20; i++) await tick();
+    }
+    expect(Buffer.concat(browser.sent)).toEqual(Buffer.concat([before, emptyClose]));
+    expect(closeOf(browser.sent)).toEqual({ code: 1005, reason: '' });
+    browser.s.destroy(); gateway.s.destroy();
+  });
+
   it("the gateway closing while what waits for the browser is still being written: its close is answered at once; all that waits goes first, then the gateway's close, its code and reason; with nothing waiting, at once", async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const gatewayClose = (code: number, reason: string) => {
@@ -1071,20 +1092,20 @@ describe('what is held for a message not finished is not kept for ever, nor with
       browser.stall();
       spliceGuest(browser.s, gateway.s, { identity: 'fixture-guest' });
       const big = wire({ type: 'event', event: 'chat', payload: { text: 'q'.repeat(40_000) } }, false);
-      const close = gatewayClose(4001, 'gateway policy changed');
+      const close = gatewayClose(1008, 'gateway refused ' + ['guest-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@'));
       gateway.feed(Buffer.concat([big, close, wire({ type: 'event', event: 'after' }, false)]));
       await tick();
       // Its close is answered at once, with the same code.
       expect(frames(gateway.sent).map((f) => f.opcode)).toEqual([0x8]);
-      expect(closeOf(gateway.sent)).toEqual({ code: 4001, reason: '' });
+      expect(closeOf(gateway.sent)).toEqual({ code: 1008, reason: '' });
       gateway.s.destroy(); // and its connection ends
       await tick();
       expect(browser.sent).toHaveLength(1); // a piece of it being written
       expect(browser.s.destroyed).toBe(false);
       browser.catchUp();
       for (let i = 0; i < 20; i++) await tick();
-      expect(Buffer.concat(browser.sent).equals(Buffer.concat([big, close]))).toBe(true);
-      expect(closeOf(browser.sent)).toEqual({ code: 4001, reason: 'gateway policy changed' });
+      expect(Buffer.concat(browser.sent)).toEqual(Buffer.concat([big, gatewayClose(1008, 'Gateway closed the connection')]));
+      expect(closeOf(browser.sent)).toEqual({ code: 1008, reason: 'Gateway closed the connection' });
       vi.advanceTimersByTime(50);
       expect(browser.s.destroyed).toBe(true);
     }
@@ -1093,9 +1114,9 @@ describe('what is held for a message not finished is not kept for ever, nor with
       for (const [code, expected] of [[4001, 4001], [1006, 1000]] as const) {
         const browser = socket(), gateway = socket();
         spliceGuest(browser.s, gateway.s, { identity: 'fixture-guest' });
-        gateway.feed(gatewayClose(code, 'bye'));
+        gateway.feed(gatewayClose(code, 'refused by ' + ['owner-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@')));
         await tick();
-        expect(closeOf(browser.sent)?.code).toBe(expected);
+        expect(closeOf(browser.sent)).toEqual({ code: expected, reason: 'Gateway closed the connection' });
         // Answered with the same code; one no endpoint may send, with none.
         expect(frames(gateway.sent).filter((f) => f.opcode === 0x8).map((f) => (f.payload.length ? f.payload.readUInt16BE(0) : 'none'))).toEqual([code === 1006 ? 'none' : code]);
         browser.s.destroy(); gateway.s.destroy();
@@ -1192,8 +1213,8 @@ describe('a close the browser starts, and what counts as being answered (HB-0593
     const got = frames(browser.sent);
     expect(got.map((f) => f.opcode)).toEqual([0x1, 0x8]);
     expect(JSON.parse(got[0]!.payload.toString()).seq).toBe(0);
-    expect(closeOf(browser.sent)?.code).toBe(1001);
-    expect(Buffer.concat(browser.sent).length).toBe(events[0]!.length + 4);
+    expect(closeOf(browser.sent)).toEqual({ code: 1001, reason: 'Gateway closed the connection' });
+    expect(Buffer.concat(browser.sent).length).toBe(events[0]!.length + got[1]!.raw.length);
     expect(frames(gateway.sent).filter((f) => f.opcode === 0x8)).toHaveLength(1);
     vi.advanceTimersByTime(50);
     expect(browser.s.destroyed).toBe(true);

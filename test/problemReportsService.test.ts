@@ -146,6 +146,15 @@ describe('the facts and the masking', () => {
     expect((await w.svc.reportFacts(caller(MEMBER, false, w.store), 'a1')).agent).toBeUndefined();
   });
 
+  it('masks gateway connection identities before including historical log lines in report facts', async () => {
+    const w = world();
+    agent(w, 'a1', OWNER, 'Garden');
+    w.store.setAgentRuntimeRef('a1', 'rt-a1');
+    w.logs = 'old connection ' + ['guest-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@');
+    const facts = await w.svc.reportFacts(caller(OWNER, true, w.store), 'a1');
+    expect(facts.agent?.logs).toBe('old connection <redacted>');
+  });
+
   it('a recent failure is in the facts though other agents logged hundreds of ordinary lines since (HB-1100)', async () => {
     const w = world();
     agent(w, 'a1', OWNER, 'Bramblewick');

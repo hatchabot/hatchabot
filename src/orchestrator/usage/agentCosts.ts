@@ -4,7 +4,7 @@ import type { Store } from '../../store/store.js';
 import { HOUR_FIELDS } from './usage.js';
 import { coverageDays, type StoredProfile } from './modelScorecard.js';
 import { LOCAL_MODEL, modelOption, priceMix, type TokenMix } from '../../domain/modelOptions.js';
-import { practiceMixes, type PracticeMix } from './practiceUsage.js';
+import { practiceMixes, type PracticeMix, type PracticeMixStore } from './practiceUsage.js';
 
 /**
  * What each agent costs at API prices, for the home screen's cost badges
@@ -176,12 +176,19 @@ export function agentCost(
   };
 }
 
+/** A source's record, live or as a deleted one's tombstone keeps it. */
+type SourceRecordStore = Pick<Store, 'getAIProfile' | 'formerAIProfile'>;
+/** Who sees an agent's cost: the agents they see, and their role on each. */
+export type CostAgentsStore = Pick<Store, 'listVisibleAgents' | 'accessRole' | 'webChatAllowed'>;
+/** What costsFor reads of the store: those, each agent's stored profile and its practice runs; nothing else. */
+export type CostsStore = CostAgentsStore & SourceRecordStore & PracticeMixStore & Pick<Store, 'modelProfiles'>;
+
 /**
  * The agents this person sees on their home screen, with what each costs.
  * A web-chat guest of an agent gets no cost for it: they don't pay for it
  * and it is not theirs to weigh.
  */
-export function costsFor(store: Store, viewer: string, days: number, now = Date.now(), bands?: readonly number[]): Record<string, AgentCost> {
+export function costsFor(store: CostsStore, viewer: string, days: number, now = Date.now(), bands?: readonly number[]): Record<string, AgentCost> {
   const agents = costAgents(store, viewer);
   const profiles = store.modelProfiles(agents.map((a) => a.id)) as Map<string, { profile: StoredProfile; at: string }>;
   const practice = practiceMixes(store, agents.map((a) => a.id), now - days * DAY, now);
@@ -203,10 +210,10 @@ export function costsFor(store: Store, viewer: string, days: number, now = Date.
  */
 const runsOnId = (a: Pick<Agent, 'appliedProfileId' | 'aiProfileId'>): string => a.appliedProfileId ?? a.aiProfileId;
 /** A source's record, or a deleted one's as its tombstone keeps it. */
-const sourceRecord = (store: Store, id: string): SourceKind => store.getAIProfile(id) ?? store.formerAIProfile(id);
+const sourceRecord = (store: SourceRecordStore, id: string): SourceKind => store.getAIProfile(id) ?? store.formerAIProfile(id);
 
 /** The agents whose cost this person sees now (costsFor's). */
-export function costAgents(store: Store, viewer: string): Agent[] {
+export function costAgents(store: CostAgentsStore, viewer: string): Agent[] {
   return store.listVisibleAgents(viewer).filter((a) => a.state !== 'DELETED' && a.state !== 'DELETING')
     .filter((a) => a.ownerId === viewer || (store.accessRole(a.id, viewer) && !store.webChatAllowed(a.id, viewer)));
 }

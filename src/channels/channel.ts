@@ -22,11 +22,23 @@ export interface ChannelProvisionRequest {
   skipPool?: boolean;
   /** The owner's choice (Settings → Messaging → Telegram): lease only bots they parked themselves, never a shared house bot. */
   ownBotsOnly?: boolean;
+  keepPasteUntilCommit?: boolean;
+  /** Keep a pasted credential private to this attempt until its channel row commits. */
+  stageSecret?: (base: string, value: string) => Promise<StagedChannelSecret>;
   /** Bots not to hand out, even as this agent's existing lease: Change bot must get a different one. */
   exclude?: string[];
 }
 
+export interface StagedChannelSecret {
+  ref: string;
+  finish(): Promise<void>;
+}
+
 export interface ProvisionedChannel {
+  /** A pool result requires the exact lease to still exist when consumed. */
+  poolLease?: boolean;
+  /** Only a pasted credential needs a handoff. A lease already has a pool row. */
+  manualWrite?: StagedChannelSecret & { submission: string; holdForRetry(): Promise<void>; consume(): Promise<void> };
   /** Platform account identifier. Telegram: the bot username. */
   accountId: string;
   /** SecretStore ref holding whatever credential the runtime needs. */
@@ -52,6 +64,9 @@ export class ChannelSetupRequired extends Error {
 
 /** Why an identity is being given up, and on whose behalf. */
 export interface ReleaseOptions {
+  /** The caller retires this credential with its channel row. Legacy standalone
+   * releases still clean up the original handle key themselves. */
+  rowSecretRef?: string;
   /**
    * Why it goes. `swapped` and `moved` send no farewell: a swap has already
    * told its members where to go, and a moved bot is live elsewhere (the
@@ -86,6 +101,8 @@ export interface ChannelProvisioner {
    *  copy on disk is gone (never rejects). */
   discardPending?(agentId: string): Promise<void> | void;
 
+  /** Clear the accepted submission if that exact paste is still waiting. */
+  consumeSubmission?(agentId: string, submission: string): Promise<void>;
   /** Whether a pasted token waits for this agent's setup (memory only; see loadHeld). */
   waitingFor?(agentId: string): Promise<boolean>;
 

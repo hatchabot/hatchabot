@@ -230,7 +230,7 @@ describe('redactForPublic', () => {
       for (const k of ['host.docker.internal', 'settings.local.json', '.env.local', 'file-1-2-3-4.js', 'foo-1-2-3-4.tar.gz', 'github.com', 'node-22.1.0.tar.gz']) expect(redactForPublic(k, {}), k).toBe(k);
       expect(redactForPublic('mac aa:bb:cc:dd:ee:ff and AA-BB-CC-DD-EE-FF up', {})).toBe('mac {mac} and {mac} up');
       expect(redactForPublic('call +1 555 867 5309, +15558675309, (555) 867-5309 or 555-867-5309.', {})).toBe('call {phone}, {phone}, {phone} or {phone}.');
-      expect(redactForPublic(`telegram user 1234567890, ${['chat', 'id'].join('_')}=${7 * 1000003}, "user_id": 7654321`, {})).toBe('telegram user {id}, chat_id={id}, "user_id": {id}');
+      expect(redactForPublic(`telegram user 12345, ${['chat', 'id'].join('_')}=54321, "user_id": 12345`, {})).toBe('telegram user {id}, chat_id={id}, "user_id": {id}');
       const keep = '2026-10-01T00:23:10.123+00:00 at 1.2.3+20261101; took 1234567890 ms; +2026-11-05 added; @@ -1,3 +1,4 @@; port 8080, 10:00:00, sha ab:cd';
       expect(redactForPublic(keep, {})).toBe(keep);
     });
@@ -252,7 +252,7 @@ describe('redactForPublic', () => {
       expect(redactForPublic(keep, p)).toBe(keep);
     });
     it("a chat app's id the app knows is masked exactly, and a number like it stays", () => {
-      expect(redactForPublic('from 1234567890 and 12345678901', { ...ctx, ids: ['1234567890', '42'] })).toBe('from {id} and 12345678901');
+      expect(redactForPublic('from 12345 and 123456', { ...ctx, ids: ['12345', '42'] })).toBe('from {id} and 123456');
     });
     it("this machine's name without its .local (finding 3)", () => {
       const m = { home: '/Users/samdoe', user: 'samdoe', host: 'Sams-Notebook.local' };
@@ -299,10 +299,10 @@ describe('redactForPublic', () => {
       expect(redactForPublic(keep, {})).toBe(keep);
     });
     it('every mask holds on a second pass: the draft is masked again as it leaves', () => {
-      const c2 = { ...ctx, hosts: ['studio-laptop'], users: ['someone'], names: ['Garden Notes'], people: ['Alice Example', 'Bo'], ids: ['1234567890'], paths: ['/mnt/bk'] };
+      const c2 = { ...ctx, hosts: ['studio-laptop'], users: ['someone'], names: ['Garden Notes'], people: ['Alice Example', 'Bo'], ids: ['12345'], paths: ['/mnt/bk'] };
       const all = ['/srv/Иванов/семья/taxes.pdf', '/home/pat/Smith Family/taxes/2025.pdf', '~/Family Photos/x', '$HOME/Documents/x', 'C:\\Users\\Pat\\x', '//nas/photos/pat', 'file:///srv/My Folder/x', 'smb://nas/x', '/mnt/bk/2026-10-22/family/x',
         'pat%40example.com', 'josé@example.com', 'someone@studio-laptop', 'openclaw@2026.9.8', 'runtime@sha256:abc', 'ssh://pat:fakepw@mybox:22/x/y', 'ssh://mybox/srv/x', 'tcp://mybox:2376', "Warning: Permanently added 'mybox' (ED25519)", 'Connection to mybox closed.',
-        'c-73-1-2-3.hsd1.example.net', 'aa:bb:cc:dd:ee:ff', '+1 555 867 5309', 'telegram user 1234567890', '203.0.113.7', 'fd00::1', 'mybox.local', 'x.example.ts.net', 'password hunter2', '--token abc123', 'pass=hunter2', ['curl', '--user', 'pat:hunter2'].join(' '), 'Cookie: a=b', '/?claim=AbCd', '/join/AbCd', '/v1/invites/AbCd',
+        'c-73-1-2-3.hsd1.example.net', 'aa:bb:cc:dd:ee:ff', '+1 555 867 5309', 'telegram user 12345', '203.0.113.7', 'fd00::1', 'mybox.local', 'x.example.ts.net', 'password hunter2', '--token abc123', 'pass=hunter2', ['curl', '--user', 'pat:hunter2'].join(' '), 'Cookie: a=b', '/?claim=AbCd', '/join/AbCd', '/v1/invites/AbCd',
         "Alice's agent", 'Bo said', 'Garden Notes', 'someone', 'studio-laptop', 'https://studio-laptop/a/b', 'http://203.0.113.7:80/a/b', '/home/node/.openclaw/x', "app.get('/join/:code')"];
       for (const a of all) {
         const once = redactForPublic(a, c2);
@@ -1735,7 +1735,7 @@ describe('the report routes mask private names and known credentials, on every w
     const { store, f, register } = reportWorld();
     store.insertHost({ id: 'h1', ownerId: 'owner-1', kind: 'local', provider: 'mock', name: 'pantry', settings: {}, createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: 'owner-1', name: 'Garden Notes', slug: 'garden-notes', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
-    const chatId = `22334${45566}`;
+    const chatId = '23456';
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'user', displayName: 'Alice Example', channelUserId: chatId, status: 'active' } as never);
     store.insertLocalAccount({ id: 'owner-1', username: 'robinexample', displayName: 'Robin Sample', pwHash: 'x', pwSalt: 'x', hostOwner: true, disabled: false, createdAt: 'now' } as never);
     store.insertLocalAccount({ id: 'acct-2', username: 'kimexample', pwHash: 'x', pwSalt: 'x', hostOwner: false, disabled: false, createdAt: 'now' } as never);

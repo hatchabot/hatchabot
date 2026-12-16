@@ -1,9 +1,8 @@
+import { copyCoreLiveHelpers, copyRuntimePins } from './helpers/runtimePinsFixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fixtureBin, fixtureLauncher, fixtureToolPath, readerHome, sandboxedScript, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -12,60 +11,117 @@ vi.setConfig({ testTimeout: 30_000 });
 
 /**
  * The smaller script findings of the 2026-10-09 review, each in a sandbox: a
- * temp HOME, a PATH of shims and the system dirs, an environment built from
+ * temp HOME, a private PATH of shims and selected tools, an environment built from
  * scratch. Nothing here reaches Docker, systemd or the network.
  */
 const dirs: string[] = [];
-afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
-const temp = (p: string) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push(d); return d; };
+afterEach(() => { vi.unstubAllEnvs(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+const temp = (p: string) => { const d = readerHome(p); dirs.push(d); return d; };
 const shim = (bin: string, name: string, body: string) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
 
+function recordBoundedProbe(bin: string) {
+  shim(bin, 'timeout', `[[ $# = 9 && $1 = -k && $2 = 2 && $3 = 10 && $4 = docker &&
+    $5 = context && $6 = inspect && $7 = --format && $8 = '{{.Name}}' ]] || exit 99
+echo "$9" >> "$HOME/bounded-probes"
+shift 3
+exec "$@"`);
+}
+
 describe('scripts/sqlite-driver.sh', () => {
-  it('writes its build log to a file of its own, never through a name someone made first in /tmp', () => {
-    const root = temp('hb-sqlite-');
-    const home = join(root, 'home'), bin = join(root, 'bin'), tmp = join(root, 'tmp'), app = join(root, 'app');
-    for (const d of [home, bin, tmp, join(app, 'scripts'), join(app, 'node_modules', 'better-sqlite3')]) mkdirSync(d, { recursive: true });
+  it.each(['hb-sqlite-', 'hb:sqlite-'])('writes its build log to a file of its own, never through a name someone made first in /tmp (%s)', (prefix) => {
+    const root = temp(prefix);
+    const home = join(root, 'home'), bin = fixtureBin(root, dirs), tmp = join(root, 'tmp'), app = join(root, 'app');
+    for (const d of [home, tmp, join(app, 'scripts'), join(app, 'node_modules', 'better-sqlite3')]) mkdirSync(d, { recursive: true });
     writeFileSync(join(app, 'scripts', 'sqlite-driver.sh'), readFileSync('scripts/sqlite-driver.sh'), { mode: 0o755 });
-    const npmRoot = join(root, 'npm-global');
+    const npmRoot = join(root, 'npm global');
     mkdirSync(join(npmRoot, 'npm', 'node_modules', 'node-gyp', 'bin'), { recursive: true });
-    writeFileSync(join(npmRoot, 'npm', 'node_modules', 'node-gyp', 'bin', 'node-gyp.js'), '');
-    shim(bin, 'npm', `[ "$1 $2" = "root -g" ] && echo ${JSON.stringify(npmRoot)}`);
-    shim(bin, 'node', 'echo "gyp ERR! simulated compile failure" >&2; exit 1');
+    const gyp = join(npmRoot, 'npm', 'node_modules', 'node-gyp', 'bin', 'node-gyp.js');
+    writeFileSync(gyp, `
+const args = process.argv.slice(2);
+if (args.length === 2 && args[0] === 'rebuild' && args[1] === '--release') {
+  console.error('gyp ERR! simulated compile failure ' + process.env.ATTEMPT);
+}
+process.exit(1);
+`);
+    shim(bin, 'npm', `[ "$1 $2" = "root -g" ] && echo ${shellWord(npmRoot)}`);
+    shim(bin, 'node', `[[ $# = 3 && $1 = ${shellWord(gyp)} && $2 = rebuild && $3 = --release ]] || exit 64
+exec ${shellWord(process.execPath)} "$@"`);
     // What another user on a shared host could have left at the old fixed name.
     const victim = join(root, 'victim.txt'); writeFileSync(victim, 'mine');
     symlinkSync(victim, join(tmp, 'hatchabot-sqlite-build.log'));
-    const r = spawnSync('bash', [join(app, 'scripts', 'sqlite-driver.sh'), '--compile'], { encoding: 'utf8', env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp }) });
-    expect(r.status).toBe(1);
+    const allocations = join(home, 'allocations');
+    const template = join(tmp, 'hatchabot-sqlite-build.XXXXXX');
+    shim(bin, 'mktemp', `[[ $# = 1 && $1 = ${shellWord(template)} ]] || exit 64
+file=$(${shellWord(systemTool('mktemp'))} "$1") || exit 1
+printf '%s\\n' "$file" >> ${shellWord(allocations)} || exit 1
+printf '%s\\n' "$file"`);
+    const path = fixtureToolPath(bin, ['bash', 'dirname', 'rm']);
+    const spawnSync = fixtureLauncher(root, home, path);
+    const options = { cwd: home, encoding: 'utf8' as const, env: scriptEnv(home, path, { TMPDIR: tmp }) };
+    // All rejected paths are harmless even if a broken shim lets Node start.
+    const other = join(root, 'other.js');
+    writeFileSync(other, 'process.exit(0);');
+    for (const args of [[other, 'rebuild', '--release'], [gyp, 'wrong', '--release'], [gyp, 'rebuild', 'wrong'],
+      [gyp, 'rebuild', '--release', 'extra']]) {
+      expect(spawnSync('node', args, options).status).toBe(64);
+    }
+    const otherTemplate = join(home, 'hatchabot-sqlite-build.XXXXXX');
+    expect(spawnSync('mktemp', [otherTemplate], options).status).toBe(64);
+    expect(readdirSync(home)).toEqual([]);
+    function compile(attempt: string) {
+      writeFileSync(allocations, '');
+      const r = spawnSync('bash', [join(app, 'scripts', 'sqlite-driver.sh'), '--compile'], {
+        ...options, env: { ...options.env, ATTEMPT: attempt },
+      });
+      expect(r.status, r.stderr).toBe(1);
+      const log = /see (.+) \(make/.exec(r.stderr)?.[1];
+      expect(log, r.stderr).toBeTruthy();
+      expect(readFileSync(allocations, 'utf8')).toBe(log + '\n');
+      expect(dirname(log!)).toBe(tmp);
+      expect(lstatSync(log!).isFile()).toBe(true);
+      expect(log).not.toBe(join(tmp, 'hatchabot-sqlite-build.log'));
+      expect(readFileSync(log!, 'utf8')).toContain(`simulated compile failure ${attempt}`);
+      return log!;
+    }
+    const first = compile('one');
+    const original = readFileSync(first, 'utf8');
+    const second = compile('two');
+    expect(second).not.toBe(first);
+    expect(readFileSync(first, 'utf8')).toBe(original);
     expect(readFileSync(victim, 'utf8')).toBe('mine');
-    const log = /see (\S+) \(make/.exec(r.stderr)?.[1];
-    expect(log, r.stderr).toBeTruthy();
-    expect(log).not.toBe(join(tmp, 'hatchabot-sqlite-build.log'));
-    expect(readFileSync(log!, 'utf8')).toContain('simulated compile failure');
   });
 });
 
 describe('scripts/build-runtime-image.sh', () => {
   it('a rebuild under an existing tag that fails its version check gives the tag back to the previous image', () => {
     const root = temp('hb-image-');
-    const home = join(root, 'home'), bin = join(root, 'bin'), app = join(root, 'app');
-    for (const d of [home, bin, join(app, 'scripts'), join(app, 'docker')]) mkdirSync(d, { recursive: true });
+    const home = join(root, 'home'), bin = fixtureBin(root, dirs), app = join(root, 'app');
+    for (const d of [home, join(app, 'scripts'), join(app, 'docker')]) mkdirSync(d, { recursive: true });
     writeFileSync(join(app, 'scripts', 'build-runtime-image.sh'), readFileSync('scripts/build-runtime-image.sh'), { mode: 0o755 });
-    writeFileSync(join(app, 'scripts', 'runtime-pins.mjs'), readFileSync('scripts/runtime-pins.mjs'));
+    copyRuntimePins(app);
     writeFileSync(join(app, 'docker', 'Dockerfile.runtime'), readFileSync('docker/Dockerfile.runtime'));
     symlinkSync(process.execPath, join(bin, 'node'));
     const log = join(root, 'docker.log'), built = join(root, 'built');
     // The tag names sha256:0ld until the build moves it to sha256:new; the new image runs the wrong OpenClaw.
-    shim(bin, 'docker', `echo "docker $*" >> ${JSON.stringify(log)}
+    shim(bin, 'docker', `echo "docker $*" >> ${shellWord(log)}
 case "$1 $2" in
-  "image inspect") [ -f ${JSON.stringify(built)} ] && echo sha256:new || echo sha256:0ld ;;
-  "build "*|build*) touch ${JSON.stringify(built)} ;;
+  "image inspect")
+    case "$4" in
+      '{{.Id}}') [ -f ${shellWord(built)} ] && echo sha256:new || echo sha256:0ld ;;
+      '{{.Config.User}}|{{ index .Config.Labels "org.hatchabot.build-inputs" }}') echo 'node|v1;openclaw=1999.1.1' ;;
+      *) exit 1 ;;
+    esac ;;
+  "build "*|build*) touch ${shellWord(built)} ;;
   "run --rm") echo "OpenClaw 1999.1.1" ;;
 esac
 exit 0`);
+    const path = fixtureToolPath(bin, ['bash', 'dirname', 'grep', 'sed', 'touch', 'tr']);
+    const spawnSync = fixtureLauncher(root, home, path);
     const r = spawnSync('bash', [join(app, 'scripts', 'build-runtime-image.sh')], {
-      encoding: 'utf8', env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { BUILD_LOCAL: '1', NO_LATEST: '1', IMAGE_TAG: 'test-tag' }),
+      cwd: home, encoding: 'utf8', env: scriptEnv(home, path, { TMPDIR: home, BUILD_LOCAL: '1', NO_LATEST: '1', IMAGE_TAG: 'test-tag' }),
     });
     expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stderr).toContain("hatchabot-runtime:test-tag runs 'OpenClaw 1999.1.1', not OpenClaw");
     const calls = readFileSync(log, 'utf8');
     expect(calls).toContain('docker rmi hatchabot-runtime:test-tag');
     expect(calls).toContain('docker tag sha256:0ld hatchabot-runtime:test-tag');
@@ -73,18 +129,248 @@ exit 0`);
   });
 });
 
+describe('scripts/candidate-gate.sh asks the Docker the service runs its agents on, as restore-drill.sh does (HB-1734)', () => {
+  /**
+   * A checkout of its own with the gate and service-env.sh, run from another
+   * folder; a docker client that names the daemon each call goes to and has
+   * no such image, so the gate stops at its first step; the CLI a stand-in.
+   */
+  function gate(o: { record?: string; dotenv?: string; serviceEnv?: boolean; platform?: 'Linux' | 'Darwin' } = {}) {
+    const root = temp('hb-gate-ctx-');
+    const app = join(root, 'app'), bin = fixtureBin(root, dirs), home = join(root, 'home'), elsewhere = join(root, 'elsewhere'), calls = join(root, 'calls.log');
+    for (const d of [join(app, 'scripts'), join(app, 'data'), home, elsewhere]) mkdirSync(d, { recursive: true });
+    for (const f of o.serviceEnv === false ? ['candidate-gate.sh'] : ['candidate-gate.sh', 'service-env.sh']) copyFileSync(join('scripts', f), join(app, 'scripts', f));
+    copyRuntimePins(app);
+    if (o.record) writeFileSync(join(app, 'data', 'hatchabot.sqlite.docker-context'), `${o.record}\n`);
+    if (o.dotenv) writeFileSync(join(app, '.env'), o.dotenv);
+    // made-up-configured is a context only in the docker config folder .env names (DOCKER_CONFIG, review 1 #4).
+    const config = join(root, 'made-up-docker-config');
+    shim(bin, 'docker', `if [ "$1 $2" = 'context inspect' ]; then [ "$5" = made-up-engine ] && { echo made-up-engine; exit 0; }
+  [ "$5" = made-up-configured ] && [ "\${DOCKER_CONFIG:-}" = ${shellWord(config)} ] && { echo made-up-configured; exit 0; }
+  echo "context \\"$5\\": context not found: fixture" >&2; exit 1; fi
+echo "docker $1 $2 (host=\${DOCKER_HOST:-} context=\${DOCKER_CONTEXT:-current})" >> ${shellWord(calls)}
+echo "tls=\${DOCKER_TLS_VERIFY:-} certs=\${DOCKER_CERT_PATH:-} config=\${DOCKER_CONFIG:-}" >> ${shellWord(join(root, 'settings.log'))}
+exit 1`);
+    shim(bin, 'hatchabot', `echo "hatchabot $*" >> ${shellWord(calls)}`);
+    shim(bin, 'gate cli', `echo "hatchabot $*" >> ${shellWord(calls)}`);
+    symlinkSync(process.execPath, join(bin, 'node'));
+    shim(bin, 'uname', `echo ${o.platform ?? 'Linux'}`);
+    const path = fixtureToolPath(bin, ['bash', 'cat', 'date', 'dirname', 'env', 'grep', 'head', 'od', 'rm',
+      'sed', 'seq', 'tail', 'touch', 'tr', 'wc']);
+    const spawnSync = fixtureLauncher(root, home, path);
+    const run = (extra: Record<string, string> = {}) => spawnSync('bash', [sandboxedScript(join(app, 'scripts', 'candidate-gate.sh')), 'hatchabot-runtime:made-up'], {
+      cwd: elsewhere, encoding: 'utf8', timeout: 60_000, env: scriptEnv(home, path, { TMPDIR: home, HATCHABOT_CLI: join(bin, 'gate cli'), ...extra }),
+    });
+    const docker = () => (existsSync(calls) ? readFileSync(calls, 'utf8') : '').split('\n').filter((l) => l.startsWith('docker '));
+    const settings = () => readFileSync(join(root, 'settings.log'), 'utf8').split('\n')[0];
+    const cli = () => (existsSync(calls) ? readFileSync(calls, 'utf8') : '').split('\n').filter((l) => l.startsWith('hatchabot '));
+    return { run, docker, settings, config, cli, bin, app, home };
+  }
+
+  it.each(['gate cli', 'hatchabot'])('the context the service wrote down, with no CLI call before creation (%s)', (cli) => {
+    const parent = temp('hb-gate:temp-');
+    vi.stubEnv('TMPDIR', parent);
+    const g = gate({ record: 'made-up-engine' });
+    expect(g.bin).not.toContain(':');
+    expect(realpathSync(g.bin)).toBe(realpathSync(join(g.app, '..', 'bin')));
+    const r = g.run({ HATCHABOT_CLI: cli === 'hatchabot' ? cli : join(g.bin, cli) });
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('no such image');
+    expect(g.cli()).toEqual([]);
+    expect(g.docker()).toEqual(['docker image inspect (host= context=made-up-engine)', 'docker image inspect (host= context=made-up-engine)']);
+  });
+
+  it.each(['completed', 'missing container', 'provision failed', 'interrupted', 'list failed', 'no ID'])('uses the created ID after name reuse (%s)', (outcome) => {
+    const g = gate();
+    shim(g.bin, 'gate cli', `node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" >> "$HOME/cli-argv"
+case "$1" in
+  create) echo "$2" > "$HOME/created"
+    ${outcome === 'no ID' ? ':' : "echo 'created-id fixture-id'"}
+    printf 'creating "%s"…\\n' "$2"
+    ${outcome === 'provision failed' ? 'echo "provisioning failed: fixture" >&2; exit 1' : ''}
+    ${outcome === 'interrupted' ? `# Fill the pipe so the gate has read the ID before the signal.
+    for ((i=0; i<8192; i++)); do printf '%0256d\\n' 0; done
+    kill -TERM "$PPID"; exit 1` : ''}
+    echo '"renamed" is RUNNING.' ;;
+  list) ${outcome === 'list failed' ? 'exit 1' : ''}
+    # The replacement has the original name. After image try it is FAILED while the original rebuilds.
+    state=RUNNING
+    if [ -f "$HOME/rebuilding" ]; then state=PROVISIONING; rm "$HOME/rebuilding"; fi
+    printf '[{"name":"%s","id":"replacement","slug":"replacement","state":"FAILED"},{"name":"renamed","id":"fixture-id","slug":"fixture-slug","state":"%s"}]\\n' "$(cat "$HOME/created")" "$state" ;;
+  image) touch "$HOME/rebuilding"; echo rebuilding ;;
+  delete) [ "$#" = 3 ] && [ "$2" = fixture-id ] && [ "$3" = --yes ] ;;
+  *) exit 1 ;;
+esac`);
+    shim(g.bin, 'sleep', 'exit 0');
+    shim(g.bin, 'docker', `case "$1 $2" in
+  'image inspect') [[ "$*" == *openclaw-version* ]] && echo 2026.7.1 ;;
+  'ps --format') ${outcome === 'completed' ? 'printf "%s\\n" hatchabot-fixture-slug-other hatchabot-fixture-slug-fixture-' : 'exit 1'} ;;
+  'inspect '*) echo "$2" > "$HOME/inspected" ;;
+esac`);
+    copyFileSync('scripts/gateway-tool.cjs', join(g.app, 'scripts/gateway-tool.cjs'));
+    copyCoreLiveHelpers(g.app);
+    const r = g.run();
+    if (outcome === 'interrupted') expect(r.signal).toBe('SIGTERM');
+    else expect(r.status, r.stderr).toBe(1);
+    const calls: string[][] = readFileSync(join(g.home, 'cli-argv'), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
+    const name = readFileSync(join(g.home, 'created'), 'utf8').trim();
+    expect(name).toMatch(/^gate-/);
+    expect(calls[0]).toEqual(['create', name, '--print-id', '--no-telegram', '--timeout', '10', '--persona', expect.stringContaining('gate-test agent')]);
+    if (outcome === 'no ID') {
+      expect(r.stdout).toContain('create did not return an agent ID');
+      expect(calls).toHaveLength(1);
+      return;
+    }
+    expect(calls.filter(([command]) => command === 'delete')).toEqual([['delete', 'fixture-id', '--yes']]);
+    if (outcome === 'provision failed' || outcome === 'interrupted') {
+      expect(calls.map(([cmd]) => cmd)).toEqual(['create', 'delete']);
+    } else if (outcome === 'completed' || outcome === 'missing container') {
+      expect(calls).toContainEqual(['image', 'try', 'fixture-id', 'hatchabot-runtime:made-up']);
+      if (outcome === 'completed') {
+        expect(r.stdout).toContain('✓ pin it to the candidate and rebuild');
+        expect(readFileSync(join(g.home, 'inspected'), 'utf8').trim()).toBe('hatchabot-fixture-slug-fixture-');
+        expect(calls).toContainEqual(['ask', 'fixture-id', expect.stringContaining('PING-')]);
+        expect(calls).toContainEqual(['console', 'fixture-id', '--check']);
+      } else expect(r.stdout).toContain('no running container for fixture-slug');
+    }
+  });
+
+  it.each(['Linux', 'Darwin'] as const)('uses DOCKER_CONTEXT alone from .env ahead of the recorded context (%s)', (platform) => {
+    const context = platform === 'Darwin' ? 'made-up-${ENGINE:-other}' : 'made-up-other';
+    const named = gate({ platform, record: 'made-up-engine', dotenv: `DOCKER_CONTEXT=${context}\n` });
+    expect(named.run().status).toBe(1);
+    expect(named.docker()[0]).toBe('docker image inspect (host= context=made-up-other)');
+  });
+
+  it('the daemon .env in its folder names, or this shell\'s, over the record; a record whose context is gone is said, and the gate goes to the current one; with no service-env.sh beside it, as before', () => {
+    const host = gate({ record: 'made-up-engine', dotenv: 'DOCKER_HOST=unix:///made-up/engine.sock\n' });
+    expect(host.run().status).toBe(1);
+    expect(host.docker()[0]).toBe('docker image inspect (host=unix:///made-up/engine.sock context=current)');
+    const shell = gate({ record: 'made-up-engine' });
+    expect(shell.run({ DOCKER_CONTEXT: 'made-up-desktop' }).status).toBe(1);
+    expect(shell.docker()[0]).toBe('docker image inspect (host= context=made-up-desktop)');
+    const gone = gate({ record: 'made-up-gone' });
+    recordBoundedProbe(gone.bin);
+    const r = gone.run();
+    expect(readFileSync(join(gone.home, 'bounded-probes'), 'utf8')).toBe('made-up-gone\n');
+    expect(r.stderr).toContain('The docker context "made-up-gone" Hatchabot\'s service runs its agents on');
+    expect(gone.docker()[0]).toBe('docker image inspect (host= context=current)');
+    const alone = gate({ record: 'made-up-engine', serviceEnv: false });
+    expect(alone.run().status).toBe(1);
+    expect(alone.docker()[0]).toBe('docker image inspect (host= context=current)');
+  });
+
+  it.each(['Linux', 'Darwin'] as const)('the rest of the daemon settings .env gives the service, each one this shell does not set: a TLS daemon with its certificates, and the record\'s context looked for in .env\'s docker config (S14 review 1 #4, %s)', (platform) => {
+    // launchd sources .env with Bash. Its expansion distinguishes that reader from systemd's.
+    const host = platform === 'Darwin' ? 'tcp://${ENGINE:-127.0.0.1}:2376' : 'tcp://127.0.0.1:2376';
+    const tls = gate({ platform, dotenv: `DOCKER_HOST=${host}\nDOCKER_TLS_VERIFY=1\nDOCKER_CERT_PATH=/made-up/certs\n` });
+    expect(tls.run().status).toBe(1);
+    expect(tls.docker()[0]).toBe('docker image inspect (host=tcp://127.0.0.1:2376 context=current)');
+    expect(tls.settings()).toBe('tls=1 certs=/made-up/certs config=');
+    // The record names a context that only .env's DOCKER_CONFIG has: found there, not said gone.
+    const own = gate({ platform, record: 'made-up-configured' });
+    writeFileSync(join(own.config, '..', 'app', '.env'), `DOCKER_CONFIG=${platform === 'Darwin' ? shellWord(own.config) : own.config}\n`);
+    const r = own.run();
+    expect(r.stderr).not.toContain('made-up-configured" Hatchabot\'s service runs its agents on');
+    expect(own.docker()[0]).toBe('docker image inspect (host= context=made-up-configured)');
+    expect(own.settings()).toBe(`tls= certs= config=${own.config}`);
+    // Without it in .env, the record's context is not found, said, and the gate goes to the current one.
+    const probe = gate({ platform, record: 'made-up-configured' });
+    const unset = probe.run();
+    expect(unset.stderr).toContain('The docker context "made-up-configured" Hatchabot\'s service runs its agents on');
+    expect(probe.docker()[0]).toBe('docker image inspect (host= context=current)');
+    // Both named in .env: its DOCKER_HOST, as the service takes it.
+    const both = gate({ platform, dotenv: 'DOCKER_HOST=unix:///made-up/engine.sock\nDOCKER_CONTEXT=made-up-other\n' });
+    expect(both.run().status).toBe(1);
+    expect(both.docker()[0]).toBe('docker image inspect (host=unix:///made-up/engine.sock context=current)');
+    // This shell's own setting wins over .env's, per setting, as restore-drill.sh's export does.
+    const mine = gate({ platform, dotenv: 'DOCKER_HOST=tcp://127.0.0.1:2376\nDOCKER_TLS_VERIFY=1\nDOCKER_CERT_PATH=/made-up/certs\n' });
+    expect(mine.run({ DOCKER_CERT_PATH: '/made-up/my-certs' }).status).toBe(1);
+    expect(mine.settings()).toBe('tls=1 certs=/made-up/my-certs config=');
+  });
+});
+
+it.each([false, true])('the autonomous regression uses the spaced CLI to remove its task and agent (early exit %s)', (early) => {
+  const home = temp('hb-regress-'), bin = fixtureBin(home, dirs);
+  const path = fixtureToolPath(bin, ['bash', 'cat', 'date', 'grep', 'head', 'od', 'rm', 'sed', 'seq', 'tail', 'touch', 'tr']);
+  shim(bin, 'sleep', 'exit 0');
+  symlinkSync(process.execPath, join(bin, 'node'));
+  shim(bin, 'fixture cli', `echo "$*" >> "$HOME/calls"
+case "$1" in
+  create) echo "$2" > "$HOME/name"; ${early ? 'exit 1;' : ''} printf '"%s" is RUNNING.\\n' "$2" ;;
+  list) if [ -e "$HOME/deleted" ]; then echo '[]'; else printf '[{"name":"%s","state":"RUNNING"}]\\n' "$(cat "$HOME/name")"; fi ;;
+  ask) case "$3" in *PING-*) echo "$3" ;; *BANANA-*) echo "$3" | grep -o 'BANANA-[a-f0-9]*' > "$HOME/word" ;; *) cat "$HOME/word" ;; esac ;;
+  tasks) case "\${3:-}" in
+    add) touch "$HOME/task"; echo 'task "heartbeat" added'; echo "\${!#}" > "$HOME/beat" ;;
+    run) printf '{"status":"ok","summary":"%s","runAtMs":1}\\n' "$(cat "$HOME/beat")" ;;
+    runs) printf '[{"status":"ok","summary":"%s","runAtMs":30000}]\\n' "$(cat "$HOME/beat")" ;;
+    pause) touch "$HOME/paused" ;;
+    rm) [ "$4" = heartbeat ] && [ "$5" = --yes ] && rm "$HOME/task" ;;
+    --json) if [ -e "$HOME/task" ]; then echo '[{"name":"heartbeat"}]'; else echo '[]'; fi ;;
+    '') if [ -e "$HOME/paused" ]; then echo 'heartbeat off every 1m'; else echo 'heartbeat on every 1m'; fi ;;
+  esac ;;
+  delete) [ "$#" = 3 ] && [ "$2" = "$(cat "$HOME/name")" ] && [ "$3" = --yes ] && touch "$HOME/deleted" ;;
+esac`);
+  const cli = join(bin, 'fixture cli');
+  const script = join(home, 'regress-autonomous.sh');
+  copyFileSync('scripts/regress-autonomous.sh', script);
+  const spawnSync = fixtureLauncher(home, home, path);
+  const r = spawnSync('bash', [script], {
+    cwd: home, encoding: 'utf8', timeout: 20_000, env: scriptEnv(home, path, { TMPDIR: home, HATCHABOT_CLI: cli }),
+  });
+  expect(r.status, r.stdout + r.stderr).toBe(early ? 1 : 0);
+  expect(existsSync(join(home, 'deleted'))).toBe(true);
+  const name = readFileSync(join(home, 'name'), 'utf8').trim();
+  expect(readFileSync(join(home, 'calls'), 'utf8').split('\n')).toContain(`delete ${name} --yes`);
+});
+
 describe('scripts/migrate-rename-host.sh', () => {
-  it.each([false, true])('writes env files privately and bounds health requests (timeout=%s, HB-0623)', (timeout) => {
-    const root = temp('hb-migrate-');
-    const home = join(root, 'home'), bin = join(root, 'bin');
-    for (const d of [home, bin]) mkdirSync(d, { recursive: true });
-    const env = scriptEnv(home, `${bin}:/usr/bin:/bin`);
+  const tools = ['bash', 'chmod', 'cmp', 'cut', 'dirname', 'git', 'grep', 'ln', 'mkdir',
+    'mktemp', 'mv', 'rm', 'sed', 'seq', 'stat', 'touch', 'tr', 'wc'];
+
+  function migration(root: string, home: string, bin: string) {
+    const cwd = join(root, 'caller');
+    mkdirSync(cwd);
+    const parent = dirname(root);
+    let ceiling = parent;
+    if (parent.includes(':')) {
+      // Git splits its ceilings on colons, then canonicalizes each entry.
+      const alias = mkdtempSync('/tmp/hb-ceiling-'); dirs.push(alias);
+      ceiling = join(alias, 'parent');
+      symlinkSync(parent, ceiling);
+    }
+    const path = fixtureToolPath(bin, tools);
+    const spawnSync = fixtureLauncher(root, home, path);
+    const env = scriptEnv(home, path, {
+      TMPDIR: home, GIT_ALLOW_PROTOCOL: 'file', GIT_CEILING_DIRECTORIES: ceiling,
+    });
+    const git = (cwd: string, ...args: string[]) => {
+      const result = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+      expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+      return result.stdout;
+    };
+    git(root, 'init', '-q', '-b', 'fixture');
+    expect(lstatSync(join(root, '.git')).isDirectory()).toBe(true);
+    expect(env.GIT_ALLOW_PROTOCOL).toBe('file');
+    expect(env.GIT_CEILING_DIRECTORIES!.split(':')).toEqual([ceiling]);
+    expect(realpathSync(ceiling)).toBe(realpathSync(parent));
+    expect(git(cwd, 'rev-parse', '--show-toplevel').trimEnd()).toBe(realpathSync(root));
+    const migrationScript = join(root, 'migrate-rename-host.sh');
+    copyFileSync('scripts/migrate-rename-host.sh', migrationScript);
+    copyFileSync('scripts/service-env.sh', join(root, 'service-env.sh'));
     // The new release, at a tag, in a local origin.
     const src = join(root, 'src'); mkdirSync(join(src, 'deploy'), { recursive: true });
     writeFileSync(join(src, 'package.json'), '{"name":"x","version":"1.1.0"}\n');
     copyFileSync('deploy/hatchabot.service', join(src, 'deploy/hatchabot.service'));
-    const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     git(src, 'init', '-q', '-b', 'main'); git(src, 'add', '-A'); git(src, 'commit', '-q', '-m', 'v1'); git(src, 'tag', 'v1.1.0');
+    return { spawnSync, cwd, env, src, git, migrationScript };
+  }
+
+  it.each([false, true])('writes env files privately and bounds health requests (timeout=%s, HB-0623)', (timeout) => {
+    const root = temp('hb-migrate-');
+    const home = join(root, "home's $HOME-$(exit 3)-$$"), bin = fixtureBin(root, dirs);
+    mkdirSync(home);
+    const { spawnSync, cwd, env, src, migrationScript } = migration(root, home, bin);
     // The old AgentClaw install.
     const old = join(home, 'agentclaw'); mkdirSync(join(old, 'data'), { recursive: true });
     writeFileSync(join(old, '.env'), 'AGENTCLAW_SECRET_KEY=made-up-key\nPORT=8080\n');
@@ -100,12 +386,20 @@ describe('scripts/migrate-rename-host.sh', () => {
     shim(bin, 'sleep', 'exit 0');
     symlinkSync(process.execPath, join(bin, 'node'));
     // chmod notes each file's mode as it was BEFORE the chmod.
-    shim(bin, 'chmod', `for a in "$@"; do [ -f "$a" ] && echo "$a $(stat -c %a "$a")" >> ${JSON.stringify(modes)}; done\nexec /bin/chmod "$@"`);
-    const r = spawnSync('bash', ['-c', 'umask 022; exec bash "$@"', '_', 'scripts/migrate-rename-host.sh', 'v1.1.0', '--yes', '--old', old], {
-      encoding: 'utf8', timeout: 60_000, env: { ...env, HATCHABOT_REPO: src },
+    shim(bin, 'chmod', `for a in "$@"; do [ -f "$a" ] && echo "$a $(stat -c %a "$a")" >> ${shellWord(modes)}; done\nexec /bin/chmod "$@"`);
+    const r = spawnSync('bash', ['-c', 'umask 022; exec bash "$@"', '_', migrationScript, 'v1.1.0', '--yes', '--old', old], {
+      cwd, encoding: 'utf8', timeout: 60_000, env: { ...env, HATCHABOT_REPO: src },
     });
     expect(r.status, r.stdout + r.stderr).toBe(timeout ? 1 : 0);
     const install = join(home, 'hatchabot-prod');
+    const cliBin = join(install, 'node_modules', '.bin');
+    mkdirSync(cliBin, { recursive: true });
+    shim(cliBin, 'tsx', 'printf "%s\\n" "$PWD" "$@"');
+    const launch = spawnSync(join(home, '.local/bin/hatchabot'), ['one argument', '$HOME'], {
+      cwd: home, env, encoding: 'utf8',
+    });
+    expect(launch.status, launch.stderr).toBe(0);
+    expect(launch.stdout.trimEnd().split('\n')).toEqual([install, 'src/cli.ts', 'one argument', '$HOME']);
     const unit = readFileSync(join(home, '.config/systemd/user/hatchabot.service'), 'utf8');
     expect(unit.split('\n')).toContain(`WorkingDirectory=${install}`);
     expect(unit.split('\n')).toContain(`ExecStart="${install}/scripts/with-docker.sh" node --import ./node_modules/tsx/dist/loader.mjs src/index.ts`);
@@ -128,31 +422,26 @@ describe('scripts/migrate-rename-host.sh', () => {
    */
   function legacy(systemctl = 'case "$*" in *"show -p ActiveState"*) echo inactive ;; esac\nexit 0', oldEnv = 'AGENTCLAW_SECRET_KEY=made-up-old-key\nPORT=8080\n') {
     const root = temp('hb-migrate-');
-    const home = join(root, 'home'), bin = join(root, 'bin');
-    for (const d of [home, bin]) mkdirSync(d, { recursive: true });
-    const env = scriptEnv(home, `${bin}:/usr/bin:/bin`);
-    const src = join(root, 'src'); mkdirSync(join(src, 'deploy'), { recursive: true });
-    writeFileSync(join(src, 'package.json'), '{"name":"x","version":"1.1.0"}\n');
-    copyFileSync('deploy/hatchabot.service', join(src, 'deploy/hatchabot.service'));
-    const git = (cwd: string, ...a: string[]) => execFileSync('git', a, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    git(src, 'init', '-q', '-b', 'main'); git(src, 'add', '-A'); git(src, 'commit', '-q', '-m', 'v1'); git(src, 'tag', 'v1.1.0');
+    const home = join(root, 'home'), bin = fixtureBin(root, dirs);
+    mkdirSync(home);
+    const { spawnSync, cwd, env, src, git, migrationScript } = migration(root, home, bin);
     const old = join(home, 'agentclaw'); mkdirSync(join(old, 'data'), { recursive: true });
     writeFileSync(join(old, '.env'), oldEnv);
     writeFileSync(join(old, 'data', 'agentclaw.sqlite'), 'old-db');
     writeFileSync(join(old, 'data', 'agentclaw.sqlite-wal'), 'old-wal');
     const calls = join(root, 'calls.log');
-    shim(bin, 'systemctl', `echo "systemctl $*" >> ${JSON.stringify(calls)}\n${systemctl}`);
-    for (const t of ['docker', 'npm']) shim(bin, t, `echo "${t} $*" >> ${JSON.stringify(calls)}`);
+    shim(bin, 'systemctl', `echo "systemctl $*" >> ${shellWord(calls)}\n${systemctl}`);
+    for (const t of ['docker', 'npm']) shim(bin, t, `echo "${t} $*" >> ${shellWord(calls)}`);
     shim(bin, 'uname', 'echo Linux');
     // The new service answers unless `down` is there (a connection refused).
     const down = join(root, 'down');
-    shim(bin, 'curl', `[ -e ${JSON.stringify(down)} ] && exit 7\necho 'HATCHABOT_VERSION="1.1.0"'`);
+    shim(bin, 'curl', `[ -e ${shellWord(down)} ] && exit 7\necho 'HATCHABOT_VERSION="1.1.0"'`);
     shim(bin, 'sleep', 'exit 0');
     symlinkSync(process.execPath, join(bin, 'node'));
     const serving = (yes: boolean) => (yes ? rmSync(down, { force: true }) : writeFileSync(down, ''));
-    const run = () => spawnSync('bash', ['scripts/migrate-rename-host.sh', 'v1.1.0', '--yes', '--old', old], { encoding: 'utf8', timeout: 60_000, env: { ...env, HATCHABOT_REPO: src } });
+    const run = (extra: Record<string, string> = {}) => spawnSync('bash', [migrationScript, 'v1.1.0', '--yes', '--old', old], { cwd, encoding: 'utf8', timeout: 60_000, env: { ...env, ...extra, HATCHABOT_REPO: src } });
     const called = () => (existsSync(calls) ? readFileSync(calls, 'utf8') : '');
-    return { home, old, src, run, called, git, serving };
+    return { home, old, src, bin, calls, run, called, git, serving };
   }
 
   it('a control plane still running after the stop: nothing is moved and the new service is not started (HB-1072)', () => {
@@ -188,7 +477,7 @@ exit 0`);
     expect(existsSync(join(t.home, 'hatchabot-data'))).toBe(false);
     expect(existsSync(join(t.home, 'hatchabot-prod'))).toBe(false);
     // Asked, and nothing else: no tag, no package, no stop.
-    expect(t.called().split('\n').filter(Boolean).every((l) => l.startsWith('systemctl --user show -p ActiveState'))).toBe(true);
+    expect(t.called().trimEnd().split('\n')).toEqual(['systemctl --user show -p ActiveState --value agentclaw.service']);
     expect(r.stdout).not.toContain('systemctl --user start'); // nothing was stopped, so nothing to start again
   });
 
@@ -235,7 +524,7 @@ exit 0`);
     const units = join(t.home, '.config', 'systemd', 'user'); mkdirSync(units, { recursive: true });
     writeFileSync(join(units, 'agentclaw-mgmt-bot.service'), '[Service]\n');
     // The rename of the finished .env fails, as on a disk that just filled.
-    const bin = join(t.home, '..', 'bin');
+    const bin = t.bin;
     shim(bin, 'mv', 'case "$*" in */hatchabot-prod/.env) echo "mv: cannot move: No space left on device" >&2; exit 1 ;; esac\nexec /bin/mv "$@"');
     const r = t.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
@@ -295,7 +584,7 @@ esac
 exit 0`, (bin: string) => shim(bin, 'mv', 'case "$*" in */hatchabot-prod/.env) echo "mv: cannot move: No space left on device" >&2; exit 1 ;; esac\nexec /bin/mv "$@"')],
   ])('a run that ends before it moved the database or started anything, %s: AgentClaw may start again (review of HB-1237)', (_what, systemctl, prepare) => {
     const t = legacy(systemctl);
-    prepare(join(t.home, '..', 'bin'));
+    prepare(t.bin);
     const r = t.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(readFileSync(join(t.old, 'data', 'agentclaw.sqlite'), 'utf8')).toBe('old-db');
@@ -309,7 +598,7 @@ exit 0`, (bin: string) => shim(bin, 'mv', 'case "$*" in */hatchabot-prod/.env) e
   *"show -p ActiveState"*) echo inactive ;;
 esac
 exit 0`);
-    shim(join(t.home, '..', 'bin'), 'ln', 'case "$*" in *agentclaw.sqlite) echo "ln: failed to create symbolic link: Input/output error" >&2; exit 1 ;; esac\nexec /bin/ln "$@"');
+    shim(t.bin, 'ln', 'case "$*" in *agentclaw.sqlite) echo "ln: failed to create symbolic link: Input/output error" >&2; exit 1 ;; esac\nexec /bin/ln "$@"');
     const r = t.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
     const moved = join(t.home, 'hatchabot-data', 'hatchabot.sqlite'), old = join(t.old, 'data', 'agentclaw.sqlite');
@@ -319,7 +608,7 @@ exit 0`);
     expect(r.stdout.indexOf('its old path does not lead there')).toBeLessThan(r.stdout.indexOf('systemctl --user start agentclaw.service'));
     // Linked as it says, a run again passes its checks and goes on.
     symlinkSync(moved, old);
-    rmSync(join(t.home, '..', 'bin', 'ln'));
+    rmSync(join(t.bin, 'ln'));
     const again = t.run();
     expect(again.status, again.stdout + again.stderr).toBe(0);
     expect(readFileSync(moved, 'utf8')).toBe('old-db');
@@ -331,7 +620,7 @@ exit 0`);
     mkdirSync(join(oldB, '2026-10-01'), { recursive: true });
     writeFileSync(join(oldB, '2026-10-01', 'made-up.tgz'), 'set');
     // The link at the old path cannot be made, however it is made: a disk that just failed.
-    const bin = join(t.home, '..', 'bin');
+    const bin = t.bin;
     for (const tool of ['ln', 'mv']) shim(bin, tool, `case "\${@: -1}" in */agentclaw-backups) echo "${tool}: Input/output error" >&2; exit 1 ;; esac\nexec /bin/${tool} "$@"`);
     const r = t.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
@@ -351,6 +640,7 @@ exit 0`);
     const r = t.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stdout).toMatch(/systemd could not be asked whether agentclaw\.service is running/);
+    expect(t.called().trimEnd().split('\n')).toEqual(['systemctl --user show -p ActiveState --value agentclaw.service']);
     expect(readFileSync(join(t.old, 'data', 'agentclaw.sqlite'), 'utf8')).toBe('old-db');
   });
 
@@ -450,6 +740,57 @@ exit 0`);
     expect(r.stdout).toContain(`If it is this install's, from an earlier run, move it aside (mv ${prod}/.env ${prod}/.env.before) and run this again.`);
     expect(readFileSync(join(prod, '.env'), 'utf8')).toBe('HATCHABOT_SECRET_KEY=made-up-other-key\nPORT=9090\n');
     expect(t.called()).toBe('');
+  });
+
+  describe('its image tags go to the Docker the agents run on, as the old service had it, never this shell\'s (HB-1734)', () => {
+    /** The legacy install, its docker client naming the daemon each call goes to; `made-up-engine` is a context it has. */
+    function onDocker(oldEnv: string) {
+      const t = legacy(undefined, `AGENTCLAW_SECRET_KEY=made-up-old-key\nPORT=8080\n${oldEnv}`);
+      shim(t.bin, 'docker', `to="host=\${DOCKER_HOST:-} context=\${DOCKER_CONTEXT:-current}"
+if [ "$1 $2" = 'context inspect' ]; then [ "$5" = made-up-engine ] && { echo made-up-engine; exit 0; }; echo "context \\"$5\\": context not found: fixture" >&2; exit 1; fi
+echo "docker $1 ($to)" >> ${shellWord(t.calls)}
+[ "$1" = images ] && echo 2026.7.1
+# No hatchabot-runtime tag yet: the step makes it.
+[ "$1" = image ] && exit 1
+exit 0`);
+      return t;
+    }
+    const shell = { DOCKER_HOST: 'unix:///made-up/desktop.sock', DOCKER_CONTEXT: 'made-up-desktop' };
+
+    it('the daemon settings its .env names, not this shell\'s', () => {
+      const t = onDocker('DOCKER_CONTEXT=made-up-engine\n');
+      const r = t.run(shell);
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(t.called().split('\n').filter((l) => l.startsWith('docker '))).toEqual(['docker images (host= context=made-up-engine)', 'docker image (host= context=made-up-engine)', 'docker tag (host= context=made-up-engine)']);
+    });
+
+    it('none in its .env: the docker CLI\'s current context, which the old service followed, not this shell\'s settings; or the context a Hatchabot start wrote down beside its database', () => {
+      const t = onDocker('');
+      expect(t.run(shell).status).toBe(0);
+      expect(t.called().split('\n').filter((l) => l.startsWith('docker '))).toEqual(['docker images (host= context=current)', 'docker image (host= context=current)', 'docker tag (host= context=current)']);
+      const recorded = onDocker('');
+      writeFileSync(join(recorded.old, 'data', 'agentclaw.sqlite.docker-context'), 'made-up-engine\n');
+      recordBoundedProbe(recorded.bin);
+      const r = recorded.run(shell);
+      expect(readFileSync(join(recorded.home, 'bounded-probes'), 'utf8')).toBe('made-up-engine\n');
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(recorded.called().split('\n').filter((l) => l.startsWith('docker '))).toEqual(['docker images (host= context=made-up-engine)', 'docker image (host= context=made-up-engine)', 'docker tag (host= context=made-up-engine)']);
+    });
+
+    it('run again after its database moved, the old path a link to it: the context the new service\'s start wrote down beside the database where it is now (S14 review 1 #5)', () => {
+      const t = onDocker('');
+      const first = t.run(shell);
+      expect(first.status, first.stdout + first.stderr).toBe(0);
+      const moved = join(t.home, 'hatchabot-data', 'hatchabot.sqlite');
+      expect(lstatSync(join(t.old, 'data', 'agentclaw.sqlite')).isSymbolicLink()).toBe(true);
+      expect(realpathSync(join(t.old, 'data', 'agentclaw.sqlite'))).toBe(realpathSync(moved));
+      // Hatchabot's service has started since, on its context, and wrote it down beside the database it opens.
+      writeFileSync(`${moved}.docker-context`, 'made-up-engine\n');
+      rmSync(t.calls, { force: true });
+      const again = t.run(shell);
+      expect(again.status, again.stdout + again.stderr).toBe(0);
+      expect(t.called().split('\n').filter((l) => l.startsWith('docker '))).toEqual(['docker images (host= context=made-up-engine)', 'docker image (host= context=made-up-engine)', 'docker tag (host= context=made-up-engine)']);
+    });
   });
 
   it('running it again after it finished is still fine: what is there is its own (HB-1073)', () => {

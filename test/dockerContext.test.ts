@@ -411,6 +411,35 @@ it('a start that pinned nothing pins once the client names a context, into its o
   expect(docker.asked()).toHaveLength(3);
 });
 
+it('a start that pinned nothing, its record\'s context missing and the client naming no current one, looks for the record\'s first at each later ask: back, it is pinned there, not on a context made current meanwhile; the missing record is said once (HB-1734)', async () => {
+  const docker = contexts(['desktop-linux']);
+  const record = contextRecordPath(join(docker.dir, 'fixture.sqlite'));
+  writeFileSync(record, 'colima\n# made by the last start\n');
+  const said = log();
+  let pin!: Awaited<ReturnType<typeof pinDockerContext>>;
+  await withServiceSettings(async () => {
+    pin = await pinDockerContext(docker.env, said, { record });
+    expect(pin.context()).toBeUndefined();
+    // Asked again, around a read, while neither is there: the client's own refusal.
+    expect(await pin.pin()).toBe('refused');
+  });
+  const error = 'context "colima": context not found: fixture';
+  expect(said.warn.mock.calls.filter(([, e]) => e === 'docker.context_recorded_missing')).toEqual([[{ record, context: 'colima', error }, 'docker.context_recorded_missing']]);
+  // Colima started, and Docker Desktop made its context current meanwhile: the record's is the one pinned.
+  docker.has('desktop-linux', 'colima');
+  docker.use('desktop-linux');
+  expect(await pin.pin()).toBe('held');
+  expect(pin.context()).toBe('colima');
+  expect(pin.env.DOCKER_CONTEXT).toBe('colima');
+  expect(said.info).toHaveBeenCalledExactlyOnceWith({ context: 'colima', recorded: true, late: true }, 'docker.context_pinned');
+  expect(said.warn).toHaveBeenCalledWith({ context: 'colima', current: 'desktop-linux' }, 'docker.context_kept');
+  // The record as it was: no other context written over it.
+  expect(readFileSync(record, 'utf8')).toBe('colima\n# made by the last start\n');
+  // A read on it that does not answer later is not a reason to look for a missing one: none is.
+  expect(await pin.pin({ unanswered: 'made-up: no answer' })).toBe('held');
+  expect(pin.context()).toBe('colima');
+});
+
 it('a client that does not answer is killed at the time limit, even one that ignores SIGTERM, and nothing is pinned: a hung client never holds the boot (HB-1724)', async () => {
   const dir = tmp();
   // Ignored across exec: only SIGKILL ends it.

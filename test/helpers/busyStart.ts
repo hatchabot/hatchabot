@@ -1,5 +1,6 @@
-import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { readerHome, readerOptions, shellWord } from './scriptEnv.js';
+import childProcess from 'node:child_process';
+import { existsSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 
 /**
  * For the tests of the health waits of scripts/restart.sh and
@@ -14,7 +15,15 @@ export const LIVE_PID = process.pid;
 export const OTHER_LIVE_PID = process.ppid;
 
 /** A process that was and is gone: a child that has ended. */
-export const gonePid = (): number => spawnSync(process.execPath, ['-e', '0']).pid!;
+export function gonePid(): number {
+  const home = readerHome('hb-ended-process-');
+  try {
+    const child = childProcess.spawnSync(process.execPath, ['-e', '0'], readerOptions(home));
+    if (child.error) throw child.error;
+    if (child.status !== 0) throw new Error(`PID probe exited with ${child.status}: ${child.stderr}`);
+    return child.pid;
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
 
 /** The marker a start writes, made up: its pid, and what it does. */
 export const markerText = (pid: number, doing = 'copying the database before schema step 9'): string =>
@@ -36,7 +45,7 @@ export function writeMarker(db: string, pid: number, beforeBoot = false): string
  * two, with nothing real asleep. Real time moves the clock too.
  */
 export function clockedSleep(clock: string): Record<string, string> {
-  return { 'BASH_FUNC_sleep%%': `() { echo "$SECONDS" >> ${JSON.stringify(clock)}; SECONDS=$((SECONDS + \${1%%.*})); }` };
+  return { 'BASH_FUNC_sleep%%': `() { echo "$SECONDS" >> ${shellWord(clock)}; SECONDS=$((SECONDS + \${1%%.*})); }` };
 }
 
 /**
@@ -61,11 +70,11 @@ export interface MarkerChange { at: number; pid: number; gone?: boolean; doing?:
  */
 export function busyCurl(o: { count: string; db: string; changes: MarkerChange[]; up: number; answer: string }): string {
   const changes = o.changes.map((c) => {
-    const f = JSON.stringify(`${o.db}.schema-work.${c.pid}`);
-    const act = c.gone ? `rm -f ${f}` : `printf %b ${JSON.stringify(markerText(c.pid, c.doing))} > ${f}`;
+    const f = shellWord(`${o.db}.schema-work.${c.pid}`);
+    const act = c.gone ? `rm -f ${f}` : `printf %s ${shellWord(markerText(c.pid, c.doing))} > ${f}`;
     return `if [ "$n" = ${c.at} ]; then ${act}; fi\n`;
   }).join('');
-  return `n=$(cat ${JSON.stringify(o.count)} 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > ${JSON.stringify(o.count)}
+  return `n=$(cat ${shellWord(o.count)} 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > ${shellWord(o.count)}
 ${changes}if [ "$n" -ge ${o.up} ]; then ${o.answer}; exit 0; fi
 exit 7
 `;

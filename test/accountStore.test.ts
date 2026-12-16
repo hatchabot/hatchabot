@@ -123,7 +123,7 @@ type Factors = Pick<AccountStore, 'listSecondFactors' | 'secondFactorGeneration'
   | 'deleteSecondFactors' | 'confirmSecondFactor' | 'advanceTotpStep' | 'touchPasskey' | 'spendBackupCode' | 'replaceBackupCodes'>;
 type Security = Pick<AccountStore, 'recordSecurity' | 'markSecurityNoticeSeen' | 'bumpSessionEpoch'
   | 'revokePersonalCliTokens' | 'forgetDevices' | 'spendSigninNonce'>;
-type LocalSupport = Pick<Store, 'transact' | 'adoptLocalOwnerData' | 'listCliTokens' | 'revokeCliToken'>;
+type LocalSupport = Pick<Store, 'adoption' | 'transact' | 'adoptLocalOwnerData' | 'listCliTokens' | 'revokeCliToken'>;
 type LocalWarn = (detail: object, msg: string) => void;
 
 it('the sign-in builder and services receive exactly their account operations and supporting dependencies', () => {
@@ -137,9 +137,9 @@ it('the sign-in builder and services receive exactly their account operations an
 
 type Family = Pick<AccountStore, 'assertAccountsModeSupported' | 'listLocalAccounts' | 'countLocalAccounts' | 'deleteLocalAccount'
   | 'insertLocalAccount' | 'recordAccount' | 'setLocalAccountRecovery'>;
-type FamilySupport = Pick<Store, 'localAccountNeverUsed' | 'transact' | 'adoptLocalOwnerData'>;
+type FamilySupport = Pick<Store, 'adoption' | 'localAccountNeverUsed' | 'transact' | 'adoptLocalOwnerData'>;
 type Recovery = Pick<AccountStore, 'localAccountByUsername' | 'setLocalAccountClaim'>;
-type RecoverySupport = Pick<Store, 'knownChannelUserId' | 'identityOfUserAnywhere' | 'machineOwners' | 'isMachineOwner'
+type RecoverySupport = { adoptionRecovery: Pick<Store['adoptionRecovery'], 'confirm' | 'pending' | 'forDelivery'> } & Pick<Store, 'knownChannelUserId' | 'identityOfUserAnywhere' | 'machineOwners' | 'isMachineOwner'
   | 'listAllActiveAgents' | 'listAllowedChannelUserIds' | 'getChannelForAgent'>;
 type Directory = Pick<AccountStore, 'listAccounts' | 'listRelatedAccounts'>;
 type Roster = Pick<Store, 'listAllActiveAgents' | 'listMemberships' | 'machineOwners'>;
@@ -180,7 +180,8 @@ it('the accounts builder wires feature storage separately from its services’ c
   expectTypeOf<Shape<Parameters<typeof createAccounts>[0]>>().toEqualTypeOf<Shape<Builder>>();
 });
 
-it('every account store operation serves one of the account services', () => {
-  type Used = keyof Local | keyof Factors | keyof Security | keyof Family | keyof Recovery | keyof Directory;
+it('every account store operation serves an account service or checks a bearer at handover', () => {
+  type Admission = Pick<AccountStore, 'hasPersonalCliToken' | 'resolveCliToken'>;
+  type Used = keyof Local | keyof Factors | keyof Security | keyof Family | keyof Recovery | keyof Directory | keyof Admission;
   expectTypeOf<keyof AccountStore>().toEqualTypeOf<Used>();
 });

@@ -1,6 +1,9 @@
+import { redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
+import { normalizeHealth } from '../../openclaw/capabilityProbe.cjs';
+import { gatewayHealthArgv } from '../../openclaw/capabilityRead.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import type { Agent } from '../../domain/types.js';
+import type { Agent, AgentHealth } from '../../domain/types.js';
 
 /**
  * A live health probe of an agent's own OpenClaw gateway, via `health --json`.
@@ -121,7 +124,7 @@ export async function doctorLint(
       findings: kept.slice(0, LINT_SHOWN).map((f) => ({
         checkId: String(f.checkId ?? ''),
         severity: String(f.severity ?? 'warning'),
-        message: String(f.message ?? '').slice(0, 300),
+        message: redactConsoleIdentities(String(f.message ?? '')).slice(0, 300),
       })),
       mutedCount: all.length - kept.length,
       omittedCount: Math.max(0, kept.length - LINT_SHOWN),
@@ -132,25 +135,7 @@ export async function doctorLint(
   }
 }
 
-export interface AgentHealth {
-  reachable: boolean;
-  status: 'healthy' | 'degraded' | 'unreachable';
-  ok?: boolean;
-  eventLoop?: { degraded: boolean; reasons: string[] };
-  telegram?: {
-    connected: boolean;
-    running: boolean;
-    lastError: string | null;
-    reconnectAttempts: number;
-    lastEventAt?: number;
-    lastInboundAt?: number;
-    lastOutboundAt?: number;
-  };
-  pluginErrors?: string[];
-  /** Discord or Slack reporting itself not connected (Telegram has its own block above). */
-  disconnected?: Array<'discord' | 'slack'>;
-  checkedAt?: number;
-}
+export type { AgentHealth } from '../../domain/types.js';
 
 /**
  * When the agent's AI source last answered it, and whether it has refused
@@ -194,60 +179,7 @@ export async function agentHealth(
   provider: RuntimeProvider,
   runtimeRef: string,
 ): Promise<AgentHealth> {
-  // Bound the wait: a hung gateway would otherwise block on the CLI's 10s
-  // default. A non-zero exit (or unparseable output) means it isn't answering.
-  const res = await provider.exec(runtimeRef, ['health', '--json', '--timeout', '8000']);
-  if (res.code !== 0) return { reachable: false, status: 'unreachable' };
-  let h: Record<string, any>;
-  try {
-    h = JSON.parse(res.stdout);
-  } catch {
-    return { reachable: false, status: 'unreachable' };
-  }
-  // A report is an object; anything else is not a gateway answering.
-  if (!h || typeof h !== 'object' || Array.isArray(h)) return { reachable: false, status: 'unreachable' };
-
-  const tg = h.channels?.telegram;
-  const telegram = tg
-    ? {
-        connected: !!tg.connected,
-        running: !!tg.running,
-        lastError: typeof tg.lastError === 'string' ? tg.lastError : null,
-        reconnectAttempts: typeof tg.reconnectAttempts === 'number' ? tg.reconnectAttempts : 0,
-        lastEventAt: typeof tg.lastEventAt === 'number' ? tg.lastEventAt : undefined,
-        lastInboundAt: typeof tg.lastInboundAt === 'number' ? tg.lastInboundAt : undefined,
-        lastOutboundAt: typeof tg.lastOutboundAt === 'number' ? tg.lastOutboundAt : undefined,
-      }
-    : undefined;
-  const eventLoop = h.eventLoop
-    ? { degraded: !!h.eventLoop.degraded, reasons: Array.isArray(h.eventLoop.reasons) ? h.eventLoop.reasons.map(String) : [] }
-    : undefined;
-  const pluginErrors = Array.isArray(h.plugins?.errors) ? h.plugins.errors.map(String) : [];
-  // Discord and Slack count too: a bot that lost its connection read healthy (review,
-  // 2026-10-22). Only a stated `connected: false`; a report without it says nothing.
-  const disconnected = (['discord', 'slack'] as const).filter((k) => h.channels?.[k] && typeof h.channels[k] === 'object' && h.channels[k].connected === false);
-
-  // Healthy needs evidence: its own verdict, or the event loop or channels
-  // it reports on. An empty answer ({}) said nothing, and read as healthy (#113).
-  const evidence = typeof h.ok === 'boolean' || !!eventLoop || (!!h.channels && typeof h.channels === 'object');
-  const degraded =
-    !evidence ||
-    h.ok === false ||
-    !!eventLoop?.degraded ||
-    (telegram ? !telegram.connected : false) ||
-    disconnected.length > 0 ||
-    pluginErrors.length > 0;
-
-  return {
-    reachable: true,
-    status: degraded ? 'degraded' : 'healthy',
-    // Only echo the gateway's self-report when it actually made one — coercing a
-    // missing value to false produced a contradictory {status:'healthy', ok:false}.
-    ok: typeof h.ok === 'boolean' ? h.ok : undefined,
-    eventLoop,
-    telegram,
-    pluginErrors,
-    ...(disconnected.length ? { disconnected } : {}),
-    checkedAt: typeof h.ts === 'number' ? h.ts : undefined,
-  };
+  const res = await provider.exec(runtimeRef, gatewayHealthArgv());
+  try { return normalizeHealth(res.code === 0 ? JSON.parse(res.stdout) : undefined); }
+  catch { return normalizeHealth(undefined); }
 }

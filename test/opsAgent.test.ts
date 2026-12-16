@@ -186,7 +186,7 @@ describe('its door: reads run, changes only become proposals', () => {
     const door = w.routes.opsDoor.handlers;
     const now = Date.now();
     for (let i = 0; i < 19; i++) {
-      w.store.putMgmtProposal({ id: `c_open${i}`, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'run_backup',
+      w.store.mgmtCards.putMgmtProposal({ id: `c_open${i}`, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'run_backup',
         resolved: { rest: { call: { method: 'POST', path: '/v1/backups/run', body: {} }, card: 'Back up' } },
         summary: 'Back up', createdAtMs: now, expiresAtMs: now + 3600_000, status: 'pending', source: 'agent' } as any);
     }
@@ -208,6 +208,26 @@ describe('its door: reads run, changes only become proposals', () => {
     const third = (await call()).result;
     expect(third).toMatchObject({ isError: true, content: [{ text: 'There are already 20 proposals waiting for the owner. Ask them to confirm or cancel some first.' }] });
     expect(await pending()).toBe(20);
+  });
+
+  it("a card another process files after the door's counts, as this one is written, is counted in the filing's own insert: this one is turned away in the same words, and twenty wait (HB-1762)", async () => {
+    const { door, store, f } = await ready();
+    const now = Date.now();
+    const put = (id: string) => store.mgmtCards.putMgmtProposal({ id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'run_backup',
+      resolved: { rest: { call: { method: 'POST', path: '/v1/backups/run', body: {} }, card: 'Back up' } },
+      summary: 'Back up', createdAtMs: now, expiresAtMs: now + 3600_000, status: 'pending', source: 'agent' } as any);
+    for (let i = 0; i < 19; i++) put(`c_open${i}`);
+    // Both of the door's counts saw 19; the other process's card lands just before this one's insert.
+    const file = store.mgmtCards.fileMgmtProposal.bind(store.mgmtCards);
+    const filing = vi.spyOn(store.mgmtCards, 'fileMgmtProposal').mockImplementationOnce((rec, cap, nowMs) => { put('c_elsewhere'); return file(rec, cap, nowMs); });
+    try {
+      const out = (await door.mcp('key-123', rpc('tools/call', { name: 'stop_agent', arguments: { agent: 'Recipe Box' } }))) as any;
+      expect(filing).toHaveBeenCalledTimes(1);
+      expect(out.result).toMatchObject({ isError: true, content: [{ text: 'There are already 20 proposals waiting for the owner. Ask them to confirm or cancel some first.' }] });
+    } finally { filing.mockRestore(); }
+    const list = (await f.inject({ method: 'GET', url: '/v1/proposals', headers: H })).json();
+    expect(list.pending).toHaveLength(20);
+    expect(list.pending.map((p: { confirmId: string }) => p.confirmId)).toContain('c_elsewhere');
   });
 
   it('cannot reach another owner’s agent even by id', async () => {

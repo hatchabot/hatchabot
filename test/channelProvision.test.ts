@@ -20,7 +20,7 @@ async function setup(imageChannels: string[] = ['slack', 'discord']) {
   const deps = { store, secrets, provider, channel: {} as ChannelProvisioner, sleep: async () => {} };
   const agent = createAgentRecord(store, { ownerId: 'o', name: 'Tax', aiProfileId: 'p1', hostId: 'h1' });
   store.setAgentWebOnly(agent.id, true);
-  await secrets.put(`channel/${agent.id}/slack`, JSON.stringify({ botToken: 'xoxb-1', appToken: 'xapp-1' }));
+  await secrets.put(`channel/${agent.id}/slack`, JSON.stringify({ botToken: 'made-up-bot-1', appToken: 'made-up-app-1' }));
   store.insertChannel({ id: 'cs', agentId: agent.id, kind: 'slack', accountId: 'U0BOT', secretRef: `channel/${agent.id}/slack`, deepLink: 'x', createdAt: 'now',
     settings: { rooms: { mode: 'room', roomId: 'C012AB3CD' } } });
   store.bindMemberIdentity(agent.id, 'o', 'slack', 'U111');
@@ -33,7 +33,7 @@ describe('Slack and Discord at build time', () => {
     const patch = (await buildRuntimeSpec(deps as never, agent.id)).workspace.configPatch;
     expect(patch.channelPlugins).toEqual(['slack', 'discord']);
     // Somebody is admitted, so the door rests in allowlist — Telegram's rule (2026-09-25).
-    expect(patch.slack).toEqual({ botToken: 'xoxb-1', appToken: 'xapp-1', dmPolicy: 'allowlist', allowFrom: ['U111'], rooms: { mode: 'room', roomId: 'C012AB3CD' }, servers: [] });
+    expect(patch.slack).toEqual({ botToken: 'made-up-bot-1', appToken: 'made-up-app-1', dmPolicy: 'allowlist', allowFrom: ['U111'], rooms: { mode: 'room', roomId: 'C012AB3CD' }, servers: [] });
     expect(patch.discord).toBeUndefined();
     expect(patch.telegram).toBeUndefined();
   });

@@ -137,6 +137,7 @@ describe('a host being removed takes no new agent (HB-0275)', () => {
     const dst = await world();
     const deps = { operations: quietOperations(dst.store), store: dst.store, secrets: dst.secrets, provider: dst.provider, channel: dst.channel, sleep: async () => {} } as never;
     const imported = importAgent(deps, data, {
+      afterStart: () => {},
       ownerId: OWNER, hostId: 'h2', aiProfileId: 'p1',
       // The runner's removal finishes while Telegram is asked.
       verifyToken: async () => { dst.store.deleteHost('h2'); return 'pantry_helper_bot'; },

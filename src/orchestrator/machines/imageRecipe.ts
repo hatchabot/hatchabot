@@ -437,7 +437,7 @@ function runsOtherwise(
  * itself. A build of the tag on another machine goes on meanwhile: its
  * docker has names of its own.
  */
-const recipeBuilds = keyedLock();
+const recipeBuilds = keyedLock({ name: 'recipeBuilds' });
 
 /**
  * Each machine's number for `recipeBuilds`, by its provider: one docker,

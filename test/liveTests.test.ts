@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 // @ts-expect-error — a plain .mjs script, no types
 import { LIVE_TESTS, committedRuns, dueFor, endedOn, planRun, readRuns, resultOf, runDueArgs, touches } from '../scripts/live.mjs';
 
@@ -330,6 +330,88 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
   });
 });
 
+/**
+ * The candidate gate and the restore drill run from the live install's
+ * folder, its own copies, as its service runs there (HB-1759): run from this
+ * checkout they read the checkout's `.env` and the docker context written
+ * down beside the checkout's database, not the install's. live.mjs from a
+ * copy, the install a folder of stand-ins, its version asked of a server
+ * here: no real install, script or docker.
+ */
+describe('the gate and the drill run from the live install\'s folder (HB-1759)', () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+  async function world(o: { installVersion?: string; noScript?: boolean; prodDir?: 'env' | 'config' | 'default' } = {}) {
+    const root = mkdtempSync(join(tmpdir(), 'hb-live-install-')); dirs.push(root);
+    const checkout = join(root, 'checkout'), home = join(root, 'home');
+    const install = o.prodDir === 'default' ? join(home, 'hatchabot-prod') : join(root, 'made-up-install');
+    for (const d of [join(checkout, 'scripts'), join(checkout, 'docs'), join(install, 'scripts'), join(home, '.config', 'hatchabot')]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(checkout, 'scripts', 'live.mjs'), readFileSync('scripts/live.mjs'));
+    writeFileSync(join(checkout, 'package.json'), '{"version":"2.300.0"}\n');
+    writeFileSync(join(checkout, 'docs', 'live-test-runs.md'), '');
+    // Each stand-in says whose copy it is, where it ran, and what it was given.
+    const standIn = (whose: string) => `#!/usr/bin/env bash\necho "ran: ${whose} in $PWD with $*"\n`;
+    for (const f of ['candidate-gate.sh', 'restore-drill.sh']) {
+      writeFileSync(join(checkout, 'scripts', f), standIn('checkout'));
+      if (!o.noScript) writeFileSync(join(install, 'scripts', f), standIn('install'));
+    }
+    writeFileSync(join(install, 'package.json'), `{"version":"${o.installVersion ?? '2.299.0'}"}\n`);
+    const server = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/v1/diagnostics') return res.end(JSON.stringify({ version: 'v2.299.0' }));
+      res.statusCode = 404; res.end('{}');
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const config = [`HATCHABOT_URL=${url}`, 'HATCHABOT_TOKEN=made-up', ...(o.prodDir === 'config' ? [`HATCHABOT_PROD_DIR=${install}`] : [])];
+    writeFileSync(join(home, '.config', 'hatchabot', 'env'), config.join('\n') + '\n');
+    const run = (name: string) => new Promise<{ code: number | null; out: string; rows: ReturnType<typeof readRuns> }>((resolve) => {
+      const child = spawn(process.execPath, ['scripts/live.mjs', 'run', name], {
+        cwd: checkout,
+        env: { HOME: home, PATH: '/usr/bin:/bin', GIT_CEILING_DIRECTORIES: root, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...(o.prodDir === undefined || o.prodDir === 'env' ? { HATCHABOT_PROD_DIR: install } : {}) },
+      });
+      let out = '';
+      child.stdout!.on('data', (c) => { out += String(c); });
+      child.stderr!.on('data', (c) => { out += String(c); });
+      child.on('close', (code) => { server.close(); resolve({ code, out, rows: readRuns(readFileSync(join(checkout, 'docs', 'live-test-runs.md'), 'utf8')) }); });
+    });
+    return { run, install, checkout };
+  }
+
+  it('runs the install\'s own copy, in its folder, named by HATCHABOT_PROD_DIR in this shell or in ~/.config/hatchabot/env, else ~/hatchabot-prod', async () => {
+    for (const prodDir of ['env', 'config', 'default'] as const) {
+      for (const name of ['candidate-gate', 'restore-drill']) {
+        const w = await world({ prodDir });
+        const r = await w.run(name);
+        expect(r.out, `${prodDir} ${name}`).toContain(`ran: install in ${w.install} with${name === 'candidate-gate' ? ' hatchabot-runtime:latest' : ''}`);
+        expect(r.out, `${prodDir} ${name}`).not.toContain('ran: checkout');
+        expect(r.code, r.out).toBe(0);
+        expect(r.rows).toEqual([expect.objectContaining({ test: name, result: 'pass', release: 'v2.299.0' })]);
+      }
+    }
+  }, 60_000);
+
+  it('a folder without the script, or holding another release than the install answers, runs nothing and records nothing', async () => {
+    for (const o of [{ noScript: true }, { installVersion: '2.298.0' }]) {
+      const w = await world(o);
+      const r = await w.run('candidate-gate');
+      expect(r.code, JSON.stringify(o)).toBe(2);
+      expect(r.out).not.toContain('ran:');
+      expect(r.out).toMatch(o.noScript ? /has no scripts\/candidate-gate\.sh/ : /holds v2\.298\.0, but the live install answers v2\.299\.0/);
+      expect(r.out).toContain('Set HATCHABOT_PROD_DIR=<that folder> in ~/.config/hatchabot/env');
+      expect(r.rows).toEqual([]);
+    }
+  }, 30_000);
+
+  it('a test that is not one of them still runs this checkout\'s copy (regress-autonomous)', async () => {
+    const w = await world();
+    writeFileSync(join(w.checkout, 'scripts', 'regress-autonomous.sh'), '#!/usr/bin/env bash\necho "ran: checkout in $PWD"\n');
+    const r = await w.run('regress-autonomous');
+    expect(r.out).toContain(`ran: checkout in ${w.checkout}`);
+    expect(r.code, r.out).toBe(0);
+  }, 30_000);
+});
+
 type Area = Array<string | { path: string; near: RegExp }>;
 
 /**
@@ -484,15 +566,18 @@ describe('review of 2026-10-09: when a test is due', () => {
     }
   });
 
-  it('makes browser due for a change confined to the rebuild builder', () => {
+  it.each([
+    ['src/api/agents/rebuildServices.ts', 'const queue = createRebuildQueue({ browsersNow });', 'const queue = createRebuildQueue({});'],
+    ['src/providers/dockerClient.ts', 'const timeout = 60_000;', 'const timeout = 15_000;'],
+  ])('makes browser due for a change confined to %s', (file, before, after) => {
     const r = repo();
-    const file = 'src/api/agents/rebuildServices.ts';
-    mkdirSync(join(r.dir, 'src/api/agents'));
-    r.commit(file, 'const queue = createRebuildQueue({ browsersNow });', 'v1');
-    r.commit(file, 'const queue = createRebuildQueue({});', 'v2');
+    mkdirSync(dirname(join(r.dir, file)), { recursive: true });
+    r.commit(file, before, 'v1');
+    r.commit(file, after, 'v2');
     const browser = LIVE_TESTS.filter((t: { name: string }) => t.name === 'browser');
     expect(dueFor('v2', [{ ...pass('v1'), test: 'browser' }], browser, r.dir))
       .toEqual([{ test: 'browser', why: expect.stringContaining(file) }]);
+    expect(browser[0]!.area).toContain('src/providers/dockerClient.ts');
   });
 
   it('a change to the browser switch of PATCH /v1/agents/:id, in the agent edits service, makes the browser test due (HB-0825)', () => {

@@ -2,7 +2,7 @@ import type { ConnectionStore } from '../../store/connectionStore.js';
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { Store } from '../../store/store.js';
 import type { Trace } from '../coordination/trace.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { materializeConnections, offAgainIfDetached, withConnectionLock, type ConnectionSyncDeps, type OAuthClient } from './googleConnections.js';
 import { underWay } from '../../util/queues.js';
 
@@ -88,7 +88,7 @@ export function createClientSecretDelivery(deps: ClientSecretDeliveryDeps, helpe
   const deliverSecretTo = async (agentId: string, connectionIds: string[], clientId: string, passAt = Date.now()): Promise<void> => {
     const first = await withConnectionLock(agentId, async (): Promise<boolean> => {
       const a = getAgent(agentId);
-      if (!a || a.state !== 'RUNNING' || !a.runtimeRef || isBusy(a.id) || a.migratedTo) return false;
+      if (!a || a.state !== 'RUNNING' || !a.runtimeRef || agentWorkRefusal(a.id) || a.migratedTo) return false;
       // Each address before the import, as an attach takes it: a connection
       // deleted meanwhile has none to read after, and its account stayed.
       const owed = connectionIds.flatMap((connectionId) => {
@@ -133,7 +133,7 @@ export function createClientSecretDelivery(deps: ClientSecretDeliveryDeps, helpe
     // The pass hands in the list it pruned its back-offs by: one query a pass.
     const owed = opts.owed ?? owedClientSecret(clientId);
     const now = Date.now();
-    const due = owed.filter(({ agentId, connectionId, state, runtimeRef }) => state === 'RUNNING' && !!runtimeRef && !isBusy(agentId)
+    const due = owed.filter(({ agentId, connectionId, state, runtimeRef }) => state === 'RUNNING' && !!runtimeRef && !agentWorkRefusal(agentId)
       && (!opts.backoff || (secretRetries.get(`${agentId}\n${connectionId}`)?.at ?? 0) <= now));
     // Grouped by agent: one connection turn, and one AGENTS.md, for its accounts.
     const byAgent = new Map<string, string[]>();

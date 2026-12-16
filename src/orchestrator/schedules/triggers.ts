@@ -1,7 +1,8 @@
+import { configKeys } from '../../openclaw/compatibility.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { keyedLock } from '../../util/queues.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import type { Trace } from '../coordination/trace.js';
 
 /**
@@ -43,8 +44,8 @@ export function createCronTriggers(deps: CronTriggersDeps): CronTriggers {
     const a = store.getAgent(agentId);
     if (!a || agentGone(agentId)) return undefined;
     let live = false;
-    if (a.state === 'RUNNING' && a.runtimeRef && !isBusy(agentId)) {
-      const res = await providerFor(a.hostId).exec(a.runtimeRef, ['config', 'set', 'cron.triggers.enabled', a.cronTriggers ? 'true' : 'false'], { timeoutMs: 20_000 }).catch(() => undefined);
+    if (a.state === 'RUNNING' && a.runtimeRef && !agentWorkRefusal(agentId)) {
+      const res = await providerFor(a.hostId).exec(a.runtimeRef, ['config', 'set', configKeys.cronTriggers, a.cronTriggers ? 'true' : 'false'], { timeoutMs: 20_000 }).catch(() => undefined);
       const now = store.getAgent(agentId);
       live = res?.code === 0 && now?.state === 'RUNNING' && now.runtimeRef === a.runtimeRef && now.hostId === a.hostId && !!now.cronTriggers === !!a.cronTriggers;
     }

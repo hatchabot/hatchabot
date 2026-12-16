@@ -288,7 +288,12 @@ export function cleanPreview(raw: string, max = PREVIEW_MAX): string {
 // Capture: which conversations to read, and merging what came back
 // ---------------------------------------------------------------------------
 
-const atOf = (s: SessionEntry | undefined) => Math.max(Number(s?.updatedAt) || 0, Number(s?.lastInteractionAt) || 0);
+function sessionTime(value: unknown): number {
+  if (typeof value !== 'number' && typeof value !== 'string') return 0;
+  const ms = Number(value);
+  return ms > 0 && Number.isFinite(new Date(ms).getTime()) ? ms : 0;
+}
+const atOf = (s: SessionEntry | undefined) => Math.max(sessionTime(s?.updatedAt), sessionTime(s?.lastInteractionAt));
 /** Newest first, a tie by key: keysToRead and mergeRecent must rank the same way (HB-0911). */
 const newestFirst = (a: { key: string; at: number }, b: { key: string; at: number }) => b.at - a.at || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 
@@ -466,7 +471,7 @@ export function asRecentRecord(v: unknown): RecentRecord | undefined {
   for (const [k, l] of Object.entries(r.sessions)) {
     if (l && typeof l === 'object' && typeof l.at === 'number' && (l.role === 'user' || l.role === 'assistant') && typeof l.text === 'string') sessions[k] = l;
   }
-  return { lastActiveAt: r.lastActiveAt, sessions };
+  return { lastActiveAt: sessionTime(r.lastActiveAt), sessions };
 }
 
 /**

@@ -18,7 +18,10 @@ import { Store, type OperationRow, type SnapshotParams, type StoredSnapshot } fr
  * it, and across a restart: a claim, a dismissal, a merge's finish and a
  * failed merge's reopen each change the proposal only while it is in the
  * state they were asked about, and a merge a crash cut off is waiting again
- * at the next start.
+ * at the next start. A merge whose finish changed nothing answers a
+ * conflict (HB-1719). A distillation's count and look at its master under
+ * the writer lock, in one step with its insert, are test/memoryService.test.ts's
+ * (its world answers the child's turn).
  */
 const OWNER = 'user-household';
 const LESSON = '## Ask for the meter reading first\nA visit booked without it is often wasted.';
@@ -86,6 +89,7 @@ function interleave(first: Store, marker: string, before: () => void) {
 }
 
 const FILES_HELD = 'Its files are being changed: try again shortly.';
+const UNSETTLED = "Its text is in the master's playbook, but the proposal was put back to waiting while it merged (another Hatchabot started on this data): merge it again to settle it (its text is not added twice), or dismiss it.";
 
 /**
  * The proposals service over one store, as the memory service builds it at
@@ -150,8 +154,8 @@ it("a merge's finish changes only its own claim: its lesson another process's st
   });
   lesson(first, 'other');
   const mine = first.listProposals('maint').find((p) => p.id === 'lesson')!;
-  // Its answer says merged though its finish changed nothing: the handback's race 3.
-  expect(await proposals.merge(first.getAgent('maint')!, mine)).toEqual({ ok: true, body: { merged: true } });
+  // Its answer comes from what its finish found, which changed nothing: a conflict, not "merged" (HB-1719).
+  expect(await proposals.merge(first.getAgent('maint')!, mine)).toEqual({ ok: false, status: 409, error: UNSETTLED });
   expect(fileTurns).toEqual(['maint']);
   expect(statusOf(second, 'lesson')).toBe('pending');
   expect(statusOf(second, 'other')).toBe('merging');
@@ -253,7 +257,7 @@ interface ProposalOperations {
   insertProposal(p: { id: string; masterAgentId: string; childAgentId: string; childName: string; text: string }): void;
   listProposals(masterAgentId: string): ExpectedProposal[];
   resolveProposal(masterAgentId: string, id: string, status: 'merging' | 'dismissed'): boolean;
-  finishProposalMerge(masterAgentId: string, id: string): void;
+  finishProposalMerge(masterAgentId: string, id: string): boolean;
   reopenProposal(masterAgentId: string, id: string): void;
   reopenInterruptedMerges(): number;
 }
@@ -269,6 +273,7 @@ interface SharedOperations {
   }): void;
   pruneAutoSnapshots(agentId: string, keep: number, spare?: string[]): number;
   activeOperationFor(agentId: string): OperationRow | undefined;
+  transact<T>(fn: () => T, mode?: 'deferred' | 'immediate'): T;
 }
 
 /** A store type as one flat object, its proposals flattened too, so an intersection compares by its members. */
@@ -287,7 +292,7 @@ it('the proposal store holds exactly the proposal operations, and Store delegate
 it('the proposals service reaches only the proposal operations and the shared ones it needs, and its routes ask it', () => {
   type Deps = Parameters<typeof createProposals>[0];
   expectTypeOf<Flat<ProposalsStore>>().toEqualTypeOf<Flat<
-    { memoryProposals: ProposalOperations } & Pick<SharedOperations, 'setAgentParamFile' | SnapshotOperations>>>();
+    { memoryProposals: ProposalOperations } & Pick<SharedOperations, 'setAgentParamFile' | 'transact' | SnapshotOperations>>>();
   expectTypeOf<Deps['store']>().toEqualTypeOf<ProposalsStore>();
   expectTypeOf<Shape<Omit<Deps, 'store'>>>().toEqualTypeOf<{
     providerFor: (hostId: string) => RuntimeProvider;

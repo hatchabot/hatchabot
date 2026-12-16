@@ -6,7 +6,8 @@ import type { Agent, DataSource } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { isBusy, whileBusy } from '../coordination/busy.js';
+import { whileBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { folderMountNameProblem, MAX_DATA_SOURCES, MAX_MOUNT_NAME, RESERVED_GIT_MOUNT_NAMES } from './dataSourceLimits.js';
 import { generateDeployKey, isPublicGitUrl, normalizeGitUrl, probeGitSource, PUBLIC_REPO_READ_ONLY } from './gitSource.js';
 import { hostPathTargetProblem, sharePathProblem } from '../../domain/sharePaths.js';
@@ -215,7 +216,7 @@ export function createDataSources(deps: DataSourcesDeps): DataSources {
         id, agentId: agent.id, kind: 'git', access: 'ro', mountName: git.repoName,
         repoUrl: git.httpsUrl, createdAt: new Date().toISOString(),
       });
-      if (agent.state === 'RUNNING' && agent.runtimeRef && !isBusy(agent.id)) {
+      if (agent.state === 'RUNNING' && agent.runtimeRef && !agentWorkRefusal(agent.id)) {
         const d = { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel, log: trace(agent.id) };
         // Held busy throughout, like every other change to its files: the docs
         // sync reads AGENTS.md, works out its sections, then writes the whole

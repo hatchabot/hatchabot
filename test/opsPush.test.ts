@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { AppShutdown } from '../src/util/appShutdown.js';
+import { gate } from './support/patchWorld.js';
 import { createOpsPush, PushBudget, pushText } from '../src/ops/push.js';
 
 /**
@@ -16,6 +18,18 @@ function stubFetch(calls: Array<{ url: string; body: Record<string, unknown> }>,
 }
 
 describe('pushing "something is waiting" to the owner', () => {
+  it('a notification waiting for its bot token cannot send to the old chat after expiry', async () => {
+    const shutdown = new AppShutdown(() => {}, 20), lookup = gate();
+    const calls: Parameters<typeof stubFetch>[0] = [];
+    const push = createOpsPush({ chatId: () => '111', fetchImpl: stubFetch(calls),
+      botToken: async () => { lookup.reach(); await lookup.held; return 'fixture-bot'; } });
+    const delivery = shutdown.run(() => push.waiting('fixture-owner', 'Unused invite'));
+    await lookup.reached;
+    try { await shutdown.stop(); } finally { lookup.open(); }
+    expect(await delivery).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
   it('a store that fails says no and does not reject: its callers fire and forget (HB-0374)', async () => {
     const logs: unknown[] = [];
     const push = createOpsPush({ botToken: async () => 'BOTTOKEN', chatId: () => { throw new Error('database is locked'); }, log: (_e: string, d: unknown) => { logs.push(d); } } as any);

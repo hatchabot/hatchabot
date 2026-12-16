@@ -1,8 +1,9 @@
+import { staleTelegramChannel } from './helpers/staleTelegram.js';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { putPath, readerHome, readerOptions, scriptEnv } from './helpers/scriptEnv.js';
 import { buildConfigCommands } from '../src/openclaw/configWriter.js';
 // @ts-expect-error a plain script module, no types
 import { judgeSend, readBindings, telegramHealth, telegramTurn } from '../scripts/telegram-live-helpers.mjs';
@@ -16,10 +17,7 @@ describe("the telegram channel in a gateway's health", () => {
   });
 
   it('is not connected beside an account that is gone, though the current bot works (HB-1608)', () => {
-    const h = telegramHealth({ channels: { telegram: {
-      configured: false, running: false, lastError: 'not configured: unknown accountId "OldBot" in multi-bot setup',
-      accounts: [{ accountId: 'OldBot', configured: false, tokenStatus: 'missing' }, { accountId: 'MealPlannerBot', configured: true, running: true, connected: true }],
-    } } });
+    const h = telegramHealth({ channels: { telegram: staleTelegramChannel('MealPlannerBot') } });
     expect(h.connected).toBe(false);
     expect(h.error).toContain('unknown accountId');
     expect(h.detail).toContain('2 account(s)');
@@ -76,7 +74,7 @@ describe('a route to a bot the agent no longer has (HB-1608)', () => {
 
   /** The step's own line on a made-up config in a temp folder, and whether its skipIf would skip it. */
   function run(patch: Parameters<typeof buildConfigCommands>[0], bindings: unknown[]) {
-    const dir = mkdtempSync(join(tmpdir(), 'hb-stale-binding-'));
+    const dir = readerHome('hb-stale-binding-');
     try {
       const file = join(dir, 'openclaw.json');
       const c = { bindings, other: 'kept' };
@@ -84,7 +82,7 @@ describe('a route to a bot the agent no longer has (HB-1608)', () => {
       const cmd = step(patch)!;
       // eslint-disable-next-line no-new-func
       const skipped = new Function('c', `return (${cmd.skipIf});`)(c) as boolean;
-      const r = spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${cmd.rawShell!.replaceAll('/home/node/.openclaw/openclaw.json', file)}\necho seed-continues`], { encoding: 'utf8', env: { PATH: `${join(process.execPath, '..')}:/usr/bin:/bin`, HOME: dir } });
+      const r = spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${putPath(cmd.rawShell!, '/home/node/.openclaw/openclaw.json', 'openclaw.json')}\necho seed-continues`], { ...readerOptions(dir), env: scriptEnv(dir, `${join(process.execPath, '..')}:/usr/bin:/bin`) });
       return { skipped, out: r.stdout, after: JSON.parse(readFileSync(file, 'utf8')) as { bindings: unknown[]; other: string } };
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
@@ -114,10 +112,10 @@ describe('a route to a bot the agent no longer has (HB-1608)', () => {
   });
 
   it('a config with no bindings, or none at all, lets the seed go on', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'hb-stale-binding-'));
+    const dir = readerHome('hb-stale-binding-');
     try {
-      const line = step(withBot)!.rawShell!.replaceAll('/home/node/.openclaw/openclaw.json', join(dir, 'missing.json'));
-      const r = spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { encoding: 'utf8', env: { PATH: `${join(process.execPath, '..')}:/usr/bin:/bin`, HOME: dir } });
+      const line = putPath(step(withBot)!.rawShell!, '/home/node/.openclaw/openclaw.json', 'missing.json');
+      const r = spawnSync('/bin/bash', ['-c', `set -euo pipefail\n${line}\necho seed-continues`], { ...readerOptions(dir), env: scriptEnv(dir, `${join(process.execPath, '..')}:/usr/bin:/bin`) });
       expect(r.stdout).toContain('seed-continues');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

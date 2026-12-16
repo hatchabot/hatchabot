@@ -3,8 +3,8 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import type { Agent, Host } from '../../domain/types.js';
 import type { RuntimeStatus } from '../../providers/provider.js';
-import { isBusy } from '../coordination/busy.js';
-import { copyOf, DOCKER_HOLD, dockerHoldOf, holdOnDocker, isThisMachine, liveForHold, releaseDockerHold, RUNTIME_MISSING_REASON, SETUP_PURGED, type DockerHoldStore } from '../coordination/dockerHold.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
+import { copyOf, copyUnderWay, noteCopying, DOCKER_HOLD, dockerHoldOf, holdOnDocker, isThisMachine, liveForHold, releaseDockerHold, RUNTIME_MISSING_REASON, SETUP_PURGED, type DockerHoldStore } from '../coordination/dockerHold.js';
 import { underWay } from '../../util/queues.js';
 
 /** Why reconcile marks an agent FAILED whose container is gone: the doctor tells it from a first setup that failed (HB-1732 review 2). */
@@ -21,6 +21,14 @@ export interface ReconcileOptions {
    * review 1 #7).
    */
   setupWaits?: (agentId: string) => void;
+  /**
+   * An agent it marked running, its container found up (a start it was not
+   * told of, or a setup or rebuild whose end a restart cut off): what
+   * follows a start, once its gateway answers (the after-start's
+   * startHooksFor), so the app install waiting for it runs, as after Start.
+   * Nothing ran it until the next start of Hatchabot (HB-1756).
+   */
+  markedRunning: (agentId: string) => void;
 }
 
 /**
@@ -45,9 +53,9 @@ export function startReconcileLoop(
   /** How often: the start reads HATCHABOT_RECONCILE_MS for it (src/api/bootSchedules.ts, `startReconcile`). */
   intervalMs: number,
   /** A sweep already under way (the boot one, whose wait is time-boxed but not the sweep): counted as in flight until it settles (night review). */
-  inFlight?: Promise<unknown>,
-  shutdown?: AppShutdown,
-  opts: ReconcileOptions = {},
+  inFlight: Promise<unknown> | undefined,
+  shutdown: AppShutdown | undefined,
+  opts: ReconcileOptions,
 ): NodeJS.Timeout {
   const running = underWay();
   if (inFlight) void inFlight.catch(() => {}).finally(running.enter());
@@ -69,7 +77,7 @@ export function startReconcileLoop(
 }
 
 /** Findings a sweep repeats every two minutes while they last. */
-const REPEATING = new Set(['reconcile.unhealthy', 'reconcile.host_unreachable', 'reconcile.error']);
+const REPEATING = new Set(['reconcile.unhealthy', 'reconcile.host_unreachable', 'reconcile.error', 'reconcile.hold_kept']);
 
 /**
  * Reconcile's log: the journal, and — for a finding about one agent — that
@@ -108,7 +116,7 @@ export async function reconcileAgents(
   store: Store,
   providers: Providers,
   log: (event: string, detail: Record<string, unknown>) => void,
-  opts: ReconcileOptions = {},
+  opts: ReconcileOptions,
 ): Promise<void> {
   const resolve = (host: Host): RuntimeProvider | undefined => (typeof providers === 'function' ? providers(host) : providers.get(host.provider));
   // Before any agent is judged by its container: a Docker that has none of
@@ -128,12 +136,12 @@ export async function reconcileAgents(
     if (!agent || agent.state === 'DELETED') continue;
     // An agent mid-provision/rebuild/import looks broken to docker by
     // definition. Judging it here is how a healthy import got marked FAILED.
-    if (isBusy(agent.id)) continue;
+    if (agentWorkRefusal(agent.id)) continue;
     // Nor one whose long operation is on disk and not over (operations.ts): an
     // interrupted move or import is settled by resumeOperations on purpose,
     // and a held one waits for its owner — judging it here (FAILED "Setup was
     // interrupted — tap Retry") is how a half-imported agent got started.
-    if (store.activeOperationFor(agent.id)) continue;
+    if (store.unsettledOperationFor(agent.id, true)) continue;
     // ARCHIVED is a deliberate resting state: stopped on purpose, no bot, and
     // possibly no container at all if the box was pruned. Every rule below
     // would read that as damage and "mend" it into FAILED or RUNNING.
@@ -162,8 +170,8 @@ export async function reconcileAgents(
       const now = store.getAgent(agent.id);
       if (
         !now ||
-        isBusy(agent.id) ||
-        !!store.activeOperationFor(agent.id) ||
+        agentWorkRefusal(agent.id) ||
+        !!store.unsettledOperationFor(agent.id, true) ||
         now.state !== agent.state ||
         now.hostId !== agent.hostId ||
         now.runtimeRef !== agent.runtimeRef ||
@@ -174,6 +182,7 @@ export async function reconcileAgents(
         continue;
       }
       applyReconcileRule(store, agent, status, log);
+      if (agent.state !== 'RUNNING' && store.getAgent(agent.id)?.state === 'RUNNING') opts.markedRunning(agent.id);
     } catch (err) {
       log('reconcile.error', { agentId: agent.id, error: String(err) });
     }
@@ -275,7 +284,10 @@ export function applyReconcileRule(
  * itself (HB-1739: its Retry would make an empty volume under its name, which
  * the nightly backup then took for its newest copy), with words of its own
  * volume; one busy or in a long operation is left to that run's own look
- * (`volumeHoldLeft`) or the next pass, as a hold already kept stays. A first
+ * (`volumeHoldLeft`) or the next pass, as a hold already kept stays. A held
+ * agent whose volume is there is not let go while a container that is not
+ * Hatchabot's has that volume mounted (`copyUnderWay`, HB-1743): a copy into
+ * it made by hand, perhaps not finished. A first
  * setup's purge mark whose volume is there (an older release's Retry made it)
  * goes. A Docker that does not answer decides nothing. A hold on an agent
  * that is no longer this machine's (moved to a runner, deleted) or has no
@@ -316,12 +328,21 @@ export async function sweepDockerHolds(
     }
     // Not a busy one's: its own run sets or clears it, and this listing may be from before its purge (review 2).
     for (const a of agents) {
-      if (there.has(a.runtimeRef!) && !isBusy(a.id) && store.agentHold(a.id, SETUP_PURGED) !== undefined) store.clearAgentHold(a.id, SETUP_PURGED);
+      if (there.has(a.runtimeRef!) && !agentWorkRefusal(a.id) && store.agentHold(a.id, SETUP_PURGED) !== undefined) store.clearAgentHold(a.id, SETUP_PURGED);
     }
     if (there.size) {
       for (const a of agents) {
         if (!there.has(a.runtimeRef!) || !dockerHoldOf(store, a.id)) continue;
         try {
+          // Its volume there from a copy's first byte: kept while a container that is not Hatchabot's has it (HB-1743).
+          const kept = await copyUnderWay(provider, a.runtimeRef!);
+          if (kept) {
+          log('reconcile.hold_kept', { agentId: a.id, ...kept });
+          // Its reason, and every refusal, name the containers that can still write (S14 review 1 #2).
+          // With the context Hatchabot is on now, which they are on, not the one it was held on (S14 review 2 #1).
+          if ('others' in kept) noteCopying(store, a.id, kept.others, provider.dockerContext());
+          continue;
+        }
           if (!releaseDockerHold(store, a.id)) continue;
           log('reconcile.docker_released', { agentId: a.id });
           // Parked on its bot with the answer in, its setup refused while held: run it now.
@@ -337,7 +358,7 @@ export async function sweepDockerHolds(
     if (there.size) {
       // Some of them there: each whose own volume is not is held by itself (HB-1739).
       for (const a of counted) {
-        if (there.has(a.runtimeRef!) || isBusy(a.id) || store.activeOperationFor(a.id)) continue;
+        if (there.has(a.runtimeRef!) || agentWorkRefusal(a.id) || store.activeOperationFor(a.id)) continue;
         try {
           if (holdOnDocker(store, a, context, { alone: true, copy: copyOf(provider, a) })) log('reconcile.volume_held', { agentId: a.id, was: a.state, ...(context ? { context } : {}), there: there.size });
         } catch (err) { log('reconcile.error', { agentId: a.id, error: String(err) }); }

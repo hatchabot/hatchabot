@@ -380,6 +380,7 @@ or rebuild make a new, empty volume here (docs/troubleshooting/docker-disk-and-m
 | step-up | Signing someone else out everywhere |
 | step-up | Public access: status, its address, and turning it off |
 | step-up | The security record |
+| step-up | Confirming a password recovery destination |
 | step-up | Minting a command-line token |
 | step-up | Revealing a stored credential (AI source, bot token, search and media keys) |
 | step-up | Changing AI sources (they hold credentials) |
@@ -414,9 +415,11 @@ or rebuild make a new, empty volume here (docs/troubleshooting/docker-disk-and-m
 | never | The private address as a QR code |
 | never | Tailscale set-up (private address, HTTPS, links) |
 | never | Turning public access on |
-| never | Another Hatchabot moving an agent here (token calls; tokens are refused at the public address) |
+| never | Another Hatchabot moving an agent here, including checking or cancelling its move receipt on the private address |
 | never | Linking another Hatchabot |
 | never | Resetting someone's second factor |
+
+Choosing **That’s me** on a Telegram or Discord pairing request also requires a fresh second factor at the public address. It confirms the linked account for password recovery.
 
 Before sign-in (open and second-step routes) a body over 256 KB is refused
 by its declared length and never read, a body with no declared length is
@@ -549,11 +552,26 @@ empty one, then run `hatchabot reach off`.
   again, and its stop writes the decision to the database, or else clears the
   saved setting, whichever has room. So free space, then look at Settings or
   run `hatchabot reach off`, before restarting. A stop that could keep
-  neither says `public.off_unkept` in the log. Whether a restart could
-  reopen is the settings readback's to say, a failed write or not: an Off
-  whose saved settings already say off holds nothing. The doctor cannot see
-  what the running service holds: it still says public access is on, and its
-  Funnel line's fix names this case.
+  neither says `public.off_unkept` in the log; it gives the settings write
+  half its time at most and their readback, once begun, all it has left but
+  what it keeps for the database's checkpoint and close: a quarter of its
+  time, or half of what is left once another step of the stop took more than
+  half (HB-1750). Out of that time, on a loaded machine or after a slow step,
+  it says `public.off_unkept` though the settings may read off. Whether a
+  restart could reopen is the settings readback's to say, a failed write or
+  not: an Off whose saved settings already say off holds nothing. While the
+  service holds such an Off it leaves an empty mark beside the database,
+  named for its process (`hatchabot.sqlite.public-off-unkept.<pid>`), and
+  `hatchabot doctor` says the Off is held by the running Hatchabot, or went
+  with one that stopped (HB-1726), while the saved setting says on. A stop
+  that kept nothing leaves the mark; the next start removes it and logs
+  `public.off_unkept_lost`. That start reads the saved setting and opens the
+  public listener again, so first comment out `HATCHABOT_PUBLIC_ACCESS` and
+  `HATCHABOT_PUBLIC_ACCESS_URL` in the settings file: the start then reads
+  public access off and removes a Funnel entry left on the listener, and
+  `hatchabot reach off` finishes. When even the mark cannot be written, the
+  doctor still says public access is on, and its Funnel line's fix names
+  this case.
 - **A record that cannot be read** (damaged, or from a release with other
   ports) keeps public access off for good: Off cannot tell what it was meant
   to remove. Run `tailscale funnel status` and turn off every entry that

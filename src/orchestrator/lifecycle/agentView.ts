@@ -5,6 +5,7 @@ import { agentMemoryLimits, COMPRESSED_SWAP_FIX, defaultSwapAllowance } from '..
 import type { Agent } from '../../domain/types.js';
 import { opsDriftOf } from '../../ops/opsDrift.js';
 import type { RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
+import { agentWorkState } from '../../store/agentWorkState.js';
 import { peersCsv, type Store } from '../../store/store.js';
 import { isBusy } from '../coordination/busy.js';
 import { publicOperation } from '../coordination/operations.js';
@@ -64,11 +65,11 @@ const sharedExtras = [
   'swapAllowanceEffective', 'swapInEffect', 'swapBytes', 'rebuild',
 ] as const;
 const ownerExtras = [
-  'hostName', 'swapAllowanceDefault', 'swapWithheld', 'swapFix', 'diskOver', 'peersPending', 'className',
+  'hostName', 'swapAllowanceDefault', 'swapWithheld', 'swapFix', 'diskOver', 'peersPending',
   'imageTrial', 'telegramSkipped', 'contextReset', 'stuck', 'budget', 'budgetPaused',
   'budgetSwitch', 'budgetCheaper', 'handoverCutOff', 'spendStep', 'spike', 'accessAlert',
   'machineStep', 'machineBudget', 'botDisplayName', 'botPooled', 'botNamePending', 'botNamedAt',
-  'searchTrouble', 'modelWarm', 'imageIsDefault', 'progress',
+  'searchTrouble', 'capabilityAlerts', 'modelWarm', 'imageIsDefault', 'progress',
 ] as const;
 type AgentViewExtras = Partial<Record<(typeof sharedExtras)[number] | (typeof ownerExtras)[number], unknown>>
   & { role?: 'owner' | 'admin' | 'user'; otherChannels?: { kind: string; deepLink?: string; displayName?: string }[] };
@@ -121,11 +122,12 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
     peersCsv(store.listAgentPeers(agentId)) !== store.appliedPeersCsv(agentId);
 
   const publicAgent: AgentView['publicAgent'] = (agent, viewerId, extra = {}) => {
-    const owner = agent.ownerId === viewerId;
+    const state = agentWorkState(store, agent.id);
+    const owner = agent.ownerId === viewerId && state?.ownerId === viewerId;
     const desired = store.getAIProfile(agent.aiProfileId);
     const desiredModel = desired ? effectiveModel(agent, desired) : undefined;
     const sources = dataSourcesFor(agent);
-    const operation = publicOperation(store.activeOperationFor(agent.id), { recovery: owner });
+    const operation = publicOperation(state?.operation, { recovery: owner });
     const common = {
       ...fieldsOf(agent, sharedFields),
       model: agent.appliedModel ?? desiredModel,
@@ -153,6 +155,8 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       pendingAction: agent.pendingAction && !agent.pendingAction.received ? { type: agent.pendingAction.type } : undefined,
     };
     // Held while this machine's Docker has none of its agents (HB-1733), or by itself, its volume not there (`alone`, HB-1739): the page offers "Rebuild here, empty" in place of Start and Retry.
+    // Its volume there now, but containers that are not Hatchabot's can still write into it (a copy, HB-1743): their names and the context they are on (`copying`, `copyingContext`), so its 🐳 notice gives the copy's words, as its reason does (HB-1759).
+    const cls = agent.classId ? store.getAgentClass(agent.classId) : undefined;
     const held = dockerHoldOf(store, agent.id);
     const switched =
       (agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) ||
@@ -170,14 +174,17 @@ export function createAgentView(deps: AgentViewDeps): AgentView {
       pendingModel: switched ? desiredModel : undefined,
       rebuildWaits: switched ? !!(agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId) || !!agent.rebuildOnStart || (!!desiredModel && deps.modelWaitingForImage(agent.id) === desiredModel) : undefined,
       peersPending: peersNotInstalled(agent.id),
-      className: agent.classId ? store.getAgentClass(agent.classId)?.name : undefined,
+      className: cls?.ownerId === viewerId ? cls?.name : undefined,
       profileModels: desired && desired.vendor !== 'local'
         ? [desired.model, ...(desired.models ?? [])].filter((m, i, a) => a.indexOf(m) === i)
         : [],
       profileDefaultModel: desired?.model,
       modelOverride: agent.model,
       opsDrift: agent.ops ? opsDriftOf(agent.id) : undefined,
-      dockerHold: held ? { ...(held.context ? { context: held.context } : {}), ...(held.here ? { emptyHere: true } : {}), ...(held.alone ? { alone: true } : {}) } : undefined,
+      dockerHold: held ? {
+        ...(held.context ? { context: held.context } : {}), ...(held.here ? { emptyHere: true } : {}), ...(held.alone ? { alone: true } : {}),
+        ...(held.copying?.length ? { copying: held.copying, ...(held.copyingContext ? { copyingContext: held.copyingContext } : {}) } : {}),
+      } : undefined,
       ...fieldsOf(extra, ownerExtras),
     };
   };

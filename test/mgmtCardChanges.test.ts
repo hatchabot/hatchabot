@@ -20,7 +20,7 @@ describe('management cards: what each change keeps', () => {
     await register();
     try {
       const at = Date.now();
-      store.putMgmtProposal({
+      store.mgmtCards.putMgmtProposal({
         id: 'c_late', ownerId: 'owner-a', chatId: 0, fromUserId: 0, messageId: 0, tool: 'run_backup', resolved: {},
         summary: '💾 Back up every agent', createdAtMs: at - 2 * 3600_000, expiresAtMs: at - 1000, status: 'pending',
       } as never);
@@ -40,15 +40,15 @@ describe('management cards: what each change keeps', () => {
         id: 'mc_1', agentId: 'a1', ownerId: 'owner-a', from: 'claude-opus-4-8', to: 'claude-haiku-4-5',
         at: new Date(at - 8 * 86_400_000).toISOString(), by: 'owner', via: 'app', source: 'model', outcome: 'pending',
       });
-      store.putMgmtProposal({
+      store.mgmtCards.putMgmtProposal({
         id: 'c_guard', ownerId: 'owner-a', chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model',
         resolved: { agentId: 'a1', agentName: 'Homework Helper', model: 'claude-opus-4-8', guardOf: 'mc_1' },
         summary: '↩ Switch Homework Helper back to claude-opus-4-8', createdAtMs: at, expiresAtMs: at + 3600_000, status: 'pending', source: 'guard',
       } as never);
       expect(store.claimModelChangeGuard('mc_1', 'c_guard')).toBe(true);
-      store.resolveMgmtProposal('c_guard', 'confirmed', at);
+      store.mgmtCards.resolveMgmtProposal('c_guard', 'confirmed', at);
       // As the start marks a card a restart cut off (markInterruptedConfirms).
-      expect(store.markInterruptedMgmtProposals(() => 'Interrupted').map((c) => c.id)).toEqual(['c_guard']);
+      expect(store.mgmtCards.markInterruptedMgmtProposals(() => 'Interrupted').map((c) => c.id)).toEqual(['c_guard']);
       const r = await f.inject({ method: 'POST', url: '/v1/proposals/c_guard/again', headers: A });
       expect(r.statusCode, r.body).toBe(200);
       const fresh = r.json().confirmId as string;

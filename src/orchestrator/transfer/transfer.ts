@@ -1,3 +1,6 @@
+import { requireSettledClass } from '../coordination/classDetach.js';
+import { telegramCredentialOwner } from '../../channels/telegramSpare.js';
+import { isPublishedRelease } from '../../openclaw/compatibility.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
 import { moveCrossesDown } from '../../openclaw/configWriter.js';
 import { validIcon, validIconColor } from '../homeScreen/agentIcons.js';
@@ -20,7 +23,7 @@ import { clearStaleRuntimePins } from '../sources/runtimePins.js';
 import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { clientEnvProblem, ENV_NAME_RE, envValueProblem, MAX_IMPORTED_ENV_VARS, reservedEnvProblem } from '../../domain/envPolicy.js';
 import { buildRecipeOn, derivedByTag, namedHere, recipeFor, recipeProblem, recordBuilds, sameImageHere, standInAmong, type ImageRecipe } from '../machines/imageRecipe.js';
-import { fitWords, isDerived, parseBuildInputs, VERSION_TAG } from '../machines/buildInputs.js';
+import { fitWords, imageVersionForMove, isDerived, runningVersionForMove, parseBuildInputs } from '../machines/buildInputs.js';
 import { DERIVED_TAG_PREFIX } from '../machines/derivedImage.js';
 import { defaultMemoryCap, formatMemoryCap, memberMemoryMax, parseMemoryCap } from '../../domain/memoryCap.js';
 import { formatSwapAllowance, parseSwapAllowance } from '../../domain/swap.js';
@@ -268,7 +271,9 @@ export interface ExportManifest {
    * never looked up here; absent in older files, which stay unmarked.
    */
   ai: { vendor: string; model: string; models?: string[]; ranOn?: string; ranBefore?: string };
-  /** Absent when the agent is web-only (no Telegram bot). */
+  /** The copy tells its recipient which credentials stayed on the source. */
+  omitted?: string[];
+  /** Absent when the agent travels without a Telegram bot. */
   channel?: { kind: 'telegram'; accountId: string; deepLink: string; botToken: string };
   memberships: Array<{
     userId: string;
@@ -360,12 +365,34 @@ export class ImageDecisionNeeded extends TransferError {
  */
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
+export const TransferImageSchema = z
+  .object({
+    tag: z.string().min(1).max(200),
+    recipe: z
+      .object({
+        base: z.string().min(1).max(200),
+        packages: z.array(z.string().max(64)).max(32),
+        lines: z.string().max(8000).optional(),
+        channels: z.array(z.string().max(16)).max(8),
+        // What its base was built from, and its layers (HB-0986): an older
+        // Hatchabot drops both and builds on the base by name, as before.
+        inputs: z.string().max(2000).optional(),
+        layers: z.string().max(80).optional(),
+        // How its base runs (HB-1330): an older Hatchabot drops it, and a
+        // file without it is matched by its inputs and layers alone.
+        config: z.string().max(80).optional(),
+      })
+      .optional(),
+    problem: z.string().max(300).optional(),
+  })
+  .optional();
+
 const ManifestSchema = z.object({
   format: z.enum([EXPORT_FORMAT, LEGACY_EXPORT_FORMAT]),
   version: z.literal(EXPORT_VERSION),
   exportedAt: z.string().max(64),
   /** The OpenClaw version its data was last written by (night review, 2026-09-28): an import onto an older line refuses. */
-  openclawVersion: z.string().max(40).optional(),
+  openclawVersion: z.string().max(64).optional(),
   agent: z.object({
     name: z.string().min(1).max(64),
     slug: z.string().regex(SLUG_RE),
@@ -477,27 +504,7 @@ const ManifestSchema = z.object({
     .max(MAX_IMPORTED_ENV_VARS)
     .optional(),
   // Shape only; the CONTENT is judged by recipeProblem before anything builds.
-  image: z
-    .object({
-      tag: z.string().min(1).max(200),
-      recipe: z
-        .object({
-          base: z.string().min(1).max(200),
-          packages: z.array(z.string().max(64)).max(32),
-          lines: z.string().max(8000).optional(),
-          channels: z.array(z.string().max(16)).max(8),
-          // What its base was built from, and its layers (HB-0986): an older
-          // Hatchabot drops both and builds on the base by name, as before.
-          inputs: z.string().max(2000).optional(),
-          layers: z.string().max(80).optional(),
-          // How its base runs (HB-1330): an older Hatchabot drops it, and a
-          // file without it is matched by its inputs and layers alone.
-          config: z.string().max(80).optional(),
-        })
-        .optional(),
-      problem: z.string().max(300).optional(),
-    })
-    .optional(),
+  image: TransferImageSchema,
   state: z.string(),
 });
 
@@ -589,16 +596,33 @@ export function ownersModel(store: ProvisionDeps['store'], agent: Agent): string
   return agent.model;
 }
 
+type ImageDeps = Pick<ProvisionDeps, 'provider' | 'store'>;
+
+export async function exportImage({ provider, store }: ImageDeps, agent: Agent): Promise<ExportManifest['image']> {
+  if (!agent.image) return undefined;
+  const r = await recipeFor(provider, agent.image, derivedByTag((n) => store.getDerivedImage(n))).catch(
+    (e: unknown) => ({ problem: `its recipe could not be read (${String(e).slice(0, 120)})` }),
+  );
+  return 'problem' in r
+    ? { tag: agent.image, problem: r.problem }
+    : { tag: agent.image, recipe: { base: r.base, packages: r.packages, lines: r.lines, channels: r.channels, inputs: r.inputs, layers: r.layers, config: r.config } };
+}
+
 export async function exportAgent(
-  // An export records no operation.
-  deps: Omit<ProvisionDeps, 'operations'>,
+  // An export records no operation. `afterStart`: what follows a start (the
+  // after-start's startHooksFor), for a running agent started again after a
+  // failed copy (HB-1756). Never throws.
+  deps: Omit<ProvisionDeps, 'operations'> & { afterStart: (agentId: string) => void },
   agentId: string,
+  source?: { version: string | undefined; image: ExportManifest['image'] },
+  machineOwner = false,
 ): Promise<{ filename: string; data: Buffer; dropped: string[] }> {
   const { store, secrets, provider } = deps;
   const log = deps.log ?? (() => {});
 
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new TransferError('This agent has no runtime to export yet.');
+  requireSettledClass(store, agent);
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
     throw new TransferError(`Can't export while the agent is ${agent.state}.`);
   }
@@ -613,14 +637,27 @@ export async function exportAgent(
   // Every secret the file carries is read BEFORE the agent is stopped: a
   // missing one used to fail the export after the stop, leaving a running
   // agent stopped (and each failing env var started it again; night review).
+  const mayCopyBot = () => {
+    if (!channel || machineOwner) return true;
+    const db = store.rawDb();
+    const pool = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'telegram_pool'").get()
+      ? db.prepare('SELECT username, secret_ref AS secretRef, owner_id AS ownerId FROM telegram_pool').all() as
+        Array<{ username: string; secretRef: string; ownerId: string | null }> : [];
+    const current = store.getChannelForAgent(agentId);
+    return current?.id === channel.id && current.secretRef === channel.secretRef &&
+      telegramCredentialOwner(agent.ownerId, current, pool) === agent.ownerId;
+  };
+  const omitBot = !!channel && !mayCopyBot();
+  if (omitBot) dropped.push('telegram');
   let botToken: string | undefined;
-  if (channel) {
+  if (channel && !omitBot) {
     try { botToken = await secrets.get(channel.secretRef); } catch {
       throw new TransferError("Its Telegram bot's token is missing here, so the copy could not include it. Detach Telegram (it keeps everything it knows), then export again.");
     }
   }
   const envVars: Array<{ name: string; value: string }> = [];
   for (const e of store.listAgentEnv(agentId)) {
+    if (omitBot && e.secretRef === channel!.secretRef) continue;
     try {
       envVars.push({ name: e.name, value: await secrets.get(e.secretRef) });
     } catch {
@@ -638,16 +675,8 @@ export async function exportAgent(
   // image's labels, the store, a data source's key) that does not need the
   // agent stopped; a lookup failure only costs the recipe (noted in the file),
   // never the export.
-  const dataVersion = await provider.info(agent.runtimeRef).then((i) => i.openclawVersion, () => undefined);
-  let image: ExportManifest['image'];
-  if (agent.image) {
-    const r = await recipeFor(provider, agent.image, derivedByTag((n) => store.getDerivedImage(n))).catch(
-      (e: unknown) => ({ problem: `its recipe could not be read (${String(e).slice(0, 120)})` }),
-    );
-    image = 'problem' in r
-      ? { tag: agent.image, problem: r.problem }
-      : { tag: agent.image, recipe: { base: r.base, packages: r.packages, lines: r.lines, channels: r.channels, inputs: r.inputs, layers: r.layers, config: r.config } };
-  }
+  const dataVersion = source ? source.version : await runningVersionForMove(provider, agent.runtimeRef);
+  const image = source ? source.image : await exportImage(deps, agent);
   const appRow = store.getAgentApp(agentId);
   const installedApp: ExportManifest['agent']['app'] = appRow && {
     app: appRow.app, source: appRow.source, ref: appRow.ref, sha: appRow.sha, manifest: appRow.manifest,
@@ -658,6 +687,7 @@ export async function exportAgent(
   // pull and push), a folder as a declaration (audit, 2026-10-23).
   const dataSources: ExportedDataSource[] = [];
   for (const d of store.listDataSources(agentId)) {
+    if (omitBot && d.secretRef === channel!.secretRef) continue;
     const row: ExportedDataSource = { kind: d.kind, access: d.access, mountName: d.mountName,
       ...(d.hostPath ? { hostPath: d.hostPath } : {}), ...(d.mountAtHostPath ? { mountAtHostPath: true } : {}),
       ...(d.kind === 'git' ? { setupBinding: d.setupBinding ?? (agent.memberPersona !== undefined) } : {}),
@@ -674,9 +704,13 @@ export async function exportAgent(
     }
     dataSources.push(row);
   }
-  const cls = agent.classId ? store.getAgentClass(agent.classId) : undefined;
-  const memoryCap = agent.memoryCap ?? cls?.memoryCap;
-  const swapAllowance = agent.swapAllowance ?? cls?.swapAllowance;
+  const { memoryCap, swapAllowance } = store.transact(() => {
+    const current = store.getAgent(agentId);
+    if (!current) throw new TransferError('The agent was deleted during the export.');
+    requireSettledClass(store, current);
+    const cls = current.classId ? store.getAgentClass(current.classId) : undefined;
+    return { memoryCap: current.memoryCap ?? cls?.memoryCap, swapAllowance: current.swapAllowance ?? cls?.swapAllowance };
+  });
   const manifest: ExportManifest = {
     format: EXPORT_FORMAT,
     version: EXPORT_VERSION,
@@ -722,7 +756,8 @@ export async function exportAgent(
       ...(agent.appliedProfileId ? { ranOn: agent.appliedProfileId } : {}),
       ...(ranOnAnEarlierSource(agent) ? { ranBefore: agent.appliedProfilePrevId } : {}),
     },
-    channel: channel ? {
+    ...(omitBot && { omitted: ['The shared Telegram bot and its token stayed on the source machine.'] }),
+    channel: channel && !omitBot ? {
       kind: 'telegram',
       accountId: channel.accountId,
       deepLink: channel.deepLink,
@@ -759,7 +794,7 @@ export async function exportAgent(
   await stopAndConfirm(provider, agent.runtimeRef);
   try {
     if (wasRunning) store.setAgentState(agentId, 'STOPPED');
-    const state = await provider.exportState(agent.runtimeRef);
+    const state = await provider.exportState(agent.runtimeRef, { omitBotConfig: omitBot });
     // The whole file, not the state alone, must fit what an import reads back
     // (HB-0582), using the allowance of this same manifest measured above.
     if (state.length > allowance) throw tooLarge(state.length, allowance, metaBytes);
@@ -776,6 +811,7 @@ export async function exportAgent(
     // final write fails, no file is returned: a sleeper must keep its wake
     // mark (and previous wake/export timestamps), not become plain STOPPED.
     store.transact(() => {
+      if (!omitBot && !mayCopyBot()) throw new TransferError('The Telegram bot changed during export. Download a new copy.');
       if (agent.hibernatedAt) store.setHibernated(agentId, null);
       // A copy of it now exists, bot token included: until it runs again,
       // deleting it must not park that bot for the next agent (audit, 2026-10-23).
@@ -809,6 +845,7 @@ export async function exportAgent(
       rethrowIfCrash(stateErr);
       throw new TransferError(`The copy failed (${briefCause(err)}). The agent restarted, but its status could not be saved (${briefCause(stateErr)}). Refresh its status before trying again.`, { cause: err });
     }
+    deps.afterStart(agentId);
     throw err;
   }
 }
@@ -876,8 +913,10 @@ export interface ImportOptions {
   verifyToken?: (token: string) => Promise<string>;
   /** Who asked, for the operation's record (default: ownerId). */
   requestedBy?: string;
-  /** Told the operation's id once the agent's row exists (the route returns it). */
-  onOperation?: (id: string) => void;
+  /** The operation and agent ids once the import has its own row. */
+  onOperation?: (id: string, agentId: string) => void;
+  /** Link a move delivery inside the import row transaction, before a restart can see the operation. */
+  recordMoveOperation?: (id: string) => void;
   /** Told, before anything is made, the variables the file carries that are left out (clientEnvProblem): the route names them in its answer. */
   onEnvLeftOut?: (names: string[]) => void;
   /**
@@ -886,6 +925,12 @@ export interface ImportOptions {
    * never one from `excludeIds`, the previous owner's (HB-0076).
    */
   watchOwner?: (agent: Agent, opts: { accountId: string; excludeIds: string[] }) => void;
+  /**
+   * What a Start runs once it is up (the after-start's startHooksFor), once
+   * it is imported and running: an app install saved for it while it was
+   * imported runs then, not at the next start of Hatchabot (HB-1756).
+   */
+  afterStart: (agentId: string) => void;
 }
 
 /**
@@ -913,10 +958,10 @@ export function importedLimits(a: { memoryCap?: string; swapAllowance?: string }
  * so a mover whose connection drops mid-build sees it PROVISIONING there and
  * waits, instead of reading "not there" and restarting its own copy.
  */
-async function settleImage(
-  deps: ProvisionDeps,
+export async function settleImage(
+  deps: ImageDeps,
   filed: NonNullable<ExportManifest['image']>,
-  opts: ImportOptions,
+  opts: Pick<ImportOptions, 'image' | 'mayBuild'>,
   where: string,
 ): Promise<{ pin?: string; build?: ImageRecipe }> {
   const { store, provider } = deps;
@@ -949,7 +994,7 @@ async function settleImage(
     unbuilt = !!rec && rec.status !== 'READY' && recordBuilds(rec, recipe!, listed!) === true;
     const same = recipe && !unbuilt ? sameImageHere(info, recipe, rec, listed!) : undefined;
     const name = image.tag.slice(repo.length + 1);
-    const plainByName = !!recipe && !isDerived(info) && (name === 'latest' || VERSION_TAG.test(name)) && !recipe.packages.length && !recipe.lines?.trim();
+    const plainByName = !!recipe && !isDerived(info) && (name === 'latest' || isPublishedRelease(name)) && !recipe.packages.length && !recipe.lines?.trim();
     if (same === false) other = `a different image here already has the name ${image.tag}`;
     else if (!unbuilt && same === undefined && image.tag !== filed.tag && !plainByName) other = `an image here already has the name ${image.tag}, and nothing here says it is this one`;
   }
@@ -993,6 +1038,30 @@ async function settleImage(
     throw new ImageDecisionNeeded(image.tag, recipe, problem ?? undefined, !!opts.mayBuild, where, info ? 'other' : undefined);
   }
   return { pin: image.tag, build: recipe! };
+}
+
+export async function importImageVersion(deps: ImageDeps, image: Awaited<ReturnType<typeof settleImage>>) {
+  const { store } = deps;
+  // The image it will run: its pin, or — when one is to be built — the
+  // image here it is built on, as buildRecipeOn picks it (HB-0986 review);
+  // none yet, the OpenClaw its inputs name, which the image it pulls runs;
+  // else its base by name (HB-0986). This machine's images not read are not
+  // "none": the file's own word would judge it (HB-0986 review).
+  const inputs = image.build?.inputs ? parseBuildInputs(image.build.inputs) : undefined;
+  const tags = image.build ? await deps.provider.listImageTags().catch(() => undefined) : [];
+  if (!tags) throw new TransferError("This machine's images could not be read just now. Try the import again.");
+  const standIn = image.build ? standInAmong(tags, image.build, derivedByTag((n) => store.getDerivedImage(n))(image.build.tag)?.base) : undefined;
+  const byName = standIn || inputs?.ok ? undefined
+    : await deps.provider.currentImageInfo(image.build?.base ?? image.pin).catch(() => ({} as { openclawVersion?: string; imageId?: string }));
+  const baseVersion = standIn && imageVersionForMove(standIn);
+  const here = baseVersion || (inputs?.ok ? inputs.inputs.openclaw : byName && imageVersionForMove(byName));
+  // No stand-in here, judged by the OpenClaw its inputs name: the build may
+  // take only the published image of it, not one that came since (HB-1320).
+  // Judged by its base's name: the image of that name the check read (HB-1319).
+  const named = image.build && !standIn && byName?.imageId && tags.some((t) => t.tag === image.build!.base) ? byName.imageId : undefined;
+  const checkedOn = { expect: standIn?.imageId ?? (image.build && inputs?.ok ? null : undefined), ...(named ? { named } : {}) };
+  const buildBase = inputs?.ok && image.build ? `${imageRepository(image.build.tag)}:${inputs.inputs.openclaw}` : image.build?.base;
+  return { version: here, selectedImage: standIn?.tag ?? buildBase ?? image.pin, checkedOn };
 }
 
 /**
@@ -1093,6 +1162,32 @@ export async function importAgent(
   return importAgentInner(deps, data, opts);
 }
 
+/**
+ * The slug an import takes, made way for: refused (TransferError, 400) when
+ * a live agent of the owner's has it, and a deleted one's tombstone renamed
+ * out of its way (releaseDeletedSlug). Run before the import's checks wait,
+ * and again in the transaction that writes its row (HB-1784), since another
+ * import of the same file may have made its row or left its tombstone
+ * meanwhile: never the table's UNIQUE(owner_id, slug), a 500.
+ */
+function slugMakesWay(store: Pick<ProvisionDeps['store'], 'listAllActiveAgents' | 'releaseDeletedSlug'>, ownerId: string, slug: string): void {
+  if (store.listAllActiveAgents().some((a) => a.ownerId === ownerId && a.slug === slug)) {
+    throw new TransferError(`An agent with slug "${slug}" already lives here.`);
+  }
+  // A previously deleted agent's tombstone may still hold the slug.
+  store.releaseDeletedSlug(ownerId, slug);
+}
+
+/** Check before expensive import work and again under the channel claim's write lock. */
+function checkImportPoolBot(store: Pick<ProvisionDeps['store'], 'telegramPoolHas'>, accountId: string): void {
+  if (store.telegramPoolHas(accountId)) {
+    throw new TransferError(
+      `Bot @${accountId} is a spare bot in this machine's pool, where the next new agent could take it. ` +
+        'Remove it from the pool first (⚙ Settings → Messaging → Telegram), then import again.',
+    );
+  }
+}
+
 async function importAgentInner(
   deps: ProvisionDeps,
   data: Buffer,
@@ -1141,22 +1236,13 @@ async function importAgentInner(
     );
   }
 
-  if (store.listAllActiveAgents().some((a) => a.ownerId === opts.ownerId && a.slug === manifest.agent.slug)) {
-    throw new TransferError(`An agent with slug "${manifest.agent.slug}" already lives here.`);
-  }
-  // A previously deleted agent's tombstone may still hold the slug.
-  store.releaseDeletedSlug(opts.ownerId, manifest.agent.slug);
+  slugMakesWay(store, opts.ownerId, manifest.agent.slug);
   if (manifest.channel && store.findAgentUsingAccount(manifest.channel.accountId)) {
     throw new TransferError(
       `Bot @${manifest.channel.accountId} is already wired to an agent here.`,
     );
   }
-  if (manifest.channel && store.telegramPoolHas(manifest.channel.accountId)) {
-    throw new TransferError(
-      `Bot @${manifest.channel.accountId} is a spare bot in this machine's pool, where the next new agent could take it. ` +
-        'Remove it from the pool first (⚙ Settings → Messaging → Telegram), then import again.',
-    );
-  }
+  if (manifest.channel) checkImportPoolBot(store, manifest.channel.accountId);
 
   const profile = opts.aiProfileId
     ? store.getAIProfile(opts.aiProfileId)
@@ -1177,29 +1263,11 @@ async function importAgentInner(
   // The image the OpenClaw check judged, which the build must pick too (HB-0986 review).
   let checkedOn: { expect?: string | null; named?: string } | undefined;
   if (manifest.openclawVersion) {
-    // The image it will run: its pin, or — when one is to be built — the
-    // image here it is built on, as buildRecipeOn picks it (HB-0986 review);
-    // none yet, the OpenClaw its inputs name, which the image it pulls runs;
-    // else its base by name (HB-0986). This machine's images not read are not
-    // "none": the file's own word would judge it (HB-0986 review).
-    const inputs = image.build?.inputs ? parseBuildInputs(image.build.inputs) : undefined;
-    const tags = image.build ? await deps.provider.listImageTags().catch(() => undefined) : [];
-    if (!tags) throw new TransferError("This machine's images could not be read just now. Try the import again.");
-    const standIn = image.build ? standInAmong(tags, image.build, derivedByTag((n) => store.getDerivedImage(n))(image.build.tag)?.base) : undefined;
-    const byName = standIn?.openclawVersion || inputs?.ok ? undefined
-      : await deps.provider.currentImageInfo(image.pin && !image.build ? image.pin : image.build?.base ?? image.pin).catch(() => ({} as { openclawVersion?: string; imageId?: string }));
-    const here = standIn?.openclawVersion
-      ? { openclawVersion: standIn.openclawVersion }
-      : inputs?.ok
-        ? { openclawVersion: inputs.inputs.openclaw }
-        : byName!;
-    // No stand-in here, judged by the OpenClaw its inputs name: the build may
-    // take only the published image of it, not one that came since (HB-1320).
-    // Judged by its base's name: the image of that name the check read (HB-1319).
-    const named = image.build && !standIn && byName?.imageId && tags.some((t) => t.tag === image.build!.base) ? byName.imageId : undefined;
-    checkedOn = { expect: standIn?.imageId ?? (image.build && inputs?.ok ? null : undefined), ...(named ? { named } : {}) };
-    if (moveCrossesDown(manifest.openclawVersion, here.openclawVersion)) {
-      throw new TransferError(`This copy was saved by OpenClaw ${manifest.openclawVersion}; this machine would run it on ${here.openclawVersion}, which cannot read it. Update this machine's image first.`);
+    const selection = await importImageVersion(deps, image);
+    const here = selection.version;
+    checkedOn = selection.checkedOn;
+    if (moveCrossesDown(manifest.openclawVersion, here)) {
+      throw new TransferError(`This copy was saved by OpenClaw ${manifest.openclawVersion}; this machine would run it on ${here}, which cannot read it. Update this machine's image first.`);
     }
   }
   // The file's own refusals, before anything is made: the import now answers
@@ -1275,7 +1343,13 @@ async function importAgentInner(
     // The agent, its settings and its recovery record are one database
     // change. A disk-full failure here must leave neither a half-imported
     // row nor a busy flag with no operation capable of clearing it.
+    // Immediate: the write lock is taken before the slug's look, so another
+    // process's row cannot come between the look and the insert.
     op = store.transact(() => {
+      // The slug again, where the row is written: another import of it (a
+      // resent request) may have made its row, or been undone and left its
+      // tombstone, while the checks above waited (HB-1784).
+      slugMakesWay(store, opts.ownerId, agent.slug);
       store.insertAgentOnSource(agent);
       // Its transcripts came with it: its lifetime totals include its time on
       // the source it ran on there, or an earlier one, unless that is the one
@@ -1315,8 +1389,10 @@ async function importAgentInner(
         store.setAgentParamState(agent.id, setup.values ?? null, setup.files ?? null);
       }
       // A restart before RUNNING undoes the whole import (resumeImport).
-      return beginOperation(deps.operations, 'import', agent.id, { slug: agent.slug, hostId: host.id, from: manifest.exportedAt }, { hostId: host.id, requestedBy: opts.requestedBy ?? opts.ownerId });
-    });
+      const started = beginOperation(deps.operations, 'import', agent.id, { slug: agent.slug, hostId: host.id, from: manifest.exportedAt }, { hostId: host.id, requestedBy: opts.requestedBy ?? opts.ownerId });
+      opts.recordMoveOperation?.(started.id);
+      return started;
+    }, 'immediate');
   } catch (err) {
     forgetFilesReplacing(agent.id);
     throw err;
@@ -1327,9 +1403,16 @@ async function importAgentInner(
   const secretRef = importSecretRef(agent.id);
   // Every secret this import makes (env values, deploy keys): rollback deletes them.
   const envSecretRefs: string[] = [];
+  // Only one put at a time. Earlier keys already have bindings and the
+  // channel token's reference is derived from the durable agent id.
+  const putImportSecret = async (ref: string, value: string) => {
+    store.updateOperation(op.id, { params: { ...op.get().params, pendingSecretRef: ref } });
+    envSecretRefs.push(ref);
+    await secrets.put(ref, value);
+  };
   let runtimeRef: string | undefined;
   try {
-    opts.onOperation?.(op.id);
+    opts.onOperation?.(op.id, agent.id);
     if (dropped.length) log('import.parts_dropped', { agentId: agent.id, parts: dropped });
     // Its data sources come back before the spec is built (the repos are cloned
     // by the seed, the folders mounted). A folder only when the same path is here
@@ -1359,8 +1442,7 @@ async function importAgentInner(
       let dsSecretRef: string | undefined;
       if (d.deployKey) {
         dsSecretRef = `data-source/${id}`;
-        await secrets.put(dsSecretRef, d.deployKey);
-        envSecretRefs.push(dsSecretRef);
+        await putImportSecret(dsSecretRef, d.deployKey);
       }
       store.insertDataSource({ id, agentId: agent.id, kind: 'git', access: d.access, mountName: d.mountName, repoUrl: d.repoUrl,
         setupBinding: d.setupBinding ?? (!!manifest.agent.setup || manifest.agent.memberPersona !== undefined || dropped.includes('setup')),
@@ -1414,18 +1496,23 @@ async function importAgentInner(
 
     if (manifest.channel) {
       // Its token was checked with Telegram before the row was made (above).
-      await secrets.put(secretRef, manifest.channel.botToken);
-      store.insertChannel({
-        id: randomUUID(),
-        agentId: agent.id,
-        kind: manifest.channel.kind,
-        accountId: manifest.channel.accountId,
-        secretRef,
-        // Derived, not imported: accountId is regex-validated, so this cannot be
-        // anything but a t.me link no matter what the archive claimed.
-        deepLink: `https://t.me/${manifest.channel.accountId}`,
-        createdAt: now,
-      });
+      const channel = manifest.channel;
+      const localPut = secrets.writerOn?.(store.rawDb());
+      if (!localPut) await secrets.put(secretRef, channel.botToken);
+      store.transact(() => {
+        checkImportPoolBot(store, channel.accountId);
+        localPut?.(secretRef, channel.botToken);
+        store.insertChannel({
+          id: randomUUID(),
+          agentId: agent.id,
+          kind: channel.kind,
+          accountId: channel.accountId,
+          secretRef,
+          // Construct the link from the validated account, independently of the archive's link.
+          deepLink: `https://t.me/${channel.accountId}`,
+          createdAt: now,
+        });
+      }, 'immediate');
     }
     op.step('channel');
 
@@ -1437,8 +1524,7 @@ async function importAgentInner(
       if (clientEnvProblem(v.name, v.value)) continue;
       const envId = randomUUID();
       const envRef = `agent-env/${envId}`;
-      await secrets.put(envRef, v.value);
-      envSecretRefs.push(envRef);
+      await putImportSecret(envRef, v.value);
       store.insertAgentEnv({ id: envId, agentId: agent.id, name: v.name, secretRef: envRef, createdAt: now });
     }
     op.step('env');
@@ -1509,6 +1595,7 @@ async function importAgentInner(
     if (chan?.kind === 'telegram' && !store.getMembership(agent.id, opts.ownerId)?.channelUserId) {
       opts.watchOwner?.(done, { accountId: chan.accountId, excludeIds: previousOwnerIds });
     }
+    opts.afterStart(agent.id);
     return done;
   } catch (err) {
     rethrowIfCrash(err);
@@ -1516,8 +1603,10 @@ async function importAgentInner(
     // with a fresh seeded volume — an empty-headed impostor of the archive.
     // Only a confirmed cleanup permits "import again". Otherwise retain the
     // identity and hold cleanup so a peer cannot restart its source.
+    // Record the rollback decision before attempting external cleanup.
+    await retryBusyWrite(() => store.updateOperation(op.id, { params: { ...op.get().params, cleanupSecretRefs: envSecretRefs } }));
     if (!(await rollbackImport(deps, agent.id, runtimeRef, envSecretRefs))) {
-      const message = 'Import failed, but its runtime could not be removed. Cleanup is waiting; keep the source stopped and retry cleanup when this machine answers.';
+      const message = 'Import failed. Cleanup is waiting. Keep the source stopped and retry cleanup when the runtime and secret store are available.';
       op.hold(message, { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
       throw new ImportCleanupPending(message);
     }
@@ -1535,6 +1624,17 @@ async function importAgentInner(
     // However this ends, the busy flag must not outlive it: a stuck flag makes
     // reconcile skip this agent forever.
     release();
+  }
+}
+
+/** Keep a transient writer lock from interrupting a durable transfer update. */
+export async function retryBusyWrite(write: () => void): Promise<void> {
+  for (;;) {
+    try { return write(); }
+    catch (err) {
+      if ((err as { code?: string }).code !== 'SQLITE_BUSY') throw err;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
   }
 }
 
@@ -1576,8 +1676,13 @@ async function rollbackImport(
       return false;
     }
   }
-  await secrets.delete(importSecretRef(agentId)).catch(() => {});
-  for (const ref of envSecretRefs) await secrets.delete(ref).catch(() => {});
+  try {
+    for (const ref of new Set([importSecretRef(agentId), ...envSecretRefs])) await secrets.delete(ref);
+  } catch (err) {
+    rethrowIfCrash(err);
+    log('import.rollback_step_failed', { agentId, error: String(err) });
+    return false;
+  }
   step(() => store.deleteChannelForAgent(agentId, 'all'));
   step(() => store.deleteMemberships(agentId));
   step(() => { for (const d of store.listDataSources(agentId)) store.deleteDataSource(agentId, d.id); });
@@ -1594,9 +1699,13 @@ async function rollbackImport(
   return true;
 }
 
-/** A share's draft owns only its setup answers until the import finishes and provisioning can start. */
+/**
+ * A share's draft owns only its setup answers until the import finishes and
+ * provisioning can start. `legacyOutcome`: the words for an older release's
+ * import (no claim), when its caller knows better than an interruption.
+ */
 export async function undoShareImport(
-  { store, secrets }: Pick<ProvisionDeps, 'store' | 'secrets'>, op: OpHandle, outcome: string,
+  { store, secrets }: Pick<ProvisionDeps, 'store' | 'secrets'>, op: OpHandle, outcome: string, legacyOutcome?: string,
 ): Promise<void> {
   const { agentId, params } = op.get();
   const { credentialRefs, ...claimParams } = params;
@@ -1631,7 +1740,7 @@ export async function undoShareImport(
     // An old operation names the delivery but cannot distinguish its own acceptance
     // from a later one. Undo its draft and leave the delivery as its recipient last set it.
     if (typeof params.claim !== 'string') {
-      op.rolledBack('The interrupted import was undone. Check your inbox and agents. If the delivery is missing, ask the sender to share it again.');
+      op.rolledBack(legacyOutcome ?? 'The interrupted import was undone. Check your inbox and agents. If the delivery is missing, ask the sender to share it again.');
       return;
     }
     const reopened = store.reopenShare(shareId, params.claim);
@@ -1639,12 +1748,35 @@ export async function undoShareImport(
   }, 'immediate');
 }
 
+/**
+ * What the recipient of an older release's share import, held and now undone,
+ * reads in Activity (HB-1714 review 1 #4): which copy (its draft's name, the
+ * share's, or the slug its operation recorded), from whom, and why, often
+ * long after the Accept. Held as its machine was gone, it says so.
+ */
+function heldShareWords(
+  store: { getAgent(id: string): { name: string } | undefined; getHost(id: string): unknown; inbox: { shareOrigin(id: string): { agentName: string; fromEmail?: string } | undefined } },
+  row: ReturnType<OpHandle['get']>,
+): string {
+  const shareId = typeof row.params.shareId === 'string' ? row.params.shareId : undefined;
+  const share = shareId ? store.inbox.shareOrigin(shareId) : undefined;
+  const name = (row.agentId ? store.getAgent(row.agentId)?.name : undefined) ?? share?.agentName
+    ?? (typeof row.params.slug === 'string' ? row.params.slug : undefined);
+  const sender = share?.fromEmail;
+  // From the operation's machine, not its words: a failed rerun replaces the outcome.
+  const hostId = row.hostId ?? (typeof row.params?.hostId === 'string' ? row.params.hostId : undefined);
+  const removed = !!hostId && !store.getHost(hostId);
+  return `Your accepted copy${name ? ` of ${name}` : ''}${sender ? ` from ${sender}` : ''} could not be set up`
+    + `${removed ? ' after the machine it was going onto was removed' : ''}, and was undone. Ask ${sender ?? 'the sender'} to share it again.`;
+}
+
 /** Inbox cleanup needs only the draft, delivery and secret store, even on a removed runner. */
 export async function resumeShareImport(deps: Pick<ProvisionDeps, 'store' | 'secrets'>, op: OpHandle): Promise<void> {
   const row = op.get();
   if (row.status === 'succeeded' || row.status === 'rolled_back') return;
   if (row.agentId && deps.store.getAgent(row.agentId)?.state === 'RUNNING') { op.done('Imported.'); return; }
-  await undoShareImport(deps, op, 'Import interrupted — it is back in your inbox: accept it again.');
+  await undoShareImport(deps, op, 'Import interrupted — it is back in your inbox: accept it again.',
+    row.status === 'held' ? heldShareWords(deps.store, row) : undefined);
 }
 
 /**
@@ -1669,11 +1801,13 @@ export async function resumeImport(deps: ProvisionDeps, opId: string): Promise<v
     : cloneOf !== undefined ? `Cloning ${cloneOf} was interrupted — clone it again.`
     : 'Import interrupted — import the file again.';
   if (!agent || agent.state === 'DELETED') { op.rolledBack(again); return; }
-  if (agent.state === 'RUNNING') { op.done('Imported.'); return; }
+  if (agent.state === 'RUNNING' && !Array.isArray(row.params.cleanupSecretRefs)) { op.done('Imported.'); return; }
   // Every secret the import made: env values AND imported deploy keys. The
   // keys' rows are deleted by the rollback, and with them the only record of
   // where the keys were kept (audit #004).
   const secretRefs = [
+    ...(typeof row.params.pendingSecretRef === 'string' ? [row.params.pendingSecretRef] : []),
+    ...(Array.isArray(row.params.cleanupSecretRefs) ? row.params.cleanupSecretRefs : []),
     ...store.listAgentEnv(agent.id).map((e) => e.secretRef),
     ...store.listDataSources(agent.id).flatMap((d) => (d.secretRef ? [d.secretRef] : [])),
   ];
@@ -1685,7 +1819,7 @@ export async function resumeImport(deps: ProvisionDeps, opId: string): Promise<v
   const ok = await rollbackImport(deps, agent.id, runtimeRef, secretRefs);
   if (!ok) {
     op.hold(
-      'Import interrupted by a restart, and its half-made copy could not be removed yet (its machine is not answering). It will not start.',
+      'Import interrupted by a restart, and its half-made copy could not be removed yet. Check the runtime and secret store. It will not start.',
       { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' },
     );
     return;

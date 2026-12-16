@@ -19,11 +19,13 @@
 # OpenClaw or stays where it is. The agent is deleted at the end, pass or fail
 # (--keep leaves it for a look).
 #
+# HATCHABOT_CLI names one executable. Use a wrapper script when it needs arguments.
 # Exit status: 0 only if every step passed (a warning is no failure). Then: try
 # it on one agent.
 set -uo pipefail
 HB="${HATCHABOT_CLI:-hatchabot}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+[ ! -x "$ROOT/.node/bin/node" ] || export PATH="$ROOT/.node/bin:$PATH"
 PRACTICE=""
 TAG=""; PROFILE=""; KEEP=0
 while [ $# -gt 0 ]; do
@@ -36,8 +38,44 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$TAG" ] || { echo "usage: scripts/candidate-gate.sh <image tag> [--profile <AI source>] [--keep]"; exit 2; }
 
-NAME="gate-$(date +%m%d-%H%M%S)"
+# The Docker the service runs its agents on (HB-1734), found as
+# restore-drill.sh, which live.mjs runs from the same folder, finds it:
+# DOCKER_HOST or DOCKER_CONTEXT set in this shell, else as .env in this
+# folder names them (read as the service reads it, env_named), with the
+# rest of the daemon settings the service gets from it, DOCKER_TLS_VERIFY,
+# DOCKER_CERT_PATH and DOCKER_CONFIG, each one this shell does not set, as
+# restore-drill.sh exports .env's keys (S14 review 1 #4: a TLS daemon was
+# asked without its certificates, and a record's context looked for in a
+# docker config the service does not use), else the
+# docker context the service's start wrote down beside its database
+# (service_docker_context, scripts/service-env.sh; the database found as the
+# service finds it, rolled_back_note). It followed the docker CLI's current
+# context: after Docker Desktop opened on Linux, the image was looked for,
+# and the agent's container asked, on a Docker the service does not run on.
+# A record it cannot use is said, and the gate goes on with the current
+# context. Without scripts/service-env.sh beside it (a copy of the script
+# alone): as before.
+if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ] && [ -r "$ROOT/scripts/service-env.sh" ] \
+  && . "$ROOT/scripts/service-env.sh" && declare -F service_env_end >/dev/null; then
+  GATE_FROM="$PWD"
+  cd "$ROOT" || exit 2
+  DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+  env_named $DAEMON_SETTINGS >/dev/null 2>&1
+  cd "$GATE_FROM" || exit 2
+  for v in $DAEMON_SETTINGS; do
+    set_in="ENVSET_$v"; val="ENV_$v"
+    # A DOCKER_HOST wins over a DOCKER_CONTEXT, as the service takes it.
+    [ "$v" != DOCKER_CONTEXT ] || [ -z "${DOCKER_HOST:-}" ] || continue
+    if [ -z "${!v:-}" ] && [ -n "${!set_in:-}" ] && [ -n "${!val:-}" ]; then export "$v=${!val}"; fi
+  done
+  if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ]; then
+    SERVICE_DB="$(rolled_back_note "$ROOT")"; SERVICE_DB="${SERVICE_DB#*:}"; SERVICE_DB="${SERVICE_DB%.rolled-back}"
+    [ -z "$SERVICE_DB" ] || service_docker_context "$SERVICE_DB" || true
+  fi
+fi
+
 NONCE="$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+NAME="gate-$(date +%m%d-%H%M%S)-$NONCE"
 PASS=0; FAILED=0; WARNED=0; RESULTS=()
 step() { STEP="$1"; STEP_T=$(date +%s); printf '▸ %s … ' "$1"; }
 ok()   { PASS=$((PASS + 1)); RESULTS+=("✓ $STEP"); echo "ok ($(( $(date +%s) - STEP_T ))s)"; }
@@ -49,11 +87,11 @@ json() { node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{co
 # `docker exec` in the agent's container, as the agent (uid 1000, HOME on the volume).
 inagent() { docker exec "$CONTAINER" bash -lc "$1" 2>&1; }
 
-DONE=0
+AGENT_ID=""
 cleanup() {
-  [ "$DONE" = 1 ] && return
+  [ -n "$AGENT_ID" ] || return 0
   if [ "$KEEP" = 1 ]; then echo "kept: $NAME"; return; fi
-  $HB delete "$NAME" --yes >/dev/null 2>&1 && echo "cleaned up: $NAME deleted" || true
+  "$HB" delete "$AGENT_ID" --yes && echo "cleaned up: $NAME deleted"
 }
 trap cleanup EXIT
 
@@ -63,26 +101,36 @@ echo
 step "the image is on this machine and says which OpenClaw it runs"
 VERSION="$(docker image inspect "$TAG" --format '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}' 2>/dev/null)"
 ENGINE="$(docker image inspect "$TAG" --format '{{ index .Config.Labels "org.hatchabot.embed-engine" }}' 2>/dev/null)"
-[ -n "$VERSION" ] && ok || { bad "no such image, or no openclaw-version label"; exit 1; }
-[ "$ENGINE" = none ] || ENGINE=baked
+[ -n "$VERSION" ] && [ "$VERSION" != "<no value>" ] || { bad "no such image, or no openclaw-version label"; exit 1; }
+ENGINE="$(node "$ROOT/scripts/runtime-pins.mjs" installed-engine "$VERSION" "$ENGINE")" || {
+  bad "the image's embed-engine label does not agree with OpenClaw $VERSION; rebuild the candidate"; exit 1;
+}
+ok
 # Memory search keys moved under memory.search in 2026.8 (configWriter.ts memoryKeyPrefix).
-if [ "$(printf '%s\n%s\n' "2026.8.0" "$VERSION" | sed 's/-/~/' | sort -V | sed -n 1p)" = "2026.8.0" ]; then MEMKEY="memory.search"; else MEMKEY="agents.defaults.memorySearch"; fi
+MEMKEY="$(node "$ROOT/scripts/runtime-pins.mjs" memory-key "$VERSION")" || { bad "could not read the memory layout for $VERSION"; exit 1; }
 echo "  OpenClaw $VERSION · engine $ENGINE · memory keys under $MEMKEY"
 
 if [ "$ENGINE" = none ]; then
   step "the shared memory search service is on (the image has no engine of its own)"
-  $HB embedder 2>&1 | grep -q 'engine running' && ok || { bad "start it first: $HB embedder start"; exit 1; }
+  "$HB" embedder 2>&1 | grep -E 'engine running|^embedding: an external server is used' >/dev/null && ok || { bad "start it first: $HB embedder start"; exit 1; }
 fi
 
 step "create a web-only agent from the CLI"
-out=$($HB create "$NAME" --no-telegram --timeout 10 ${PROFILE:+--profile "$PROFILE"} \
-  --persona "You are a gate-test agent. Follow instructions exactly. Answer with only what is asked, no extra words." 2>&1)
-echo "$out" | grep -q "is RUNNING" && ok || { bad "$(echo "$out" | tail -1)"; echo; echo "Nothing else can run without the agent."; exit 1; }
-SLUG=$($HB list --json | json "v=>(v.find(a=>a.name==='$NAME')||{}).slug")
-[ -n "$SLUG" ] || SLUG="$(printf '%s' "$NAME" | tr 'A-Z' 'a-z')"
+# Read the create response in this shell, so EXIT owns the ID even during the readiness wait.
+exec 3< <(exec "$HB" create "$NAME" --print-id --no-telegram --timeout 10 ${PROFILE:+--profile "$PROFILE"} \
+  --persona "You are a gate-test agent. Follow instructions exactly. Answer with only what is asked, no extra words.")
+create_pid=$!
+if IFS= read -r line <&3 && [[ "$line" =~ ^created-id\ ([a-zA-Z0-9-]+)$ ]]; then AGENT_ID="${BASH_REMATCH[1]}"; fi
+while IFS= read -r line <&3; do :; done
+exec 3<&-
+if ! wait "$create_pid"; then bad "could not create a running agent"; exit 1; fi
+if [ -z "$AGENT_ID" ]; then bad "create did not return an agent ID"; exit 1; fi
+agent_row() { "$HB" list --json | json "v=>{const a=v.find(a=>a.id==='$AGENT_ID');return a ? ($1) : ''}"; }
+SLUG=$(agent_row 'a.slug')
+[ -n "$SLUG" ] && ok || { bad "could not find the slug for $AGENT_ID"; exit 1; }
 
 step "pin it to the candidate and rebuild (hatchabot image try)"
-out=$($HB image try "$NAME" "$TAG" 2>&1)
+out=$("$HB" image try "$AGENT_ID" "$TAG" 2>&1)
 if echo "$out" | grep -q "rebuilding"; then
   # A queued or checkpointing rebuild is still RUNNING before it leaves: the
   # first RUNNING seen was the OLD container, which the steps below then
@@ -90,7 +138,7 @@ if echo "$out" | grep -q "rebuilding"; then
   # been seen leaving (busy, or another state) — as `hbt rebuild --wait` does.
   st=""; left=0
   for i in $(seq 1 120); do
-    row=$($HB list --json | json "v=>{const a=v.find(a=>a.name==='$NAME')||{};return (a.state||'')+' '+(a.busy?1:0)}")
+    row=$(agent_row "(a.state||'')+' '+(a.busy?1:0)")
     st="${row% *}"; busy="${row##* }"
     if [ "$left" = 0 ] && { [ "$st" != RUNNING ] || [ "$busy" = 1 ]; }; then left=1; fi
     [ "$st" = FAILED ] && break
@@ -106,14 +154,16 @@ elif echo "$out" | grep -q "already runs that image"; then
 else
   bad "$(echo "$out" | tail -1)"
 fi
-CONTAINER="$(docker ps --format '{{.Names}}' | grep -E "^(hatchabot|agentclaw)-${SLUG}-" | sed -n 1p)"
+CONTAINER="$(docker ps --format '{{.Names}}' | grep -Fx -e "hatchabot-${SLUG:0:24}-${AGENT_ID:0:8}" -e "agentclaw-${SLUG:0:24}-${AGENT_ID:0:8}" | sed -n 1p)"
 [ -n "$CONTAINER" ] || { echo "no running container for $SLUG"; exit 1; }
 
 step "the container runs the candidate image, and openclaw --version agrees"
 img="$(docker inspect "$CONTAINER" --format '{{.Config.Image}}')"
 runs="$(inagent 'openclaw --version 2>/dev/null | sed -n 1p')"
+# The image may carry the v-prefixed spelling of the CLI's release.
+release="$(node "$ROOT/scripts/runtime-pins.mjs" installed-release "$VERSION" 2>/dev/null)" || release="$VERSION"
 # One word of the line, exactly: a match anywhere took 2026.9.80 for 2026.9.8.
-[ "$img" = "$TAG" ] && printf '%s\n' "$runs" | tr -s ' \t' '\n\n' | sed -e 's/^[(v]*//' -e 's/[),;:]*$//' | grep -qxF -- "$VERSION" && ok || bad "image $img, runs '$runs'"
+[ "$img" = "$TAG" ] && printf '%s\n' "$runs" | tr -s ' \t' '\n\n' | sed -e 's/^[(v]*//' -e 's/[),;:]*$//' | grep -qxF -- "$release" && ok || bad "image $img, runs '$runs'"
 
 step "openclaw doctor accepts the config Hatchabot wrote (no errors; no post-upgrade findings)"
 errs="$(inagent "openclaw doctor --lint --json --severity-min error 2>/dev/null" | json 'v=>(v.findings||[]).map(f=>f.checkId+": "+f.message).join(" | ")')"
@@ -146,7 +196,7 @@ case "$ASK_AT" in
   [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ASK_AT="${ASK_AT}000" ;;
   *) ASK_AT="$(node -e 'process.stdout.write(String(Date.now()))')" ;;
 esac
-r=$($HB ask "$NAME" "Reply with exactly this token and nothing else: PING-$NONCE" 2>&1)
+r=$("$HB" ask "$AGENT_ID" "Reply with exactly this token and nothing else: PING-$NONCE" 2>&1)
 echo "$r" | grep -q "PING-$NONCE" && ok || bad "reply: $(echo "$r" | head -c 200)"
 
 # Practice runs on one OpenClaw release, PRACTICE_OPENCLAW, the one where it was
@@ -158,9 +208,9 @@ echo "$r" | grep -q "PING-$NONCE" && ok || bad "reply: $(echo "$r" | head -c 200
 # so the image is no less ready for agents.
 step "one practice turn: its transcript is where Practice reads it, and it is counted once"
 # The release Practice stays on, read from its source as practice-check.ts would say it.
-P_OC="$(sed -n "s/^export const PRACTICE_OPENCLAW = '\([^']*\)';.*/\1/p" "$ROOT/src/orchestrator/skills/skillTrials.ts" 2>/dev/null)"
+P_OC="$(node "$ROOT/scripts/runtime-pins.mjs" practice-release)"
 if [ -x "$ROOT/node_modules/.bin/tsx" ]; then
-  out="$(cd "$ROOT" && node_modules/.bin/tsx scripts/practice-check.ts "$CONTAINER" "$SLUG" "$VERSION" ${ASK_AT:+--ask-at "$ASK_AT"} 2>&1)"; rc=$?
+  out="$(cd "$ROOT" && node_modules/.bin/tsx scripts/practice-check.ts "$CONTAINER" "$SLUG" "$release" ${ASK_AT:+--ask-at "$ASK_AT"} 2>&1)"; rc=$?
   last="$(printf '%s\n' "$out" | tail -n 1)"
   # Its verdict is its last line when it ends with one, which starts "Practice " (0 holds, 1 does not,
   # 3 could not tell); anything else stopped it. A throw exits 1 too, its last line Node's version
@@ -219,7 +269,7 @@ code="$(inagent "curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:18789/
 # in the browser: the page loaded, its app bundle (root-absolute links) did
 # not. This one goes through Hatchabot's proxy, the way a browser does.
 step "the console starts through the proxy (page, app script and config load)"
-out=$($HB console "$NAME" --check 2>&1) && ok || bad "$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+out=$("$HB" console "$AGENT_ID" --check 2>&1) && ok || bad "$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
 
 step "the plugins the image says it carries are there, and web search is enabled"
 chans="$(docker image inspect "$TAG" --format '{{ index .Config.Labels "org.hatchabot.channels" }}')"
@@ -277,12 +327,12 @@ case "${out%%$'\t'*}" in
   *) bad "${out#*$'\t'}" ;;
 esac
 
-DONE=1
 echo
 echo "Results ($PASS passed, $FAILED failed$([ "$WARNED" = 0 ] || echo ", $WARNED warned")) for $TAG:"
 printf '  %s\n' "${RESULTS[@]}"
 [ -z "$PRACTICE" ] || echo "$PRACTICE"
-if [ "$KEEP" = 1 ]; then echo "kept: $NAME (pinned to $TAG)"; else $HB delete "$NAME" --yes >/dev/null 2>&1 && echo "cleaned up: $NAME deleted"; fi
+trap - EXIT
+cleanup || { echo "Could not delete $NAME ($AGENT_ID)"; exit 1; }
 if [ "$FAILED" = 0 ]; then
   echo "✅ $TAG passes the gate. Next: try it on one real agent — hatchabot image try \"<agent>\" $TAG"
 else

@@ -110,6 +110,7 @@ describe("a class's source switch over a budget's cheaper model (HB-1477)", () =
     b.w.provider.imageOpenclawVersion = '2026.9.8';
     expect((await send(b.w, 'POST', `/v1/agents/${b.id}/class`, { classId: 'c-plan2' })).statusCode).toBe(200);
     expect(b.w.store.getAgent(b.id)).toMatchObject({ aiProfileId: 'plan2', model: OPUS55 });
+    expect(JSON.parse(b.w.store.agentHold(b.id, 'judged-image')!)).toMatchObject({ image: null, imageId: 'mock-image' });
   });
 
   it("with only a source that lacks the cheaper model, and no model of its own: back to that source's default", async () => {

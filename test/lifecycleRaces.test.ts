@@ -176,6 +176,7 @@ describe('Wake holds the lifecycle lock (#10)', () => {
     const stale = w.store.getAgent(id)!;
     expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/archive`, headers: as(), payload: {} })).statusCode).toBe(200);
     const deps = {
+      afterWake: () => {},
       store: w.store, secrets: w.secrets, providerFor: () => w.provider,
       lastActiveFor: async () => undefined, ownCrons: async () => [],
       isBusy: () => false, log: () => () => {},

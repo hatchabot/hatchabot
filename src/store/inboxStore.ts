@@ -137,6 +137,17 @@ export class InboxStore {
       ORDER BY finished_at DESC LIMIT @limit`).all({ recipient: ownerId, limit }) as Array<{ at: string; label: string }>;
   }
 
+  /**
+   * Which copy a share is and who sent it, whatever its status: what its
+   * recipient is told when an older release's import of it is undone (HB-1714
+   * review 1 #4). Read only; the recipient saw both in their inbox.
+   */
+  shareOrigin(id: string): { agentName: string; fromEmail?: string } | undefined {
+    const r = this.db.prepare(`SELECT agent_name, from_email FROM agent_shares WHERE id = ?`).get(id) as
+      { agent_name: string; from_email: string | null } | undefined;
+    return r ? { agentName: r.agent_name, ...(r.from_email ? { fromEmail: r.from_email } : {}) } : undefined;
+  }
+
   /** Private template layers and tasks belong to the discarded copy. */
   clearDraftContent(id: string): void {
     this.db.prepare(`UPDATE agents SET persona = '', params = NULL, param_values = NULL, param_files = NULL,

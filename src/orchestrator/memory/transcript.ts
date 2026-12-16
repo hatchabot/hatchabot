@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 
@@ -367,13 +368,14 @@ export async function exportTranscript(provider: RuntimeProvider, agent: Agent):
 export async function recoverContext(
   provider: RuntimeProvider,
   agent: Agent,
-  opts: { includeLive?: boolean } = {},
+  opts: { includeLive?: boolean; operationId?: string } = {},
 ): Promise<{ conversations: number; messages: number; file?: string; proc?: RecoveryProcess }> {
   const rel = `recovered/chat-history-${new Date().toISOString().slice(0, 10)}.md`;
   const out = `/home/node/.openclaw/agents/${agent.slug}/agent/${rel}`;
   const res = await provider.execShell(agent.runtimeRef!, script(agent, { MODE: 'recover', OUT: out, ...(opts.includeLive ? { INCLUDE_LIVE: '1' } : {}) }));
   if (res.code !== 0) throw new Error((res.stderr || res.stdout || 'recovery staging failed').slice(-300));
   const j = JSON.parse(res.stdout || '{}') as { conversations?: number; messages?: number };
+  if (opts.operationId && typeof j.messages !== 'number') throw new Error('The transcript staging result was lost.');
   if (!j.messages) return { conversations: 0, messages: 0 };
   const prompt =
     `System note: your earlier conversations — including ones from before a reset${opts.includeLive ? ' and the one that was current before your AI engine was switched' : ''}, which are no longer ` +
@@ -388,19 +390,47 @@ export async function recoverContext(
   // nohup + & so this returns at once; --timeout lifts the default turn limit.
   // It prints the turn's process (its PID and start time), so the slot is
   // held while that runs, not for a fixed quarter of an hour (HB-0887).
-  const launch = await provider.execShell(
-    agent.runtimeRef!,
-    `nohup sh -c 'openclaw agent --agent ${agent.slug} --deliver --timeout 900 -m "$(echo ${p64} | base64 -d)"' ` +
-      `> /tmp/hatchabot-recover.log 2>&1 &\n` +
-      `p=$!; t=''\n${STAT_START('$p')}\necho "hatchabot-recovery $p $t"`,
-  );
+  const command = `openclaw agent --agent ${agent.slug} --deliver --timeout 900 -m "$(echo ${p64} | base64 -d)"`;
+  const launchScript = opts.operationId ? recordedRecoveryLaunch(command, opts.operationId)
+    : `nohup sh -c '${command}' > /tmp/hatchabot-recover.log 2>&1 &\n` +
+      `p=$!; t=''\n${STAT_START('$p')}\necho "hatchabot-recovery $p $t"`;
+  const launch = await provider.execShell(agent.runtimeRef!, launchScript);
   // The file is written, but nobody will read it: say so rather than report
   // a recovery that the agent never hears about.
   if (launch.code !== 0) {
     throw new Error(`the history was saved to ${rel}, but the agent could not be asked to read it: ${(launch.stderr || launch.stdout || `exit ${launch.code}`).slice(-200)}`);
   }
   const m = /hatchabot-recovery (\d+) (\d+)\s*$/.exec(launch.stdout ?? '');
+  if (opts.operationId && !m) throw new Error('The history worker did not return its launch receipt.');
   return { conversations: j.conversations ?? 0, messages: j.messages, file: rel, ...(m ? { proc: { pid: m[1]!, start: m[2]! } } : {}) };
+}
+
+/**
+ * The detached worker claims its operation on the agent's persistent volume before
+ * exec. A second launcher reads the same receipt, even if the first client died
+ * before SQLite acknowledged it. Only the hard-link winner delivers the turn.
+ */
+function recordedRecoveryLaunch(command: string, opId: string): string {
+  const key = createHash('sha256').update(opId).digest('hex');
+  return `receipt="$HOME/.openclaw/recovered-turns/${key}"
+mkdir -p "$HOME/.openclaw/recovered-turns" || exit 1
+if [ ! -s "$receipt" ]; then
+  nohup sh -c '
+    receipt=$1
+    tmp=$(mktemp "$receipt.XXXXXX") || exit 1
+    s=$(cat /proc/$$/stat) || exit 1
+    set -- \${s##*") "}
+    shift 19 || exit 1
+    echo "hatchabot-recovery $$ $1" > "$tmp" || exit 1
+    if ln -T "$tmp" "$receipt"; then rm -f "$tmp"; exec ${command}; fi
+    rm -f "$tmp"
+  ' sh "$receipt" > "\${TMPDIR:-/tmp}/hatchabot-recover.log" 2>&1 </dev/null &
+fi
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if [ -s "$receipt" ]; then cat "$receipt"; exit; fi
+  sleep 0.1
+done
+exit 1`;
 }
 
 /**

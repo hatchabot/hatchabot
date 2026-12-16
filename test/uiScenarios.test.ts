@@ -31,12 +31,17 @@ async function harness(args: string[], answers: Record<string, unknown[]> = {}):
   for (const [size, results] of Object.entries(answers)) writeFileSync(join(out, `answer.${size}`), JSON.stringify(results).replace(/&/g, '&amp;').replace(/"/g, '&quot;'));
   const cli = join(bin, 'fake-container');
   writeFileSync(cli, `#!/usr/bin/env bash
-for a in "$@"; do case "$a" in *:/w) work="\${a%:/w}" ;; --window-size=*) size="\${a#--window-size=}" ;; esac; done
+if [ "$1" = context ]; then echo unix:///fixture/engine; exit; fi
+[ "$1" = --host ] && [ "$2" = unix:///fixture/engine ] || exit 98
+shift 2
+logging=
+for a in "$@"; do case "$a" in --enable-logging=stderr) logging=yes ;; *:/w) work="\${a%:/w}" ;; --window-size=*) size="\${a#--window-size=}" ;; esac; done
+[ "$logging" = yes ] || { echo "Chrome stderr logging missing" >&2; exit 96; }
 cp "$work/page.html" ${JSON.stringify(out)}"/page.$size.html"
 answer='[]'; [ -f ${JSON.stringify(out)}"/answer.$size" ] && answer="$(cat ${JSON.stringify(out)}"/answer.$size")"
 printf '<html data-ui-results="%s" data-ui-done="1"><body></body></html>' "$answer"
 `, { mode: 0o755 });
-  const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: resolve('.'), env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp, CONTAINER_CLI: cli }), stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [SCRIPT, ...args], { cwd: resolve('.'), env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp, CONTAINER_CLI: cli, NODE_V8_COVERAGE: '' }), stdio: ['ignore', 'pipe', 'pipe'] });
   let text = '';
   child.stdout.on('data', (b) => { text += b; });
   child.stderr.on('data', (b) => { text += b; });
@@ -228,4 +233,125 @@ describe('--only runs the scenarios named, in their usual order, after all the s
     expect(run.out).toContain('✗ home — picked by --only, and the page did not run it');
     expect(run.out).toContain('0/1 passed');
   });
+});
+
+it('the capability alert scenario detects a confirmation whose Rebuild POST was lost', async () => {
+  // Exercise the assertions themselves. Chrome exercises the DOM and event
+  // bindings when the integrator runs capabilityAlertRebuild.
+  async function scenario(deliver: boolean, cancelOnSwitch = true) {
+    const agent = { id: 'a8', name: 'Garden' };
+    const window = { __calls: [] as Array<{ path: string; method: string }>, __confirms: [] as string[],
+      __confirmAnswer: true, __confirmByHand: false, __override: {} };
+    const confirmDlg = { open: false };
+    const button = { textContent: 'Rebuild', isConnected: true, click() {
+      if (window.__confirmByHand) { confirmDlg.open = true; return; }
+      window.__confirms.push('Rebuild ' + agent.name);
+      if (deliver && window.__confirmAnswer) window.__calls.push({ method: 'POST', path: '/v1/agents/a8/rebuild' });
+    } };
+    const T = {} as { capabilityAlertRebuild(): Promise<void> };
+    runInNewContext(readFileSync('scripts/ui/capability-alerts.js', 'utf8'), {
+      T, window, confirmDlg, confirmTurn: Promise.resolve(), v2RefreshSheet() {},
+      $: () => ({ click() { confirmDlg.open = false; } }),
+      fetch: async () => ({ json: async () => [agent] }), refresh: async () => {},
+      openV2Agent(id: string) { if (id !== agent.id && cancelOnSwitch) confirmDlg.open = false; },
+      v2Find: () => agent, v2ViewKey: () => ['', '⚠ Alerts'], v2AgentDlg: { open: false },
+      document: { querySelectorAll: () => [{ textContent: "Brave search isn't loaded", querySelector: () => button }] },
+      eq: (label: string, got: unknown, want: unknown) => expect(got, label).toEqual(want),
+      ok: (label: string, value: boolean) => expect(value, label).toBe(true),
+      until: async (ready: () => boolean) => { if (!ready()) throw new Error('Expected browser action did not occur'); },
+    });
+    await T.capabilityAlertRebuild();
+  }
+  await expect(scenario(false)).rejects.toThrow('Expected browser action did not occur');
+  await expect(scenario(true, false)).rejects.toThrow('Expected browser action did not occur');
+  await scenario(true);
+});
+
+it('replays a seed within each suite and within --only selections', () => {
+  const suites = ['T', 'P', 'L'].map(suite => `  const ${suite} = {\n` +
+    Array.from({ length: 12 }, (_, i) => `    ${suite}${i}: async () => {},\n`).join('') + '  };\n').join('');
+  const run = file('run.js', '  globalThis.orders = [T, P, L].map(Object.keys);\n');
+  const order = (seed: number, only?: string[]) => {
+    const ctx = { orders: [] as string[][] };
+    runInNewContext(joinScenarios([SHARED, file('suites.js', suites), run], only, seed), ctx);
+    return ctx.orders;
+  };
+  for (const only of [undefined, ['T2', 'T7', 'T0', 'P0', 'P4', 'P8', 'L1', 'L2', 'L3']]) {
+    const shuffled = order(42, only);
+    expect(order(42, only)).toEqual(shuffled);
+    expect(order(124, only)).not.toEqual(shuffled);
+    for (const [i, suite] of ['T', 'P', 'L'].entries()) {
+      const names = Array.from({ length: 12 }, (_, n) => suite + n).filter(n => !only || only.includes(n));
+      if (only) expect(shuffled[i]).toEqual(order(42)[i]!.filter(n => only.includes(n)));
+      else {
+        expect(shuffled[i]).not.toEqual(names);
+        expect(shuffled[i]).not.toEqual(order(124)[i]);
+      }
+      expect([...shuffled[i]!].sort()).toEqual(names.sort());
+    }
+  }
+});
+
+it('prints a generated shuffle seed that --only can replay', async () => {
+  const picked = ['--check', '--only=sheet*'];
+  const generated = await harness(['--shuffle', ...picked]);
+  const replay = /--shuffle=([0-9]+)/.exec(generated.out)?.[0];
+  expect(replay, generated.out).toBeDefined();
+  expect(await harness([replay!, ...picked])).toEqual(generated);
+});
+
+it('the CLI page executes the seeded bodies for each window and its filtered replay', async () => {
+  const runner = readFileSync('scripts/ui/run.js', 'utf8');
+  const only = ['classicMap', 'home', 'sheetKeyboard', 'phoneSkillsManagement', 'phoneEveryScreenFits', 'phoneLandscapeConsoleInsets'];
+  const files = readUiFiles('scripts/ui', uiFilesIn('scripts/ui'));
+  const index = scenarioIndex(files);
+  const windows = { '1400,1000': 'T', '360,800': 'P', '390,844': 'P', '844,390': 'L' };
+  const answers = Object.fromEntries(Object.entries(windows).map(([size, suite]) =>
+    [size, index.filter(s => s.suite === suite && only.includes(s.name)).map(s => ({ name: s.name, ok: true }))]));
+  async function execute(args: string[]) {
+    const run = await harness(args, answers);
+    expect(run.code, run.out).toBe(0);
+    expect(Object.keys(run.pages).sort()).toEqual(Object.keys(windows).sort());
+    const orders: Record<string, string[]> = {};
+    for (const [size, html] of Object.entries(run.pages)) {
+      // Substitute a recording body for each UI interaction. Assignment preserves
+      // the actual CLI page's enumeration order and --only property descriptors.
+      const probe = `for (const suite of [T, P, L]) for (const name of Object.keys(suite)) suite[name] = () => recorded.push(name);
+        scenarioPage = () => ({ prepare() {}, closeDialogs() {}, restore() {} });
+        globalThis.finished = `;
+      const code = scenariosOf(html).replace(runner, () => probe + runner.trimStart());
+      const recorded: string[] = [], markers: string[] = [], attrs = new Map<string, string>();
+      const [innerWidth, innerHeight] = size.split(',').map(Number);
+      const ctx = { recorded, innerWidth, innerHeight, v2Close() {}, finished: undefined as Promise<void> | undefined,
+        clearTimeout, clearInterval, pollTimer: undefined, performance, console: { info(line: string) { markers.push(line); } },
+        document: { documentElement: { setAttribute: attrs.set.bind(attrs), getAttribute: attrs.get.bind(attrs),
+          removeAttribute: attrs.delete.bind(attrs) }, querySelector: () => null },
+        window: { __pageLoops: [], __missing: new Set(), __pendingReplies: new Set(), __unusedExceptions: () => [],
+          __resetReplies() {}, __cancelReplies() {}, setTimeout: queueMicrotask, clearTimeout, setInterval, clearInterval },
+      };
+      runInNewContext(code, ctx);
+      await ctx.finished;
+      expect(attrs.has('data-ui-done')).toBe(true);
+      expect(markers).toEqual(recorded.map(name => 'data-ui-running=' + name));
+      orders[size] = recorded;
+    }
+    return { orders, out: run.out };
+  }
+  const coverage = mkdtempSync(join(tmpdir(), 'hb-seed-coverage-'));
+  dirs.push(coverage);
+  const { orders: listed } = await execute([]);
+  vi.stubEnv('NODE_V8_COVERAGE', coverage);
+  let generated;
+  try { generated = await execute(['--shuffle']); } finally { vi.unstubAllEnvs(); }
+  expect(readdirSync(coverage)).toEqual([]);
+  const seed = /--shuffle=([0-9]+)/.exec(generated.out)?.[0];
+  expect(seed, generated.out).toBeDefined();
+  const { orders: full } = await execute([seed!]);
+  const { orders: replay } = await execute([seed!, '--only', only.join(',')]);
+  expect(generated.orders).toEqual(full);
+  for (const [size, suite] of Object.entries(windows)) {
+    expect([...full[size]!].sort()).toEqual(index.filter(s => s.suite === suite).map(s => s.name).sort());
+    if (suite === 'T') expect(full[size]).not.toEqual(listed[size]);
+    expect(replay[size]).toEqual(full[size]!.filter(name => only.includes(name)));
+  }
 });

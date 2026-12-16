@@ -5,6 +5,11 @@
   for (const id of window.__pageLoops) clearInterval(id);
   // A reload would end the check: another account signing in reloads the page (HB-0491), so the page's own is counted instead.
   window.__reloads = 0; pageReload = () => { window.__reloads++; };
+  const heldReply = () => {
+    let resolve;
+    const promise = window.__heldReply(done => { resolve = done; });
+    return { promise, resolve };
+  };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // The page's own long waits taken at once, each still asked for (HB-1306): Adopt looks at a new agent
   // every 3 s for up to 15 minutes, and a scenario that ran that wait through five times spent 4,680 of the
@@ -21,8 +26,9 @@
   // The setup form opens once the file's first bytes are read — real work, during which virtual
   // time can jump by minutes (2026-10-23): no deadline, the dialog's open attribute is observed.
   const formOpened = () => new Promise((r) => { if (paramFormDlg.open) return r(); const o = new MutationObserver(() => { if (paramFormDlg.open) { o.disconnect(); r(); } }); o.observe(paramFormDlg, { attributes: true, attributeFilter: ['open'] }); });
+  // A pending body read can stop virtual time, including until's timer. Await the stream's first pull directly.
   const until = async (f, ms = 8000) => { const end = Date.now() + ms; while (Date.now() < end) { const v = f(); if (v) return v; await sleep(50); } throw new Error('timed out waiting for ' + String(f).replace(/\s+/g, ' ').slice(0, 160)); };
-  const calls = (method, re) => window.__calls.filter((c) => c.method === method && re.test(c.path));
+  const calls = (method, re) => window.__calls.filter((c) => c.method === method && (typeof re === 'string' ? c.path === re : re.test(c.path)));
   // An answer for a request a scenario holds, which says when the page is done with it: `await res.handled()` once
   // the page has read its body to the end (or a clone's: the page's sfFetch reads res.clone()) and run what follows
   // that read. A page that never reads it fails, saying so, after the wait (8 s); unless the scenario says a drop
@@ -50,17 +56,20 @@
     };
     return Object.assign(track(new Response(body, init)), { handled });
   };
-  // auditHold().once(re, method) holds the next request that matches until free().
+  // auditHold().once(path, method) holds that exact request until free().
   const auditHold = () => {
-    const real = window.fetch, held = [];
+    const real = window.__reply, held = [];
     return {
       held,
-      once: (re, method = 'GET') => { let armed = true; window.fetch = (input, init = {}) => {
-        const url = String(typeof input === 'string' ? input : input.url);
-        if (armed && (init.method || 'GET').toUpperCase() === method && re.test(url.split('?')[0])) { armed = false; return new Promise((res) => held.push(() => res(real(input, init)))); }
-        return real(input, init);
-      }; },
-      free: async () => { window.fetch = real; while (held.length) held.shift()(); await sleep(150); },
+      once: (path, method = 'GET') => {
+        let armed = true;
+        window.__intercept(method + ' ' + path, (input, init) => {
+          if (!armed) return real(input, init);
+          armed = false;
+          return window.__heldReply(resolve => held.push(() => resolve(real(input, init))));
+        });
+      },
+      free: async () => { window.__reply = real; while (held.length) held.shift()(); await sleep(150); },
       real,
     };
   };
@@ -97,6 +106,55 @@
     }
   };
   const byText = (sel, text) => [...document.querySelectorAll(sel)].find((el) => el.textContent.trim().includes(text));
+  // Register an exact method and path for this scenario, including repeat presses.
+  const scenarioReply = (key, body, status = 200) => { window.__routes[key] = { body, status }; };
+  function slackManifestReply(name) {
+    scenarioReply('GET /v1/channels/slack/manifest?name=' + encodeURIComponent(name), {
+      display_information: { name, description: name + ', a Hatchabot agent' },
+      features: { bot_user: { display_name: name, always_online: true },
+        app_home: { home_tab_enabled: false, messages_tab_enabled: true, messages_tab_read_only_enabled: false } },
+      oauth_config: { scopes: { bot: ['app_mentions:read', 'channels:history', 'channels:read', 'chat:write', 'files:read', 'files:write',
+        'groups:history', 'groups:read', 'im:history', 'im:read', 'im:write', 'mpim:history', 'mpim:read', 'reactions:read', 'reactions:write', 'users:read'] } },
+      settings: { socket_mode_enabled: true, event_subscriptions: { bot_events: [
+        'app_mention', 'message.channels', 'message.groups', 'message.im', 'message.mpim', 'reaction_added',
+      ] }, org_deploy_enabled: false, token_rotation_enabled: false },
+    });
+  }
+  const moveReply = id => scenarioReply('POST /v1/agents/' + id + '/move', ({ dir, before, group }) => {
+    if (dir) return { ok: true };
+    const section = before ? v2Find(before).group : group === undefined ? v2Find(id).group : group;
+    return { ok: true, group: section || null };
+  });
+  const patchReply = id => scenarioReply('PATCH /v1/agents/' + id, body => ({ ...v2Find(id), ...body }));
+  const seenReply = id => scenarioReply('POST /v1/agents/' + id + '/seen', { ok: true });
+  const rebuildReply = id => scenarioReply('POST /v1/agents/' + id + '/rebuild', { rebuilding: true }, 202);
+  const loginReply = () => scenarioReply('POST /v1/login', ({ username }) => {
+    const account = window.__override['/v1/account'] ?? myAccount;
+    return { ok: true, id: account?.ownerId ?? username, username, hostOwner: !!account?.hostOwner };
+  });
+  const newAgentView = ({ name, persona = '', aiProfileId = 'p1', hostId = 'h1' }, parentAgentId) => {
+    const now = new Date().toISOString(), slug = name.toLowerCase().replaceAll(' ', '-');
+    const profile = profiles.find(p => p.id === aiProfileId);
+    return { id: 'new-' + slug, slug, name, persona, ownerId: myAccount.ownerId, aiProfileId, hostId, parentAgentId,
+      state: 'PROVISIONING', sharedMemory: false, busy: false, archiving: false, hasParamFiles: false, hasGateway: false,
+      dataSources: [], envVars: [], peersPending: false, model: profile?.model, profileDefaultModel: profile?.model,
+      profileModels: profile ? [profile.model, ...(profile.models ?? [])] : [], createdAt: now, updatedAt: now };
+  };
+  const demoAppInstall = () => scenarioReply('POST /v1/agents/a1/app', {
+    app: { app: 'demoapp', name: 'Demo App', source: '~/demoapp', ref: 'HEAD', sha: 'c0ffee0123456789c0ffee0123456789c0ffee01',
+      previousSha: null, installedAt: new Date().toISOString(), testOk: null, tasks: [] }, test: null,
+  });
+  const budgetReply = id => scenarioReply('PUT /v1/agents/' + id + '/budget', ({ usd, atLimit = 'warn' }) => ({
+    budget: usd == null ? null : { scope: id, usd, atLimit, month: new Date().toISOString().slice(0, 7), spent: 0, pct: 0, level: 0, resetsOn: 'next 1st' },
+    message: 'Budget saved.',
+  }));
+  const spendAlertReply = id => scenarioReply('PUT /v1/agents/' + id + '/spend-alert', ({ every }) => ({
+    alertEvery: every == null ? null : { every, month: new Date().toISOString().slice(0, 7), spent: 0, passed: 0, next: every }, message: 'Spend alert saved.',
+  }));
+  const aiProfileReply = id => scenarioReply('PATCH /v1/ai-profiles/' + id, ({ model, models, shared }) => {
+    const profile = profiles.find(p => p.id === id);
+    return { ...profile, model: model ?? profile.model, models: models ?? profile.models, shared: shared ?? profile.shared };
+  });
   const skillReply = (selected = ['gog'], applied = ['gog'], extra = {}) => ({
     skills: [['gog', 'Google connections'], ['hatchabot-research', 'Research'], ['hatchabot-browser', 'Browser workflow'], ['hatchabot-writing', 'Writing'], ['hatchabot-planning', 'Planning']].map(([id, name]) => ({
       id, name, description: 'Curated instructions for ' + name.toLowerCase() + '.', requirements: id === 'gog' ? ['A connected Google account'] : id === 'hatchabot-browser' ? ['An enabled browser'] : [],
@@ -147,3 +205,79 @@
       await run({ d, pane, add, frame });
     } finally { frame.remove(); }
   };
+  // Capture the actual post-load state once per window. A nested T.someScenario() is still
+  // part of its caller; only the outer scenario boundary restores the page.
+  function scenarioPage() {
+    const url = location.href;
+    const stores = [localStorage, sessionStorage].map(store => [store, Object.entries(store)]);
+    // refresh() starts these reads without awaiting their sheet redraws. Restore the
+    // age each cache had at startup, even after minutes of virtual scenario time.
+    const capturedAt = Date.now();
+    const restoredAt = at => at ? Date.now() - (capturedAt - at) : 0;
+    const hadVerifiedConsoleFleet = !!consoleFleet?.ok();
+    const home = structuredClone({ agents, agentsLoaded, profiles, hosts, agentTodos, myAccount, pairings, members,
+      v2View, v2Sort, v2AllSort, v2CostSort, v2Collapsed, v2CostPeriod, v2FilesSort,
+      spendRange, spendAgents, poolAvail, theme, pagePerson, agentClasses, availableModels, v2Recent, v2RecentAt,
+      v2Costs, v2CostsAt, v2MachineInfo, v2MachineAt, v2Readiness, v2ReadinessAt });
+    const aiKind = $('aiKind').value;
+    const drawers = ['advPart-runtime', 'advPart-derived', 'budgetsDrawer'].map(id => [$(id), $(id).open]);
+    const classicHidden = $('v2ClassicMap').hidden;
+    const defaults = { confirm: window.confirm, prompt: window.prompt, __sfEnrolShown: window.__sfEnrolShown,
+      __noReload: window.__noReload, __reloads: window.__reloads };
+    return {
+      prepare(name) {
+        // The migration map normally gets dismissed by the first desktop scenario.
+        // Preserve the real startup result for its check wherever it occurs in a replay.
+        if (innerWidth > 500 && innerHeight >= 500) $('v2ClassicMap').hidden = name !== 'classicMap' || classicHidden;
+      },
+      closeDialogs() {
+        // Questions queued behind the one being dismissed must also receive No.
+        window.__confirmByHand = true;
+        sfDrop();
+        if (backupResolve) closeBackupCodes();
+        pageSecretsBack(''); // Drop every queued presentation and settle its caller.
+        confirmPick(false);
+        choicePick(null);
+        if ($('v2AgentDlg').open) v2Close();
+        for (const dlg of document.querySelectorAll('dialog[open]')) dlg.close();
+        window.__settleDialogs();
+        // A drawer's toggle can write storage or load another pane. Let it run
+        // with Settings closed, before restore puts back the storage snapshot.
+        for (const [drawer, open] of drawers) if (drawer.open !== open) drawer.open = open;
+      },
+      restore() {
+        for (const [store, entries] of stores) {
+          store.clear();
+          for (const [key, value] of entries) store.setItem(key, value);
+        }
+        if (location.href !== url) history.replaceState(null, '', url);
+        Object.assign(window, defaults);
+        ({ agents, agentsLoaded, profiles, hosts, agentTodos, myAccount, pairings, members, v2View, v2Sort,
+          v2AllSort, v2CostSort, v2Collapsed, v2CostPeriod, v2FilesSort, spendRange, spendAgents, poolAvail,
+          theme, pagePerson, agentClasses, availableModels, v2Recent, v2Costs, v2MachineInfo, v2Readiness } = structuredClone(home));
+        v2RecentAt = restoredAt(home.v2RecentAt);
+        v2CostsAt = restoredAt(home.v2CostsAt);
+        v2MachineAt = restoredAt(home.v2MachineAt);
+        v2ReadinessAt = restoredAt(home.v2ReadinessAt);
+        setRequestOwner(pagePerson);
+        document.documentElement.dataset.theme = theme;
+        pagePersonAway = pageCleared = pageSignedOut = pageReloadWanted = false;
+        leaveSheet(); v2Tab = 'overview'; v2AgentId = null;
+        chanFields = v2AppCache = v2UsageCache = v2AccessCache = null;
+        v2RecCache.clear(); v2RecItems.clear(); v2FilesPath.clear();
+        consoleTabs = []; consoleAgentId = consoleGuestAgentId = consoleUrl = null; consoleGuest = consoleHashTried = false;
+        // The snapshot's rows are back under their original owner in the current session.
+        consoleFleet = hadVerifiedConsoleFleet ? pageRequest() : null;
+        // These dialogs open before their fetches finish. An old list, chart or
+        // budget table can otherwise satisfy the next scenario's wait immediately.
+        for (const id of ['faList', 'budgetsBody', 'fleetUsageBody', 'aiList']) $(id).textContent = '';
+        if ($('aiKind').value !== aiKind) { $('aiKind').value = aiKind; aiKindChanged(); }
+        v2Ops.clear(); v2OpEnds.clear(); editReverting.clear();
+        v2DragEnd(); v2drag.suppress = false; v2CloseMenu(false);
+        $('toastBox').classList.remove('show'); $('toastBox').textContent = '';
+        document.activeElement?.blur();
+        window.scrollTo(0, 0);
+        renderV2();
+      },
+    };
+  }

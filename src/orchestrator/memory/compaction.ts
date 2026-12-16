@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { currentShutdown, ownerJob } from '../../util/appShutdown.js';
 import type { CapOutcome } from '../../domain/capOutcome.js';
 import { randomBytes } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
@@ -104,8 +106,28 @@ export interface CompactDeps {
   now?(): number;
 }
 
+/** An in-flight log read or injected wait may outlive the service. Its result
+ * cannot start another poll or compact after the shutdown deadline. */
+async function beforeDeadline<T>(start: () => Promise<T>): Promise<T> {
+  const signal = currentShutdown()?.deadlineSignal;
+  if (!signal) return start();
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const expired = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([start(), expired]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
+function waitForPoll(deps: CompactDeps, ms: number): Promise<void> {
+  return deps.sleep ? beforeDeadline(() => deps.sleep!(ms)) : delay(ms, undefined, { signal: currentShutdown()?.deadlineSignal });
+}
+
 /** Whether the agent's chat-app retry is looping right now, from a fresh read of its log (and the watcher's incident). */
 export async function retryLoopNow(deps: CompactDeps, agent: Agent, now = Date.now()): Promise<{ looping: boolean; lastStallAt?: number; limitMs: number; count: number }> {
+  currentShutdown()?.deadlineSignal.throwIfAborted();
   let marks: ReturnType<typeof parseLoopLines> = [];
   try { marks = parseLoopLines(await deps.provider.modelCallLog(agent.runtimeRef!, new Date(now - 30 * 60_000).toISOString())); } catch { /* the incident still says */ }
   const stalls = marks.filter((m) => m.kind === 'stall');
@@ -119,16 +141,15 @@ export async function retryLoopNow(deps: CompactDeps, agent: Agent, now = Date.n
 
 /** Poll the log for the next stall after `afterMs`; its time, or undefined when none came in time. */
 async function nextStall(deps: CompactDeps, agent: Agent, afterMs: number, waitMs: number): Promise<number | undefined> {
-  const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const now = deps.now ?? Date.now;
   const end = now() + waitMs;
   while (now() < end) {
     try {
-      const stall = parseLoopLines(await deps.provider.modelCallLog(agent.runtimeRef!, new Date(afterMs).toISOString()))
+      const stall = parseLoopLines(await beforeDeadline(() => deps.provider.modelCallLog(agent.runtimeRef!, new Date(afterMs).toISOString())))
         .find((m) => m.kind === 'stall' && Date.parse(m.at) > afterMs);
       if (stall) return Date.parse(stall.at);
     } catch { /* keep waiting */ }
-    await sleep(5_000);
+    await waitForPoll(deps, 5_000);
   }
   return undefined;
 }
@@ -178,16 +199,17 @@ export async function compactAgent(deps: CompactDeps, agent: Agent, req: Compact
   deps.log?.('token.compaction_started', { agentId: agent.id, mode: req.mode, retryLoop: loop.looping });
 
   const run = async (): Promise<CompactResult> => {
-    const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+    currentShutdown()?.deadlineSignal.throwIfAborted();
     // On record before it is sent: a restart after this may have left it
     // running in the agent; before it, nothing was compacted (HB-1087).
     try { store.updateTokenAction(action.id, { detail: { ...action.detail, dispatched: true }, outcome: 'running' }); } catch { /* the start says less */ }
     let r: CompactResult = { outcome: 'failed' };
     for (let attempt = 0; attempt <= BUSY_RETRIES; attempt++) {
+      currentShutdown()?.deadlineSignal.throwIfAborted();
       const res = await deps.provider.exec(agent.runtimeRef!, compactArgv(agent.slug, key, req.mode, lines), { timeoutMs: COMPACT_TIMEOUT_MS + 60_000 });
       r = parseCompactResult(res);
       if (r.outcome !== 'busy' || attempt === BUSY_RETRIES) break;
-      await sleep(60_000);
+      await waitForPoll(deps, 60_000);
     }
     return r;
   };
@@ -204,6 +226,7 @@ export async function compactAgent(deps: CompactDeps, agent: Agent, req: Compact
   // A run that threw (the exec could not even start) is a failed compaction
   // in the ledger too, never one left "running" for good.
   const failed = (err: unknown, extra: Record<string, unknown> = {}) => {
+    if (currentShutdown()?.deadlineSignal.aborted) { release(); return; }
     try { finish({ outcome: 'failed', reason: String((err as Error)?.message ?? err).slice(0, 200) }, extra); }
     catch { release(); }
   };
@@ -216,7 +239,7 @@ export async function compactAgent(deps: CompactDeps, agent: Agent, req: Compact
   }
 
   // Summarise: minutes. In the background; when a retry is looping, right after its next stall.
-  void (async () => {
+  void ownerJob(store.adoption, async () => {
     let waited: Record<string, unknown> = {};
     try {
       if (loop.looping) {
@@ -229,7 +252,7 @@ export async function compactAgent(deps: CompactDeps, agent: Agent, req: Compact
     } catch (err) {
       failed(err, waited);
     }
-  })();
+  }).catch(failed);
   return {
     action, background: true,
     message: loop.looping
@@ -291,6 +314,7 @@ type ProviderEntry = { models?: Array<Record<string, unknown>>; [k: string]: unk
 
 /** One provider entry of the agent's openclaw.json as authored: undefined when absent, 'failed' when unreadable. */
 async function readEntry(provider: RuntimeProvider, runtimeRef: string, path: string): Promise<ProviderEntry | undefined | 'failed'> {
+  currentShutdown()?.deadlineSignal.throwIfAborted();
   const read = await provider.execShell(runtimeRef, `${RAW_GET} ${path}`);
   if (read.code !== 0 || read.stdout.startsWith('ERR')) return 'failed';
   try { return read.stdout.trim() ? JSON.parse(read.stdout) as ProviderEntry : undefined; } catch { return 'failed'; }
@@ -314,6 +338,7 @@ async function writeEntry(provider: RuntimeProvider, runtimeRef: string, path: s
   const argv = next
     ? ['config', 'set', path, JSON.stringify(next), '--strict-json', '--replace', ...(current === undefined ? ['--expect-current-absent'] : ['--expect-current-json', JSON.stringify(current)])]
     : ['config', 'unset', path];
+  currentShutdown()?.deadlineSignal.throwIfAborted();
   const res = await provider.exec(runtimeRef, argv);
   if (res.code === 0) return 'ok';
   const error = `${res.stderr}${res.stdout}`;
@@ -367,7 +392,7 @@ export function cappedModelOf(store: Store, agent: Agent): { profile: RunningSou
  * a removal answered while the first apply was still writing, and that apply
  * then put the old cap in with no row left to take it out (HB-0312).
  */
-const capSyncs = keyedLock();
+const capSyncs = keyedLock({ name: 'capSyncs' });
 export function syncContextCap(deps: CapDeps, agent: Agent, runtimeRef: string, now?: number): Promise<CapOutcome> {
   return capSyncs.run(agent.id, () => syncContextCapNow(deps, deps.store.getAgent(agent.id) ?? agent, runtimeRef, now ?? Date.now()));
 }

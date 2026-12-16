@@ -1,3 +1,4 @@
+import { currentShutdown } from '../util/appShutdown.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ENV_PREFIX, LEGACY_ENV_PREFIX } from './legacyEnv.js';
 
@@ -36,6 +37,7 @@ export function clearLiveSettings(): void {
 
 /** The environment for a child that inherits the service's settings. */
 export function serviceEnvironment(): NodeJS.ProcessEnv {
+  currentShutdown()?.deadlineSignal.throwIfAborted();
   const env = { ...process.env };
   for (const [name, value] of overrides()) {
     if (value === undefined) {

@@ -1,3 +1,4 @@
+import type { FactoryStartup } from '../../util/startPhases.js';
 import { type AppShutdown } from '../../util/appShutdown.js';
 import { stopEach } from '../../util/appShutdown.js';
 import type { Agent } from '../../domain/types.js';
@@ -54,6 +55,7 @@ export interface ConnectionsAndAccess {
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface GoogleDeps {
+  factoryStartup?: FactoryStartup;
   shutdown?: AppShutdown;
   store: Pick<Store, 'connections' | 'listConnectionAttachments'> & AccessOverviewStore & VerifyDeps['store'] & ConnectionSyncDeps['store'];
   /** The installation's OAuth client and each connection's refresh token. */

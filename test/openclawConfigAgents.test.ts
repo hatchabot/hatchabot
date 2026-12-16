@@ -30,7 +30,7 @@ writeFileSync(cfgPath, JSON.stringify({
     },
   },
   bindings: [{ agentId: 'garden-advisor', match: { channel: 'telegram', accountId: 'GardenAdvisorBot' } }],
-  channels: { telegram: { accounts: { GardenAdvisorBot: { botToken: '4242:fake-test-token', allowFrom: ['1000000001'] } } } },
+  channels: { telegram: { accounts: { GardenAdvisorBot: { botToken: '4242:fake-test-token', allowFrom: ['10001'] } } } },
 }));
 
 class NoSecrets implements SecretStore {

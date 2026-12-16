@@ -1,9 +1,10 @@
+import { copyRuntimePins } from './helpers/runtimePinsFixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import childProcess, { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { hangingStep, scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { hangingStep, readerHome, scriptEnv, shellWord, systemPathWithout, systemTool } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
@@ -19,12 +20,12 @@ vi.setConfig({ testTimeout: 30_000 });
  * HOME, a PATH of shims and the system dirs, hooks off, and an environment
  * built from scratch.
  */
-const REAL_GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+const REAL_GIT = systemTool('git');
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 function world() {
-  const root = mkdtempSync(join(tmpdir(), 'hb-upgrade-')); dirs.push(root);
+  const root = readerHome('hb-upgrade-'); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(join(home, 'tmp'), { recursive: true });
   const bin = join(root, 'bin'); mkdirSync(bin);
   const env = scriptEnv(home, `${bin}:/usr/bin:/bin`);
@@ -51,20 +52,31 @@ function world() {
   mkdirSync(join(install, 'node_modules')); writeFileSync(join(install, 'node_modules', 'marker'), 'deps');
   // The restart the script asks for, recorded rather than done.
   const restarts = join(root, 'restarts.log');
-  writeFileSync(join(bin, 'fake-restart'), `#!/usr/bin/env bash\necho restart >> ${JSON.stringify(restarts)}\nexit "\${FAKE_RESTART_RC:-0}"\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'fake-restart'), `#!/usr/bin/env bash\necho restart >> ${shellWord(restarts)}\nexit "\${FAKE_RESTART_RC:-0}"\n`, { mode: 0o755 });
   return { root, home, src, origin, install, bin, env, git, restarts };
 }
 type World = ReturnType<typeof world>;
 const run = (w: World, extra: Record<string, string>, args: string[] = []) =>
-  spawnSync('bash', [join(w.install, 'scripts', 'upgrade.sh'), ...args], {
-    encoding: 'utf8', env: { ...w.env, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', ...extra },
+  childProcess.spawnSync('bash', [join(w.install, 'scripts', 'upgrade.sh'), ...args], {
+    cwd: w.home, encoding: 'utf8', env: { ...w.env, TMPDIR: join(w.home, 'tmp'), HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', ...extra },
   });
 const restarted = (w: World) => (existsSync(w.restarts) ? readFileSync(w.restarts, 'utf8').split('\n').filter(Boolean).length : 0);
 /** The upgrade lock: a directory in the user's state folder, keyed on the install's path. */
 const lockOf = (w: World) => {
-  const sum = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).trim();
+  const sum = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: w.env }).trim();
   return join(w.home, '.local', 'state', 'hatchabot', `upgrade-${sum}.lock.d`);
 };
+
+function keptEditsDirectory(output: string): string {
+  const kept = /kept in (.+):$/m.exec(output);
+  expect(kept, output).toBeTruthy();
+  return kept![1]!;
+}
+
+it('reads the full saved-edit directory from the diagnostic line', () => {
+  const folder = '/tmp/odd $HOME-$(exit 3)-$$/backup: local';
+  expect(keptEditsDirectory(`a copy of each is kept in ${folder}:\n  package.json\n`)).toBe(folder);
+});
 
 describe('scripts/upgrade.sh', () => {
   it('a failed install rolls back to the old release with its dependencies intact — and does not restart it', () => {
@@ -144,17 +156,17 @@ describe('scripts/upgrade.sh moves node_modules only under the dependencies\' lo
     symlinkSync(process.execPath, join(w.bin, 'node'));
     const release = join(w.root, 'release'), calls = join(w.root, 'npm.log');
     writeFileSync(join(w.bin, 'npm'), `#!/usr/bin/env bash
-echo begun >> '${calls}'
+echo begun >> ${shellWord(calls)}
 rm -rf node_modules; mkdir node_modules; echo x > node_modules/half
-n=0; while [ ! -e '${release}' ] && [ "$n" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done
+n=0; while [ ! -e ${shellWord(release)} ] && [ "$n" -lt 1200 ]; do sleep 0.05; n=$((n + 1)); done
 echo x > node_modules/whole
-echo done >> '${calls}'
+echo done >> ${shellWord(calls)}
 `, { mode: 0o755 });
     // The upgrade's own install step: writes down what it found moved aside.
-    writeFileSync(join(w.bin, 'record-aside'), `#!/usr/bin/env bash\nls node_modules.prev > '${join(w.root, 'aside.log')}'\nmkdir -p node_modules\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'record-aside'), `#!/usr/bin/env bash\nls node_modules.prev > ${shellWord(join(w.root, 'aside.log'))}\nmkdir -p node_modules\n`, { mode: 0o755 });
     // Each one-second wait for the lock, written down: a look that found it held.
     const looks = join(w.root, 'lock-looks');
-    writeFileSync(join(w.bin, 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> '${looks}'\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> ${shellWord(looks)}\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
     const lookedAt = () => (existsSync(looks) ? readFileSync(looks, 'utf8').split('\n').filter(Boolean).length : 0);
     const deps = started([join(w.install, 'scripts', 'ensure-deps.sh')], w.env);
     let up: ReturnType<typeof started> | undefined;
@@ -163,7 +175,7 @@ echo done >> '${calls}'
     try {
       await until("the restart's npm ci to begin", () => existsSync(calls) && readFileSync(calls, 'utf8').includes('begun'));
       up = started([join(w.install, 'scripts', 'upgrade.sh'), 'stable'], {
-        ...w.env, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: join(w.bin, 'record-aside'),
+        ...w.env, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'record-aside',
       });
       upDone = up.done.then((code) => { ended = true; return code; });
       // Waiting, or (as before the lock) moving the half-made tree and going on.
@@ -195,12 +207,12 @@ echo done >> '${calls}'
     expect(start).not.toBe('');
     const state = join(w.home, '.local', 'state', 'hatchabot');
     writeFileSync(join(w.bin, 'install-held'), `#!/usr/bin/env bash
-L="${state}/deps-$(printf %s "$PWD" | cksum | cut -d' ' -f1).lock.d"
+L=${shellWord(state)}"/deps-$(printf %s "$PWD" | cksum | cut -d' ' -f1).lock.d"
 mkdir -p "$L"; printf '%s\\n' '${process.pid} ${start}' > "$L/owner"
 mkdir -p node_modules; echo x > node_modules/half
 exit 1
 `, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_DEPS_WAIT_SECS: '3', HATCHABOT_INSTALL_CMD: join(w.bin, 'install-held'), PATH: `${fast}:${w.bin}:/usr/bin:/bin` }, ['stable']);
+    const r = run(w, { HATCHABOT_DEPS_WAIT_SECS: '3', HATCHABOT_INSTALL_CMD: 'install-held', PATH: `${fast}:${w.bin}:/usr/bin:/bin` }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).toContain('has held');
     expect(r.stdout).toContain("for half an hour, so v1.0.0's were left in node_modules.prev, not put back.");
@@ -227,11 +239,11 @@ exit 1
     const state = join(w.home, '.local', 'state', 'hatchabot');
     // The new release's restart fails, with another npm holding the lock meanwhile (this test's process stands for it).
     writeFileSync(join(w.bin, 'restart-held'), `#!/usr/bin/env bash
-L="${state}/deps-$(printf %s "$PWD" | cksum | cut -d' ' -f1).lock.d"
+L=${shellWord(state)}"/deps-$(printf %s "$PWD" | cksum | cut -d' ' -f1).lock.d"
 mkdir -p "$L"; printf '%s\\n' '${process.pid} ${start}' > "$L/owner"
 exit 1
 `, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_DEPS_WAIT_SECS: '3', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(w.bin, 'restart-held'), PATH: `${fast}:${w.bin}:/usr/bin:/bin` }, ['stable']);
+    const r = run(w, { HATCHABOT_DEPS_WAIT_SECS: '3', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'restart-held', PATH: `${fast}:${w.bin}:/usr/bin:/bin` }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stdout).toContain("for half an hour, so v1.0.0's were left in node_modules.prev, not put back.");
     expect(r.stdout).toContain('So the rollback did not finish either: v1.0.0 is not back as it was.\nThen run hatchabot upgrade: it puts v1.0.0 back first, from its record.'); // HB-1383
@@ -243,7 +255,7 @@ exit 1
 describe('the dependencies\' lock is the folder\'s, however it is reached, and one left with no holder is not waited on for long (HB-1377)', () => {
   const fastSleep = (w: World) => { const fast = join(w.root, 'fast'); mkdirSync(fast); writeFileSync(join(fast, 'sleep'), '#!/bin/bash\n[ "$1" = 1 ] && exit 0\nexec /bin/sleep "$@"\n', { mode: 0o755 }); return fast; };
   const lockFor = (w: World, dir: string) => {
-    const sum = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', realpathSync(dir)], { encoding: 'utf8' }).trim();
+    const sum = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', realpathSync(dir)], { encoding: 'utf8', env: w.env }).trim();
     return join(w.home, '.local', 'state', 'hatchabot', `deps-${sum}.lock.d`);
   };
   it('an npm holding it for the folder by its own path: an upgrade run through a link to the folder waits for it too', () => {
@@ -255,7 +267,7 @@ describe('the dependencies\' lock is the folder\'s, however it is reached, and o
     mkdirSync(lock, { recursive: true }); writeFileSync(join(lock, 'owner'), `${process.pid} ${start}\n`);
     const link = join(w.root, 'linked'); symlinkSync(w.install, link);
     const r = spawnSync('bash', [join(link, 'scripts', 'upgrade.sh'), 'stable'], {
-      encoding: 'utf8', env: { ...w.env, PATH: `${fast}:${w.bin}:/usr/bin:/bin`, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3' },
+      encoding: 'utf8', env: { ...w.env, PATH: `${fast}:${w.bin}:/usr/bin:/bin`, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3' },
     });
     expect(r.stdout).toContain('Waiting for an install of the dependencies');
     expect(r.stdout).toContain('so nothing was moved');
@@ -267,14 +279,14 @@ describe('the dependencies\' lock is the folder\'s, however it is reached, and o
     const w = world();
     const fast = fastSleep(w);
     const link = join(w.root, 'linked'); symlinkSync(w.install, link);
-    const sum = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', link], { encoding: 'utf8' }).trim();
+    const sum = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', link], { encoding: 'utf8', env: w.env }).trim();
     const given = join(w.home, '.local', 'state', 'hatchabot', `deps-${sum}.lock.d`);
     expect(given).not.toBe(lockFor(w, w.install));
     const start = spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', TZ: 'UTC0' } }).stdout.trim().replace(/\s+/g, ' ');
     expect(start).not.toBe('');
     mkdirSync(given, { recursive: true }); writeFileSync(join(given, 'owner'), `${process.pid} ${start}\n`);
     const r = spawnSync('bash', [join(link, 'scripts', 'upgrade.sh'), 'stable'], {
-      encoding: 'utf8', env: { ...w.env, PATH: `${fast}:${w.bin}:/usr/bin:/bin`, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3' },
+      encoding: 'utf8', env: { ...w.env, PATH: `${fast}:${w.bin}:/usr/bin:/bin`, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_DEPS_WAIT_SECS: '3' },
     });
     expect(r.stdout).toContain('Waiting for an install of the dependencies');
     expect(r.stdout).toContain(`The install that holds it is by a release before 2.193.0, under the lock it keys on ${link} as given: ${given}.`);
@@ -310,8 +322,8 @@ describe('scripts/upgrade.sh cut off part-way through the install (HB-0043)', ()
     const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'stable'], {
       detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...w.env, HATCHABOT_UPGRADE_IMAGE: '0',
-        HATCHABOT_INSTALL_CMD: where === 'install' ? join(w.bin, 'hanging-step') : 'true',
-        HATCHABOT_RESTART_CMD: where === 'restart' ? join(w.bin, 'hanging-step') : join(w.bin, 'fake-restart') },
+        HATCHABOT_INSTALL_CMD: where === 'install' ? 'hanging-step' : 'true',
+        HATCHABOT_RESTART_CMD: where === 'restart' ? 'hanging-step' : 'fake-restart' },
     });
     let out = '';
     p.stdout!.on('data', (c) => (out += c)); p.stderr!.on('data', (c) => (out += c));
@@ -374,15 +386,15 @@ describe('scripts/upgrade.sh cut off part-way through the install (HB-0043)', ()
 });
 
 describe('scripts/upgrade.sh cut off while it removes a node_modules.prev (HB-0266)', () => {
-  const REAL_RM = spawnSync('sh', ['-c', 'command -v rm'], { encoding: 'utf8' }).stdout.trim();
+  const REAL_RM = systemTool('rm');
   /** An rm that, removing a node_modules.prev holding `file`, deletes that one file and signals the upgrade. */
   const cutRm = (w: World, file: string, signal: string) => writeFileSync(join(w.bin, 'rm'), `#!/usr/bin/env bash
-if [ "$1 $2" = "-rf node_modules.prev" ] && [ -f node_modules.prev/${file} ]; then ${JSON.stringify(REAL_RM)} -f node_modules.prev/${file}; kill -${signal} "$PPID"; exit 1; fi
-exec ${JSON.stringify(REAL_RM)} "$@"
+if [ "$1 $2" = "-rf node_modules.prev" ] && [ -f node_modules.prev/${file} ]; then ${shellWord(REAL_RM)} -f node_modules.prev/${file}; kill -${signal} "$PPID"; exit 1; fi
+exec ${shellWord(REAL_RM)} "$@"
 `, { mode: 0o755 });
   const installNew = (w: World) => {
     writeFileSync(join(w.bin, 'install-new'), '#!/usr/bin/env bash\nmkdir -p node_modules && echo new > node_modules/new-marker\n', { mode: 0o755 });
-    return { HATCHABOT_INSTALL_CMD: join(w.bin, 'install-new') };
+    return { HATCHABOT_INSTALL_CMD: 'install-new' };
   };
   const at = (w: World) => w.git(w.install, 'describe', '--tags', '--exact-match');
 
@@ -426,12 +438,12 @@ describe('scripts/upgrade.sh with its checkout cut off part-way (HB-0266)', () =
     // The checkout writes the new files, then stops before it records the new HEAD and index.
     writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
 if [ "$1 $2 $3" = "checkout --quiet v1.2.0" ]; then
-  ${JSON.stringify(REAL_GIT)} "$@" || exit 1
-  ${JSON.stringify(REAL_GIT)} update-ref --no-deref HEAD "$(${JSON.stringify(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
-  ${JSON.stringify(REAL_GIT)} read-tree v1.0.0
+  ${shellWord(REAL_GIT)} "$@" || exit 1
+  ${shellWord(REAL_GIT)} update-ref --no-deref HEAD "$(${shellWord(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
+  ${shellWord(REAL_GIT)} read-tree v1.0.0
   exit 1
 fi
-exec ${JSON.stringify(REAL_GIT)} "$@"
+exec ${shellWord(REAL_GIT)} "$@"
 `, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['v1.2.0']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
@@ -454,16 +466,16 @@ describe('scripts/upgrade.sh killed in the checkout, leaving .git/index.lock (HB
     w.git(w.install, 'fetch', '-q', '--tags', 'origin');
     writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
 if [ "$1 $2 $3" = "checkout --quiet v1.2.0" ]; then
-  ${JSON.stringify(REAL_GIT)} "$@" || exit 1
-  ${JSON.stringify(REAL_GIT)} update-ref --no-deref HEAD "$(${JSON.stringify(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
-  ${JSON.stringify(REAL_GIT)} read-tree v1.0.0
+  ${shellWord(REAL_GIT)} "$@" || exit 1
+  ${shellWord(REAL_GIT)} update-ref --no-deref HEAD "$(${shellWord(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
+  ${shellWord(REAL_GIT)} read-tree v1.0.0
   : > .git/index.lock
-  touch ${JSON.stringify(started)}
+  touch ${shellWord(started)}
   exec sleep 30
 fi
-exec ${JSON.stringify(REAL_GIT)} "$@"
+exec ${shellWord(REAL_GIT)} "$@"
 `, { mode: 0o755 });
-    const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v1.2.0'], { detached: true, stdio: 'ignore', env: { ...w.env, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true' } });
+    const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v1.2.0'], { detached: true, stdio: 'ignore', env: { ...w.env, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true' } });
     await new Promise<void>((resolve, reject) => {
       const t0 = Date.now();
       const poll = setInterval(() => {
@@ -504,13 +516,13 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     w.git(w.install, 'fetch', '-q', '--tags', 'origin');
     writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
 if [ "$1 $2 $3" = "checkout --quiet v1.2.0" ]; then
-  ${JSON.stringify(REAL_GIT)} "$@" || exit 1
-  ${JSON.stringify(REAL_GIT)} update-ref --no-deref HEAD "$(${JSON.stringify(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
-  ${JSON.stringify(REAL_GIT)} read-tree v1.0.0
+  ${shellWord(REAL_GIT)} "$@" || exit 1
+  ${shellWord(REAL_GIT)} update-ref --no-deref HEAD "$(${shellWord(REAL_GIT)} rev-parse 'v1.0.0^{commit}')"
+  ${shellWord(REAL_GIT)} read-tree v1.0.0
   : > .git/index.lock
   kill -9 $$
 fi
-exec ${JSON.stringify(REAL_GIT)} "$@"
+exec ${shellWord(REAL_GIT)} "$@"
 `, { mode: 0o755 });
     const first = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['v1.2.0']);
     expect(first.status, first.stdout + first.stderr).not.toBe(0);
@@ -547,7 +559,7 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
     writeFileSync(join(w.install, 'package.json'), '{"name":"hand-patched"}\n');
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'false' }, ['v1.2.0']);
     expect(r.stdout, r.stdout + r.stderr).toMatch(/match neither v1\.0\.0 nor v1\.2\.0/);
-    const where = /kept in (\S+):/.exec(r.stdout)![1]!;
+    const where = keptEditsDirectory(r.stdout);
     expect(readFileSync(join(where, 'package.json'), 'utf8')).toBe('{"name":"hand-patched"}\n');
     expect(w.git(w.install, 'describe', '--tags', '--exact-match')).toBe('v1.0.0');
   });
@@ -629,7 +641,7 @@ describe('the upgrade lock knows its holder (#226)', () => {
     writeFileSync(join(w.bin, 'hanging-step'), hangingStep(started), { mode: 0o755 });
     const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'stable'], {
       detached: true, stdio: 'ignore',
-      env: { ...w.env, TZ: tz, HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: join(w.bin, 'hanging-step'), HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart') },
+      env: { ...w.env, TZ: tz, HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'hanging-step', HATCHABOT_RESTART_CMD: 'fake-restart' },
     });
     const ended = new Promise((r) => p.on('exit', r));
     const t0 = Date.now();
@@ -694,11 +706,11 @@ if lock_left_over; then echo gone; else echo held; fi`;
     // That other upgrade finishes just as this one takes the lock (which it
     // takes before it resolves stable, fifth review): the lock's mkdir moves the
     // tree first, fetching as that upgrade would.
-    const realMkdir = spawnSync('sh', ['-c', 'command -v mkdir'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).stdout.trim();
+    const realMkdir = systemTool('mkdir');
     const once = join(w.root, 'other-upgrade-pending'); writeFileSync(once, '');
     writeFileSync(join(w.bin, 'mkdir'), `#!/usr/bin/env bash
-case "$*" in *.lock.d) [ -f ${JSON.stringify(once)} ] && rm -f ${JSON.stringify(once)} && ${JSON.stringify(REAL_GIT)} -C ${JSON.stringify(w.install)} fetch -q --tags origin && ${JSON.stringify(REAL_GIT)} -C ${JSON.stringify(w.install)} checkout -q v1.2.0 ;; esac
-exec ${JSON.stringify(realMkdir)} "$@"
+case "$*" in *.lock.d) [ -f ${shellWord(once)} ] && rm -f ${shellWord(once)} && ${shellWord(REAL_GIT)} -C ${shellWord(w.install)} fetch -q --tags origin && ${shellWord(REAL_GIT)} -C ${shellWord(w.install)} checkout -q v1.2.0 ;; esac
+exec ${shellWord(realMkdir)} "$@"
 `, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_UPGRADE_BY_TIMER: '1' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
@@ -712,8 +724,8 @@ exec ${JSON.stringify(realMkdir)} "$@"
     const w = world();
     const lock = lockOf(w);
     // Mid-upgrade, the lock comes to name someone else (as if it were cleared and taken).
-    writeFileSync(join(w.bin, 'take-over'), `#!/bin/sh\necho "1 someone else" > ${JSON.stringify(join(lock, 'owner'))}\n`, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'take-over') }, ['stable']);
+    writeFileSync(join(w.bin, 'take-over'), `#!/bin/sh\necho "1 someone else" > ${shellWord(join(lock, 'owner'))}\n`, { mode: 0o755 });
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'take-over' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(readFileSync(join(lock, 'owner'), 'utf8').trim()).toBe('1 someone else');
   });
@@ -738,7 +750,7 @@ describe('scripts/upgrade.sh says 1 only for a release that did not come up (rev
 
   it('a step that fails part-way (the checkout, after node_modules was moved aside) puts everything back and says 3', () => {
     const w = world();
-    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo "error: simulated" >&2; exit 1; }\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo "error: simulated" >&2; exit 1; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).toMatch(/stopped part-way/);
@@ -772,7 +784,7 @@ describe('a git install\'s disk, said as the disk: exit 5, which the timer never
   it('npm ci stopped by a full disk', () => {
     const w = world();
     writeFileSync(join(w.bin, 'nospc-install'), '#!/bin/sh\necho "npm ERR! code ENOSPC" >&2\necho "npm ERR! nospc ENOSPC: no space left on device, write" >&2\nexit 1\n', { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'nospc-install') }, ['stable']);
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'nospc-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stderr).toContain('npm ERR! code ENOSPC'); // shown as before, where it was
     expect(r.stdout).toMatch(/The disk holding .* is full.*so v1\.1\.0 could not be installed/);
@@ -780,7 +792,7 @@ describe('a git install\'s disk, said as the disk: exit 5, which the timer never
   });
   it('the checkout stopped by a full disk', () => {
     const w = world();
-    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo "error: unable to write file package.json: No space left on device" >&2; exit 128; }\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo "error: unable to write file package.json: No space left on device" >&2; exit 128; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain('so v1.1.0 could not be checked out');
@@ -788,7 +800,7 @@ describe('a git install\'s disk, said as the disk: exit 5, which the timer never
   });
   it('a write that came up short, its words naming no errno, is the disk: git\'s "unable to write new index file"; one that names a permission is the machine\'s too, the file named (eighth and tenth reviews)', () => {
     const w = world();
-    const gitSays = (said: string) => writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo ${JSON.stringify(said)} >&2; exit 128; }\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    const gitSays = (said: string) => writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet v1.1.0" ] && { echo ${shellWord(said)} >&2; exit 128; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     gitSays('fatal: unable to write new index file');
     writeFileSync(join(w.bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 1000000 0 100% /"\n', { mode: 0o755 });
     const full = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
@@ -818,7 +830,7 @@ chmod 444 "$log"
 echo "npm ERR! nospc ENOSPC: no space left on device, write" >&2
 exit 1
 `, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'late-nospc-install') }, ['stable']);
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'late-nospc-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain('so v1.1.0 could not be installed');
     back(w);
@@ -826,7 +838,7 @@ exit 1
   it('a rollback that did not work is said, with what to run, and is 3, never the disk alone; its record stays for the next run (eighth review)', () => {
     const w = world();
     // The install fails on a nearly full disk, and the forced checkout back fails too.
-    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet --force" ] && { echo "error: unable to unlink old 'package.json': Permission denied" >&2; exit 1; }\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\n[ "$1 $2 $3" = "checkout --quiet --force" ] && { echo "error: unable to unlink old 'package.json': Permission denied" >&2; exit 1; }\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     writeFileSync(join(w.bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 989760 10240 99% /"\n', { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'false' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
@@ -844,15 +856,15 @@ exit 1
   it('the checkout and the install in another language: still the disk, as both are asked in English (fourth review of HB-0470)', () => {
     // Each says it in English only when its messages' locale is C (LC_ALL, else LC_MESSAGES, else LANG), as git and npm do.
     const fr = { LANG: 'fr_FR.UTF-8', LC_ALL: 'fr_FR.UTF-8' };
-    const say = (en: string, other: string) => `if [ "\${LC_ALL:-\${LC_MESSAGES:-\${LANG:-}}}" = C ]; then echo ${JSON.stringify(en)} >&2; else echo ${JSON.stringify(other)} >&2; fi`;
+    const say = (en: string, other: string) => `if [ "\${LC_ALL:-\${LC_MESSAGES:-\${LANG:-}}}" = C ]; then echo ${shellWord(en)} >&2; else echo ${shellWord(other)} >&2; fi`;
     const w = world();
     writeFileSync(join(w.bin, 'nospc-install'), `#!/bin/sh\n${say('npm ERR! nospc ENOSPC: No space left on device, write', 'npm ERR! nospc : Aucun espace disponible sur le périphérique')}\nexit 1\n`, { mode: 0o755 });
-    const r = run(w, { ...fr, HATCHABOT_INSTALL_CMD: join(w.bin, 'nospc-install') }, ['stable']);
+    const r = run(w, { ...fr, HATCHABOT_INSTALL_CMD: 'nospc-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain('so v1.1.0 could not be installed');
     back(w);
     const v = world();
-    writeFileSync(join(v.bin, 'git'), `#!/usr/bin/env bash\nif [ "$1 $2 $3" = "checkout --quiet v1.1.0" ]; then ${say('error: unable to write file package.json: No space left on device', "erreur : impossible d'écrire package.json : Aucun espace disponible sur le périphérique")}; exit 128; fi\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(v.bin, 'git'), `#!/usr/bin/env bash\nif [ "$1 $2 $3" = "checkout --quiet v1.1.0" ]; then ${say('error: unable to write file package.json: No space left on device', "erreur : impossible d'écrire package.json : Aucun espace disponible sur le périphérique")}; exit 128; fi\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const c = run(v, { ...fr, HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
     expect(c.status, c.stdout + c.stderr).toBe(5);
     expect(c.stdout).toContain('so v1.1.0 could not be checked out');
@@ -864,10 +876,10 @@ exit 1
       if (how === 'full' && !existsSync('/dev/full')) continue;
       const w = world();
       const from = lockOf(w).replace(/\.lock\.d$/, '.from');
-      const spoil = how === 'full' ? `rm -f ${JSON.stringify(from)} && ln -s /dev/full ${JSON.stringify(from)}` : `chmod 444 ${JSON.stringify(from)}`;
+      const spoil = how === 'full' ? `rm -f ${shellWord(from)} && ln -s /dev/full ${shellWord(from)}` : `chmod 444 ${shellWord(from)}`;
       writeFileSync(join(w.bin, 'spoil-install'), `#!/bin/sh\n${spoil}\n`, { mode: 0o755 });
       writeFileSync(join(w.bin, 'df'), `#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho ${how === 'full' ? '"/dev/made-up 1000000 989760 10240 99% /"' : '"/dev/made-up 100000000 1000000 99000000 1% /"'}\n`, { mode: 0o755 });
-      const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'spoil-install') }, ['stable']);
+      const r = run(w, { HATCHABOT_INSTALL_CMD: 'spoil-install' }, ['stable']);
       expect(r.status, `${how}: ${r.stdout}${r.stderr}`).toBe(5);
       expect(r.stdout).toContain(`Could not write ${from}`);
       if (how === 'full') expect(r.stdout).toContain('so v1.1.0 could not be started');
@@ -880,12 +892,12 @@ exit 1
     const w = world();
     writeFileSync(join(w.bin, 'mismatch-install'), '#!/bin/sh\necho "npm ERR! code EUSAGE" >&2\necho "npm ERR! \`npm ci\` can only install packages when your package.json and package-lock.json are in sync." >&2\nexit 1\n', { mode: 0o755 });
     writeFileSync(join(w.bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 897600 102400 90% /"\n', { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'mismatch-install') }, ['stable']);
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'mismatch-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).not.toContain('is full');
     back(w);
     writeFileSync(join(w.bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 948800 51200 99% /"\n', { mode: 0o755 });
-    const low = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'mismatch-install') }, ['stable']);
+    const low = run(w, { HATCHABOT_INSTALL_CMD: 'mismatch-install' }, ['stable']);
     expect(low.status, low.stdout + low.stderr).toBe(5);
     expect(low.stdout).toContain('is full (50 MB free)');
     back(w);
@@ -900,9 +912,9 @@ exit 1
     const w = world();
     writeFileSync(join(w.bin, 'nospc-install'), '#!/bin/sh\necho "npm ERR! nospc ENOSPC: no space left on device, write" >&2\nexit 1\n', { mode: 0o755 });
     // mktemp makes the log; then the log is made a folder, so no line reaches it.
-    const realMktemp = spawnSync('sh', ['-c', 'command -v mktemp'], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).stdout.trim();
-    writeFileSync(join(w.bin, 'mktemp'), `#!/usr/bin/env bash\nf="$(${JSON.stringify(realMktemp)} "$@")" || exit $?\ncase "$f" in *.step.*) rm -f "$f"; mkdir "$f" ;; esac\necho "$f"\n`, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'nospc-install') }, ['stable']);
+    const realMktemp = systemTool('mktemp');
+    writeFileSync(join(w.bin, 'mktemp'), `#!/usr/bin/env bash\nf="$(${shellWord(realMktemp)} "$@")" || exit $?\ncase "$f" in *.step.*) rm -f "$f"; mkdir "$f" ;; esac\necho "$f"\n`, { mode: 0o755 });
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'nospc-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toMatch(/The disk holding .* is full.*so v1\.1\.0 could not be installed/);
     back(w);
@@ -910,8 +922,8 @@ exit 1
   it('the step\'s errors are kept in the state folder, not TMPDIR (which may be the same full disk), and not left there (fourth review of HB-0470)', () => {
     const w = world();
     const seen = join(w.root, 'state-during-install');
-    writeFileSync(join(w.bin, 'look-install'), `#!/bin/sh\nls ${JSON.stringify(join(w.home, '.local', 'state', 'hatchabot'))} > ${JSON.stringify(seen)}\necho "npm ERR! nospc ENOSPC: no space left on device, write" >&2\nexit 1\n`, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'look-install') }, ['stable']);
+    writeFileSync(join(w.bin, 'look-install'), `#!/bin/sh\nls ${shellWord(join(w.home, '.local', 'state', 'hatchabot'))} > ${shellWord(seen)}\necho "npm ERR! nospc ENOSPC: no space left on device, write" >&2\nexit 1\n`, { mode: 0o755 });
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'look-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(readFileSync(seen, 'utf8').split('\n').filter((n) => n.includes('.step.'))).toHaveLength(1);
     expect(readdirSync(join(w.home, '.local', 'state', 'hatchabot')).filter((n) => n.includes('.step.'))).toEqual([]);
@@ -928,7 +940,7 @@ exit 1
   it('a step is judged by its own words: a warning the checkout printed does not decide the silent install that failed after it (seventh review)', () => {
     const w = world();
     writeFileSync(join(w.bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 989760 10240 99% /"\n', { mode: 0o755 });
-    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\ncase " $* " in *" checkout "*) echo "warning: a made-up note from the checkout" >&2 ;; esac\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\ncase " $* " in *" checkout "*) echo "warning: a made-up note from the checkout" >&2 ;; esac\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'false' }, ['stable']);
     expect(r.stderr).toContain('a made-up note from the checkout');
     expect(r.status, r.stdout + r.stderr).toBe(5); // the install said nothing: the room left decides
@@ -983,7 +995,7 @@ exit 1
   it('a command that exits 5 for its own reasons is not the disk: 3', () => {
     const w = world();
     // Under set -e, what is installed cannot be read: git ends with 5 (as curl 5 or a node fatal error might).
-    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\ncase "$1 $2" in "describe --tags"|"rev-parse --short") exit 5 ;; esac\nexec ${JSON.stringify(REAL_GIT)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash\ncase "$1 $2" in "describe --tags"|"rev-parse --short") exit 5 ;; esac\nexec ${shellWord(REAL_GIT)} "$@"\n`, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
   });
@@ -1019,7 +1031,7 @@ exit 1
     const w = world();
     const once = join(w.root, 'mkdir-once');
     // The first mkdir of the lock fails as if another run held it, and that run has let it go by the time this one looks.
-    writeFileSync(join(w.bin, 'mkdir'), `#!/bin/sh\ncase "$1" in *.lock.d) [ -f ${JSON.stringify(once)} ] || { : > ${JSON.stringify(once)}; echo "mkdir: File exists" >&2; exit 1; } ;; esac\nexec /bin/mkdir "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'mkdir'), `#!/bin/sh\ncase "$1" in *.lock.d) [ -f ${shellWord(once)} ] || { : > ${shellWord(once)}; echo "mkdir: File exists" >&2; exit 1; } ;; esac\nexec /bin/mkdir "$@"\n`, { mode: 0o755 });
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).not.toContain('Could not take the upgrade lock');
@@ -1053,7 +1065,7 @@ exit 1
   it('ENOSPC from the inotify watcher limit is not the disk: it counts against the release (second review)', () => {
     const w = world();
     writeFileSync(join(w.bin, 'watchers-install'), `#!/bin/sh\necho "Error: ENOSPC: System limit for number of file watchers reached, watch '/made/up'" >&2\nexit 1\n`, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'watchers-install') }, ['stable']);
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'watchers-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).not.toContain('is full');
     back(w);
@@ -1086,8 +1098,8 @@ exit 1
     const v = world();
     const user = join(v.home, '.config', 'hatchabot', 'channel');
     mkdirSync(dirname(user), { recursive: true }); writeFileSync(user, 'beta\n');
-    writeFileSync(join(v.bin, 'plant-install'), `#!/bin/sh\nmkdir ${JSON.stringify(`${user}.tmp`)}\nexit 1\n`, { mode: 0o755 });
-    const p = run(v, { HATCHABOT_INSTALL_CMD: join(v.bin, 'plant-install') }, ['v1.1.0']);
+    writeFileSync(join(v.bin, 'plant-install'), `#!/bin/sh\nmkdir ${shellWord(`${user}.tmp`)}\nexit 1\n`, { mode: 0o755 });
+    const p = run(v, { HATCHABOT_INSTALL_CMD: 'plant-install' }, ['v1.1.0']);
     expect(p.status, p.stdout + p.stderr).toBe(3);
     expect(p.stdout).toContain(`Could not put ${user} back to beta`);
     expect(readFileSync(user, 'utf8')).toBe('v1.1.0\n'); // whole, and the message says so
@@ -1169,7 +1181,7 @@ describe('the channel chosen last is the install\'s own (HB-0235)', () => {
 describe('scripts/release-target.sh on a bundle install (no clone: it asks GitHub)', () => {
   /** release-target.sh in a tree with no .git, and a curl that answers `body` (or fails). */
   function bundleTree(curl: string) {
-    const root = mkdtempSync(join(tmpdir(), 'hb-target-')); dirs.push(root);
+    const root = readerHome('hb-target-'); dirs.push(root);
     mkdirSync(join(root, 'app', 'scripts'), { recursive: true }); mkdirSync(join(root, 'bin')); mkdirSync(join(root, 'home'));
     writeFileSync(join(root, 'app', 'scripts', 'release-target.sh'), readFileSync('scripts/release-target.sh'), { mode: 0o755 });
     writeFileSync(join(root, 'bin', 'curl'), `#!/usr/bin/env bash\n${curl}\n`, { mode: 0o755 });
@@ -1250,7 +1262,7 @@ describe('a version named by hand on a clone is a pin only once it can be (HB-04
     };
     const state = (w: World, ext: string) => lockOf(w).replace(/\.lock\.d$/, ext);
     const tick = (w: World) => spawnSync('bash', [join(w.install, 'scripts', 'follow-channel.sh'), 'stable'], {
-      encoding: 'utf8', env: { ...w.env, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true' },
+      encoding: 'utf8', env: { ...w.env, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true' },
     });
     const at = (w: World) => w.git(w.install, 'describe', '--tags', '--exact-match');
     /** The repair's own clock (HB-1431): a repair that failed waits; its wait made over, the next tick repairs again. */
@@ -1270,7 +1282,7 @@ describe('a version named by hand on a clone is a pin only once it can be (HB-04
     const killedLater = (w: World) => {
       expect(run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['v3.1.0']).status).toBe(0);
       expect(channel(w)).toBe('v3.1.0');
-      const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'die-in-install') }, ['v3.2.0']);
+      const r = run(w, { HATCHABOT_INSTALL_CMD: 'die-in-install' }, ['v3.2.0']);
       expect(r.signal, r.stdout + r.stderr).toBe('SIGKILL');
       expect(channel(w)).toBe('v3.2.0');
       expect(readFileSync(state(w, '.pin'), 'utf8')).toContain('channel v3.1.0');
@@ -1302,8 +1314,8 @@ describe('a version named by hand on a clone is a pin only once it can be (HB-04
       const w = later();
       expect(run(w, { HATCHABOT_INSTALL_CMD: 'true' }, ['v3.1.0']).status).toBe(0);
       // The install fails with a lock in the way, so the checkout back fails too.
-      writeFileSync(join(w.bin, 'lock-and-fail'), `#!/bin/sh\n: > ${JSON.stringify(join(w.install, '.git', 'index.lock'))}\nexit 1\n`, { mode: 0o755 });
-      const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'lock-and-fail') }, ['v3.2.0']);
+      writeFileSync(join(w.bin, 'lock-and-fail'), `#!/bin/sh\n: > ${shellWord(join(w.install, '.git', 'index.lock'))}\nexit 1\n`, { mode: 0o755 });
+      const r = run(w, { HATCHABOT_INSTALL_CMD: 'lock-and-fail' }, ['v3.2.0']);
       expect(r.status, r.stdout + r.stderr).toBe(3);
       expect(channel(w)).toBe('v3.1.0');
       expect(existsSync(state(w, '.from'))).toBe(true);
@@ -1339,14 +1351,16 @@ describe('a version named by hand on a clone is a pin only once it can be (HB-04
 describe('the runtime image step uses the daemon .env names (HB-0431)', () => {
   // A release that moves OpenClaw: the image step has what it needs. Docker and the
   // fetch are shims that write down which daemon they were pointed at.
-  function imageWorld() {
+  function imageWorld(withNode = true) {
     const w = world();
+    if (withNode) symlinkSync(process.execPath, join(w.bin, 'node'));
+    copyRuntimePins(w.src);
     mkdirSync(join(w.src, 'docker'));
     writeFileSync(join(w.src, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=2026.9.9\n');
-    writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\necho "fetch \${DOCKER_HOST:-default}" >> ${JSON.stringify(join(w.root, 'docker.log'))}\n`, { mode: 0o755 });
+    writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\necho "fetch \${DOCKER_HOST:-default}" >> ${shellWord(join(w.root, 'docker.log'))}\n`, { mode: 0o755 });
     w.git(w.src, 'add', '-A'); w.git(w.src, 'commit', '-q', '-m', 'v3'); w.git(w.src, 'tag', 'v1.2.0');
     w.git(w.src, 'push', '-q', w.origin, 'main', '--tags');
-    writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash\necho "$1 \${DOCKER_HOST:-default}" >> ${JSON.stringify(join(w.root, 'docker.log'))}\ncase "$1" in image) echo 2026.1.1 ;; esac\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash\necho "$1 \${DOCKER_HOST:-default}" >> ${shellWord(join(w.root, 'docker.log'))}\ncase "$1" in image) echo 2026.1.1 ;; esac\n`, { mode: 0o755 });
     return w;
   }
   const log = (w: World) => readFileSync(join(w.root, 'docker.log'), 'utf8').trim().split('\n');
@@ -1387,10 +1401,10 @@ describe('the runtime image step uses the daemon .env names (HB-0431)', () => {
       ['DOCKER_HOST=tcp://192.0.2.20:2376\nDOCKER_TLS_VERIFY=1\nDOCKER_CERT_PATH=/made-up/service-certs\nDOCKER_CONFIG=/made-up/service-config\n', 'host=tcp://192.0.2.20:2376 context=none tls=1 certs=/made-up/service-certs config=/made-up/service-config'],
     ] as const) {
       const w = imageWorld();
-      writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\nset -- fetch\n${says} >> ${JSON.stringify(join(w.root, 'docker.log'))}\n`, { mode: 0o755 });
+      writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\nset -- fetch\n${says} >> ${shellWord(join(w.root, 'docker.log'))}\n`, { mode: 0o755 });
       w.git(w.src, 'add', '-A'); w.git(w.src, 'commit', '-q', '-m', 'v4'); w.git(w.src, 'tag', '-f', 'v1.2.0');
       w.git(w.src, 'push', '-q', '-f', w.origin, 'main', '--tags');
-      writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash\n${says} >> ${JSON.stringify(join(w.root, 'docker.log'))}\ncase "$1" in\n  image) echo 2026.1.1 ;;\nesac\n`, { mode: 0o755 });
+      writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash\n${says} >> ${shellWord(join(w.root, 'docker.log'))}\ncase "$1" in\n  image) echo 2026.1.1 ;;\nesac\n`, { mode: 0o755 });
       writeFileSync(join(w.install, '.git', 'info', 'exclude'), '.env\n');
       writeFileSync(join(w.install, '.env'), dotenv);
       const r = up(w, shell);
@@ -1399,15 +1413,16 @@ describe('the runtime image step uses the daemon .env names (HB-0431)', () => {
     }
   });
   it('a .env that cannot be read as the service reads it (no node, on Linux, and a line bash cannot read as systemd does): said, not passed over, and this shell\'s daemon used (HB-1381)', () => {
-    const w = imageWorld();
+    const w = imageWorld(false);
     writeFileSync(join(w.install, '.git', 'info', 'exclude'), '.env\n');
     writeFileSync(join(w.install, '.env'), 'DOCKER_HOST=unix:///tmp/synthetic-tenant.sock\r\n');
     const r = up(w, { PATH: `${w.bin}:${systemPathWithout(join(w.root, 'system'), ['node', 'nodejs'])}` });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain(`⚠ Could not read ${w.install}/.env as the service reads it (on Linux, with no node on this PATH, only plain NAME=value lines can be), so the runtime image is checked with this shell's DOCKER_HOST, DOCKER_CONTEXT, DOCKER_TLS_VERIFY, DOCKER_CERT_PATH, DOCKER_CONFIG, HATCHABOT_IMAGE and HATCHABOT_IMAGE_REGISTRY, which may not be the service's.`);
-    expect(log(w)).toEqual(['image default', 'fetch default']);
+    expect(r.stdout).toContain('Could not compare OpenClaw releases without Node');
+    expect(log(w)).toEqual(['image default']);
     // With no node, a plain line is read all the same, and nothing said (review of HB-1529).
-    const plain = imageWorld();
+    const plain = imageWorld(false);
     writeFileSync(join(plain.install, '.git', 'info', 'exclude'), '.env\n');
     writeFileSync(join(plain.install, '.env'), 'DOCKER_HOST=unix:///tmp/synthetic-tenant.sock\n');
     const p = up(plain, { PATH: `${plain.bin}:${systemPathWithout(join(plain.root, 'system'), ['node', 'nodejs'])}` });
@@ -1432,10 +1447,12 @@ describe('the runtime image step goes to the Docker the service runs its agents 
     const w = world();
     const current = join(w.root, 'current'), log = join(w.root, 'docker.log');
     writeFileSync(current, 'desktop-linux\n');
+    symlinkSync(process.execPath, join(w.bin, 'node'));
+    copyRuntimePins(w.src);
     mkdirSync(join(w.src, 'docker'));
     writeFileSync(join(w.src, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=2026.9.9\n');
-    const to = `if [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST; elif [ -n "\${DOCKER_CONTEXT:-}" ]; then to=$DOCKER_CONTEXT; else read -r to < ${JSON.stringify(current)}; fi`;
-    writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\n${to}\necho "fetch $to" >> ${JSON.stringify(log)}\n`, { mode: 0o755 });
+    const to = `if [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST; elif [ -n "\${DOCKER_CONTEXT:-}" ]; then to=$DOCKER_CONTEXT; else read -r to < ${shellWord(current)}; fi`;
+    writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\n${to}\necho "fetch $to" >> ${shellWord(log)}\n`, { mode: 0o755 });
     w.git(w.src, 'add', '-A'); w.git(w.src, 'commit', '-q', '-m', 'v3'); w.git(w.src, 'tag', 'v1.2.0');
     w.git(w.src, 'push', '-q', w.origin, 'main', '--tags');
     writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
@@ -1445,7 +1462,7 @@ if [ "$1 $2" = 'context inspect' ]; then
   case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
   echo "context \\"$name\\": context not found: fixture" >&2; exit 1
 fi
-echo "$1 $to" >> ${JSON.stringify(log)}
+echo "$1 $to" >> ${shellWord(log)}
 case "$1" in image) echo 2026.1.1 ;; esac
 `, { mode: 0o755 });
     writeFileSync(join(w.install, '.git', 'info', 'exclude'), '.env\n');
@@ -1499,16 +1516,18 @@ describe('the runtime image step uses the image and mirror .env names (HB-0984)'
   // A release that moves OpenClaw to 2026.9.9. docker writes down which image
   // it was asked about, and answers with that image's OpenClaw (VERSIONS:
   // "image=version ..."); the fetch writes down the image and mirror it got.
-  function imageWorld() {
+  function imageWorld(release = '2026.9.9') {
     const w = world();
+    symlinkSync(process.execPath, join(w.bin, 'node'));
+    copyRuntimePins(w.src);
     mkdirSync(join(w.src, 'docker'));
-    writeFileSync(join(w.src, 'docker', 'Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=2026.9.9\n');
-    writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\necho "fetch into \${HATCHABOT_IMAGE:-default} from \${HATCHABOT_IMAGE_REGISTRY:-default}" >> ${JSON.stringify(join(w.root, 'docker.log'))}\n`, { mode: 0o755 });
+    writeFileSync(join(w.src, 'docker', 'Dockerfile.runtime'), `ARG OPENCLAW_VERSION=${release}\n`);
+    writeFileSync(join(w.src, 'scripts', 'build-runtime-image.sh'), `#!/usr/bin/env bash\necho "fetch into \${HATCHABOT_IMAGE:-default} from \${HATCHABOT_IMAGE_REGISTRY:-default}" >> ${shellWord(join(w.root, 'docker.log'))}\n`, { mode: 0o755 });
     w.git(w.src, 'add', '-A'); w.git(w.src, 'commit', '-q', '-m', 'v3'); w.git(w.src, 'tag', 'v1.2.0');
     w.git(w.src, 'push', '-q', w.origin, 'main', '--tags');
     writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
 [ "$1 $2" = "image inspect" ] || exit 0
-echo "inspect $3" >> ${JSON.stringify(join(w.root, 'docker.log'))}
+echo "inspect $3" >> ${shellWord(join(w.root, 'docker.log'))}
 for pair in \${VERSIONS:-}; do [ "\${pair%%=*}" = "$3" ] && { echo "\${pair#*=}"; exit 0; }; done
 exit 1
 `, { mode: 0o755 });
@@ -1548,6 +1567,13 @@ exit 1
     const r = up(w, { VERSIONS: 'hatchabot-runtime:latest=2026.9.9 made-up-runtime:latest=2026.7.1' });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(log(w)).toEqual(['inspect made-up-runtime:latest', 'fetch into made-up-runtime:latest from registry.example.test/runtime']);
+  });
+
+  it.each(['2026.9.8', '2026.7.1'])('keeps installed %s beside a prefixed Dockerfile default', installed => {
+    const w = imageWorld('v2026.7.1');
+    const r = up(w, { VERSIONS: 'hatchabot-runtime:latest=' + installed });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(log(w)).toEqual(['inspect hatchabot-runtime:latest']);
   });
 
   it('a newer image promoted in the repository named: kept, though the default repository is older', () => {
@@ -1591,7 +1617,7 @@ exit 1
     // docker as it answers for a label the image does not have.
     writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
 [ "$1 $2" = "image inspect" ] || exit 0
-echo "inspect $3" >> ${JSON.stringify(join(w.root, 'docker.log'))}
+echo "inspect $3" >> ${shellWord(join(w.root, 'docker.log'))}
 echo '<no value>'
 `, { mode: 0o755 });
     const r = up(w);
@@ -1619,12 +1645,12 @@ describe('the tenth review: permissions are the machine\'s, things in the way na
     writeFileSync(join(w.bin, 'eacces-install'), `#!/bin/sh
 echo "npm error code EACCES" >&2
 echo "npm error syscall mkdir" >&2
-echo "npm error path ${cache}" >&2
-echo "npm error Error: EACCES: permission denied, mkdir '${cache}'" >&2
+echo ${shellWord(`npm error path ${cache}`)} >&2
+echo ${shellWord(`npm error Error: EACCES: permission denied, mkdir '${cache}'`)} >&2
 exit 243
 `, { mode: 0o755 });
     writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'eacces-install') }, ['stable']);
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'eacces-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain(`This user could not write ${cache} (above: no permission there, or a read-only disk), so v1.1.0 could not be installed. Fix that, then try again.`);
     expect(r.stdout).not.toContain('is full');
@@ -1654,11 +1680,11 @@ exit 243
   function slowLookup(w: World, args: string[]) {
     const looking = join(w.root, 'looking'), go = join(w.root, 'go');
     writeFileSync(join(w.bin, 'git'), `#!/usr/bin/env bash
-if [ "$1" = fetch ]; then : > ${JSON.stringify(looking)}; i=0; while [ ! -e ${JSON.stringify(go)} ] && [ "$i" -lt 250 ]; do sleep 0.1; i=$((i + 1)); done; fi
-exec ${JSON.stringify(REAL_GIT)} "$@"
+if [ "$1" = fetch ]; then : > ${shellWord(looking)}; i=0; while [ ! -e ${shellWord(go)} ] && [ "$i" -lt 250 ]; do sleep 0.1; i=$((i + 1)); done; fi
+exec ${shellWord(REAL_GIT)} "$@"
 `, { mode: 0o755 });
     const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), ...args], {
-      stdio: ['ignore', 'pipe', 'pipe'], env: { ...w.env, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true' },
+      stdio: ['ignore', 'pipe', 'pipe'], env: { ...w.env, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true' },
     });
     let out = '';
     p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; });
@@ -1724,12 +1750,12 @@ describe('the eleventh review: a file it could not run is the release\'s, and on
     const w = world();
     writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
     writeFileSync(join(w.bin, 'exec-install'), '#!/bin/sh\necho "npm error code 126" >&2\necho "npm error path ./node_modules/made-up-module" >&2\necho "npm error command sh -c ./install.sh" >&2\necho "npm error sh: 1: ./install.sh: Permission denied" >&2\nexit 1\n', { mode: 0o755 });
-    const own = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'exec-install') }, ['stable']);
+    const own = run(w, { HATCHABOT_INSTALL_CMD: 'exec-install' }, ['stable']);
     expect(own.status, own.stdout + own.stderr).toBe(3);
     expect(atTag(w)).toBe('v1.0.0');
     const cache = join(w.home, '.npm', '_cacache');
-    writeFileSync(join(w.bin, 'write-install'), `#!/bin/sh\necho "npm error code EACCES" >&2\necho "npm error syscall open" >&2\necho "npm error Error: EACCES: permission denied, open '${cache}/index-v5/made-up'" >&2\nexit 1\n`, { mode: 0o755 });
-    const machine = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'write-install') }, ['stable']);
+    writeFileSync(join(w.bin, 'write-install'), `#!/bin/sh\necho "npm error code EACCES" >&2\necho "npm error syscall open" >&2\necho ${shellWord(`npm error Error: EACCES: permission denied, open '${cache}/index-v5/made-up'`)} >&2\nexit 1\n`, { mode: 0o755 });
+    const machine = run(w, { HATCHABOT_INSTALL_CMD: 'write-install' }, ['stable']);
     expect(machine.status, machine.stdout + machine.stderr).toBe(5);
     expect(machine.stdout).toContain(`This user could not write ${cache}/index-v5/made-up`);
     expect(atTag(w)).toBe('v1.0.0');
@@ -1742,14 +1768,14 @@ describe('the eleventh review: a file it could not run is the release\'s, and on
     const errors = Array.from({ length: 30 }, (_, i) => `../src/made_up.cc:${i + 10}:3: error: 'made_up_symbol_${i}' was not declared in this scope`);
     writeFileSync(join(w.bin, 'gyp-install'), [
       '#!/bin/sh',
-      `echo 'gyp WARN EACCES current user ("nobody") does not have permission to access the dev dir "${devDir}"' >&2`,
-      `echo 'gyp WARN EACCES attempting to reinstall using temporary dev dir "${join(w.root, 'tmp', '.node-gyp')}"' >&2`,
+      `echo ${shellWord(`gyp WARN EACCES current user ("nobody") does not have permission to access the dev dir "${devDir}"`)} >&2`,
+      `echo ${shellWord(`gyp WARN EACCES attempting to reinstall using temporary dev dir "${join(w.root, 'tmp', '.node-gyp')}"`)} >&2`,
       ...errors.map((e) => `echo "${e}" >&2`),
       'echo "gyp ERR! build error" >&2',
       'echo "npm error code 1" >&2',
       'exit 1', '',
     ].join('\n'), { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'gyp-install') }, ['stable']);
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'gyp-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).not.toContain('could not write');
     expect(r.stderr).toContain('does not have permission to access the dev dir');
@@ -1762,8 +1788,8 @@ describe('the eleventh review: a file it could not run is the release\'s, and on
 describe('the twelfth review: the timer reads its channel again under the lock; each line judged alone; bash\'s own words by their path', () => {
   const plenty = '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 100000000 1000000 99000000 1% /"\n';
   const atTag = (w: World) => w.git(w.install, 'describe', '--tags', '--exact-match');
-  const REAL_MKDIR = execFileSync('bash', ['-c', 'command -v mkdir'], { encoding: 'utf8' }).trim();
-  const REAL_MKTEMP = execFileSync('bash', ['-c', 'command -v mktemp'], { encoding: 'utf8' }).trim();
+  const REAL_MKDIR = systemTool('mkdir');
+  const REAL_MKTEMP = systemTool('mktemp');
 
   it('the owner pins v1.0.0 while the timer\'s run waits for the lock: it upgrades nothing (4, routine), and the machine stays on the pin', () => {
     const w = world();
@@ -1772,8 +1798,8 @@ describe('the twelfth review: the timer reads its channel again under the lock; 
     writeFileSync(pin, 'stable\n');
     // The owner's pin lands just as the timer's run reaches for the lock.
     writeFileSync(join(w.bin, 'mkdir'), `#!/usr/bin/env bash
-case "$1" in *.lock.d) printf 'v1.0.0\\n' > ${JSON.stringify(pin)} ;; esac
-exec ${JSON.stringify(REAL_MKDIR)} "$@"
+case "$1" in *.lock.d) printf 'v1.0.0\\n' > ${shellWord(pin)} ;; esac
+exec ${shellWord(REAL_MKDIR)} "$@"
 `, { mode: 0o755 });
     // As follow-channel.sh runs it: the channel it read, and the release that channel named.
     const r = run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_UPGRADE_BY_TIMER: '1', HATCHABOT_UPGRADE_TARGET: 'v1.1.0' }, ['stable']);
@@ -1796,12 +1822,38 @@ exec ${JSON.stringify(REAL_MKDIR)} "$@"
       '#!/bin/sh',
       'echo "gyp info spawn make" >&2',
       'echo "gyp info spawn args [ \'BUILDTYPE=Release\', \'-C\', \'build\' ]" >&2',
-      `echo "gyp ERR! stack Error: EACCES: permission denied, mkdir '${w.home}/.cache/node-gyp'" >&2`,
+      `echo ${shellWord(`gyp ERR! stack Error: EACCES: permission denied, mkdir '${w.home}/.cache/node-gyp'`)} >&2`,
       'exit 1', '',
     ].join('\n'), { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'gyp-install') }, ['stable']);
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'gyp-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain(`This user could not write ${w.home}/.cache/node-gyp`);
+    expect(atTag(w)).toBe('v1.0.0');
+  });
+
+  it.each([
+    ['cd', 'Permission denied', true, 5],
+    ['cd', 'Permission denied', false, 3],
+    ['pushd', 'Permission denied', true, 5],
+    ['pushd', 'Permission denied', false, 3],
+    ['popd', 'Permission denied', true, 5],
+    ['popd', 'Permission denied', false, 3],
+    ['', 'Read-only file system', true, 5],
+    ['', 'Read-only file system', false, 3],
+  ] as const)('classifies and reports a bash diagnostic with spaces (%s, %s, install-owned %s)', (builtin, errno, owned, status) => {
+    const w = world();
+    const path = join(owned ? w.install : '/srv', 'shared files: fixture', 'output');
+    const line = `install.sh: line 4: ${builtin ? builtin + ': ' : ''}${path}: ${errno}`;
+    writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'failed-install'), `#!/bin/sh\necho ${shellWord(line)} >&2\nexit 1\n`, { mode: 0o755 });
+    using start = vi.spyOn(childProcess, 'spawnSync');
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'failed-install' }, ['stable']);
+    expect(start.mock.lastCall?.[2]?.cwd).toBe(w.home);
+    expect(start.mock.lastCall?.[2]?.env).toStrictEqual(scriptEnv(w.home, `${w.bin}:/usr/bin:/bin`, {
+      TMPDIR: join(w.home, 'tmp'), HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'failed-install',
+    }));
+    expect(r.status, r.stdout + r.stderr).toBe(status);
+    if (owned) expect(r.stdout).toContain(`This user could not write ${path} (`);
     expect(atTag(w)).toBe('v1.0.0');
   });
 
@@ -1809,25 +1861,26 @@ exec ${JSON.stringify(REAL_MKDIR)} "$@"
     const w = world();
     writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
     // Running a file outside the release that is not executable: bash's 126.
-    const outside = join(w.root, 'outside');
+    const tmp = join(w.home, 'tmp');
+    const outside = join(tmp, 'outside');
     mkdirSync(outside);
     writeFileSync(join(outside, 'made-up-tool'), '#!/bin/sh\nexit 0\n', { mode: 0o644 });
-    writeFileSync(join(w.bin, 'run-outside'), `#!/usr/bin/env bash\n${JSON.stringify(join(outside, 'made-up-tool'))}\n`, { mode: 0o755 });
-    const run1 = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'run-outside') }, ['stable']);
+    writeFileSync(join(w.bin, 'run-outside'), `#!/usr/bin/env bash\n${shellWord(join(outside, 'made-up-tool'))}\n`, { mode: 0o755 });
+    const run1 = run(w, { TMPDIR: tmp, HATCHABOT_INSTALL_CMD: 'run-outside' }, ['stable']);
     expect(run1.stderr).toContain('made-up-tool: Permission denied');
     expect(run1.status, run1.stdout + run1.stderr).toBe(5);
     expect(run1.stdout).toContain(`This user could not write ${join(outside, 'made-up-tool')}`);
     expect(atTag(w)).toBe('v1.0.0');
     // The release's own file, executable, that could not be run all the same.
     writeFileSync(join(w.bin, 'noexec'), '#!/usr/bin/env bash\necho "$0: line 2: ./scripts/upgrade.sh: Permission denied" >&2\nexit 126\n', { mode: 0o755 });
-    const run2 = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'noexec') }, ['stable']);
+    const run2 = run(w, { HATCHABOT_INSTALL_CMD: 'noexec' }, ['stable']);
     expect(run2.status, run2.stdout + run2.stderr).toBe(5);
     expect(atTag(w)).toBe('v1.0.0');
     // A redirection it could not write, outside the release.
     chmodSync(outside, 0o555);
     try {
-      writeFileSync(join(w.bin, 'redirect'), `#!/usr/bin/env bash\necho made-up > ${JSON.stringify(join(outside, 'made-up-state'))}\n`, { mode: 0o755 });
-      const run3 = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'redirect') }, ['stable']);
+      writeFileSync(join(w.bin, 'redirect'), `#!/usr/bin/env bash\necho made-up > ${shellWord(join(outside, 'made-up-state'))}\n`, { mode: 0o755 });
+      const run3 = run(w, { TMPDIR: tmp, HATCHABOT_INSTALL_CMD: 'redirect' }, ['stable']);
       expect(run3.status, run3.stdout + run3.stderr).toBe(5);
       expect(run3.stdout).toContain(`This user could not write ${join(outside, 'made-up-state')}`);
     } finally { chmodSync(outside, 0o755); }
@@ -1837,10 +1890,10 @@ exec ${JSON.stringify(REAL_MKDIR)} "$@"
   it('with no step log beside the lock (a folder that takes no new file), the path a permission names is still said', () => {
     const w = world();
     writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
-    writeFileSync(join(w.bin, 'mktemp'), `#!/usr/bin/env bash\ncase "$*" in *.step.*) echo "mktemp: failed to create file via template '$1': Permission denied" >&2; exit 1 ;; esac\nexec ${JSON.stringify(REAL_MKTEMP)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'mktemp'), `#!/usr/bin/env bash\ncase "$*" in *.step.*) echo "mktemp: failed to create file via template '$1': Permission denied" >&2; exit 1 ;; esac\nexec ${shellWord(REAL_MKTEMP)} "$@"\n`, { mode: 0o755 });
     const cache = join(w.home, '.npm', '_cacache');
-    writeFileSync(join(w.bin, 'write-install'), `#!/bin/sh\necho "npm error code EACCES" >&2\necho "npm error Error: EACCES: permission denied, open '${cache}/index-v5/made-up'" >&2\nexit 1\n`, { mode: 0o755 });
-    const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'write-install'), TMPDIR: join(w.home, 'tmp') }, ['stable']);
+    writeFileSync(join(w.bin, 'write-install'), `#!/bin/sh\necho "npm error code EACCES" >&2\necho ${shellWord(`npm error Error: EACCES: permission denied, open '${cache}/index-v5/made-up'`)} >&2\nexit 1\n`, { mode: 0o755 });
+    const r = run(w, { HATCHABOT_INSTALL_CMD: 'write-install', TMPDIR: join(w.home, 'tmp') }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain(`This user could not write ${cache}/index-v5/made-up`);
     expect(atTag(w)).toBe('v1.0.0');
@@ -1850,7 +1903,7 @@ exec ${JSON.stringify(REAL_MKDIR)} "$@"
 });
 
 describe('the thirteenth review: the channel that changed while the timer waited is routine to the timer', () => {
-  const REAL_MKDIR = execFileSync('bash', ['-c', 'command -v mkdir'], { encoding: 'utf8' }).trim();
+  const REAL_MKDIR = systemTool('mkdir');
   const atTag = (w: World) => w.git(w.install, 'describe', '--tags', '--exact-match');
 
   it('the timer\'s tick for v1.1.0 (2 tries) finds the owner pinned meanwhile: v1.1.0\'s record and the release set aside are left as they were', () => {
@@ -1861,18 +1914,18 @@ describe('the thirteenth review: the channel that changed while the timer waited
     const pin = join(w.install, 'data', 'channel');
     mkdirSync(join(w.install, 'data'), { recursive: true });
     writeFileSync(pin, 'stable\n');
-    const key = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).trim();
+    const key = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: w.env }).trim();
     const state = join(w.home, '.local', 'state', 'hatchabot'); mkdirSync(state, { recursive: true });
     const tries = join(state, `follow-channel-tries-${key}`), failed = join(state, `follow-channel-failed-${key}`);
     writeFileSync(tries, 'v1.1.0 2 0\n'); // two failed tries, the wait long over
     writeFileSync(failed, 'v0.9.0\n'); // an earlier release set aside
     // The owner's pin lands just as the timer's run reaches for the lock.
     writeFileSync(join(w.bin, 'mkdir'), `#!/usr/bin/env bash
-case "$1" in *.lock.d) printf 'v1.0.0\\n' > ${JSON.stringify(pin)} ;; esac
-exec ${JSON.stringify(REAL_MKDIR)} "$@"
+case "$1" in *.lock.d) printf 'v1.0.0\\n' > ${shellWord(pin)} ;; esac
+exec ${shellWord(REAL_MKDIR)} "$@"
 `, { mode: 0o755 });
     const r = spawnSync('bash', [join(w.install, 'scripts', 'follow-channel.sh'), 'stable'], {
-      encoding: 'utf8', env: { ...w.env, HATCHABOT_RESTART_CMD: join(w.bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true' },
+      encoding: 'utf8', env: { ...w.env, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true' },
     });
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('The channel changed while this waited: this machine now follows v1.0.0, not stable, so nothing was changed.');
@@ -1891,15 +1944,15 @@ describe('the fourteenth review: a write refused outside the install is the rele
   it('a denied write is judged by its path: in this install\'s own places (npm\'s cache in HOME) the machine\'s (5), in /usr/local the release\'s own (3)', () => {
     const w = world();
     writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
-    const denied = (path: string) => `#!/bin/sh\necho "npm error code EACCES" >&2\necho "npm error Error: EACCES: permission denied, mkdir '${path}'" >&2\nexit 1\n`;
+    const denied = (path: string) => `#!/bin/sh\necho "npm error code EACCES" >&2\necho ${shellWord(`npm error Error: EACCES: permission denied, mkdir '${path}'`)} >&2\nexit 1\n`;
     writeFileSync(join(w.bin, 'global-install'), denied('/usr/local/lib/node_modules/made-up-module'), { mode: 0o755 });
-    const out = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'global-install') }, ['stable']);
+    const out = run(w, { HATCHABOT_INSTALL_CMD: 'global-install' }, ['stable']);
     expect(out.status, out.stdout + out.stderr).toBe(3);
     expect(out.stdout).not.toContain('could not write');
     expect(atTag(w)).toBe('v1.0.0');
     for (const own of [join(w.home, '.npm', '_cacache', 'made-up'), join(w.install, 'node_modules', 'made-up-module'), join(w.home, '.local', 'state', 'hatchabot', 'made-up')]) {
       writeFileSync(join(w.bin, 'own-install'), denied(own), { mode: 0o755 });
-      const mine = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'own-install') }, ['stable']);
+      const mine = run(w, { HATCHABOT_INSTALL_CMD: 'own-install' }, ['stable']);
       expect(mine.status, own + ': ' + mine.stdout + mine.stderr).toBe(5);
       expect(mine.stdout).toContain(`This user could not write ${own}`);
       expect(atTag(w)).toBe('v1.0.0');
@@ -1927,8 +1980,8 @@ describe('the fourteenth review: a write refused outside the install is the rele
     const w = world();
     writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
     const seen = join(w.root, 'install-locale.txt');
-    writeFileSync(join(w.bin, 'locale-install'), `#!/bin/sh\necho "all=[\${LC_ALL-unset}] messages=[\${LC_MESSAGES-unset}] lang=[\${LANG-unset}]" > ${JSON.stringify(seen)}\nexit 0\n`, { mode: 0o755 });
-    const r = run(w, { LANG: 'C.UTF-8', LC_ALL: 'de_DE.UTF-8', HATCHABOT_INSTALL_CMD: join(w.bin, 'locale-install') }, ['stable']);
+    writeFileSync(join(w.bin, 'locale-install'), `#!/bin/sh\necho "all=[\${LC_ALL-unset}] messages=[\${LC_MESSAGES-unset}] lang=[\${LANG-unset}]" > ${shellWord(seen)}\nexit 0\n`, { mode: 0o755 });
+    const r = run(w, { LANG: 'C.UTF-8', LC_ALL: 'de_DE.UTF-8', HATCHABOT_INSTALL_CMD: 'locale-install' }, ['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(readFileSync(seen, 'utf8').trim()).toBe('all=[] messages=[C] lang=[de_DE.UTF-8]');
     expect(atTag(w)).toBe('v1.1.0');
@@ -1939,7 +1992,7 @@ describe('the fifteenth review: a warning decides nothing; a path in double quot
   const plenty = '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 100000000 1000000 99000000 1% /"\n';
   const atTag = (w: World) => w.git(w.install, 'describe', '--tags', '--exact-match');
   const install = (w: World, said: string[]) => writeFileSync(join(w.bin, 'said-install'),
-    ['#!/bin/sh', ...said.map((l) => `echo ${JSON.stringify(l).replace(/\$/g, '\\$')} >&2`), 'exit 1', ''].join('\n'), { mode: 0o755 });
+    ['#!/bin/sh', ...said.map((l) => `echo ${shellWord(l)} >&2`), 'exit 1', ''].join('\n'), { mode: 0o755 });
 
   it('gyp\'s WARN EACCES for its dev dir, in a failing build\'s last lines, counts against the release (3): the dev dir in double quotes, elsewhere or in this HOME', () => {
     const w = world();
@@ -1952,7 +2005,7 @@ describe('the fifteenth review: a warning decides nothing; a path in double quot
         'gyp ERR! build error',
         'npm error code 1',
       ]);
-      const r = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'said-install') }, ['stable']);
+      const r = run(w, { HATCHABOT_INSTALL_CMD: 'said-install' }, ['stable']);
       expect(r.status, devDir + ': ' + r.stdout + r.stderr).toBe(3);
       expect(r.stdout).not.toContain('could not write');
       expect(r.stderr).toContain('does not have permission to access the dev dir');
@@ -1964,9 +2017,9 @@ describe('the fifteenth review: a warning decides nothing; a path in double quot
     const w = world();
     writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
     install(w, ['npm error code EACCES', 'npm error errno -13']);
-    expect(run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'said-install') }, ['stable']).status).toBe(5);
+    expect(run(w, { HATCHABOT_INSTALL_CMD: 'said-install' }, ['stable']).status).toBe(5);
     install(w, ['made-up-tool: EACCES', 'gyp ERR! build error', 'npm error code 1']);
-    const own = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'said-install') }, ['stable']);
+    const own = run(w, { HATCHABOT_INSTALL_CMD: 'said-install' }, ['stable']);
     expect(own.status, own.stdout + own.stderr).toBe(3);
     expect(atTag(w)).toBe('v1.0.0');
   });
@@ -1976,11 +2029,11 @@ describe('the fifteenth review: a warning decides nothing; a path in double quot
     writeFileSync(join(w.bin, 'df'), plenty, { mode: 0o755 });
     const cache = join(w.home, '.npm', '_cacache', 'made-up');
     install(w, [`made-up-tool: EACCES: permission denied, open "${cache}"`]);
-    const mine = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'said-install') }, ['stable']);
+    const mine = run(w, { HATCHABOT_INSTALL_CMD: 'said-install' }, ['stable']);
     expect(mine.status, mine.stdout + mine.stderr).toBe(5);
     expect(mine.stdout).toContain(`This user could not write ${cache}`);
     install(w, ['made-up-tool: EACCES: permission denied, open "/usr/local/lib/made-up"']);
-    const out = run(w, { HATCHABOT_INSTALL_CMD: join(w.bin, 'said-install') }, ['stable']);
+    const out = run(w, { HATCHABOT_INSTALL_CMD: 'said-install' }, ['stable']);
     expect(out.status, out.stdout + out.stderr).toBe(3);
     expect(atTag(w)).toBe('v1.0.0');
   });
@@ -2000,8 +2053,8 @@ describe('scripts/upgrade.sh writes a rollback down beside the database, for the
    */
   const restartSeeing = (w: World, mark: string) => writeFileSync(join(w.bin, 'fake-restart'), [
     '#!/usr/bin/env bash',
-    `if [ -n "\${HATCHABOT_RESTART_PROBE:-}" ]; then echo probe >> ${JSON.stringify(w.restarts)}; exit "\${FAKE_PROBE_RC:-1}"; fi`,
-    `if [ -e ${JSON.stringify(mark)} ]; then echo "restart marked"; else echo "restart unmarked"; fi >> ${JSON.stringify(w.restarts)}`,
+    `if [ -n "\${HATCHABOT_RESTART_PROBE:-}" ]; then echo probe >> ${shellWord(w.restarts)}; exit "\${FAKE_PROBE_RC:-1}"; fi`,
+    `if [ -e ${shellWord(mark)} ]; then echo "restart marked"; else echo "restart unmarked"; fi >> ${shellWord(w.restarts)}`,
     'if [ -n "${HATCHABOT_RESTART_BACK:-}" ]; then line=back rc="${FAKE_BACK_RC:-0}"; else line=started rc="${FAKE_RESTART_RC:-0}"; [ -z "${FAKE_EARLY:-}" ] || exit 1; fi',
     '[ -z "${HATCHABOT_RESTART_RECORD:-}" ] || [ ! -f "$HATCHABOT_RESTART_RECORD" ] || echo "$line" >> "$HATCHABOT_RESTART_RECORD"',
     'exit "$rc"', ''].join('\n'), { mode: 0o755 });
@@ -2164,7 +2217,7 @@ describe('scripts/upgrade.sh writes a rollback down beside the database, for the
     writeFileSync(join(w.install, 'data', 'channel'), 'stable\n');
     // `hatchabot upgrade v1.1.0`, killed at its restart (a power cut).
     writeFileSync(join(w.bin, 'killed-restart'), '#!/usr/bin/env bash\nkill -9 "$PPID"\nexit 1\n', { mode: 0o755 });
-    expect(run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(w.bin, 'killed-restart') }, ['v1.1.0']).signal).toBe('SIGKILL');
+    expect(run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'killed-restart' }, ['v1.1.0']).signal).toBe('SIGKILL');
     expect(channel()).toBe('v1.1.0');
     restartSeeing(w, markOf(w));
     // The timer's repair, with no network; v1.0.0 put back does not come up.
@@ -2297,7 +2350,7 @@ describe('scripts/upgrade.sh writes a rollback down beside the database, for the
       if (before) writeFileSync(markOf(w), before);
       // The restart onto v1.0.0 is killed with the upgrade before the service manager is asked (a power cut, the unit stopped).
       writeFileSync(join(w.bin, 'killed-restart'), '#!/usr/bin/env bash\nkill -9 "$PPID"\nexit 1\n', { mode: 0o755 });
-      const cut = run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: join(w.bin, 'killed-restart') }, ['v1.0.0']);
+      const cut = run(w, { HATCHABOT_INSTALL_CMD: 'true', HATCHABOT_RESTART_CMD: 'killed-restart' }, ['v1.0.0']);
       expect(cut.signal, cut.stdout + cut.stderr).toBe('SIGKILL');
       expect(readFileSync(recordOf(w), 'utf8')).toMatch(/\nrestarted\nnoted \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n$/);
       expect(readFileSync(markOf(w), 'utf8')).toMatch(TIME); // this run's

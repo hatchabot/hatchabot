@@ -277,11 +277,9 @@
       eq('its throw, passed on', thrown, 'made-up failure');
       ok('enabled after a throw too', b.disabled === false);
       // Settings → Hosts' Add, which now goes through it: disabled while the server is asked, enabled after a refusal.
-      const prevFetch = window.fetch;
+      const prevFetch = window.__reply;
       let release;
-      window.fetch = (input, init) => String(typeof input === 'string' ? input : input.url) === '/v1/hosts' && (init?.method || 'GET') === 'POST'
-        ? new Promise((r) => { release = () => r(new Response(JSON.stringify({ error: 'A made-up refusal.' }), { status: 409, headers: { 'content-type': 'application/json' } })); })
-        : prevFetch(input, init);
+      window.__intercept('POST /v1/hosts', () => window.__heldReply((r) => { release = () => r(new Response(JSON.stringify({ error: 'A made-up refusal.' }), { status: 409, headers: { 'content-type': 'application/json' } })); }));
       try {
         await openAiDlg('hosts');
         const add = document.getElementById('hostAddBtn');
@@ -293,13 +291,15 @@
         await until(() => document.getElementById('hostErr').textContent === 'A made-up refusal.');
         ok('and enabled again after the refusal', !add.disabled);
       } finally {
-        window.fetch = prevFetch;
+        window.__reply = prevFetch;
         document.getElementById('hostErr').textContent = ''; document.getElementById('hostName').value = ''; document.getElementById('hostEndpoint').value = '';
         aiDlg.close();
       }
     },
     // HB-1626: Settings asks in the page's own dialog, with the words it asked with before: declined, nothing is sent.
     settingsAsksInThePageDialog: async () => {
+      scenarioReply('DELETE /v1/search-key', { set: false });
+      scenarioReply('DELETE /v1/cli-tokens/t7', { revoked: true });
       const dlg = document.getElementById('confirmDlg'), text = () => document.getElementById('confirmText').textContent;
       const deletes = (re) => calls('DELETE', re).length;
       window.__override['/v1/cli-tokens'] = [{ id: 't7', label: 'Laptop', scope: 'full', createdAt: new Date().toISOString() }];
@@ -336,13 +336,20 @@
     },
     browserSwitchWhileBusy: async () => {
       const toastText = () => document.getElementById('toastBox').textContent;
-      window.__answer['PATCH /v1/agents/a1'] = [{ status: 200, body: { id: 'a1', browser: true, browserPending: 'Saved. A rebuild was already under way and may have begun before this change.' } }];
+      const saved = { ...v2Find('a1'), browser: true, classDetached: false };
+      const busy = 'Saved. A rebuild was already under way and may have begun before this change: if its browser is not as you set it once that rebuild ends, rebuild the agent.';
+      window.__answer['PATCH /v1/agents/a1'] = [
+        { status: 200, body: { ...saved, state: 'REBUILDING', browserPending: busy } },
+        { status: 200, body: saved },
+      ];
+      openV2Agent('a1', 'advanced');
       await v2SetBrowser('a1', true, null);
       await until(() => toastText().includes('A rebuild was already under way'));
       ok('not the "rebuilding" line', !toastText().includes('Browser on'));
-      eq('one PATCH with the switch', calls('PATCH', /^\/v1\/agents\/a1$/).at(-1).body, { browser: true });
       await v2SetBrowser('a1', true, null);
       await until(() => toastText().includes('Browser on — rebuilding'));
+      eq('each press sends one PATCH with the switch', calls('PATCH', '/v1/agents/a1').map(c => c.body), [{ browser: true }, { browser: true }]);
+      v2Close();
     },
     // A move a restart cut off while the other machine was away (operations.ts):
     // held, under Alerts, and the sheet's Overview offers its two choices.

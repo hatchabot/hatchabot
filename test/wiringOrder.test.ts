@@ -45,7 +45,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const areas = areaBuilders();
-const owners = new Set([routesPath, ...areas.map(b => b.file)]);
+const owners = new Set([routesPath, resolve('src/api/bootFactories.ts'), ...areas.map(b => b.file)]);
 
 /** Group imports by module so a factory shared by two builders is wrapped once. */
 const factories = new Map<string, Set<string>>();

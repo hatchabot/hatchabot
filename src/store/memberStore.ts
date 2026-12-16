@@ -388,7 +388,15 @@ export class MemberStore {
 
   /** Forget a user's identity on one channel on ONE agent (the account-level unlink, once that agent's allowlists are scrubbed). */
   unbindMemberIdentity(agentId: string, userId: string, kind: Exclude<ChannelKind, 'telegram'>): number {
-    return this.db.prepare(`DELETE FROM member_identities WHERE agent_id = ? AND user_id = ? AND kind = ?`).run(agentId, userId, kind).changes;
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`DELETE FROM member_identities WHERE agent_id = ? AND user_id = ? AND kind = ?
+        RETURNING channel_user_id`).get(agentId, userId, kind) as { channel_user_id: string } | undefined;
+      if (!row) return 0;
+      if (kind === 'discord') this.db.prepare(`DELETE FROM adoption_recovery WHERE owner_id = ? AND kind = 'discord' AND destination = ?
+        AND NOT EXISTS (SELECT 1 FROM member_identities i WHERE i.user_id = adoption_recovery.owner_id
+          AND i.kind = 'discord' AND i.channel_user_id = adoption_recovery.destination)`).run(userId, row.channel_user_id);
+      return 1;
+    })();
   }
 
   /** The active member bound to this Slack or Discord identity, if any. */

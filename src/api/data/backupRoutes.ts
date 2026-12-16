@@ -1,9 +1,11 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { BackupBusyError, pruneBackup, RestoreError, type RestoreResult } from '../../orchestrator/backups/backupFiles.js';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { DRILL_EVERY, type DrillEvery } from '../../orchestrator/backups/drills.js';
 import { SnapshotError, snapshotLabel } from '../../orchestrator/files/snapshots.js';
+import { agentWorkState } from '../../store/agentWorkState.js';
 import { ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
 
@@ -32,7 +34,8 @@ const RestoreFromBackup = z.object({
  * in routes.ts (moving between machines is its own step).
  */
 export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, runInBackground, ownedAgent, ownsLocalHost, busyNow, waitAsked, accepted, backgroundError } = ctx;
+  const { store, runInBackground, ownsLocalHost, refuseAgentWork, waitAsked, accepted, backgroundError } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
   const { sets, drills, snapshots } = ctx.backups;
 
   // ---- snapshots (core-file history) ---------------------------------------
@@ -78,7 +81,7 @@ export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): v
       // Restore writes the volume — the one mutating route that lacked a busy
       // guard, so a restore could interleave with a migrate/adopt/export
       // reading or replacing the same volume. Hold the flag for the write.
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       const run = snapshots.restore(agent, req.params.snapId, ownerIdOf(req));
       try {
         if (waitAsked(req)) return await run();
@@ -183,10 +186,10 @@ export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): v
     // on this box, not only ones they personally own.
     const agent = store.getAgent(agentId);
     if (!agent || agent.state === 'DELETED') return reply.code(404).send({ error: 'Not found' });
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     const requestedBy = ownerIdOf(req);
-    const ownsAgent = agent.ownerId === requestedBy;
-    const completed = (result: RestoreResult) => ownsAgent ? result : { date: result.date, running: result.running };
+    const ownsAgent = () => agentWorkState(store, agentId)?.ownerId === requestedBy;
+    const completed = (result: RestoreResult) => ownsAgent() ? result : { date: result.date, running: result.running };
     const run = sets.restore({ agent, date, otherKey: otherKey === true, requestedBy });
     try {
       if (waitAsked(req)) return completed(await run());
@@ -199,7 +202,7 @@ export function registerBackupRoutes(app: FastifyInstance, ctx: RouteContext): v
       const safePreflight = err instanceof RestoreError &&
         (err.code === 'other_key' || err.code === 'agent_missing' || err.code === 'backup_running'
           || err.code === 'archive_unreadable' || err.code === 'no_runtime' || err.code === 'not_restorable_state');
-      if (!ownsAgent && !safePreflight) {
+      if (!ownsAgent() && !safePreflight) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: 'Another operation is already running on this agent.' });
         if (!(err instanceof RestoreError)) req.log.error({ err }, 'backup restore failed');
         return reply.code(err instanceof RestoreError ? 400 : 500).send({ error: 'The restore failed. Ask the agent’s owner for details.' });

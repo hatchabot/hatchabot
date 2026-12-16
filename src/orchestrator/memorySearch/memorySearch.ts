@@ -1,7 +1,7 @@
+import { envFilePath } from '../../config/envFile.js';
 import { setLiveSetting } from '../../config/liveSettings.js';
 import { type AppShutdown } from '../../util/appShutdown.js';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
 import type { Agent } from '../../domain/types.js';
 import { doorScript as embedDoorScript } from '../../embedder/door.js';
 import { EMBED_MODEL_ALIAS, EmbedderService, embedDefault, embedKeyHash, scheduleEmbedderBoot } from '../../embedder/embedder.js';
@@ -10,7 +10,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { sixAtATime } from '../../util/queues.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 
 /**
@@ -72,7 +72,7 @@ export interface MemorySearchDeps {
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** Where the services keep their state (beside the database). */
   dataDir: string;
-  /** The runtime image when HATCHABOT_IMAGE is not set. */
+  /** The fleet's default runtime image, as the service started with it (HATCHABOT_IMAGE): the services' door runs it (HB-1731). */
   defaultBase: string;
   /** Is a provision or rebuild of this agent in the queue? */
   isInFlight: (agentId: string) => boolean;
@@ -97,7 +97,7 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
     secrets,
     store,
     dataDir: buildDataDir,
-    runtimeImage: process.env.HATCHABOT_IMAGE ?? DEFAULT_BASE,
+    runtimeImage: DEFAULT_BASE,
     doorScript: embedDoorScript(),
     // Where agents reach this machine: the docker bridge's gateway on Linux;
     // Docker Desktop has no such address to bind, so loopback (agents use host.docker.internal).
@@ -133,7 +133,7 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
         secrets,
         store,
         dataDir: buildDataDir,
-        runtimeImage: process.env.HATCHABOT_IMAGE ?? DEFAULT_BASE,
+        runtimeImage: DEFAULT_BASE,
         doorScript: embedDoorScript(),
         // Docker Desktop (a Mac) cannot bind its bridge: loopback, which its
         // containers reach as host.docker.internal. Linux: the runner's bridge gateway.
@@ -255,7 +255,7 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
       if (sharedOff(mode)) {
         return { ok: false, status: 400, error: 'Turn the memory search service on first (Settings → Hosts).' };
       }
-      const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env');
+      const envFile = envFilePath();
       const wrote = await writeEnvVar(envFile, 'HATCHABOT_EMBED_DEFAULT', mode, () => true,
         'Written by Hatchabot: which memory search engine new agents get (Settings → Hosts).')
         .catch((err: unknown) => ({ ok: false, error: String(err) }));
@@ -295,7 +295,7 @@ export function createMemorySearch(deps: MemorySearchDeps): MemorySearch {
         // The idle running ones through the queue (two at a time); the rest wait
         // for the quiet hours — never mid-conversation.
         for (const a of agents) {
-          if (a.state !== 'RUNNING' || isBusy(a.id) || isInFlight(a.id)) continue;
+          if (a.state !== 'RUNNING' || agentWorkRefusal(a.id, { isInFlight })) continue;
           const last = await lastActiveFor(a).catch(() => undefined);
           if (last && Date.now() - Date.parse(last) < 10 * 60_000) continue;
           if (kickRebuild(a.id)) queued++;

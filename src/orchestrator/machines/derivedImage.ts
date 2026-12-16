@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Readable, Writable } from 'node:stream';
 import { derivedBuildDocker, removeImageName } from '../../providers/derivedBuild.js';
-import { IMAGE_FACTS_FORMAT, parseImageFacts, type ImageFacts } from '../../providers/provider.js';
+import { parseImageFacts, type ImageFacts } from '../../providers/provider.js';
 
 // A trailing "-" is apt's REMOVE syntax ("curl-" removes curl), so never
 // the last character. A trailing "+" is part of real names (g++, libstdc++):
@@ -930,28 +930,26 @@ export async function buildDerivedImage(opts: {
     // Stopped while the build was being set up: the listener came after it.
     if (opts.signal?.aborted) return onAbort();
 
-    /** One docker command beside the build, under its time limit and stop: its output read, never logged. `failed`: docker could not be run. */
-    const step = job.step;
     const why = (r: { code: number | null; err: string }, what: string) => r.err.trim().slice(-400) || `${what} exited ${r.code}`;
     const inspect = async (ref: string): Promise<ImageFacts | string> => {
-      const r = await step(['image', 'inspect', '--format', IMAGE_FACTS_FORMAT, ref]);
+      const r = await job.inspectImage(ref);
       return (r.code === 0 && parseImageFacts(r.out)) || (r.code === 0 ? `docker image inspect answered ${JSON.stringify(r.out.trim().slice(0, 80))}` : why(r, 'docker image inspect'));
     };
     const ops: BuiltImageOps = {
       inspect,
       name: async (id, to) => {
         naming = true;
-        const r = await step(['tag', id, to]).finally(() => { naming = false; });
+        const r = await job.tagImage(id, to).finally(() => { naming = false; });
         return r.code === 0 ? null : why(r, 'docker tag');
       },
-      remove: async (ref) => { await step(['rmi', ref]); },
+      remove: async (ref) => { await job.removeImageTag(ref); },
     };
 
     const run = async () => {
       // The base as it is now, before the build reads it: what the image
       // built must be built on (its layers begin the image's). A base moved
       // meanwhile (a promote) makes the build refused, never wrongly taken.
-      const base = await step(['image', 'inspect', '--format', IMAGE_FACTS_FORMAT, opts.base]);
+      const base = await job.inspectImage(opts.base);
       if (ended) return;
       if (base.failed) return end({ ok: false, error: `Could not run docker: ${base.failed}` }, `\n[spawn error] ${base.failed}\n`);
       const baseFacts = base.code === 0 ? parseImageFacts(base.out) : undefined;

@@ -11,8 +11,10 @@ import {
   backfillModelLedger, evaluateModelChanges, fileGuardProposals, recordChange, recordChanges, rightSizeSavings,
 } from '../src/orchestrator/usage/modelLedger.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
+import type { MgmtCardStore } from '../src/store/mgmtCardStore.js';
 import type { ModelLedgerStore } from '../src/store/modelLedgerStore.js';
 import { Store, type ModelChangeRow, type TokenActionRow } from '../src/store/store.js';
+import { HOUR_FIELDS, type HourField } from '../src/orchestrator/usage/usage.js';
 
 const OWNER = 'user-household';
 const DAY = 86_400_000;
@@ -87,16 +89,165 @@ function interleave(first: Store, marker: string, before: () => void) {
   return () => ran;
 }
 
-it('the guard files no card when another connection claims the change just before its claim', () => {
+/** Run `before` on the other connection just as `first` begins its next transaction (once). */
+function atTransaction(first: Store, before: () => void) {
+  const transact = first.transact.bind(first);
+  let ran = 0;
+  const hook = vi.spyOn(first, 'transact').mockImplementation(((fn: () => unknown, mode?: 'deferred' | 'immediate') => {
+    if (!ran++) before();
+    return transact(fn, mode);
+  }) as Store['transact']);
+  onTestFinished(() => hook.mockRestore());
+  return () => ran;
+}
+
+it("the guard files no card when another connection claims the change just before the guard's transaction: its claim is conditional", () => {
   const { first, second } = twoLedgers();
   const row = worseChange(first);
-  const ran = interleave(first, 'SET guard_proposal_id', () => {
+  // Listed unclaimed; claimed by the other process as the guard begins its transaction.
+  const ran = atTransaction(first, () => {
     expect(second.claimModelChangeGuard(row.id, 'c_other')).toBe(true);
   });
   expect(fileGuardProposals({ store: first, now: NOW })).toEqual([]);
   expect(ran()).toBe(1);
   expect(guardOf(second, row.id)).toBe('c_other');
   expect(cards(second)).toEqual([]);
+});
+
+/** A set_model card for the agent, waiting for its owner, as another process files it. */
+const waitingCard = (store: Store) => store.mgmtCards.putMgmtProposal({
+  id: 'c_waiting', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model',
+  resolved: { agentId: 'meals', agentName: 'Meal Planner', model: 'claude-opus-4-8' },
+  summary: 'Set "Meal Planner" model → claude-opus-4-8', createdAtMs: NOW - 60_000, expiresAtMs: NOW + DAY,
+  status: 'pending', source: 'agent',
+} as PendingConfirm);
+
+for (const [what, write, claim] of [
+  ['files a set_model card for the agent', waitingCard, null],
+  ['moves the agent to another model', (store: Store) => store.setAgentModel('meals', 'claude-opus-4-8'), 'none:moved-on'],
+] as const) {
+  it(`the guard sees it when another connection ${what} as the guard's transaction begins: its looks are in the claim's transaction, and it files no card (HB-1715)`, () => {
+    const { first, second } = twoLedgers();
+    const row = worseChange(first);
+    const ran = atTransaction(first, () => write(second));
+    expect(fileGuardProposals({ store: first, now: NOW })).toEqual([]);
+    expect(ran()).toBe(1);
+    expect(guardOf(second, row.id)).toBe(claim);
+    expect(cards(second)).toEqual(what.includes('card') ? ['c_waiting'] : []);
+  });
+
+  it(`another connection cannot write between the guard's looks and its claim when it ${what}: the guard holds the writer lock throughout (HB-1715)`, () => {
+    const { first, second } = twoLedgers();
+    const row = worseChange(first);
+    let refused: unknown;
+    const ran = interleave(first, 'SET guard_proposal_id', () => {
+      try { write(second); } catch (err) { refused = err; }
+    });
+    const filed = fileGuardProposals({ store: first, now: NOW });
+    expect(ran()).toBe(1);
+    expect(String(refused)).toMatch(/database is locked/);
+    // What the guard looked at held to its claim: its card is filed, and the other write did not land.
+    expect(filed).toHaveLength(1);
+    expect(guardOf(second, row.id)).toBe(filed[0]);
+    expect(cards(second)).toEqual(filed);
+    expect(second.getAgent('meals')?.model).toBe('claude-haiku-4-5');
+  });
+}
+
+/** Hour-bucket counts for one hour of the profile, as the usage reader stores them. */
+const bucket = (o: Partial<Record<HourField, number>>) => HOUR_FIELDS.map((f) => o[f] ?? 0);
+
+/**
+ * A reading of the agent after the change: `turns` turns on the cheaper
+ * model, `failed` of them failed, in the hour after the change.
+ */
+function readAfter(store: Store, row: ModelChangeRow, turns: number, failed: number) {
+  const hour = new Date(Date.parse(row.at) + 3_600_000).toISOString().slice(0, 13);
+  store.setModelProfile('meals', {
+    since: NOW - 30 * DAY, hourly: true, promptErrors: 0, crons: 0, firstCall: NOW - 40 * DAY,
+    models: { 'claude-haiku-4-5': {
+      calls: turns, input: 1000 * turns, output: 100 * turns, cacheRead: 0, cacheWrite: 0, toolUseCalls: 0, turns, toolTurns: 0, toolCalls: 0,
+      failedTurns: failed, failed7d: failed, first: Date.parse(row.at) + 3_600_000, last: NOW - 3_600_000, ctxP50: 1000, ctxP90: 2000,
+      err: { malformedToolCall: 0, providerError: 0, rateLimited: 0, aborted: 0, truncated: 0, toolFailed: 0, retried: 0 },
+      h: { [hour]: bucket({ calls: turns, input: 1000 * turns, output: 100 * turns, turns, failed }) },
+    } },
+  }, iso(NOW - 60_000));
+}
+
+it("an evaluation's verdict leaves one another connection's evaluator wrote just before it, and is not news (HB-1715)", () => {
+  const { first, second } = twoLedgers();
+  const row = change('mc_judged', NOW - 8 * DAY);
+  expect(first.addModelChange(row)).toBe(true);
+  readAfter(first, row, 10, 3); // worse, as this evaluator reads it
+  const ran = interleave(first, 'SET outcome', () => {
+    // The other process's evaluator, from a newer reading, judged it first.
+    expect(second.setModelChangeOutcome(row.id, 'kept-ok', { model: 'claude-haiku-4-5', turns: 40 }, ['40 turns on claude-haiku-4-5: fine'], iso(NOW - 1000))).toBe(true);
+  });
+  expect(evaluateModelChanges(first, NOW)).toEqual([]);
+  expect(ran()).toBe(1);
+  expect(second.getModelChange(row.id)).toMatchObject({ outcome: 'kept-ok', reasons: ['40 turns on claude-haiku-4-5: fine'] });
+  // So the guard has nothing to file.
+  expect(fileGuardProposals({ store: first, now: NOW })).toEqual([]);
+});
+
+it("an evaluation's verdict is not written when another connection records the agent's next change just before it: that change ends its period, and the next evaluation judges it so (HB-1715)", () => {
+  const { first, second } = twoLedgers();
+  const row = change('mc_judged', NOW - 8 * DAY);
+  expect(first.addModelChange(row)).toBe(true);
+  readAfter(first, row, 10, 3);
+  const ran = interleave(first, 'SET outcome', () => {
+    // Changed again within the same hour, recorded by the other process.
+    expect(second.addModelChange(change('mc_next', Date.parse(row.at) + 60_000, { from: 'claude-haiku-4-5', to: 'claude-sonnet-5' }))).toBe(true);
+  });
+  expect(evaluateModelChanges(first, NOW)).toEqual([]);
+  expect(ran()).toBe(1);
+  expect(second.getModelChange(row.id)).toMatchObject({ outcome: 'pending' });
+  evaluateModelChanges(first, NOW);
+  expect(second.getModelChange(row.id)).toMatchObject({ outcome: 'not-enough-data', reasons: ['changed again to claude-sonnet-5 within the hour, too soon to tell its turns apart'] });
+});
+
+it("a re-judged not-enough-data verdict leaves the fresher not-enough-data another connection's evaluator wrote just before it: the verdict's time is part of what it was decided from (HB-1715, review 1)", () => {
+  const { first, second } = twoLedgers();
+  const row = change('mc_judged', NOW - 8 * DAY);
+  expect(first.addModelChange(row)).toBe(true);
+  expect(first.setModelChangeOutcome(row.id, 'not-enough-data', undefined, ['no reading of the agent since the switch (asleep or stopped)'], iso(NOW - 2 * DAY))).toBe(true);
+  readAfter(first, row, 10, 3); // worse, as this evaluator reads it
+  const ran = interleave(first, 'SET outcome', () => {
+    // The other process's evaluator re-judged it first, from its own reading: not-enough-data again, given now.
+    expect(second.setModelChangeOutcome(row.id, 'not-enough-data', undefined, ['3 turns since the switch: too few to tell'], iso(NOW - 1000))).toBe(true);
+  });
+  // Was: overwritten with the verdict decided from the older row, and filed as worse.
+  expect(evaluateModelChanges(first, NOW)).toEqual([]);
+  expect(ran()).toBe(1);
+  expect(second.getModelChange(row.id)).toMatchObject({ outcome: 'not-enough-data', reasons: ['3 turns since the switch: too few to tell'], outcomeAt: iso(NOW - 1000) });
+});
+
+it("the within-the-hour not-enough-data leaves a verdict another connection's evaluator wrote just before it (HB-1715, review 1)", () => {
+  const { first, second } = twoLedgers();
+  const row = change('mc_judged', NOW - 8 * DAY);
+  expect(first.addModelChange(row)).toBe(true);
+  expect(first.addModelChange(change('mc_next', Date.parse(row.at) + 60_000, { from: 'claude-haiku-4-5', to: 'claude-sonnet-5' }))).toBe(true);
+  const ran = interleave(first, 'SET outcome', () => {
+    expect(second.setModelChangeOutcome(row.id, 'not-enough-data', undefined, ['theirs, first'], iso(NOW - 1000))).toBe(true);
+  });
+  expect(evaluateModelChanges(first, NOW)).toEqual([]);
+  expect(ran()).toBe(1);
+  // Was: written over, with this evaluator's words and time.
+  expect(second.getModelChange(row.id)).toMatchObject({ outcome: 'not-enough-data', reasons: ['theirs, first'], outcomeAt: iso(NOW - 1000) });
+});
+
+it("the no-reading not-enough-data leaves a verdict another connection's evaluator wrote just before it from a reading (HB-1715, review 1)", () => {
+  const { first, second } = twoLedgers();
+  const row = change('mc_judged', NOW - 8 * DAY);
+  expect(first.addModelChange(row)).toBe(true);
+  expect(first.modelProfiles(['meals']).get('meals')).toBeUndefined(); // no reading of the agent, as this evaluator reads it
+  const ran = interleave(first, 'SET outcome', () => {
+    expect(second.setModelChangeOutcome(row.id, 'kept-ok', { model: 'claude-haiku-4-5', turns: 40 }, ['40 turns on claude-haiku-4-5: fine'], iso(NOW - 1000))).toBe(true);
+  });
+  expect(evaluateModelChanges(first, NOW)).toEqual([]);
+  expect(ran()).toBe(1);
+  // Was: the other's verdict, from a reading, overwritten with "no reading".
+  expect(second.getModelChange(row.id)).toMatchObject({ outcome: 'kept-ok', reasons: ['40 turns on claude-haiku-4-5: fine'] });
 });
 
 it("the guard's claim and its card commit together, as another connection sees them", () => {
@@ -166,14 +317,14 @@ it('an aborted outer transaction leaves every ledger write unmade for the other 
 
 /** A set_model card its owner confirmed before the ledger existed, for the agent's model today. */
 function confirmedCard(store: Store) {
-  store.putMgmtProposal({
+  store.mgmtCards.putMgmtProposal({
     id: 'c_meals', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model',
     resolved: { agentId: 'meals', agentName: 'Meal Planner', model: 'claude-haiku-4-5' },
     summary: 'Set "Meal Planner" model → claude-haiku-4-5', createdAtMs: NOW - 3 * DAY, expiresAtMs: NOW + DAY,
     status: 'pending', source: 'agent', note: 'Mostly short replies',
   } as PendingConfirm);
-  store.resolveMgmtProposal('c_meals', 'confirmed', NOW - 2 * DAY);
-  store.setMgmtProposalOutcome('c_meals', '✅ Set "Meal Planner" model → claude-haiku-4-5');
+  store.mgmtCards.resolveMgmtProposal('c_meals', 'confirmed', NOW - 2 * DAY);
+  store.mgmtCards.setMgmtProposalOutcome('c_meals', '✅ Set "Meal Planner" model → claude-haiku-4-5', 'confirmed');
 }
 
 it('the start-up backfill records a card once when another connection backfills between its check and its insert', () => {
@@ -187,6 +338,23 @@ it('the start-up backfill records a card once when another connection backfills 
   expect(second.listModelChanges({ agentId: 'meals' })).toEqual([
     expect.objectContaining({ id: 'mcb_c_meals', to: 'claude-haiku-4-5', via: 'backfill', proposalId: 'c_meals' }),
   ]);
+});
+
+it("the start-up backfill records nothing for a card whose change another connection records live between its check and its insert: the card's switch is in the ledger once (HB-1715)", () => {
+  const { first, second } = twoLedgers();
+  confirmedCard(first);
+  let live: ModelChangeRow | undefined;
+  const ran = interleave(first, 'INTO model_changes', () => {
+    // The route records the confirmed card's change (requestLedger.ts ledgerMeta), under an id of its own.
+    live = recordChange(second, {
+      agentId: 'meals', from: 'claude-opus-4-8', to: 'claude-haiku-4-5', profileId: 'p1',
+      by: 'agent', via: 'proposal', source: 'model', proposalId: 'c_meals', why: 'Mostly short replies',
+    }, NOW - 2 * DAY);
+  });
+  expect(backfillModelLedger(first, NOW)).toBe(0);
+  expect(ran()).toBe(1);
+  expect(live?.id).toMatch(/^mc_/);
+  expect(second.listModelChanges({ agentId: 'meals' }).map((r) => r.id)).toEqual([live!.id]);
 });
 
 it('the start-up backfill records nothing for a card whose change was recorded live, so the switch is in the ledger once', () => {
@@ -232,12 +400,13 @@ interface ExpectedChange {
 }
 
 interface LedgerOperations {
-  addModelChange(change: ExpectedChange): boolean;
+  addModelChange(change: ExpectedChange, opts?: { oncePerProposal?: boolean }): boolean;
   listModelChanges(opts?: { ownerId?: string; agentId?: string; outcomes?: string[]; sinceIso?: string; unguarded?: boolean; limit?: number }): ExpectedChange[];
   getModelChange(id: string): ExpectedChange | undefined;
   nextModelChange(id: string): ExpectedChange | undefined;
   modelChangeForProposal(proposalId: string): ExpectedChange | undefined;
-  setModelChangeOutcome(id: string, outcome: string, after: unknown, reasons: string[], at: string): void;
+  setModelChangeOutcome(id: string, outcome: string, after: unknown, reasons: string[], at: string,
+    from?: { outcome: string; outcomeAt?: string; nextId?: string }): boolean;
   setModelChangeBefore(id: string, before: unknown): void;
   claimModelChangeGuard(id: string, proposalId: string): boolean;
   pruneModelChanges(beforeIso: string): number;
@@ -246,6 +415,23 @@ interface LedgerOperations {
 /** What deleting an account asks of the ledger (OWNER_CLEANUP, src/store/ownerCleanup.ts): Store does not offer it. */
 interface AccountDeleteOperations {
   forgetOwnerChanges(ownerId: string): number;
+}
+
+/**
+ * The guard's claim moved to a card filed again (the cards service's File it
+ * again) and let go of at the start when its card is not there (Store's start):
+ * writes of model_changes, so the ledger's; Store does not offer them.
+ */
+interface GuardClaimOperations {
+  moveModelChangeGuard(id: string, from: string, to: string): boolean;
+  releaseCardlessGuardClaims(sinceIso: string): number;
+}
+
+/** The management cards' operations the ledger's functions take beside it (MgmtCardStore), each written out here. */
+interface CardOperations {
+  listMgmtProposals<T>(ownerId: string, nowMs: number): Array<T & { status: string; outcome?: string; resolvedAtMs?: number }>;
+  putMgmtProposal(rec: { id: string; ownerId: string; status: string; createdAtMs: number; expiresAtMs: number }): void;
+  confirmedModelProposals(): Array<{ id: string; ownerId: string; record: unknown; outcome?: string; resolvedAtMs?: number }>;
 }
 
 /** The shared Store operations the ledger's functions read beside it, each written out here. */
@@ -260,24 +446,25 @@ interface SharedOperations {
   getContextCap(agentId: string): { tokens?: number; appliedModel?: string; appliedAt?: string; setAt: string } | undefined;
   afterCommit(effect: () => void): void;
   transact<T>(fn: () => T, mode?: 'deferred' | 'immediate'): T;
-  listMgmtProposals<T>(ownerId: string, nowMs: number): Array<T & { status: string; outcome?: string; resolvedAtMs?: number }>;
-  putMgmtProposal(rec: { id: string; ownerId: string; status: string; createdAtMs: number; expiresAtMs: number }): void;
-  confirmedModelProposals(): Array<{ id: string; ownerId: string; record: unknown; outcome?: string; resolvedAtMs?: number }>;
 }
 
-/** A store type as one flat object, its ledger flattened too, so an intersection compares by its members. */
-type Flat<T> = { [K in keyof T]: K extends 'modelLedger' ? { [M in keyof T[K]]: T[K][M] } : T[K] };
-type Expected<L extends keyof LedgerOperations, S extends keyof SharedOperations = never> =
-  Flat<{ modelLedger: Pick<LedgerOperations, L> } & Pick<SharedOperations, S>>;
+/** A store type as one flat object, its ledger and cards flattened too, so an intersection compares by its members. */
+type Flat<T> = { [K in keyof T]: K extends 'modelLedger' | 'mgmtCards' ? { [M in keyof T[K]]: T[K][M] } : T[K] };
+type Expected<L extends keyof LedgerOperations, S extends keyof SharedOperations = never, C extends keyof CardOperations = never> =
+  Flat<{ modelLedger: Pick<LedgerOperations, L> } & Pick<SharedOperations, S> & ([C] extends [never] ? unknown : { mgmtCards: Pick<CardOperations, C> })>;
 type StoreOf<F extends (...args: never[]) => unknown> = Flat<Parameters<F>[0]>;
 type Shape<T> = { [K in keyof T]: T[K] };
 
-it("the ledger store holds exactly the ledger operations and the account delete's one, and Store delegates the ledger's with the same signatures", () => {
-  // model_changes alone: the management cards' read of their own table stays on Store.
+it("the ledger store holds exactly the ledger operations, the guard claim's two moves and the account delete's one, and Store delegates the ledger's with the same signatures", () => {
+  // model_changes alone: the management cards' read of their own table is the cards' store's, not the ledger's or Store's.
   expectTypeOf<'confirmedModelProposals' extends keyof ModelLedgerStore ? true : false>().toEqualTypeOf<false>();
-  expectTypeOf<Pick<Store, 'confirmedModelProposals'>>().toEqualTypeOf<Pick<SharedOperations, 'confirmedModelProposals'>>();
+  expectTypeOf<'confirmedModelProposals' extends keyof Store ? true : false>().toEqualTypeOf<false>();
+  expectTypeOf<Pick<MgmtCardStore, keyof CardOperations>>().toEqualTypeOf<CardOperations>();
   expectTypeOf<ModelChangeRow>().toEqualTypeOf<ExpectedChange>();
-  expectTypeOf<keyof ModelLedgerStore>().toEqualTypeOf<keyof LedgerOperations | keyof AccountDeleteOperations>();
+  expectTypeOf<keyof ModelLedgerStore>().toEqualTypeOf<keyof LedgerOperations | keyof GuardClaimOperations | keyof AccountDeleteOperations>();
+  expectTypeOf<Pick<ModelLedgerStore, keyof GuardClaimOperations>>().toEqualTypeOf<GuardClaimOperations>();
+  expectTypeOf<'moveModelChangeGuard' extends keyof Store ? true : false>().toEqualTypeOf<false>();
+  expectTypeOf<'releaseCardlessGuardClaims' extends keyof Store ? true : false>().toEqualTypeOf<false>();
   expectTypeOf<Pick<ModelLedgerStore, keyof AccountDeleteOperations>>().toEqualTypeOf<AccountDeleteOperations>();
   expectTypeOf<'forgetOwnerChanges' extends keyof Store ? true : false>().toEqualTypeOf<false>();
   expectTypeOf<Pick<ModelLedgerStore, keyof LedgerOperations>>().toEqualTypeOf<LedgerOperations>();
@@ -294,7 +481,7 @@ it("each of the ledger's functions takes only its ledger operations and the shar
     Expected<'listModelChanges', 'modelProfiles' | 'getAIProfile' | 'getAgent' | 'listAllActiveAgents'>>();
   expectTypeOf<StoreOf<typeof backfillModelLedger>>().toEqualTypeOf<
     Expected<'modelChangeForProposal' | 'getModelChange' | 'listModelChanges' | 'addModelChange',
-      'confirmedModelProposals' | 'modelProfiles' | 'getAgent' | 'getAIProfile'>>();
+      'modelProfiles' | 'getAgent' | 'getAIProfile', 'confirmedModelProposals'>>();
   type Guard = Parameters<typeof fileGuardProposals>[0];
   expectTypeOf<Shape<Omit<Guard, 'store'>>>().toEqualTypeOf<{
     push?: (ownerId: string, headline: string, detail?: string) => void;
@@ -302,7 +489,7 @@ it("each of the ledger's functions takes only its ledger operations and the shar
     now?: number;
   }>();
   expectTypeOf<Flat<Guard['store']>>().toEqualTypeOf<Expected<'listModelChanges' | 'claimModelChangeGuard',
-    'getAgent' | 'getAIProfile' | 'listMgmtProposals' | 'transact' | 'putMgmtProposal'>>();
+    'getAgent' | 'getAIProfile' | 'transact', 'listMgmtProposals' | 'putMgmtProposal'>>();
 });
 
 it('the model changes service reaches only its ledger operations and shared reads, and hands the store on unopened', () => {
@@ -312,7 +499,7 @@ it('the model changes service reaches only its ledger operations and shared read
     'listModelChanges' | 'nextModelChange' | 'setModelChangeBefore' | 'setModelChangeOutcome' | 'pruneModelChanges'
     | 'modelChangeForProposal' | 'getModelChange' | 'addModelChange',
     'listAIProfiles' | 'listAgents' | 'listAllActiveAgents' | 'listTokenActions' | 'getAgent' | 'getAIProfile' | 'modelProfiles'
-    | 'getContextCap' | 'afterCommit' | 'confirmedModelProposals'>>();
+    | 'getContextCap' | 'afterCommit', 'confirmedModelProposals'>>();
   expectTypeOf<Deps['store']>().toEqualTypeOf<ModelChangesStore>();
   expectTypeOf<Shape<Omit<Deps, 'store' | 'syncContextCap'>>>().toEqualTypeOf<{
     log: { info: LogLine; warn: LogLine };

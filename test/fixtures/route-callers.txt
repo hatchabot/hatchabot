@@ -58,6 +58,7 @@ account GET /v1/usage/periods
 account GET /v1/usage/spend
 account GET /v1/users
 account PATCH /v1/account/prefs
+account PATCH /v1/account/recovery-destination
 account POST /v1/agent-classes
 account POST /v1/agent-peers/mesh
 account POST /v1/agent-todos
@@ -344,6 +345,7 @@ owner PUT /v1/agents/:id/peers
 owner PUT /v1/agents/:id/peers/:peerId
 owner PUT /v1/agents/:id/skills
 owner PUT /v1/agents/:id/spend-alert
+same-200 DELETE /v1/moves/:id
 same-200 GET /v1/invites/:code
 same-200 GET /v1/moves/:id
 same-204 DELETE /v1/agents/:id/browser/panel/:panel

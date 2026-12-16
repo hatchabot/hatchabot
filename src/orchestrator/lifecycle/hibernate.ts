@@ -41,7 +41,7 @@ export interface HibernateDeps {
   /** A change is owed to its next start (Agent.rebuildOnStart): this wake is that rebuild, in the background, not a start of the old container. */
   rebuildOnWake?: (a: Agent, why: string) => void;
   /** After a wake, once the store says RUNNING: e.g. clearing stale runtime pins when the gateway is up. */
-  afterWake?: (a: Agent) => void;
+  afterWake: (a: Agent) => void;
   /**
    * The agent settings service's memory limits (memoryLimits.ts): the wake
    * puts its limits on in the agent's limits turn, read once that comes, as
@@ -234,7 +234,7 @@ export async function hibernateSweep(deps: HibernateDeps, now = Date.now(), afte
  * settles, and only if it is still that start's (resetHibernateState and a
  * new wake between: the old one's end used to delete the new one's).
  */
-const waking = coalescer<Agent>();
+const waking = coalescer<Agent>('waking');
 /** Starts that failed in a row; after WAKE_GIVE_UP the agent is left an ordinary stopped one and the poll leaves it alone. */
 const wakeFailures = new Map<string, number>();
 export const WAKE_GIVE_UP = 3;
@@ -315,7 +315,7 @@ export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Pro
       throw err;
     }
     if (!woken) return deps.store.getAgent(a.id) ?? a;
-    deps.afterWake?.(woken);
+    deps.afterWake(woken);
     return woken;
   });
 }

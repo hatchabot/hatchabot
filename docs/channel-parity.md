@@ -39,7 +39,7 @@ All three panes: a status line ("N spare bots ready · M in use by agents"), **A
 a bot** (paste a token, verified with the platform; the machine owner may
 share it with the house), and **Bot pool** in the same four groups: *Free —
 yours*, *In use — yours*, *Free — shared with you*, *In use — someone
-else's* (Discord and Slack add *Kept for an archived agent*). Every free row has ↻
+else's* (Discord and Slack add *Kept for an archived agent*, and *Kept for an archived agent's restore alone* for one a copy of its agent may answer on, which no other agent can take). Every free row has ↻
 Re-check and 🗑 Delete; Discord rows also have *Add to a server*. Everyone
 sees their own bots and the shared ones; the machine owner sees all.
 Telegram keeps its **Every bot this server has a token for** inventory: it

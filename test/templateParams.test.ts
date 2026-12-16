@@ -1214,21 +1214,35 @@ describe('distillation: child→master proposals', () => {
     expect(d.statusCode).toBe(201);
     expect(store.listProposals('a1')).toHaveLength(1);
 
-    // merge (the mock cans every cat, so simulate the merged file for the
-    // separate push step below — production reads the real file)
+    // Start handover from outside the request as soon as the proposal is
+    // claimed. Its nested push must retain the caller's admission.
+    const claimed = gate(), waiting = store.memoryProposals;
+    const claim = waiting.resolveProposal.bind(waiting);
+    vi.spyOn(waiting, 'resolveProposal').mockImplementationOnce((...args) => {
+      const result = claim(...args); claimed.reach(); return result;
+    });
+    const finish = waiting.finishProposalMerge.bind(waiting);
+    vi.spyOn(waiting, 'finishProposalMerge').mockImplementationOnce((...args) => {
+      // The mock runtime now reads back the merged file, as the real one does.
+      provider.execResponses.set('sh', { code: 0, stdout: 'playbook {{style}} v2\nAlways confirm quotes in writing.\n', stderr: '' });
+      expect(store.adoption.busy).toBe(true);
+      return finish(...args);
+    });
+    let pushedAtCommit = false;
+    const move = claimed.reached.then(() => store.adoption.exclusive(() => {
+      pushedAtCommit = !!store.getAgent(child.id)?.paramFiles?.agents?.includes('confirm quotes in writing');
+    }));
     const pid = store.listProposals('a1')[0]!.id;
     const res = await f.inject({
       method: 'POST', url: `/v1/agents/a1/proposals/${pid}/resolve`, headers: H,
-      payload: { action: 'merge', push: false },
+      payload: { action: 'merge', push: true },
     });
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toMatchObject({ merged: true });
-    expect(store.listProposals('a1')).toHaveLength(0); // consumed
-    expect(store.listSnapshots('a1').some((s) => s.reason === 'pre-edit')).toBe(true); // master snapshotted
-
-    provider.execResponses.set('sh', { code: 0, stdout: 'playbook {{style}} v2\nAlways confirm quotes in writing.\n', stderr: '' });
-    const push = await f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });
-    expect(push.json().pushed).toBe(1);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ merged: true, pushed: 1 });
+    await move;
+    expect(pushedAtCommit).toBe(true);
+    expect(store.listProposals('a1')).toHaveLength(0);
+    expect(store.listSnapshots('a1').some((s) => s.reason === 'pre-edit')).toBe(true);
     expect(store.getAgent(child.id)!.paramFiles?.agents).toContain('confirm quotes in writing');
   });
 
@@ -1245,6 +1259,23 @@ describe('distillation: child→master proposals', () => {
     expect(res.json()).toEqual({ dismissed: true });
     expect(store.listProposals('a1')).toHaveLength(0);
     expect(store.listSnapshots('a1')).toHaveLength(0); // nothing written
+  });
+
+  it('a dismiss whose proposal a merge claimed after the route found it waiting answers 409, and leaves the claim (HB-1719)', async () => {
+    const { store, f } = await world();
+    store.insertProposal({ id: 'pr1', masterAgentId: 'a1', childAgentId: 'x', childName: 'Kid', text: 'lesson text here padded to pass' });
+    // The route finds it waiting; a merge (another tab, another process) claims it just after.
+    const list = store.memoryProposals.listProposals.bind(store.memoryProposals);
+    vi.spyOn(store.memoryProposals, 'listProposals').mockImplementationOnce((id) => {
+      const found = list(id);
+      expect(store.resolveProposal('a1', 'pr1', 'merging')).toBe(true);
+      return found;
+    });
+    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/proposals/pr1/resolve', headers: H, payload: { action: 'dismiss' } });
+    // Was: { dismissed: true } though nothing was dismissed.
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).toEqual({ error: 'That proposal is no longer waiting: a merge took it, or it was dismissed.' });
+    expect((store.rawDb().prepare(`SELECT status FROM agent_proposals WHERE id = 'pr1'`).get() as { status: string }).status).toBe('merging');
   });
 });
 

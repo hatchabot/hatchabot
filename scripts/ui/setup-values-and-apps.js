@@ -1,6 +1,7 @@
   // An agent's setup values and the setup form, and its apps (made-up data).
   Object.assign(T, {
     auditSetupFormAnswers: async () => {
+      scenarioReply('POST /v1/agents/a1/derive', body => newAgentView(body, 'a1'), 201);
       // #066 #067: New child's setup form sends a cleared default as empty, and ticks a "yes" default.
       const a = agents.find((x) => x.id === 'a1'), was = a.parameters;
       try {
@@ -37,7 +38,7 @@
         window.__answer['POST /v1/apps/inspect'] = [{ status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest: MAN, connections: [], ask: [{ key: 'mode', default: 'shadow' }] } }];
         openAppDlg('install', 'a1');
         document.getElementById('appSource').value = '~/demoapp';
-        h.once(/^\/v1\/apps\/inspect$/, 'POST');
+        h.once('/v1/apps/inspect', 'POST');
         const reading = appRead();
         await until(() => h.held.length === 1);
         appDlg.close();
@@ -57,6 +58,7 @@
     // HB-0283: Install pressed for A, the dialog opened on B and another repo read while A's account attached:
     // A gets its own app; B's dialog is left as it is.
     auditAppInstallKeepsItsTarget: async () => {
+      demoAppInstall();
       const MAN = { app: 'demoapp', name: 'Demo App', tasks: [], config: { fields: [] }, connections: [{ kind: 'google', purpose: 'its mailbox', field: 'mailbox' }] };
       const OTHER = { app: 'otherapp', name: 'Other App', tasks: [], config: { fields: [] }, connections: [] };
       const keys = ['POST /v1/apps/inspect', 'POST /v1/agents/a1/connections/attach'];
@@ -73,7 +75,7 @@
         await appRead();
         document.getElementById('appConn').value = 'c2'; appConnPicked();
         const mark = window.__calls.length;
-        h.once(/^\/v1\/agents\/a1\/connections\/attach$/, 'POST');
+        h.once('/v1/agents/a1/connections/attach', 'POST');
         const going = appGo();
         await until(() => h.held.length === 1);
         appDlg.close();
@@ -111,6 +113,7 @@
       }
     },
     optionalChoiceClears: async () => {
+      scenarioReply('POST /v1/agents/a1/derive', body => newAgentView(body, 'a1'), 201);
       // HB-0363: an optional choice offers a blank, in the setup form and in Setup values; a required one does not.
       const a = agents.find((x) => x.id === 'a1'), was = { parameters: a.parameters, paramValues: a.paramValues, state: a.state };
       try {
@@ -141,6 +144,7 @@
         const sent2 = calls('POST', /\/v1\/agents\/a1\/derive$/).slice(before);
         eq('(none) is sent blank', sent2[1].body.values, { tone: '', grade: '5' });
         // Setup values later: the chosen tone can be cleared.
+        openV2Agent('a1', 'personality');
         a.state = 'RUNNING'; a.paramValues = { tone: 'casual', grade: '6' };
         renderSetupValues(a);
         eq('the stored tone is shown', document.getElementById('spv-tone').value, 'casual');
@@ -159,20 +163,20 @@
         renderSetupValues(a);
         eq('Setup values shows that default on its option too', document.getElementById('spv-tone').value, 'formal');
       } finally {
-        Object.assign(a, was); window.__promptAnswer = null;
+        v2Close(); Object.assign(a, was); window.__promptAnswer = null;
         if (paramFormDlg.open) paramFormDlg.close();
       }
     },
     setupValuesWarning: async () => {
       // HB-0567: Apply values and Reset say when the description could not take the values, rather than "applied".
-      const a = agents.find((x) => x.id === 'a1'), was = { parameters: a.parameters, paramValues: a.paramValues, state: a.state }, wasEdit = editAgentId;
+      const a = agents.find((x) => x.id === 'a1'), was = { parameters: a.parameters, paramValues: a.paramValues, state: a.state };
       const said = () => document.getElementById('toastBox').textContent;
       const WARN = 'The files have the new values, but the description was changed meanwhile and was not filled in with them: too long.';
       window.__answer = window.__answer || {};
       try {
         a.parameters = [{ key: 'tone', label: 'Tone', type: 'text', target: 'soul', required: false }];
         a.paramValues = { tone: 'calm' }; a.state = 'RUNNING';
-        editAgentId = 'a1';
+        openV2Agent('a1', 'personality');
         renderSetupValues(a);
         window.__answer['PUT /v1/agents/a1/params'] = [
           { body: { applied: true, values: { tone: 'calm' }, warning: WARN } },
@@ -190,7 +194,7 @@
         ok('Reset says it too: ' + said(), said().includes('Reset to defaults, but') && said().includes('was not filled in'));
         eq('three applies sent', calls('PUT', /\/v1\/agents\/a1\/params$/).length >= 3, true);
       } finally {
-        Object.assign(agents.find((x) => x.id === 'a1') ?? a, was); editAgentId = wasEdit;
+        Object.assign(agents.find((x) => x.id === 'a1') ?? a, was); v2Close();
         delete window.__answer['PUT /v1/agents/a1/params'];
       }
     },

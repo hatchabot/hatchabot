@@ -90,9 +90,15 @@ key, a webhook secret. Set these per agent in its **⚙ Settings → Advanced** 
   loader/TLS knobs (`LD_*`, `NODE_*`, `SSL_*`) — otherwise a borrower could point
   the shared credential at their own server and steal it. The managed AI env is
   also merged last, so it can never be shadowed.
-- A value with a line break (a PEM, a pretty-printed JSON key) goes to the
-  container through the docker client's own environment, not the env file, so
-  it is refused under a name the client side reads: `DOCKER_*`, the Go runtime's own (GODEBUG, GOMAXPROCS, GOGC, GOMEMLIMIT, GOTRACEBACK),
+- A value with a line break (a PEM, a pretty-printed JSON key) goes in the
+  same 0600 env file as the rest, base64-encoded under
+  `HATCHABOT_ENV_B64_<NAME>`, and the container turns it back into `NAME`
+  before its gateway starts, so the gateway and everything it runs have it
+  whole; a process started with `docker exec` has only the encoded copy
+  (HB-1729, `src/providers/envLines.ts`). Names starting with
+  `HATCHABOT_ENV_B64` are Hatchabot's and refused. Until HB-1729 such a value
+  went through the docker client's own environment, so it is still refused
+  under a name the client side reads: `DOCKER_*`, the Go runtime's own (GODEBUG, GOMAXPROCS, GOGC, GOMEMLIMIT, GOTRACEBACK),
   `SSH_*`, `LOCALDOMAIN`, `RES_OPTIONS`, `HOSTALIASES`, `GLIBC_TUNABLES` and
   `DISPLAY` (`CLIENT_READ_ENV` in `src/domain/envPolicy.ts`). On one line any
   of them is ordinary (`DOCKER_PASSWORD` for the agent's registry tools). Such

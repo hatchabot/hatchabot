@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -7,9 +8,10 @@ import Database from 'better-sqlite3';
 import type { ExecResult } from '../src/providers/provider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import type { Store } from '../src/store/store.js';
-import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
+import { busyWaiters, clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
 import { filesReplacingCount, newBootForTests, setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { resolvePendingValues, stashPendingSecrets } from '../src/orchestrator/apps/appPending.js';
+import * as transfers from '../src/orchestrator/transfer/transfers.js';
 import {
   AppError, checkCodeSize, codeSizeBound, fieldsToAsk, gitOnHost, hostGit, installRelease, manifestAt, mergeConfig, mirrorDir, parseManifest, parseSource, releaseTar, removeTasks, repoFor, resolveRelease, staleFilledFields, switchTo, syncTasks, taskTransitionPending, type AgentFacts,
 } from '../src/orchestrator/apps/apps.js';
@@ -150,6 +152,8 @@ class FakeAgent extends MockProvider {
   failListAfter = Infinity;
   /** Change a shell step before it runs (to break it part way). */
   breakScript: (script: string) => string = (s) => s;
+  /** Awaited first by every command in the agent (exec, execShell, writeToVolume): a gate, or a failure, part way. */
+  before?: () => Promise<void>;
   #roots = new Map<string, string>();
   #next = 1;
   root(ref: string): string {
@@ -164,6 +168,7 @@ class FakeAgent extends MockProvider {
     return { code: r.status ?? 1, stdout: String(r.stdout ?? ''), stderr: String(r.stderr ?? '') };
   }
   override async exec(_ref: string, argv: string[]): Promise<ExecResult> {
+    await this.before?.();
     this.calls.push({ kind: 'exec', what: JSON.stringify(argv) });
     const lost = { code: 1, stdout: '', stderr: 'fixture response lost', timedOut: true };
     if (argv[0] === 'cron' && argv[1] === 'list' && ++this.lists > this.failListAfter) return { code: 1, stdout: '', stderr: 'gateway closed' };
@@ -190,6 +195,7 @@ class FakeAgent extends MockProvider {
     return { code: 0, stdout: '{}', stderr: '' };
   }
   override async execShell(ref: string, script: string): Promise<ExecResult> {
+    await this.before?.();
     this.calls.push({ kind: 'sh', what: script });
     if (script.includes('unittest')) {
       const home = /DEMO_HOME='([^']*)'/.exec(script)?.[1];
@@ -200,6 +206,7 @@ class FakeAgent extends MockProvider {
     return this.#run(ref, script);
   }
   override async writeToVolume(ref: string, argv: string[], input: Buffer): Promise<ExecResult> {
+    await this.before?.();
     const isConfig = argv.join(' ').includes('config.json');
     this.calls.push({ kind: 'write', what: argv.join(' '), input: isConfig ? input.toString() : `${input.length} bytes` });
     return this.#run(ref, argv[2]!, input);
@@ -1415,8 +1422,10 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
 
     await routes.stashOldPendingSecrets();
     expect(rowOf('a1')).not.toContain(PASSWORD);
-    expect(JSON.parse(rowOf('a1'))).toEqual({ mailbox: 'demo@example.org', app_password: { $secretRef: 'app-pending/a1/app_password' }, __allowShared: true });
-    expect(kept.get('app-pending/a1/app_password')).toBe(JSON.stringify(PASSWORD));
+    // In a place of its own (HB-1735), under this agent and key.
+    const moved = JSON.parse(rowOf('a1')) as { app_password: { $secretRef: string } };
+    expect(moved).toEqual({ mailbox: 'demo@example.org', app_password: { $secretRef: expect.stringMatching(/^app-pending\/a1\/[0-9a-f-]{36}\/app_password$/) }, __allowShared: true });
+    expect(kept.get(moved.app_password.$secretRef)).toBe(JSON.stringify(PASSWORD));
     expect(store.getAppPending('a1')).toMatchObject({ error: 'tests failed', createdAt: since });
     // The install reads it back as it went in.
     expect(await resolvePendingValues(secrets, 'a1', store.getAppPending('a1')!.values)).toMatchObject({ app_password: PASSWORD, mailbox: 'demo@example.org' });
@@ -1431,9 +1440,20 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
   });
 
   it('a waiting value made to look like a secret reference reads nothing (2026-10-10)', async () => {
-    const kept = new Map([['ai/p', 'made-up-key'], ['app-pending/a1/mailbox', '"demo@example.org"']]);
-    const got = await resolvePendingValues(new MemSecrets({ map: kept }), 'a1', { mode: { $secretRef: 'ai/p' }, mailbox: { $secretRef: 'app-pending/a1/mailbox' } });
-    expect(got).toEqual({ mailbox: 'demo@example.org' });
+    const id = randomUUID();
+    const kept = new Map([
+      ['ai/p', 'made-up-key'], ['app-pending/a1/mailbox', '"demo@example.org"'], [`app-pending/a1/${id}/token`, '"made-up-token"'],
+      [`app-pending/a2/${id}/other`, '"made-up-other"'], ['app-pending/a1/not-a-request/mode', '"made-up-mode"'],
+    ]);
+    const got = await resolvePendingValues(new MemSecrets({ map: kept }), 'a1', {
+      mode: { $secretRef: 'ai/p' },
+      // This agent's own places for these keys: a request's (HB-1735), and the one older releases shared.
+      token: { $secretRef: `app-pending/a1/${id}/token` }, mailbox: { $secretRef: 'app-pending/a1/mailbox' },
+      // Another agent's request, another key's place, and a place that is no request's.
+      other: { $secretRef: `app-pending/a2/${id}/other` }, chat: { $secretRef: `app-pending/a1/${id}/token` },
+      flag: { $secretRef: 'app-pending/a1/not-a-request/mode' },
+    });
+    expect(got).toEqual({ mailbox: 'demo@example.org', token: 'made-up-token' });
   });
 
   it('two copies of one app on one account: refused unless confirmed, and the connection list says who runs what', async () => {
@@ -3033,11 +3053,11 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
     w.store.setAgentState('a1', 'STOPPED');
     expect((await w.post('/pending', { source: dir, values: { mailbox: 'demo@example.org', first: 'old first value', second: 'old second value' } })).statusCode).toBe(200);
     w.store.setAgentState('a1', 'RUNNING');
-    // Its run reads `first`, then waits reading `second`.
-    hold = 'app-pending/a1/second';
+    // Its run reads `first`, then waits reading `second` (its own place for it: HB-1735).
+    hold = (w.store.getAppPending('a1')!.values.second as { $secretRef: string }).$secretRef;
     expect((await w.post('/pending', {})).json()).toMatchObject({ retried: true });
     await inRead;
-    // A replacement request is saved meanwhile, its secrets under the same refs.
+    // A replacement request is saved meanwhile, with secrets of its own.
     const turns = turnWatch();
     const replaced = Promise.resolve(w.post('/pending', { source: other, values: { mailbox: 'demo@example.org', second: 'new second value', first: 'new first value' } }));
     await readIt;
@@ -3050,6 +3070,390 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
     // Each install had one request's values: the old, then the new.
     expect(pairs).toEqual([['old first value', 'old second value'], ['new first value', 'new second value']]);
     expect(kept.size).toBe(0);
+    await w.f.close();
+  });
+
+  it('a plain Start of a stopped agent runs the app install waiting for it: its page moves on from "once it is running" (HB-1737)', async () => {
+    const w = await world();
+    const dir = repo();
+    // Its container, stopped: the agent was stopped when its app was asked for.
+    await w.provider.provision({ agentId: 'a1', slug: 'demo-agent', workspace: { files: {}, configPatch: { agentId: 'demo-agent', authMode: 'api-key' } }, env: {} } as never);
+    w.store.setAgentState('a1', 'STOPPED');
+    expect((await w.post('/pending', { source: dir, values: { mailbox: 'demo@example.org' } })).statusCode).toBe(200);
+    const view = async () => (await w.f.inject({ method: 'GET', url: '/v1/agents/a1/app', headers: hdr })).json();
+    expect(await view()).toMatchObject({ app: null, pending: { source: dir, error: null } });
+    const started = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: hdr });
+    expect(started.statusCode, started.body).toBe(200);
+    expect(started.json().rebuilding).toBeFalsy();
+    await until('the waiting install gone in after the Start', () => !!w.store.getAgentApp('a1') && !w.store.getAppPending('a1'));
+    expect(await view()).toMatchObject({ app: { app: 'demoapp' }, pending: null });
+    expect(w.configsWritten()).toEqual([expect.objectContaining({ mailbox: 'demo@example.org' })]);
+    await w.f.close();
+  });
+
+  /** A stopped agent with its container, as one is after a Stop. */
+  const stoppedWithContainer = async (w: Awaited<ReturnType<typeof world>>) => {
+    await w.provider.provision({ agentId: 'a1', slug: 'demo-agent', workspace: { files: {}, configPatch: { agentId: 'demo-agent', authMode: 'api-key' } }, env: {} } as never);
+    w.store.setAgentState('a1', 'STOPPED');
+  };
+  /** The calls a start makes for the waiting install, each one's promise kept to wait for. */
+  const runsAsked = (w: Awaited<ReturnType<typeof world>>) => vi.spyOn(w.routes.services.apps.installed, 'runPendingApp');
+  const start = async (w: Awaited<ReturnType<typeof world>>) => {
+    const started = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: hdr });
+    expect(started.statusCode, started.body).toBe(200);
+    expect(started.json().rebuilding).toBeFalsy();
+  };
+
+  it('a Start runs the waiting install only once its gateway answers: one that is still starting is waited for, not failed (HB-1737 review)', async () => {
+    const w = await world();
+    const dir = repo();
+    await stoppedWithContainer(w);
+    expect((await w.post('/pending', { source: dir, values: { mailbox: 'demo@example.org' } })).statusCode).toBe(200);
+    // Its gateway is starting: not healthy, and its cron list refused, until it is up.
+    let up = false, looks = 0;
+    w.provider.failListAfter = 0;
+    const status = w.provider.status.bind(w.provider);
+    w.provider.status = async (ref) => {
+      const st = await status(ref);
+      if (st.phase !== 'running' || ref !== 'mock://a1') return st;
+      if (!up) looks++;
+      return { ...st, healthy: up };
+    };
+    const asked = runsAsked(w);
+    await start(w);
+    await until('its gateway looked at while it starts', () => looks >= 3);
+    expect(asked).not.toHaveBeenCalled();
+    expect(w.store.getAppPending('a1')).toMatchObject({ source: dir });
+    expect(w.store.getAppPending('a1')!.error).toBeUndefined();
+    up = true;
+    w.provider.failListAfter = Infinity;
+    await until('the waiting install asked for once it answers', () => asked.mock.calls.length > 0);
+    await asked.mock.results[0]!.value;
+    expect(asked.mock.calls[0]).toEqual(['a1', { failedToo: false }]);
+    expect(w.store.getAgentApp('a1')).toMatchObject({ app: 'demoapp' });
+    expect(w.store.getAppPending('a1')).toBeUndefined();
+    await w.f.close();
+  });
+
+  it('a Start whose gateway does not answer within its looks fails the waiting install for Try again, saying so: it is not left waiting with nothing said (HB-1737 review 2)', async () => {
+    const w = await world();
+    const dir = repo();
+    await stoppedWithContainer(w);
+    expect((await w.post('/pending', { source: dir, values: { mailbox: 'demo@example.org' } })).statusCode).toBe(200);
+    // Its container runs; its gateway never answers.
+    const status = w.provider.status.bind(w.provider);
+    w.provider.status = async (ref) => {
+      const st = await status(ref);
+      return st.phase === 'running' && ref === 'mock://a1' ? { ...st, healthy: false } : st;
+    };
+    const asked = runsAsked(w);
+    await start(w);
+    const said = "Not installed: the agent's gateway did not answer within two minutes of its start. Try again once it answers.";
+    await until('the waiting install failed', () => !!w.store.getAppPending('a1')?.error);
+    expect(w.store.getAppPending('a1')).toMatchObject({ source: dir, error: said });
+    expect(w.store.listEvents(['a1'], 100).filter((e) => e.event === 'app.install_failed').map((e) => e.detail)).toEqual([{ error: said }]);
+    expect(asked).not.toHaveBeenCalled();
+    expect(w.store.getAgent('a1')!.state).toBe('RUNNING');
+    await w.f.close();
+  });
+
+  it('a Start whose gateway does not answer, on a database that refuses the mark, warns of it: the request stays waiting, and the refusal is not swallowed (HB-1756)', async () => {
+    const w = await world();
+    const dir = repo();
+    await stoppedWithContainer(w);
+    expect((await w.post('/pending', { source: dir, values: { mailbox: 'demo@example.org' } })).statusCode).toBe(200);
+    const status = w.provider.status.bind(w.provider);
+    w.provider.status = async (ref) => {
+      const st = await status(ref);
+      return st.phase === 'running' && ref === 'mock://a1' ? { ...st, healthy: false } : st;
+    };
+    vi.spyOn(w.store, 'setAppPendingError').mockImplementation(() => { throw new Error('database is locked (made up)'); });
+    const warned = vi.spyOn(w.f.log, 'warn');
+    await start(w);
+    const marks = () => warned.mock.calls.filter((c) => c[1] === 'app.pending_mark_failed');
+    await until('the refused mark warned of', () => marks().length > 0);
+    expect(marks()).toEqual([[{ agentId: 'a1', error: 'database is locked (made up)' }, 'app.pending_mark_failed']]);
+    expect(w.store.getAppPending('a1')).toMatchObject({ source: dir });
+    expect(w.store.getAppPending('a1')!.error).toBeUndefined();
+    await w.f.close();
+  });
+
+  it('a move, an import or an adopt that leaves its agent running hands it to what follows a start: its waiting install goes in once its gateway answers (HB-1756)', async () => {
+    const built = vi.spyOn(transfers, 'createTransfers');
+    const w = await world();
+    const dir = repo();
+    // Saved while the move, import or adopt had it stopped; it lands running.
+    await stoppedWithContainer(w);
+    expect((await w.post('/pending', { source: dir, values: { mailbox: 'demo@example.org' } })).statusCode).toBe(200);
+    await w.provider.start('mock://a1');
+    w.store.setAgentState('a1', 'RUNNING');
+    const asked = runsAsked(w);
+    // What the routes hand the moves, the imports and the adopts for an agent they leave running.
+    built.mock.calls[0]![0].afterStart('a1');
+    await until('the waiting install asked for', () => asked.mock.calls.length > 0);
+    await asked.mock.results[0]!.value;
+    expect(asked.mock.calls[0]).toEqual(['a1', { failedToo: false }]);
+    expect(w.store.getAgentApp('a1')).toMatchObject({ app: 'demoapp' });
+    expect(w.store.getAppPending('a1')).toBeUndefined();
+    await w.f.close();
+  });
+
+  it('a Start whose container Docker restarts while it boots (starting) still runs the waiting install once its gateway answers (HB-1737 review 2)', async () => {
+    const w = await world();
+    const dir = repo();
+    await stoppedWithContainer(w);
+    expect((await w.post('/pending', { source: dir, values: { mailbox: 'demo@example.org' } })).statusCode).toBe(200);
+    // Its first looks find it starting again, then it answers.
+    let starting = 3;
+    const status = w.provider.status.bind(w.provider);
+    w.provider.status = async (ref) => {
+      const st = await status(ref);
+      if (st.phase !== 'running' || ref !== 'mock://a1' || starting <= 0) return st;
+      starting--;
+      return { phase: 'starting' };
+    };
+    const asked = runsAsked(w);
+    await start(w);
+    await until('the waiting install asked for once it answers', () => asked.mock.calls.length > 0);
+    await asked.mock.results[0]!.value;
+    expect(starting).toBe(0);
+    expect(w.store.getAgentApp('a1')).toMatchObject({ app: 'demoapp' });
+    expect(w.store.getAppPending('a1')).toBeUndefined();
+    await w.f.close();
+  });
+
+  it('a Start leaves a waiting install that failed for Try again: it is not run again (HB-1737 review)', async () => {
+    const w = await world();
+    const dir = repo();
+    await stoppedWithContainer(w);
+    expect((await w.post('/pending', { source: dir, values: { mailbox: 'demo@example.org' } })).statusCode).toBe(200);
+    w.store.setAppPendingError('a1', 'its tests failed (made-up)');
+    const asked = runsAsked(w);
+    await start(w);
+    await until('the start asked about the waiting install', () => asked.mock.calls.length > 0);
+    await asked.mock.results[0]!.value;
+    expect(w.store.getAppPending('a1')).toMatchObject({ source: dir, error: 'its tests failed (made-up)' });
+    expect(w.store.getAgentApp('a1')).toBeUndefined();
+    expect(w.store.listOperations(['a1'], 10).filter((o) => o.kind === 'app-install')).toEqual([]);
+    await w.f.close();
+  });
+
+  it.each(['goes in', 'fails'] as const)('a direct install that %s over the request waiting when it began settles it before it lets the agent go: that request\'s run, held at the lock, never installs it after (HB-1737 review)', async (outcome) => {
+    const waiting = repo();
+    const direct = repo({ ...MANIFEST, app: 'otherapp', name: 'Other App' });
+    // The waiting request's source is read once at a gate, and every read of it is counted.
+    let readsOfWaiting = 0, gateWaiting: Promise<void> | undefined, waitingRead!: () => void;
+    const appGit: typeof hostGit = async (args, cwd) => {
+      if ([...args, cwd ?? ''].some((x) => String(x).startsWith(waiting))) {
+        readsOfWaiting++;
+        if (gateWaiting) { const g = gateWaiting; gateWaiting = undefined; waitingRead(); await g; }
+      }
+      return hostGit(args, cwd);
+    };
+    const w = await world({ appGit });
+    // The direct install waits at its first command in the agent, and then goes on or fails.
+    let gateDirect: Promise<void> | undefined, directIn!: () => void;
+    w.provider.before = async () => {
+      if (!gateDirect) return;
+      const g = gateDirect; gateDirect = undefined; directIn(); await g;
+      if (outcome === 'fails') throw new Error('the agent stopped answering (made-up)');
+    };
+    w.store.setAppPending('a1', { source: waiting, ref: 'HEAD', values: { mailbox: 'demo@example.org' } });
+    // 1. Its run begins (Try again), and reads its source at the gate.
+    let letWaiting!: () => void;
+    gateWaiting = new Promise<void>((r) => { letWaiting = r; });
+    const inWaiting = new Promise<void>((r) => { waitingRead = r; });
+    expect((await w.post('/pending', {})).json()).toMatchObject({ retried: true });
+    await inWaiting;
+    // 2. The direct install takes the agent, and waits in it.
+    let letDirect!: () => void;
+    gateDirect = new Promise<void>((r) => { letDirect = r; });
+    const inDirect = new Promise<void>((r) => { directIn = r; });
+    const answer = Promise.resolve(w.post('', { source: direct, values: { mailbox: 'demo@example.org' } }));
+    await inDirect;
+    // 3. The run reaches the agent's lock, is refused as busy, and waits for it.
+    letWaiting();
+    await until('the waiting run waits for the agent', () => busyWaiters('a1') === 1);
+    const readsBefore = readsOfWaiting;
+    // 4. The direct install ends and lets the agent go: the run wakes.
+    letDirect();
+    const r = await answer;
+    await until('the waiting run woken', () => busyWaiters('a1') === 0);
+    // One turn of the event loop: the woken run's look, and each of its steps
+    // up to its first read of its source (git, a process), are promise steps
+    // that all end before it.
+    await new Promise((done) => setImmediate(done));
+    await until('nothing runs on the agent', () => !isBusy('a1') && !w.store.listOperations(['a1'], 10).some((o) => o.status === 'running'));
+    // The woken run found nothing to install: it read its source no more.
+    expect(readsOfWaiting).toBe(readsBefore);
+    expect(w.store.listOperations(['a1'], 10).filter((o) => o.kind === 'app-install')).toHaveLength(1);
+    if (outcome === 'goes in') {
+      expect(r.statusCode).toBe(200);
+      expect(w.store.getAgentApp('a1')).toMatchObject({ app: 'otherapp' });
+      expect(w.store.getAppPending('a1')).toBeUndefined();
+    } else {
+      expect(r.statusCode).not.toBe(200);
+      expect(w.store.getAgentApp('a1')).toBeUndefined();
+      expect(w.store.getAppPending('a1')!.error).toMatch(/^Not installed: while this waited, an install of .+ was started on it directly, and it failed: .*the agent stopped answering \(made-up\).* Try again to install this one instead\.$/);
+    }
+    await w.f.close();
+  });
+
+  it('a direct install refused inside its lock, to confirm a second copy on one account, settles the request waiting when it began before it lets the agent go: that request\'s run, held at the lock, never installs it after (HB-1737 review 2)', async () => {
+    const waiting = repo();
+    // Its mailbox left blank and filled by its default: the values pass the
+    // check made before the lock, the config it would run with does not.
+    const direct = repo({ ...MANIFEST, app: 'otherapp', name: 'Other App', config: { fields: [{ key: 'mailbox', type: 'email', default: 'demo@example.org' }, { key: 'mode', default: 'shadow' }] } });
+    let readsOfWaiting = 0, gateWaiting: Promise<void> | undefined, waitingRead!: () => void;
+    const appGit: typeof hostGit = async (args, cwd) => {
+      if ([...args, cwd ?? ''].some((x) => String(x).startsWith(waiting))) {
+        readsOfWaiting++;
+        if (gateWaiting) { const g = gateWaiting; gateWaiting = undefined; waitingRead(); await g; }
+      }
+      return hostGit(args, cwd);
+    };
+    const w = await world({ appGit });
+    // Another agent runs Other App on that mailbox.
+    w.store.insertAgent({ id: 'a2', ownerId: OWNER, name: 'Helper', slug: 'helper-a2', state: 'STOPPED', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
+    w.store.insertConnection({ id: 'c1', ownerId: OWNER, kind: 'google', email: 'demo@example.org', services: ['gmail'], secretRef: 's/c1' });
+    w.store.attachConnection('a2', 'c1', false);
+    w.store.setAgentApp({ agentId: 'a2', app: 'otherapp', source: '/srv/otherapp', ref: 'HEAD', sha: 'b'.repeat(40), manifest: { ...MANIFEST, app: 'otherapp', name: 'Other App' }, installedAt: 'now' });
+    // The direct install waits at its first command in the agent.
+    let gateDirect: Promise<void> | undefined, directIn!: () => void;
+    w.provider.before = async () => {
+      if (!gateDirect) return;
+      const g = gateDirect; gateDirect = undefined; directIn(); await g;
+    };
+    w.store.setAppPending('a1', { source: waiting, ref: 'HEAD', values: { mailbox: 'demo@example.org' } });
+    // 1. Its run begins (Try again), and reads its source at the gate.
+    let letWaiting!: () => void;
+    gateWaiting = new Promise<void>((r) => { letWaiting = r; });
+    const inWaiting = new Promise<void>((r) => { waitingRead = r; });
+    expect((await w.post('/pending', {})).json()).toMatchObject({ retried: true });
+    await inWaiting;
+    // 2. The direct install, its mailbox left blank, takes the agent, and waits in it.
+    let letDirect!: () => void;
+    gateDirect = new Promise<void>((r) => { letDirect = r; });
+    const inDirect = new Promise<void>((r) => { directIn = r; });
+    const answer = Promise.resolve(w.post('', { source: direct, values: {} }));
+    await inDirect;
+    // 3. The run reaches the agent's lock, is refused as busy, and waits for it.
+    letWaiting();
+    await until('the waiting run waits for the agent', () => busyWaiters('a1') === 1);
+    const readsBefore = readsOfWaiting;
+    // 4. The config check inside the lock asks to confirm a second copy: the run wakes.
+    letDirect();
+    const r = await answer;
+    expect(r.statusCode).toBe(409);
+    expect(r.json()).toMatchObject({ conflict: ['Helper'] });
+    await until('the waiting run woken', () => busyWaiters('a1') === 0);
+    await new Promise((done) => setImmediate(done));
+    await until('nothing runs on the agent', () => !isBusy('a1') && !w.store.listOperations(['a1'], 10).some((o) => o.status === 'running'));
+    // The request says what was asked for meanwhile, for Try again; the woken run read its source no more.
+    expect(w.store.getAppPending('a1')!.error).toMatch(/^Not installed: while this waited, an install of .+ was asked for on it directly and waits for you to confirm a second copy on one account\. Try again to install this one instead\.$/);
+    expect(readsOfWaiting).toBe(readsBefore);
+    expect(w.store.getAgentApp('a1')).toBeUndefined();
+    await w.f.close();
+  });
+
+  it("a direct install that fails inside its lock while the waiting request's run reads its source marks that request: the run ends at the lock, and never installs it after (HB-1737 review 2)", async () => {
+    const waiting = repo();
+    const direct = repo({ ...MANIFEST, app: 'otherapp', name: 'Other App' });
+    let gateWaiting: Promise<void> | undefined, waitingRead!: () => void;
+    const appGit: typeof hostGit = async (args, cwd) => {
+      if (gateWaiting && [...args, cwd ?? ''].some((x) => String(x).startsWith(waiting))) {
+        const g = gateWaiting; gateWaiting = undefined; waitingRead(); await g;
+      }
+      return hostGit(args, cwd);
+    };
+    const w = await world({ appGit });
+    w.store.setAppPending('a1', { source: waiting, ref: 'HEAD', values: { mailbox: 'demo@example.org' } });
+    // 1. Its run reads its source, held at the gate.
+    let letWaiting!: () => void;
+    gateWaiting = new Promise<void>((r) => { letWaiting = r; });
+    const inWaiting = new Promise<void>((r) => { waitingRead = r; });
+    const run = w.routes.services.apps.installed.runPendingApp('a1');
+    await inWaiting;
+    // 2. A direct install takes the agent and fails at its first command there.
+    let failOnce = true;
+    w.provider.before = async () => {
+      if (!failOnce) return;
+      failOnce = false;
+      throw new Error('the agent stopped answering (made-up)');
+    };
+    expect((await w.post('', { source: direct, values: { mailbox: 'demo@example.org' } })).statusCode).not.toBe(200);
+    const mark = w.store.getAppPending('a1')!.error;
+    expect(mark).toMatch(/^Not installed: while this waited, an install of .+ was started on it directly, and it failed: .*the agent stopped answering \(made-up\).* Try again to install this one instead\.$/);
+    // 3. The run goes on: once it holds the agent it finds its request failed, and ends there.
+    letWaiting();
+    await run;
+    expect(w.store.getAgentApp('a1')).toBeUndefined();
+    expect(w.store.getAppPending('a1')!.error).toBe(mark);
+    expect(w.store.listOperations(['a1'], 10).filter((o) => o.kind === 'app-install')).toHaveLength(1);
+    await w.f.close();
+  });
+
+  it("a waiting run that read its request before a direct install forgot it is not installed once it holds the agent: it looks again there (HB-1737 review)", async () => {
+    const kept = new Map<string, string>();
+    let holdRef: string | undefined, secretRead!: () => void, letSecret!: () => void;
+    const inSecret = new Promise<void>((r) => { secretRead = r; });
+    const secretGate = new Promise<void>((r) => { letSecret = r; });
+    const secrets = new MemSecrets({ map: kept, before: ({ op, ref }) => {
+      if (op !== 'get' || ref !== holdRef) return;
+      holdRef = undefined; secretRead();
+      return secretGate;
+    } });
+    const field = { key: 'app_password', type: 'text', secret: true };
+    const waiting = repo({ ...MANIFEST, config: { fields: [...MANIFEST.config.fields, field] } });
+    const direct = repo({ ...MANIFEST, app: 'otherapp', name: 'Other App' });
+    let gateWaiting: Promise<void> | undefined, waitingRead!: () => void, readsOfWaiting = 0;
+    const appGit: typeof hostGit = async (args, cwd) => {
+      if ([...args, cwd ?? ''].some((x) => String(x).startsWith(waiting))) {
+        readsOfWaiting++;
+        if (gateWaiting) { const g = gateWaiting; gateWaiting = undefined; waitingRead(); await g; }
+      }
+      return hostGit(args, cwd);
+    };
+    const w = await world({ secrets, appGit });
+    w.store.setAgentState('a1', 'STOPPED');
+    expect((await w.post('/pending', { source: waiting, values: { mailbox: 'demo@example.org', app_password: 'made-up-app-password' } })).statusCode).toBe(200);
+    w.store.setAgentState('a1', 'RUNNING');
+    holdRef = (w.store.getAppPending('a1')!.values.app_password as { $secretRef: string }).$secretRef;
+    // 1. Its run reads its request, and waits reading its secret.
+    const run = w.routes.services.apps.installed.runPendingApp('a1');
+    await inSecret;
+    // 2. A direct install goes in meanwhile: it forgets the request in its record.
+    const answer = Promise.resolve(w.post('', { source: direct, values: { mailbox: 'demo@example.org' } }));
+    await until('the direct install recorded', () => w.store.getAgentApp('a1')?.app === 'otherapp' && !w.store.getAppPending('a1'));
+    // 3. The run goes on with what it read, its source held until the direct install has let the agent go.
+    let letWaiting!: () => void;
+    gateWaiting = new Promise<void>((r) => { letWaiting = r; });
+    const inWaiting = new Promise<void>((r) => { waitingRead = r; });
+    letSecret();
+    await inWaiting;
+    expect((await answer).statusCode).toBe(200);
+    letWaiting();
+    await run;
+    // The direct install's App stays: the run found its request gone once it held the agent.
+    expect(w.store.getAgentApp('a1')).toMatchObject({ app: 'otherapp' });
+    expect(w.store.listOperations(['a1'], 10).filter((o) => o.kind === 'app-install')).toHaveLength(1);
+    expect(kept.size).toBe(0);
+    await w.f.close();
+  });
+
+  it('a direct install that asks to confirm a second copy on one account never began: the request waiting when it was asked for stays as it was (HB-1737 review)', async () => {
+    const w = await world();
+    w.store.insertAgent({ id: 'a2', ownerId: OWNER, name: 'Helper', slug: 'helper-a2', state: 'RUNNING', runtimeRef: 'mock://a2', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
+    w.store.insertConnection({ id: 'c1', ownerId: OWNER, kind: 'google', email: 'first@example.org', services: ['gmail'], secretRef: 's/c1' });
+    for (const agentId of ['a1', 'a2']) w.store.attachConnection(agentId, 'c1', false);
+    const dir = repo();
+    expect((await w.post('', { source: dir, values: { mailbox: 'first@example.org' } }, 'a2')).statusCode).toBe(200);
+    w.store.setAppPending('a1', { source: dir, ref: 'HEAD', values: { mailbox: 'second@example.org' } });
+    const asked = await w.post('', { source: dir, values: { mailbox: 'first@example.org' } });
+    expect(asked.statusCode).toBe(409);
+    expect(asked.json()).toMatchObject({ conflict: ['Helper'] });
+    expect(w.store.getAppPending('a1')).toMatchObject({ source: dir });
+    expect(w.store.getAppPending('a1')!.error).toBeUndefined();
     await w.f.close();
   });
 

@@ -17,7 +17,7 @@ function depsFor(w: World, over: Partial<HibernateDeps> = {}): HibernateDeps & {
   // One time, as a real conversation's is: read again under the lock, a
   // clock-made one would look like new activity.
   const quiet = new Date(Date.now() - 10 * HOUR).toISOString();
-  return {
+  return { afterWake: () => {},
     store: w.store, secrets: w.secrets, providerFor: () => w.provider,
     lastActiveFor: async () => quiet,
     ownCrons: async () => [],
@@ -642,7 +642,7 @@ describe('sleep and a new scheduled task are judged under the same lock (audit #
     const id = await seedRunningAgent(w);
     let reads = 0;
     const quiet = new Date(Date.now() - 10 * 3_600_000).toISOString();
-    const deps: HibernateDeps = {
+    const deps: HibernateDeps = { afterWake: () => {},
       store: w.store, secrets: w.secrets, providerFor: () => w.provider,
       lastActiveFor: async () => quiet,
       // The first read (the sweep's) finds none; a task is added before the stop.

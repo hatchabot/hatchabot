@@ -453,6 +453,15 @@ describe('get_token_health', () => {
     expect((await f.inject({ method: 'GET', url: '/v1/token-health?agent=stock', headers: H })).json().rows[0].instructions.injectedChars).toBe(22_000);
   });
 
+  it('counts TOOLS.md in the reported files and total for a malformed stored version', async () => {
+    const { store, f } = await world();
+    const files = { 'AGENTS.md': 12, 'TOOLS.md': 34 };
+    const raw = { ...health({ files: { stock: files } }), ocv: ['2026.9.8'] };
+    store.setTokenHealth('a1', raw, iso(Date.now()));
+    const report = await f.inject({ method: 'GET', url: '/v1/token-health?agent=stock', headers: H });
+    expect(report.json().rows[0].instructions).toMatchObject({ files, injectedChars: 46 });
+  });
+
   it('the scorecard\'s scheduled task count rides along; a local model has no cost', async () => {
     const { store } = await world();
     store.setModelProfile('a1', { since: 0, models: {}, promptErrors: 0, crons: 2, firstCall: 0 }, iso(Date.now()));

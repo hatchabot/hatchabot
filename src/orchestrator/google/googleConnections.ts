@@ -804,7 +804,7 @@ export async function removeQueuedNow(
  * rather than refuse, and a start or rebuild must not be blocked by them.
  * Process-wide, keyed by agent id, so the routes and provisioning share it.
  */
-const connectionChains = keyedLock();
+const connectionChains = keyedLock({ name: 'connectionChains' });
 export function withConnectionLock<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
   return connectionChains.run(agentId, fn);
 }
@@ -818,7 +818,7 @@ export function withConnectionLock<T>(agentId: string, fn: () => Promise<T>): Pr
  * connected. A keyed lock (keyedLock) keyed by owner, as withConnectionLock
  * is by agent: these wait their turn (a Google call or two) rather than refuse.
  */
-const vaultChains = keyedLock();
+const vaultChains = keyedLock({ name: 'vaultChains' });
 export function withVaultTurn<T>(ownerId: string, fn: () => Promise<T>): Promise<T> {
   return vaultChains.run(ownerId, fn);
 }
@@ -836,7 +836,7 @@ export function withVaultTurn<T>(ownerId: string, fn: () => Promise<T>): Promise
  * not the address's: one key, not one per address. These are a Google call
  * or two each, and people's consents.
  */
-const grantChain = keyedLock();
+const grantChain = keyedLock({ name: 'grantChain' });
 export function withGoogleGrantTurn<T>(fn: () => Promise<T>): Promise<T> {
   return grantChain.run('installation', fn);
 }

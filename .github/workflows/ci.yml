@@ -87,6 +87,8 @@ jobs:
     env:
       CONTAINER_CLI: ${{ github.repository == 'hatchabot/hatchabot' && 'docker' || 'podman' }}
     steps:
+      - name: Reserve the last minute for UI teardown
+        run: echo "HB_UI_DEADLINE_MS=$(( ($(date +%s) + 840) * 1000 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -96,7 +98,11 @@ jobs:
           cache: npm
       - run: npm ci
       # The same digest as CHROME_IMAGE in scripts/ui-clickthrough.mjs (the pin test checks).
-      - run: $CONTAINER_CLI pull docker.io/zenika/alpine-chrome@sha256:eb3378c1ed0079f94db054a5fe1aaa790a254ec0d6bbc67eda052420d86a179d # latest
+      - name: Pull the pinned Chrome image
+        run: |
+          remaining=$(( (HB_UI_DEADLINE_MS - $(date +%s%3N)) / 1000 ))
+          if (( remaining <= 0 )); then echo "UI deadline reached before image pull" >&2; exit 1; fi
+          timeout --signal=KILL "${remaining}s" $CONTAINER_CLI pull docker.io/zenika/alpine-chrome@sha256:eb3378c1ed0079f94db054a5fe1aaa790a254ec0d6bbc67eda052420d86a179d # latest
       - run: npm run test:ui
 
   # Can a database written by an OLDER release be opened by this one?

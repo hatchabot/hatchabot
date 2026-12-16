@@ -13,7 +13,10 @@ cd "$(dirname "$0")/.."
 
 # Default = the version the fleet is proven on (candidate/promote flow above
 # is how this moves forward).
-OPENCLAW_VERSION="${OPENCLAW_VERSION:-2026.9.8}"
+PINS="scripts/runtime-pins.mjs"
+DEFAULT_OPENCLAW="$(sed -n 's/^ARG OPENCLAW_VERSION=//p' docker/Dockerfile.runtime | sed -n 1p)"
+DEFAULT_OPENCLAW="$(node "$PINS" build-release "$DEFAULT_OPENCLAW")"
+OPENCLAW_VERSION="$(node "$PINS" build-release "${OPENCLAW_VERSION:-}" "$DEFAULT_OPENCLAW")"
 # Where the built image lands. Follows HATCHABOT_IMAGE when that is set, so a
 # server pointed at another repo builds into the repo it actually reads
 # (HATCHABOT_IMAGE_REPO still wins if someone sets it explicitly). Its digest
@@ -30,7 +33,6 @@ REPO="${HATCHABOT_IMAGE_REPO:-$(printf '%s' "${HATCHABOT_IMAGE:-hatchabot-runtim
 # OpenClaw version for the normal upgrade flow.
 TAG_GIVEN="${IMAGE_TAG:-}"
 IMAGE_TAG="${IMAGE_TAG:-${OPENCLAW_VERSION}}"
-DEFAULT_OPENCLAW="$(sed -n 's/^ARG OPENCLAW_VERSION=//p' docker/Dockerfile.runtime | sed -n 1p)"
 
 # Extra system packages ("the base image, plus tcpdump"). Space-separated apt
 # names. An image with extras is never the plain version tag: it gets its own
@@ -66,7 +68,6 @@ if [ -n "${EXTRA_PACKAGES:-}" ]; then
   BUILD_LOCAL=1   # a published image never carries someone's extra packages
 fi
 case "$IMAGE_TAG" in latest|derived-*) echo "IMAGE_TAG=$IMAGE_TAG is reserved (:latest moves only via promote; derived-* via image derive)." >&2; exit 1;; esac
-PINS="$(dirname "$0")/runtime-pins.mjs"
 
 # The memory search engine (docs/embedder-and-openclaw-port-design.md, step 4):
 # baked into the image, or none — every agent on the image uses the machine's
@@ -79,7 +80,7 @@ PINS="$(dirname "$0")/runtime-pins.mjs"
 # had already renamed it, and the build with its engine and the one without
 # wrote one tag, the second replacing the first (HB-1120). Before, not after:
 # after, the names "jq" and "jq-lite" would meet again.
-ENGINE_RULE="$(node "$PINS" embed-engine "${OPENCLAW_VERSION}" 2>/dev/null || echo baked)"
+ENGINE_RULE="$(node "$PINS" embed-engine "${OPENCLAW_VERSION}")"
 EMBED_ENGINE="${EMBED_ENGINE:-$ENGINE_RULE}"
 case "$EMBED_ENGINE" in baked|none) ;; *) echo "EMBED_ENGINE must be baked or none." >&2; exit 1;; esac
 if [ "$EMBED_ENGINE" = baked ] && [ "$ENGINE_RULE" = none ]; then
@@ -180,8 +181,7 @@ legacy_published() {
   # newer OpenClaw once pulled it, got the old version, and was tagged as the
   # new one (2026-09-18). So: release tag only on a version match, and every
   # pulled image must prove its version by its label before it is accepted.
-  DEFAULT_VERSION="$(sed -n 's/^ARG OPENCLAW_VERSION=//p' docker/Dockerfile.runtime | sed -n 1p)"
-  [ "${OPENCLAW_VERSION}" = "${DEFAULT_VERSION}" ] || RELEASE_TAG=""
+  [ "${OPENCLAW_VERSION}" = "${DEFAULT_OPENCLAW}" ] || RELEASE_TAG=""
   PULLED=""
   for cand in ${RELEASE_TAG:+"${PUBLISHED}:${RELEASE_TAG}"} "${PUBLISHED}:${OPENCLAW_VERSION}"; do
     # Ask before pulling. Not every release publishes its own image, and a
@@ -287,7 +287,7 @@ fi
 BAKED_ARG=()
 if [ -n "${BAKED_PLUGINS:-}" ]; then
   BAKED_ARG=(--build-arg "BAKED_PLUGINS=${BAKED_PLUGINS}")
-elif [ "$(node "$PINS" embed-engine "${OPENCLAW_VERSION}" 2>/dev/null || echo baked)" = none ]; then
+elif [ "$ENGINE_RULE" = none ]; then
   # brave too: OpenClaw installs it into the volume when a Brave key is set, and
   # a 2026.7 copy drifts on 2026.9 — the seed reinstalls it from the cache.
   BAKED_ARG=(--build-arg "BAKED_PLUGINS=duckduckgo=@openclaw/duckduckgo-plugin,brave=@openclaw/brave-plugin")
@@ -296,7 +296,7 @@ fi
 # 2026.8+ refuses linked channel plugins anything keyed (its plugin trust
 # model): those images bake an npm cache and agents install from it (offline).
 INSTALL_ARG=()
-if [ "$(node "$PINS" embed-engine "${OPENCLAW_VERSION}" 2>/dev/null || echo baked)" = none ]; then
+if [ "$ENGINE_RULE" = none ]; then
   INSTALL_ARG=(--build-arg "PLUGIN_INSTALL=${PLUGIN_INSTALL:-npm}")
 elif [ -n "${PLUGIN_INSTALL:-}" ]; then
   INSTALL_ARG=(--build-arg "PLUGIN_INSTALL=${PLUGIN_INSTALL}")

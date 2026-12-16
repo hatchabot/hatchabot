@@ -260,7 +260,9 @@ interface InboxOperations {
 it('the inbox takes only its delivery operations, shared lookups, lineage write and import callbacks', () => {
   expectTypeOf<InboxStore['clearDraftContent']>().toEqualTypeOf<(id: string) => void>();
   expectTypeOf<InboxStore['legacyImportOutcomes']>().toEqualTypeOf<(ownerId: string, limit: number) => Array<{ at: string; label: string }>>();
-  expectTypeOf<keyof InboxStore>().toEqualTypeOf<keyof InboxOperations | 'clearDraftContent' | 'legacyImportOutcomes'>();
+  // Which copy and from whom, for the words of an older release's undone import (HB-1714 review 1 #4).
+  expectTypeOf<InboxStore['shareOrigin']>().toEqualTypeOf<(id: string) => { agentName: string; fromEmail?: string } | undefined>();
+  expectTypeOf<keyof InboxStore>().toEqualTypeOf<keyof InboxOperations | 'clearDraftContent' | 'legacyImportOutcomes' | 'shareOrigin'>();
   expectTypeOf<Pick<Store, keyof InboxOperations>>().toEqualTypeOf<InboxOperations>();
   expectTypeOf<Parameters<typeof createInbox>[0]>().toEqualTypeOf<{
     store: Omit<InboxOperations, 'reopenShare'>;

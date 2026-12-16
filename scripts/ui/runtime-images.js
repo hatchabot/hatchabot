@@ -2,6 +2,8 @@
   Object.assign(T, {
     // HB-0350: Try on agents says Chat → Memory runs first; the rebuild asks for it.
     auditTrySavesChatFirst: async () => {
+      patchReply('a1');
+      rebuildReply('a1');
       try {
         window.__confirmAnswer = true; window.__confirms = [];
         tryState = { tag: 'hatchabot-runtime:candidate', picked: new Set(['a1']) };
@@ -53,6 +55,7 @@
       }
     },
     rebuildWithoutBasePackages: async () => {
+      scenarioReply('GET /v1/images/imported-tools/log', { status: 'READY', log: 'Built imported-tools.' });
       // HB-1562: an imported derived image's base packages can be let go of from its row; one without any has no such button.
       const wasConfirm = window.confirm;
       const asked = [];
@@ -85,7 +88,7 @@
       // HB-1454: only the machine's owner pins an image; anyone else sees which one, nothing to press, and whom to ask.
       const owner = myAccount.hostOwner;
       try {
-        editAgentId = 'a1';
+        openV2Agent('a1', 'advanced');
         myAccount.hostOwner = false;
         await populateImagePicker('');
         ok('a member: the picker is read only and Pin is gone', $('editImage').disabled && $('imageBtn').hidden);
@@ -104,15 +107,15 @@
       // twice). A wait that runs out says what it saw.
       const name = 'made-up-tools';
       const img = { name, tag: 'hatchabot-runtime:derived-made-up-tools', status: 'BUILDING', base: 'hatchabot-runtime:latest', dockerfile: 'RUN apt-get install -y made-up-tool', pinnedBy: 0 };
-      const realFetch = window.fetch, realTimeout = window.setTimeout, held = [];
+      const realFetch = window.__reply, realTimeout = window.setTimeout, held = [];
       let reads = 0, answer = () => new Response(JSON.stringify({ error: 'The build log could not be read.' }), { status: 500 });
       const lists = () => calls('GET', /^\/v1\/images$/).length;
       window.__override['/v1/images'] = { images: [img] };
-      window.fetch = async (input, init = {}) => {
+      window.__intercept(`GET /v1/images/${name}/log`, async (input, init = {}) => {
         const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
         if (path === '/v1/images/' + name + '/log') { reads++; return answer(); }
         return realFetch(input, init);
-      };
+      });
       // Its wait between reads: the poll pollDerivedBuild starts (web/app/core.js) asks for each wait just before it sets
       // its timer, so the timer set next is that wait (HB-1624), not a toast it shows, nor anything else's timer.
       const realPoll = window.poll;
@@ -152,7 +155,7 @@
         ok('built: ' + $('toastBox').textContent, $('toastBox').textContent.includes('Built made-up-tools'));
         eq('no wait left, and nothing followed any more', [held.length, derivedBuilding.has(name)], [0, false]);
       } finally {
-        window.setTimeout = realTimeout; window.fetch = realFetch; window.poll = realPoll;
+        window.setTimeout = realTimeout; window.__reply = realFetch; window.poll = realPoll;
         for (const t of held.splice(0)) realTimeout(t.f, 0);
         delete window.__override['/v1/images'];
         if (aiDlg.open) aiDlg.close();
@@ -163,14 +166,14 @@
       // next read is not made, and opening the panel follows it again. The poll's own waits are held, as above.
       const name = 'made-up-closed-tools';
       const img = { name, tag: 'hatchabot-runtime:derived-made-up-closed-tools', status: 'BUILDING', base: 'hatchabot-runtime:latest', dockerfile: 'RUN apt-get install -y made-up-tool', pinnedBy: 0 };
-      const realFetch = window.fetch, realTimeout = window.setTimeout, held = [];
+      const realFetch = window.__reply, realTimeout = window.setTimeout, held = [];
       let reads = 0;
       const lists = () => calls('GET', /^\/v1\/images$/).length;
-      window.fetch = async (input, init = {}) => {
+      window.__intercept(`GET /v1/images/${name}/log`, async (input, init = {}) => {
         const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
         if (path === '/v1/images/' + name + '/log') { reads++; return new Response(JSON.stringify({ error: 'The build log could not be read.' }), { status: 500 }); }
         return realFetch(input, init);
-      };
+      });
       const realPoll = window.poll;
       let asked = false;
       window.poll = (fn, o) => realPoll(fn, /at pollDerivedBuild\b/.test(String(new Error().stack))
@@ -197,7 +200,7 @@
         await until(() => lists() > mark && reads === 2);
         ok('opened: followed again: ' + seen(), derivedBuilding.has(name));
       } finally {
-        window.setTimeout = realTimeout; window.fetch = realFetch; window.poll = realPoll;
+        window.setTimeout = realTimeout; window.__reply = realFetch; window.poll = realPoll;
         if (aiDlg.open) aiDlg.close();
         for (const t of held.splice(0)) realTimeout(t.f, 0);
         delete window.__override['/v1/images'];
@@ -234,6 +237,7 @@
       }
     },
     derivedRowRebuildUnfoldsItsDrawer: async () => {
+      scenarioReply('POST /v1/images/made-up-row-tools/rebuild', { building: true }, 202);
       // HB-1525: ↻ on a derived row of the Runtime images list, the Derived drawer folded, unfolds it, so its build is
       // followed and its "✓ Built" comes.
       const name = 'made-up-row-tools';
@@ -248,7 +252,7 @@
           { tag, exists: true, openclawVersion: '2026.9.8', derived: { name, status: 'READY', base: 'hatchabot-runtime:latest' }, pinned: [], classes: [], blockers: [] } ] };
         window.__override['/v1/images'] = { images: [img] };
         await openAiDlg('runtime');
-        const again = await until(() => [...document.querySelectorAll('#rtList button')].find((b) => b.title === 'Build it again from its Dockerfile lines'));
+        const again = await until(() => [...document.querySelectorAll('#rtList button')].find((b) => b.title === 'Build it again from its Dockerfile lines' && b.dataset.onClickArgs === JSON.stringify([name])));
         ok('the Derived drawer starts folded', !document.getElementById('advPart-derived').open);
         // The rebuild follows its build itself (rebuildDerivedImage): the list may say READY throughout, so nothing
         // follows it again once its log says it is built.
@@ -282,7 +286,7 @@
         window.__override['/v1/images'] = { images: [img] };
         window.__override[logPath] = { status: 'READY', log: 'Step 1/3, for the test.' };
         await openAiDlg('runtime');
-        const log = await until(() => [...document.querySelectorAll('#rtList button')].find((b) => b.textContent === 'Log'));
+        const log = await until(() => [...document.querySelectorAll('#rtList button')].find((b) => b.textContent === 'Log' && b.dataset.onClickArgs === JSON.stringify([name])));
         ok('the Derived drawer starts folded', !document.getElementById('advPart-derived').open);
         // Scrolled into view, as a drawer unfolded from elsewhere is (settingsAdvUnfold): each call written down.
         const pre = $('derivedBuildOut');

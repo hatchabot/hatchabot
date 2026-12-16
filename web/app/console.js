@@ -2,8 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: closeConsole, closeConsoleTab, consoleAgentId, consoleFromHash, consoleGuest, consoleGuestAgentId,
-   consoleHashTried, consoleTabs, consoleUnloadAll, consoleUrl, markConsoleSeen, openGateway, renderConsoleTabs */
+/* offers: closeConsole, closeConsoleTab, consoleAgentId, consoleTabs, openGateway, openGuestConsole */
 
 // ---- Console tabs and the quick switcher (Chris, 2026-10-07) ------------------
 // One frame per open agent, so switching is instant and keeps its place. At
@@ -14,7 +13,7 @@
 const CONSOLE_TABS_KEY = 'hb-console-tabs', CONSOLE_LIVE = 5;
 // Each pick, switch or close of the console is a turn of latest('console'): an open still waiting on the network is no
 // longer wanted once another is taken (and openWebChat, web/app/sheet.js, takes one too).
-let consoleOpening = 0, consoleHashTried = false;
+let consoleOpening = 0, consoleHashTried = false, consoleFleet = null;
 let consoleTabs = []; // { id, slug, frame?, url?, used }
 function consoleSaveTabs() { try { localStorage.setItem(CONSOLE_TABS_KEY, JSON.stringify(consoleTabs.map(t => t.id))); } catch {} }
 function consoleSavedTabIds() {
@@ -70,7 +69,10 @@ function consoleUnmark() {
   if (consolePageTitle !== null) { document.title = consolePageTitle; consolePageTitle = null; }
 }
 /** The address's agent (by slug, or id), once signed in and the agents are loaded. */
+
 function consoleFromHash() {
+  if (!consoleFleet?.ok()) { consoleHashTried = false; return; }
+  consoleHashTried = true;
   // A malformed address (#console=%E0) is no agent, not an exception (review, 2026-10-09).
   let key = '';
   try { key = decodeURIComponent(/(?:^#|&)console=([^&]+)/.exec(location.hash)?.[1] || ''); } catch { key = ''; }
@@ -319,8 +321,8 @@ document.addEventListener('keydown', consoleKeys);
 // The close event arrives a moment after close(): a console reopened in that
 // gap keeps its frame — closeConsole() already unloaded the old ones.
 $('consoleDlg')?.addEventListener('close', () => {
-  markConsoleSeen(consoleSeenAgent());
   if ($('consoleDlg').open) return;
+  markConsoleSeen(consoleSeenAgent());
   latest('console');
   // Only an address this console put there (Esc): after closeConsole() it is
   // gone already, and one in the bar now was set since — a #console= link
@@ -370,9 +372,38 @@ function consolePairingShown(fr) {
   if (doc.body) walk(doc.body);
   return /openclaw devices (?:list|approve)|pairing required/i.test(text.join(' '));
 }
+async function openGuestConsole(a, sessionKey, ticket) {
+  const opening = pageRequest(ticket.ok);
+  const problem = await consoleWorkerProblem(a.id);
+  if (!opening.ok() || pagePersonAway || pageSignedOut) return;
+  if (problem) {
+    if ($('consoleDlg').open) closeConsole();
+    toast(problem, 16000);
+    return;
+  }
+  const url = `/v1/agents/${a.id}/console-ui/chat?session=${encodeURIComponent(sessionKey)}`;
+  consoleUnloadAll(); consoleTabs = [];
+  consoleGuest = true;
+  consoleAgentId = null; // nothing of the owner's (settings, tabs) follows a guest's console
+  consoleGuestAgentId = a.id; // but their own conversation's unread mark does (HB-1139)
+  consoleUrl = url;
+  $('consoleTitle').textContent = a.name;
+  $('consoleGearBtn').style.display = 'none';
+  $('consoleApproveBtn').hidden = true;
+  $('consoleChans').innerHTML = '';
+  $('consoleProps').hidden = true;
+  $('consoleCover').hidden = true;
+  // Loaded: what its chat shows is read (and every 20 s, and on close: markConsoleSeen).
+  $('consoleFrame').addEventListener('load', () => { if (opening.ok() && consoleGuest) markConsoleSeen(a.id); }, { once: true });
+  $('consoleFrame').src = url;
+  renderConsoleTabs();
+  $('consoleDlg').showModal();
+}
+
 // What you can see in an open console's chat is read: once it shows, on close,
 // and every 20 seconds in between (so a reply that lands while you watch never
 // flags). Not its settings, nor while it is still opening (HB-1147).
+
 function markConsoleSeen(id) {
   if (!id || (consoleGuest && id !== consoleGuestAgentId) || !consoleChatShown()) return;
   const a = (agents || []).find(x => x.id === id);
@@ -698,7 +729,7 @@ async function openGateway(id, slug, view) {
     const loaded = () => {
       clearTimeout(wait); fr.removeEventListener('load', loaded);
       if (consoleLoadWait === wait) consoleLoadWait = 0;
-      if (consoleAgentId === id && $('consoleCover').lastElementChild.textContent === 'Opening the console…') { $('consoleCover').hidden = true; markConsoleSeen(id); }
+      if (current() && consoleAgentId === id && $('consoleCover').lastElementChild.textContent === 'Opening the console…') { $('consoleCover').hidden = true; markConsoleSeen(id); }
     };
     fr.addEventListener('load', loaded, { once: true });
     clearTimeout(consoleLoadWait);
@@ -730,13 +761,32 @@ function consoleCoverSay(text) {
   c.hidden = false;
 }
 
-function closeConsole() {
+
+function closeConsole(markSeen = true) {
   latest('console');
   clearTimeout(consoleLoadWait); consoleLoadWait = 0;
-  markConsoleSeen(consoleSeenAgent()); // what it showed, before its frames go (the close event comes after)
+  if (markSeen) markConsoleSeen(consoleSeenAgent()); // what it showed, before its frames go (the close event comes after)
   // Drop the frames so their WebSockets close and the tokens leave the DOM.
   consoleUnloadAll();
   closeConsoleSwitcher();
   consoleUnmark(); // now, not from the late close event (which skips while another console opens)
   $('consoleDlg').close();
 }
+
+registerPageHooks('console', {
+  fleetReceived() {
+    consoleFleet = pageRequest();
+    if ($('consoleDlg')?.open && !consoleGuest) renderConsoleTabs();
+    if (location.hash.includes('console=') && !consoleHashTried) consoleFromHash();
+  },
+  accountDialogsClosing(changingAccount) {
+    consoleAgentId = consoleGuestAgentId = consoleUrl = null;
+    consoleGuest = false;
+    if ($('consoleDlg').open) closeConsole(false); else consoleUnloadAll();
+    if (changingAccount) consoleTabs = [];
+  },
+});
+
+registerActions({
+  approveConsoleBrowser, closeConsole, openConsoleHome, openConsoleSwitcher, openGateway,
+});

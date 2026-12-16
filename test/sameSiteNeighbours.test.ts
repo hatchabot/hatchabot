@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import Database from 'better-sqlite3';
 import { createServer, type Server } from 'node:http';
-import { connect } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { _resetLoginThrottle } from '../src/api/signIn/auth.js';
 import { hashPassword } from '../src/api/signIn/accountsAuth.js';
@@ -11,7 +10,7 @@ import { foreignRequest } from '../src/api/requestOrigin.js';
 import { readSessionCookie, requestIsHttps } from '../src/api/signIn/sessionCookie.js';
 import { registerInstallSignIn } from '../src/api/routes.js';
 import { Store } from '../src/store/store.js';
-import { WS_SAMPLE_KEY } from './support/fixtures.js';
+import { acceptConsoleEcho, openConsoleEcho } from './helpers/consoleEcho.js';
 import { testWorld } from './helpers/testWorld.js';
 
 /**
@@ -47,7 +46,7 @@ async function accountsApp() {
   };
   const ownerId = await mk('owner', true);
   const memberId = await mk('member', false);
-  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t) });
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliToken: (t) => store.resolveCliToken(t) });
   f.get('/v1/whoami', async (req) => principalOf(req));
   f.post('/v1/change-something', async (req) => ({ by: principalOf(req).ownerId }));
   return { f, store, ownerId, memberId };
@@ -222,10 +221,9 @@ afterEach(() => {
 let gatewaySaw: Record<string, string | string[] | undefined> = {};
 async function consoleWorld() {
   const gw = createServer((req, res) => { gatewaySaw = req.headers; res.end('ok'); });
-  gw.on('upgrade', (req, socket) => {
+  gw.on('upgrade', (req, socket, head) => {
     gatewaySaw = req.headers;
-    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
-    socket.on('data', (d) => socket.write(Buffer.concat([Buffer.from('echo:'), d])));
+    acceptConsoleEcho(req, socket, head);
   });
   await new Promise<void>((r) => gw.listen(0, '127.0.0.1', r));
   toClose.push(gw);
@@ -240,27 +238,22 @@ async function consoleWorld() {
   toClose.push(app);
   return { port: (app.server.address() as any).port as number, calls };
 }
-function upgrade(port: number, extra: string): Promise<string> {
-  return new Promise((resolve) => {
-    const sock = connect(port, '127.0.0.1', () => {
-      sock.write(`GET /v1/agents/a1/console-ui/ HTTP/1.1\r\nHost: ${HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
-        `Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${WS_SAMPLE_KEY}\r\n${extra}\r\n`);
-    });
-    let buf = '';
-    sock.on('data', (d) => { buf += d.toString(); if (buf.includes('101') && !buf.includes('echo:')) sock.write('ping'); if (buf.includes('echo:')) { sock.destroy(); resolve('OPEN'); } });
-    sock.on('error', () => resolve('DESTROYED'));
-    sock.on('close', () => resolve(buf.includes('echo:') ? 'OPEN' : 'DESTROYED'));
-    setTimeout(() => { sock.destroy(); resolve('TIMEOUT'); }, 3000);
-  });
+async function upgrade(port: number, headers: Record<string, string>) {
+  const console = await openConsoleEcho(port, '/v1/agents/a1/console-ui/', { host: HOST, ...headers });
+  try {
+    return await console.alive() ? 'OPEN' : 'DESTROYED';
+  } finally {
+    console.socket.destroy();
+  }
 }
 
 describe('the console proxy', () => {
   it('a neighbour\'s page cannot open the console\'s WebSocket with this browser\'s cookie; the app\'s own page can', async () => {
     const { port, calls } = await consoleWorld();
-    expect(await upgrade(port, 'Sec-Fetch-Site: same-site\r\nOrigin: https://evil.my.example.net\r\nCookie: __Host-hatchabot_session=x\r\n')).toBe('DESTROYED');
-    expect(await upgrade(port, `Origin: https://evil.my.example.net\r\nCookie: __Host-hatchabot_session=x\r\n`)).toBe('DESTROYED');
+    expect(await upgrade(port, { ...NEIGHBOUR, cookie: '__Host-hatchabot_session=x' })).toBe('DESTROYED');
+    expect(await upgrade(port, { origin: NEIGHBOUR.origin, cookie: '__Host-hatchabot_session=x' })).toBe('DESTROYED');
     expect(calls).toEqual([]); // refused before the cookie was even read
-    expect(await upgrade(port, `Sec-Fetch-Site: same-origin\r\nOrigin: https://${HOST}\r\nX-Forwarded-Proto: https\r\nCookie: __Host-hatchabot_session=x\r\n`)).toBe('OPEN');
+    expect(await upgrade(port, { ...SAME_ORIGIN, 'x-forwarded-proto': 'https', cookie: '__Host-hatchabot_session=x' })).toBe('OPEN');
     expect(calls.at(-1)).toEqual({ cookie: '__Host-hatchabot_session=x', https: true });
   });
 
@@ -272,7 +265,7 @@ describe('the console proxy', () => {
       await fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/api/users/self/avatar`, { headers: { 'x-hatchabot-owner': OWNER, cookie: '__Host-hatchabot_session=s1; hatchabot_session=s2; agentclaw_session=s3; openclaw_pref=kept' } });
     } finally { if (prev === undefined) delete process.env.HATCHABOT_ALLOW_OWNER_HEADER; else process.env.HATCHABOT_ALLOW_OWNER_HEADER = prev; }
     expect(gatewaySaw.cookie).toBe('openclaw_pref=kept');
-    await upgrade(port, `Sec-Fetch-Site: same-origin\r\nCookie: __Host-hatchabot_session=s1; openclaw_pref=kept\r\n`);
+    expect(await upgrade(port, { 'sec-fetch-site': 'same-origin', cookie: '__Host-hatchabot_session=s1; openclaw_pref=kept' })).toBe('OPEN');
     expect(gatewaySaw.cookie).toBe('openclaw_pref=kept');
   });
 });

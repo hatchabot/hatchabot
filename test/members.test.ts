@@ -1,19 +1,29 @@
 import { provisionRunning } from './helpers/provisionRunning.js';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { admitMember, AdmitError, announceToMembers, denyPairing, revokeMember, RevokeError, waitingInvitee } from '../src/orchestrator/members/members.js';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { DISCORD_ID } from './support/fixtures.js';
 import { box } from './helpers/routesBox.js';
+import { putPath, readerHome, readerOptions } from './helpers/scriptEnv.js';
 import { makeWorld, seedRunningAgent, as } from './support/world.js';
 
-async function setup(sharedMemory = true) {
-  const db = new Database(':memory:');
+/**
+ * An emitted script run with `dir` as its cwd, and the volume's folder named
+ * by a bare name in it (`.`, or `to`): the folder's own name, which may hold a
+ * space, `$HOME`, `$(…)` or `$$`, is never in the shell's source, and the shell
+ * has a built environment, not the runner's (HB-1771).
+ */
+function runInFolder(script: string, dir: string, from = '/home/node/.openclaw', to = '.'): string {
+  const o = readerOptions(dir);
+  return execFileSync('sh', ['-c', putPath(script, from, to)], { ...o, env: { ...o.env, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` } });
+}
+
+async function setup(sharedMemory = true, db = new Database(':memory:')) {
   const store = new Store(db);
   const provider = new MockProvider();
   const { runtimeRef } = await provisionRunning(provider, {
@@ -44,6 +54,26 @@ async function setup(sharedMemory = true) {
 }
 
 describe('admitMember', () => {
+  it('automatic Telegram owner binding preserves the recovery hold until explicit pairing, including after restart', async () => {
+    const dir = readerHome('pair-confirm-');
+    const path = join(dir, 'fixture.sqlite');
+    let db = new Database(path);
+    onTestFinished(() => { if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }); });
+    const { store, provider, opts } = await setup(true, db);
+    store.setAccountTelegram('u1', '555');
+    store.adoptLocalOwnerData('acct-new', 'u1');
+    const automatic = await admitMember({ store, provider }, opts);
+    expect(automatic.userId).toBe('acct-new');
+    expect(store.getMembership('a1', 'acct-new')?.channelUserId).toBe('555');
+    expect(store.adoptionRecovery.forDelivery('acct-new', 'telegram', '555')).toBeUndefined();
+    await admitMember({ store, provider }, { ...opts, asSelf: true });
+    db.close();
+    db = new Database(path);
+    const reopened = new Store(db);
+    expect(reopened.accountTelegram('acct-new')).toBe('555');
+    expect(reopened.adoptionRecovery.forDelivery('acct-new', 'telegram', '555')).toBe('555');
+  });
+
   it('approves the request, creates a bound membership, and sends the disclosure', async () => {
     const { store, provider, opts } = await setup(true);
     const res = await admitMember({ store, provider }, opts);
@@ -274,7 +304,6 @@ describe('revokeMember', () => {
 });
 
 describe('denyPairing', () => {
-  const PAIRING_PATH = '/home/node/.openclaw/credentials/telegram-pairing.json';
 
   it('reports denied when the surgery removed a request, on the volume', async () => {
     const { store, provider, opts } = await setup();
@@ -315,10 +344,10 @@ describe('denyPairing', () => {
     await denyPairing({ store, provider }, { agentId: 'a1', runtimeRef: opts.runtimeRef, code: 'CODE1' });
     const script = provider.execLog.find((a) => a[0] === 'sh-volume')![1]!;
 
-    const dir = mkdtempSync(join(tmpdir(), 'acl-deny-'));
+    const dir = readerHome('acl-deny-');
     try {
-      mkdirSync(join(dir, 'creds'));
-      const file = join(dir, 'creds', 'telegram-pairing.json');
+      mkdirSync(join(dir, 'credentials'));
+      const file = join(dir, 'credentials', 'telegram-pairing.json');
       writeFileSync(file, JSON.stringify({
         version: 1,
         requests: [
@@ -327,7 +356,9 @@ describe('denyPairing', () => {
         ],
       }, null, 2));
 
-      const out = execFileSync('sh', ['-c', script.replaceAll(PAIRING_PATH, file)], { encoding: 'utf8' });
+      // The whole of /home/node/.openclaw is the fixture folder, the pairing database's path included (never the real one).
+      expect(putPath(script, '/home/node/.openclaw', '.')).not.toContain('/home/');
+      const out = runInFolder(script, dir);
       expect(out.trim()).toBe('1'); // one request removed
 
       const after = JSON.parse(readFileSync(file, 'utf8'));
@@ -342,10 +373,10 @@ describe('denyPairing', () => {
     const { store, provider, opts } = await setup();
     await denyPairing({ store, provider }, { agentId: 'a1', runtimeRef: opts.runtimeRef, code: 'CODE1' });
     const script = provider.execLog.find((a) => a[0] === 'sh-volume')![1]!;
-    const dir = mkdtempSync(join(tmpdir(), 'acl-deny-'));
+    const dir = readerHome('acl-deny-');
     try {
-      const missing = join(dir, 'nope.json');
-      const out = execFileSync('sh', ['-c', script.replaceAll(PAIRING_PATH, missing)], { encoding: 'utf8' });
+      expect(putPath(script, '/home/node/.openclaw', '.')).not.toContain('/home/');
+      const out = runInFolder(script, dir);
       expect(out.trim()).toBe('0');
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -556,7 +587,7 @@ describe('revoking across channels', () => {
     const { store, provider } = await member();
     await revokeMember({ store, provider }, 'a1', 'u2');
     const script = provider.execLog.find((a) => a[0] === 'sh-volume')![1]!;
-    const dir = mkdtempSync(join(tmpdir(), 'revoke-'));
+    const dir = readerHome('revoke-');
     try {
       mkdirSync(join(dir, 'credentials'));
       const cred = (n: string, ids: string[]) => writeFileSync(join(dir, 'credentials', n), JSON.stringify({ version: 1, allowFrom: ids }));
@@ -568,7 +599,7 @@ describe('revoking across channels', () => {
         slack: { accounts: { hatchabot: { allowFrom: ['U0GRAN', 'U0OWNER'] } } },
         discord: { accounts: { hatchabot: { allowFrom: ['123456789012345678'] } } },
       } }));
-      execFileSync('sh', ['-c', script.replaceAll('/home/node/.openclaw', dir)]);
+      runInFolder(script, dir);
       const read = (n: string) => JSON.parse(readFileSync(join(dir, n), 'utf8'));
       expect(read('credentials/telegram-fambot-allowFrom.json').allowFrom).toEqual(['777']);
       expect(read('credentials/slack-hatchabot-allowFrom.json').allowFrom).toEqual(['U0OWNER']);
@@ -588,7 +619,7 @@ describe('revoking across channels', () => {
     const { store, provider } = await member();
     await revokeMember({ store, provider }, 'a1', 'u2');
     const script = provider.execLog.find((a) => a[0] === 'sh-volume')![1]!;
-    const dir = mkdtempSync(join(tmpdir(), 'revoke-'));
+    const dir = readerHome('revoke-');
     try {
       // OpenClaw admits ids from all of these (the access overview reads them: accessProbeScript).
       writeFileSync(join(dir, 'openclaw.json'), JSON.stringify({ channels: {
@@ -597,7 +628,7 @@ describe('revoking across channels', () => {
         slack: { allowFrom: ['U0GRAN'], groupAllowFrom: ['U0OWNER', 'U0GRAN'], accounts: { hatchabot: { groupAllowFrom: ['U0GRAN'] } } },
         discord: { groupAllowFrom: ['123456789012345678', '223456789012345678'], accounts: { hatchabot: {} } },
       } }));
-      execFileSync('sh', ['-c', script.replaceAll('/home/node/.openclaw', dir)]);
+      runInFolder(script, dir);
       const cfg = JSON.parse(readFileSync(join(dir, 'openclaw.json'), 'utf8')).channels;
       expect(cfg.telegram.allowFrom).toEqual(['777']);
       expect(cfg.telegram.groupAllowFrom).toEqual(['777']);
@@ -694,15 +725,19 @@ describe('admitting on Slack and Discord', () => {
     const r = await admitMember({ store, provider }, { ...opts, accountId: 'hatchabot', code: 'DSC1', kind: 'discord', asSelf: true });
     expect(r).toMatchObject({ userId: 'u1', alreadyMember: true });
     expect(store.memberIdentities('a1', 'u1')).toEqual({ discord: DISCORD_ID });
+    const runtimeCalls = provider.execLog.length;
+    store.adoptLocalOwnerData('acct-new', 'u1');
+    expect(store.listAllowedChannelUserIds('a1', 'discord')).toEqual([DISCORD_ID]);
+    expect(provider.execLog).toHaveLength(runtimeCalls);
+    expect(store.adoptionRecovery.pending('acct-new', 'discord', DISCORD_ID)).toBe(true);
+    await admitMember({ store, provider }, { ...opts, accountId: 'hatchabot', code: 'DSC1', kind: 'discord', asSelf: true });
+    expect(store.adoptionRecovery.pending('acct-new', 'discord', DISCORD_ID)).toBe(false);
   });
 });
 
 describe('removing a member clears their room access too (night review)', () => {
   it('the revoke script drops them from Discord server and Slack channel user lists', async () => {
     const Database = (await import('better-sqlite3')).default;
-    const { mkdtempSync, writeFileSync, readFileSync, mkdirSync } = await import('node:fs');
-    const { execFileSync } = await import('node:child_process');
-    const { tmpdir } = await import('node:os');
     const { Store } = await import('../src/store/store.js');
     const { revokeMember } = await import('../src/orchestrator/members/members.js');
     const store = new Store(new Database(':memory:'));
@@ -714,18 +749,19 @@ describe('removing a member clears their room access too (night review)', () => 
     let script = '';
     const provider = { execShellOnVolume: async (_r: string, s: string) => { script = s; return { code: 0, stdout: '', stderr: '' }; } };
     await revokeMember({ store, provider, log: () => {} } as never, 'a1', 'u2');
-    const dir = mkdtempSync(join(tmpdir(), 'rv-'));
+    const dir = readerHome('rv-');
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
     mkdirSync(join(dir, 'credentials'), { recursive: true });
     writeFileSync(join(dir, 'openclaw.json'), JSON.stringify({ channels: { discord: { accounts: { hatchabot: { allowFrom: ['123456789012345678', '999'] } }, guilds: { g1: { users: ['123456789012345678', '999'] } } } } }));
-    const js = script.replace(/^node -e '/, '').replace(/'\s*$/, '').replaceAll('/home/node/.openclaw', dir);
-    execFileSync(process.execPath, ['-e', js]);
+    const js = script.replace(/^node -e '/, '').replace(/'\s*$/, '').replaceAll('/home/node/.openclaw', () => '.');
+    execFileSync(process.execPath, ['-e', js], readerOptions(dir));
     const out = JSON.parse(readFileSync(join(dir, 'openclaw.json'), 'utf8'));
     expect(out.channels.discord.guilds.g1.users).toEqual(['999']);
     expect(out.channels.discord.accounts.hatchabot.allowFrom).toEqual(['999']);
     // A room the removed member was the only one in is removed, not left with
     // an empty list (which OpenClaw reads as "anyone").
     writeFileSync(join(dir, 'openclaw.json'), JSON.stringify({ channels: { discord: { accounts: { hatchabot: { allowFrom: ['123456789012345678'] } }, guilds: { g1: { users: ['123456789012345678'] }, g2: { users: ['5'] } } } } }));
-    execFileSync(process.execPath, ['-e', js]);
+    execFileSync(process.execPath, ['-e', js], readerOptions(dir));
     const out2 = JSON.parse(readFileSync(join(dir, 'openclaw.json'), 'utf8'));
     expect(out2.channels.discord.guilds).toEqual({ g2: { users: ['5'] } });
   });

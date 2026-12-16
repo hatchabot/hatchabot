@@ -1,8 +1,10 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
+import { agentWorkState } from '../../store/agentWorkState.js';
+import { operationRefusalFor } from '../coordination/agentWork.js';
 import { whileBusy } from '../coordination/busy.js';
-import { FILES_REPLACED_BY, filesReplacingCount, operationRefusal, type OperationRecorder } from '../coordination/operations.js';
+import { FILES_REPLACED_BY, filesReplacingCount, type OperationRecorder } from '../coordination/operations.js';
 import { captureSnapshot, restoreSnapshot, SnapshotError, snapshotsInUse, type SnapshotSummary } from '../files/snapshots.js';
 
 /**
@@ -86,8 +88,9 @@ export function createAgentSnapshots(deps: AgentSnapshotsDeps): AgentSnapshots {
     const replacing = (): string | undefined => {
       if (deps.inFlight(agent.id)) return 'It is busy (a rebuild); take the snapshot when that ends.';
       if (deps.isArchiving(agent.id)) return 'It is busy (being archived); take the snapshot when that ends.';
-      const op = store.activeOperationFor(agent.id);
-      if (op && FILES_REPLACED_BY.has(op.kind)) return operationRefusal(store, agent.id) ?? 'Another change is under way — wait for it to finish.';
+      const state = agentWorkState(store, agent.id);
+      if (state?.ownerId !== agent.ownerId) return 'Not found';
+      if (state.operation && FILES_REPLACED_BY.has(state.operation.kind)) return operationRefusalFor(state.operation, true).message;
       return undefined;
     };
     return withCoreFilesTurn(agent.id, () => {
@@ -110,6 +113,7 @@ export function createAgentSnapshots(deps: AgentSnapshotsDeps): AgentSnapshots {
       // restore wrote the snapshot to where it was (HB-0566).
       const fresh = store.getAgent(agent.id);
       if (!fresh || agentGone(agent.id)) throw new SnapshotError(AGENT_GONE);
+      if (fresh.ownerId !== requestedBy) throw new SnapshotError('Not found');
       if (fresh.hostId !== agent.hostId || fresh.runtimeRef !== agent.runtimeRef) throw new SnapshotError('It moved while this waited; restore again.');
       return restoreSnapshot({ ...snapshotDeps(fresh), operations: deps.operations, requestedBy, onOperation }, agent.id, snapshotId);
     }));

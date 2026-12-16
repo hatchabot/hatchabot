@@ -78,6 +78,8 @@ describe('a bare image name is the fleet\'s own (HB-1182)', () => {
     seen.length = 0;
     for (const [args, want] of [
       [['image', 'pin', 'Test Agent', '2026.9.8'], 'example-runtime:2026.9.8'],
+      [['image', 'pin', 'Test Agent', 'v2026.9.8'], 'example-runtime:2026.9.8'],
+      [['image', 'pin', 'Test Agent', '2026.8.0-1_custom'], 'example-runtime:2026.8.0-1_custom'],
       [['image', 'pin', 'Test Agent', 'media'], 'example-runtime:derived-media'],
       [['image', 'pin', 'Test Agent', 'older'], 'hatchabot-runtime:derived-older'],
       [['image', 'pin', 'Test Agent', 'not-made-yet'], 'example-runtime:derived-not-made-yet'],
@@ -278,7 +280,7 @@ exit 0
       expect(other.code, other.err).toBe(0);
       expect(w.seen()).toContain('OPENCLAW_VERSION=2026.9.6\n');
       expect(other.out).not.toContain('Could not ask');
-      expect(asked.slice(-2)).toEqual(['/v1/runtime/build/check?tag=example-runtime%3A2026.9.6&version=2026.9.6', '/v1/runtime/build/check?tag=example-runtime%3A2026.9.6&version=2026.9.6&built=1']);
+      expect(asked.slice(-2)).toEqual(['/v1/runtime/build/check?tag=example-runtime%3A2026.9.6&version=2026.9.6', '/v1/runtime/build/check?tag=example-runtime%3A2026.9.6&version=2026.9.6&engine=none&built=1']);
     } finally { w.done(); }
   }, 90_000);
 
@@ -359,7 +361,7 @@ exit 0
       expect(r.code, r.err).toBe(0);
       expect(ok.seen()).toContain('NO_LATEST=1\n');
       // Once built it asks what the app's build asks as it ends (built=1), not the pins again (HB-1450 review).
-      expect(c.asked).toEqual([{ url: ASKED, built: false }, { url: `${ASKED}&built=1`, built: true }]);
+      expect(c.asked).toEqual([{ url: ASKED, built: false }, { url: `${ASKED}&engine=none&built=1`, built: true }]);
       expect(ok.calls()).toEqual(['docker tag example-runtime:2026.9.8 example-runtime:latest on tcp://192.0.2.20:2376']);
       expect(r.out).toContain('Then Hatchabot made it the fleet default: example-runtime:latest names example-runtime:2026.9.8 now.');
     } finally { handler = () => undefined; ok.done(); }
@@ -436,7 +438,7 @@ echo "host=\${DOCKER_HOST:-default} context=\${DOCKER_CONTEXT:-none} tls=\${DOCK
     }
   }, 90_000);
 
-  it('the build and its tag go to the Docker the service pinned at its start, unless .env names one; a record naming a context the client no longer has leaves them on the current one, said (HB-1728)', async () => {
+  it('the build and its tag go to the Docker the service runs its agents on, as its start wrote it down, unless .env names one; a record naming a context the client no longer has leaves them on the current one, said (HB-1728)', async () => {
     handler = (req) => (req.url?.startsWith('/v1/runtime/build/check?') ? { json: answered(req.url) } : undefined);
     for (const [dotenv, record, want, to] of [
       ['HATCHABOT_IMAGE=example-runtime:latest\n', 'default', 'host=default context=default', 'default'],

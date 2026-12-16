@@ -431,7 +431,7 @@ describe('every path that makes or starts a container carries the allowance', ()
     const w = await makeWorld();
     w.provider.swapState = ZSWAP_ON;
     const id = await seedRunningAgent(w);
-    const deps: HibernateDeps = { store: w.store, secrets: w.secrets, providerFor: () => w.provider, lastActiveFor: async () => undefined, ownCrons: async () => [], isBusy: () => false, log: () => () => {}, fetchImpl: telegramRefuses };
+    const deps: HibernateDeps = { afterWake: () => {}, store: w.store, secrets: w.secrets, providerFor: () => w.provider, lastActiveFor: async () => undefined, ownCrons: async () => [], isBusy: () => false, log: () => () => {}, fetchImpl: telegramRefuses };
     await hibernateAgent(deps, w.store.getAgent(id)!, 'test');
     process.env.HATCHABOT_AGENT_SWAP = '1g'; // changed while it slept
     w.provider.memoryUpdates.length = 0;

@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { LOCAL_OWNER } from '../src/api/principal.js';
+import { testWorld } from './helpers/testWorld.js';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { checkInvite, createInvite, redeemInvite, InviteInvalidError } from '../src/orchestrator/members/invite.js';
@@ -95,6 +98,36 @@ describe('invites (§12.3)', () => {
 
 describe('invites: the app chosen on the page must still be there (audit #072)', () => {
   const invite = (w: World, code: string) => w.store.insertInvite({ id: `inv-${code}`, agentId: 'a1', code, role: 'user', createdBy: w.owner, createdAt: 'now', expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+
+  it.each(['password', 'accounts', 'identity'] as const)('returns the exact invitee refusal and keeps the code usable in %s mode', async mode => {
+    const { store, register, f } = testWorld({ localOwner: LOCAL_OWNER });
+    const auth = await registerInstallSignIn(f, { mode, password: 'fixture password', secret: Buffer.alloc(32, 1), store,
+      verifier: { verify: async () => { throw Error('a chat-app join needs no Google identity'); } } as never });
+    const routes = await register({ ...auth, authMode: mode });
+    try {
+      const agent = { id: 'garden', ownerId: LOCAL_OWNER, name: 'Garden', slug: 'garden', state: 'STOPPED' as const,
+        aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' };
+      store.insertAgent(agent);
+      const { code } = createInvite(store, agent.id, LOCAL_OWNER);
+      if (mode !== 'password') {
+        store.pinFirstAccount('user-garden');
+        store.insertAgent({ ...agent, id: 'other-garden', ownerId: 'user-garden' });
+        store.adoptLocalOwnerData('user-garden', LOCAL_OWNER, { pinned: true });
+        expect(store.getAgent(agent.id)?.ownerId).toBe(LOCAL_OWNER);
+      }
+      store.insertOperation({ id: 'garden-move', agentId: agent.id, hostId: 'h1', kind: 'move-host', status: 'running',
+        params: {}, bootId: 'old', requestedAt: 'then', updatedAt: 'then' });
+      for (const [status, error] of [
+        ['running', 'Another operation is already running on this agent.'],
+        ['held', 'An operation is held. The agent’s owner must choose how to recover it in Alerts.'],
+      ] as const) {
+        store.updateOperation('garden-move', { status, outcome: 'Fixture recovery detail.' });
+        const reply = await f.inject({ method: 'POST', url: '/v1/join', payload: { code, name: 'Guest', channel: 'telegram' } });
+        expect([reply.statusCode, reply.json()]).toEqual([409, { error }]);
+        expect(checkInvite(store, code).valid).toBe(true);
+      }
+    } finally { routes.stop(); await f.close(); }
+  });
 
   it('an app removed after the page loaded is refused without spending the invite', async () => {
     const w = await makeWorld();

@@ -5,6 +5,7 @@ import {
   guestConsoleSessionKey, isConsoleIdentity, supportsConsoleIdentity, NO_PROXY_YET,
 } from '../src/openclaw/consoleIdentity.js';
 import { batchConfigCommands, buildConfigCommands } from '../src/openclaw/configWriter.js';
+import { secretValuesOf, seedFailure } from '../src/providers/localDockerProvider.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
 /** A gateway secret made at run time: tests never carry a real-looking token. */
@@ -88,7 +89,21 @@ describe('the gateway settings of a console with identities', () => {
 describe('the seed writes it (configWriter)', () => {
   const s = secret();
   const base = { agentId: 'recipe-box', model: 'm', authMode: 'api-key' as const, openclawVersion: '2026.9.6', gatewayToken: s };
-  const spec = { trustedProxies: ['172.18.0.1'], ownerIdentity: consoleIdentity(s, 'owner', 'o'), guestIdentities: [consoleIdentity(s, 'guest', 'g')] };
+  const spec = { trustedProxies: ['172.18.0.1'], ownerIdentity: consoleIdentity(s, 'owner', 'o'), guestIdentities: ['first', 'second'].map(id => consoleIdentity(s, 'guest', id)) };
+
+  it('redacts every console identity before shortening a failed rebuild diagnostic', () => {
+    const secrets = secretValuesOf({ workspace: { configPatch: { ...base, console: spec } } } as never);
+    const detail = seedFailure({ stdout: spec.guestIdentities.join(' '), stderr: spec.ownerIdentity }, secrets);
+    expect(detail).toBe('seed failed: <redacted>\n--- stdout ---\n<redacted> <redacted>');
+  });
+
+  it('masks existing identities across the output cutoff when rebuilding without a console spec', () => {
+    const secrets = secretValuesOf({ workspace: { configPatch: base } } as never);
+    // The old identity straddles each stream's tail boundary before redaction.
+    const stderrTail = 'e'.repeat(1480), stdoutTail = 'o'.repeat(480);
+    const detail = seedFailure({ stderr: spec.ownerIdentity + stderrTail, stdout: spec.guestIdentities[0] + stdoutTail }, secrets);
+    expect(detail).toBe(`seed failed: <redacted>${stderrTail}\n--- stdout ---\n<redacted>${stdoutTail}`);
+  });
 
   it('three sets in the one batched CLI start, the auth marked sensitive, no token set', () => {
     const cmds = batchConfigCommands(buildConfigCommands({ ...base, console: spec }));

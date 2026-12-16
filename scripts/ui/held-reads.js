@@ -1,17 +1,379 @@
   /** Requests whose path matches re held until a scenario answers each, in any order; end() answers what is left and lets go. */
-  const heldReads = (re, method = 'GET') => {
-    const real = window.fetch, waiting = [];
-    window.fetch = (input, init = {}) => {
+  const heldReads = (paths, method = 'GET') => {
+    const real = window.__reply, waiting = [];
+    window.__intercept([].concat(paths).map(path => method + ' ' + path), (input, init = {}) => {
       const url = String(typeof input === 'string' ? input : input.url);
-      if ((init.method || 'GET').toUpperCase() !== method || !re.test(url.split('?')[0])) return real(input, init);
-      return new Promise((resolve) => waiting.push({ url, answer: (body, status = 200) => resolve(new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })) }));
-    };
-    return { waiting, end: () => { window.fetch = real; for (const w of waiting.splice(0)) w.answer({ error: 'Ended, for the test.' }, 503); } };
+      return window.__heldReply((resolve) => waiting.push({ url, resolve, answer: (body, status = 200) => resolve(new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })) }));
+    });
+    return { waiting, end: () => { window.__reply = real; for (const w of waiting.splice(0)) w.answer({ error: 'Ended, for the test.' }, 503); } };
+  };
+  const openCreatePool = () => {
+    $('fabBtn').click();
+    $('agentTelegram').click();
+  };
+  const checkCreatePool = count => {
+    ok('New agent stays open with Telegram selected', $('createDlg').open && $('agentTelegram').checked);
+    const visible = id => $(id).getClientRects().length > 0;
+    eq('Telegram shows the pool choice or empty-stock message', [visible('agentPoolRow'), visible('agentPoolEmptyNote')], [count > 0, !count]);
+    eq('Create shows the available count', $('agentPoolCount').textContent, count ? '(' + count + ' ready' + (myAccount.prefs?.ownBotsOnly ? ', yours only' : '') + ')' : '');
   };
   Object.assign(T, {
+    poolCountKeepsNewestReply: async () => {
+      const held = heldReads('/v1/pool'), original = poolAvail;
+      try {
+        poolAvail = 3; openCreatePool(); checkCreatePool(3);
+        await refresh(false); await refresh(false);
+        eq('one pool read for each refresh', held.waiting.length, 2);
+        held.waiting.pop().answer({ availableBots: 0, bots: [] });
+        await until(() => poolAvail === 0);
+        const stale = trackedAnswer(JSON.stringify({ availableBots: 7, bots: [] }));
+        held.waiting.shift().resolve(stale); await stale.handled();
+        checkCreatePool(0);
+        const first = refreshPoolCount(), second = refreshPoolCount();
+        held.waiting.pop().answer({ error: 'Unavailable' }, 503); await second;
+        checkCreatePool(0);
+        held.waiting.shift().answer({ availableBots: 4, bots: [] }); await first;
+        checkCreatePool(4);
+      } finally {
+        held.end(); poolAvail = original;
+        if ($('createDlg').open) $('createDlg').close();
+      }
+    },
+    poolCountKeepsParkedBot: async () => {
+      const held = heldReads('/v1/pool'), stock = poolAvail, fleet = agents, account = myAccount, answers = window.__answer;
+      const sources = profiles;
+      try {
+        await refresh(false);
+        agents = []; myAccount = { ...account, hostOwner: true }; poolAvail = 0;
+        renderSetup();
+        window.__answer = { ...answers, 'POST /v1/pool': [{ status: 201, body: { availableBots: 1, username: 'homework_helper_bot' } }] };
+        $('wizBotToken').value = 'made-up-setup-bot'; $('wizBotBtn').click();
+        openCreatePool(); checkCreatePool(0);
+        await until(() => held.waiting.length === 2 && $('setup').textContent.includes('Telegram bot ready (1 parked)'));
+        checkCreatePool(1);
+        const card = $('setupCard');
+        profiles = [{ ...sources[0], name: 'Changed source' }]; renderSetup();
+        ok('a change to the AI step replaced the confirming card', card !== $('setupCard'));
+        // Another tab took the bot. The confirming guide reconciles even with its original poll still pending.
+        held.waiting.pop().answer({ availableBots: 0, bots: [] });
+        await until(() => poolAvail === 0 && $('wizBotBtn'));
+        const stale = trackedAnswer(JSON.stringify({ availableBots: 5, bots: [] }));
+        held.waiting.shift().resolve(stale); await stale.handled();
+        checkCreatePool(0);
+      } finally {
+        held.end(); window.__answer = answers; profiles = sources; poolAvail = stock; agents = fleet; myAccount = account;
+        if ($('createDlg').open) $('createDlg').close();
+        renderSetup();
+      }
+    },
+    poolCountParkRetryEndsWithOpening: async () => {
+      const path = '/v1/pool', post = heldReads(path, 'POST'), before = calls('POST', path).length;
+      const fleet = agents, account = myAccount, original = poolAvail, open = setupOpen;
+      try {
+        agents = [{ ...v2Find('a1'), role: 'owner', state: 'RUNNING', ops: false, botUsername: '' }];
+        myAccount = { ...account, hostOwner: true }; poolAvail = 0; noteSetupOpen(true); renderSetup();
+        $('wizBotToken').value = 'first-draft';
+        const park = wizardAddBot();
+        await until(() => post.waiting.length === 1);
+        $('setupCard').open = false; await until(() => !setupOpen);
+        $('setupCard').open = true; await until(() => setupOpen);
+        $('wizBotToken').value = 'next-draft';
+        const challenge = trackedAnswer(JSON.stringify({ secondFactor: 'step-up' }), { status: 401 });
+        post.waiting.shift().resolve(challenge); await challenge.handled();
+        ok('the reopened guide asks for no factor for the old park', !$('sfDlg').open);
+        await park;
+        eq('the old opening sent once and left the new token alone', [calls('POST', path).length - before, $('wizBotToken').value, $('sfDlg').open], [1, 'next-draft', false]);
+      } finally { sfDrop(); post.end(); agents = fleet; myAccount = account; poolAvail = original; noteSetupOpen(open); renderSetup(); }
+    },
+    poolCountLateParkAcrossAccounts: async () => {
+      const post = heldReads('/v1/pool', 'POST'), counts = heldReads('/v1/pool');
+      const stock = poolAvail, fleet = agents, account = myAccount;
+      const was = { person: pagePerson, away: pagePersonAway, out: pageSignedOut, cleared: pageCleared, wanted: pageReloadWanted, reloads: window.__reloads };
+      try {
+        pagePersonIs('first-student', true);
+        agents = []; myAccount = { ...account, hostOwner: true }; poolAvail = 0; renderSetup();
+        $('wizBotToken').value = 'first-draft'; $('wizBotBtn').click();
+        await until(() => post.waiting.length === 1);
+        pagePersonIs('second-student', true); renderSetup();
+        $('wizBotToken').value = 'next-draft';
+        const next = refreshPoolCount();
+        const reply = trackedAnswer(JSON.stringify({ availableBots: 1, username: 'homework_helper_bot' }), { status: 201 });
+        post.waiting.shift().resolve(reply); await reply.handled();
+        eq('the late confirmation leaves the new stock and draft', [poolAvail, $('wizBotToken').value], [0, 'next-draft']);
+        eq('only the new account read is pending', counts.waiting.length, 1);
+        openCreatePool(); checkCreatePool(0);
+        counts.waiting.shift().answer({ availableBots: 4, bots: [] }); await next;
+        checkCreatePool(4);
+      } finally {
+        counts.end(); post.end(); poolAvail = stock; agents = fleet; myAccount = account;
+        clearTimeout(pageReloadTimer); pageReloadTimer = 0; pageReloadWanted = was.wanted;
+        pagePerson = was.person; pagePersonAway = was.away; pageSignedOut = was.out; pageCleared = was.cleared; window.__reloads = was.reloads;
+        if ($('createDlg').open) $('createDlg').close();
+        renderSetup();
+      }
+    },
+    inviteQuestionStaysWithItsOpening: async () => {
+      const byHand = window.__confirmByHand, answers = window.__answer;
+      try {
+        window.__confirmByHand = true;
+        const path = '/v1/agents/a1/invites';
+        for (const stale of ['@first_student', '']) {
+          window.__answer = { ['POST ' + path]: [{ status: 201, body: { code: 'CURRENT', path: '/join/CURRENT' } }] };
+          const before = calls('POST', path).length;
+          const first = invite('a1', 'Homework Helper');
+          await until(() => $('confirmDlg').open);
+          $('confirmField').value = stale; $('confirmYes').click();
+          // Replace the opening before the answered question's continuation can send.
+          const second = invite('a1', 'Homework Helper');
+          await first;
+          eq('a superseded answer never sends, including a blank one', calls('POST', path).length, before);
+          await until(() => $('confirmDlg').open);
+          $('confirmField').value = '@second_student'; $('confirmYes').click();
+          await second;
+          eq('only the second named invitation is created', calls('POST', path).slice(before).map(c => c.body), [{ for: 'second_student' }]);
+          ok('the current invitation is shown', $('inviteDlg').open);
+          $('inviteDlg').close();
+        }
+      } finally {
+        window.__confirmByHand = byHand; window.__answer = answers;
+        if ($('confirmDlg').open) $('confirmNo').click();
+        if ($('inviteDlg').open) $('inviteDlg').close();
+      }
+    },
+    inviteReplyStaysWithSameAgentReopening: async () => {
+      const h = heldReads('/v1/agents/a1/invites', 'POST');
+      const prompt = window.__promptAnswer, dlg = $('inviteDlg');
+      try {
+        window.__promptAnswer = 'first_student';
+        const first = invite('a1', 'Homework Helper');
+        await until(() => h.waiting.length === 1);
+        window.__promptAnswer = 'second_student';
+        const second = invite('a1', 'Homework Helper');
+        await until(() => h.waiting.length === 2);
+        h.waiting[1].answer({ for: 'second_student', path: '/join/SECOND' }); await second;
+        h.waiting[0].answer({ for: 'first_student', path: '/join/FIRST' }); await first;
+        ok('the link and recipient belong to the second opening of A', dlg.open && $('invLink').textContent.endsWith('/join/SECOND') && $('invFor').textContent.includes('@second_student'));
+      } finally { window.__promptAnswer = prompt; h.end(); if (dlg.open) dlg.close(); }
+    },
+    inviteHandleQuestionEndsWithSheet: async () => {
+      const byHand = window.__confirmByHand, path = '/v1/agents/a1/invites', before = calls('POST', path).length;
+      const agent = v2Find('a1'), role = agent.role;
+      try {
+        window.__confirmByHand = true;
+        for (const end of ['close', 'lose ownership']) {
+          openV2Agent('a1', 'sharing');
+          $('tgInviteRow').querySelector('button').click();
+          await until(() => $('confirmDlg').open);
+          $('confirmField').value = '@@@'; $('confirmYes').click();
+          await until(() => $('confirmDlg').open && $('confirmText').textContent.includes('is not an @handle'));
+          if (end === 'close') v2Close();
+          else { agent.role = 'member'; v2RefreshSheet(); }
+          ok(end + ' dismisses the pending correction', !$('confirmDlg').open);
+          eq('the invalid handle sends nothing', calls('POST', path).length, before);
+        }
+      } finally {
+        if (role === undefined) delete agent.role; else agent.role = role;
+        v2Close(); confirmPick(false); window.__confirmByHand = byHand;
+      }
+    },
+    inviteSurvivesSharingPoll: async () => {
+      const path = '/v1/agents/a1/invites', h = heldReads(path, 'POST');
+      const byHand = window.__confirmByHand, prior = pairings.a1;
+      const redraw = code => {
+        const pane = $('v2Pane');
+        pairings.a1 = [{ code, kind: 'telegram' }];
+        v2RefreshSheet();
+        ok('the poll replaced the Sharing pane for A', pane !== $('v2Pane') && sheetSession.id === 'a1' && sheetSession.tab === 'sharing');
+      };
+      try {
+        window.__confirmByHand = true;
+        openV2Agent('a1', 'sharing');
+        $('tgInviteRow').querySelector('button').click();
+        await until(() => $('confirmDlg').open);
+        redraw('PAIR1');
+        ok('the handle question stays open after the pairing changes', $('confirmDlg').open);
+        $('confirmField').value = '@first_student'; $('confirmYes').click();
+        await until(() => h.waiting.length === 1);
+        redraw('PAIR2');
+        h.waiting[0].answer({ for: 'first_student', path: '/join/FIRST' });
+        await until(() => $('inviteDlg').open);
+        ok('the original link and recipient are shown', $('invLink').textContent.endsWith('/join/FIRST') && $('invFor').textContent.includes('@first_student'));
+      } finally {
+        if (prior === undefined) delete pairings.a1; else pairings.a1 = prior;
+        h.end(); v2Close(); confirmPick(false); window.__confirmByHand = byHand;
+        if ($('inviteDlg').open) $('inviteDlg').close();
+      }
+    },
+    inviteReplyStaysWithOriginSheet: async () => {
+      const h = heldReads('/v1/agents/a1/invites', 'POST'), prompt = window.__promptAnswer;
+      try {
+        openV2Agent('a1', 'sharing');
+        window.__promptAnswer = 'first_student';
+        $('tgInviteRow').querySelector('button').click();
+        await until(() => h.waiting.length === 1);
+        openV2Agent('a2', 'sharing');
+        const reply = trackedAnswer(JSON.stringify({ for: 'first_student', path: '/join/FIRST' }));
+        h.waiting[0].resolve(reply); await reply.handled();
+        ok('B’s sheet stays open without A’s invitation above it', v2AgentDlg.open && sheetSession.id === 'a2' && !$('inviteDlg').open);
+      } finally { h.end(); window.__promptAnswer = prompt; if ($('inviteDlg').open) $('inviteDlg').close(); v2Close(); }
+    },
+    inviteRetryEndsWithSheetSwitch: async () => {
+      const path = '/v1/agents/a1/invites', before = calls('POST', path).length;
+      const prompt = window.__promptAnswer, answers = window.__answer;
+      try {
+        openV2Agent('a1', 'sharing');
+        window.__promptAnswer = 'first_student';
+        window.__answer = { ['POST ' + path]: [
+          { status: 401, body: { secondFactor: 'step-up' } },
+          { status: 201, body: { path: '/join/STALE' } },
+        ] };
+        await withSecondFactor('sheet invitation', inviteFromEdit, async () => {
+          const verified = sfPending.promise;
+          openV2Agent('a2', 'sharing');
+          await sfDone(); await verified;
+        });
+        eq('A receives only the original invitation POST', calls('POST', path).slice(before).map(c => c.body), [{ for: 'first_student' }]);
+        ok('B keeps its Sharing pane', sheetSession.id === 'a2' && !$('inviteDlg').open);
+      } finally { window.__promptAnswer = prompt; window.__answer = answers; v2Close(); if ($('inviteDlg').open) $('inviteDlg').close(); }
+    },
+    inviteRetryEndsWithOpening: async () => {
+      const path = '/v1/agents/a1/invites', before = calls('POST', path).length;
+      const prompt = window.__promptAnswer, answers = window.__answer;
+      try {
+        window.__promptAnswer = 'first_student';
+        window.__answer = { ['POST ' + path]: [
+          { status: 401, body: { secondFactor: 'step-up' } },
+          { status: 201, body: { for: 'second_student', path: '/join/SECOND' } },
+          { status: 201, body: { for: 'first_student', path: '/join/FIRST' } },
+        ] };
+        await withSecondFactor('named invitation', () => invite('a1', 'Homework Helper'), async () => {
+          window.__promptAnswer = 'second_student';
+          await invite('a1', 'Homework Helper');
+          await sfDone();
+        });
+        eq('giving the factor never resends the superseded request', calls('POST', path).slice(before).map(c => c.body.for), ['first_student', 'second_student']);
+        ok('the second invitation is usable', $('inviteDlg').open && $('invLink').textContent.endsWith('/join/SECOND'));
+        $('inviteDlg').close();
+        window.__answer = { ['POST ' + path]: [
+          { status: 401, body: { secondFactor: 'step-up' } },
+          { status: 201, body: { for: 'second_student', path: '/join/VERIFIED' } },
+        ] };
+        await withSecondFactor('current invitation', () => invite('a1', 'Homework Helper'), () => sfDone());
+        ok('the same challenge retries a current invitation', $('inviteDlg').open && $('invLink').textContent.endsWith('/join/VERIFIED'));
+      } finally { window.__promptAnswer = prompt; window.__answer = answers; if ($('inviteDlg').open) $('inviteDlg').close(); }
+    },
+    agentUsageKeepsLatestRead: async () => {
+      const h = heldReads('/v1/agents/a1/usage');
+      const body = $('usageBody'), dlg = $('usageDlg');
+      try {
+        const first = openUsage('a1', 'Homework Helper');
+        await until(() => h.waiting.length === 1);
+        dlg.close();
+        const reopened = openUsage('a1', 'Homework Helper');
+        await until(() => h.waiting.length === 2);
+        const refreshed = loadUsage();
+        await until(() => h.waiting.length === 3);
+        h.waiting[2].answer({ sessions: 0 });
+        await refreshed;
+        ok('the refresh answered', body.textContent.includes('No sessions yet'));
+        const drawn = body.innerHTML;
+        h.waiting[1].answer({ error: 'Earlier read failed' }, 503);
+        await reopened;
+        eq('the earlier error cannot replace the refresh', body.innerHTML, drawn);
+        h.waiting[0].answer({ sessions: 1, byModel: [] });
+        await first;
+        eq('the earlier opening of this agent cannot replace the refresh', body.innerHTML, drawn);
+
+        const closing = loadUsage();
+        await until(() => h.waiting.length === 4);
+        dlg.close();
+        h.waiting[3].answer({ error: 'Read ended after close' }, 503);
+        await closing;
+        eq('a closed usage dialog leaves the last reading alone', body.innerHTML, drawn);
+      } finally { h.end(); if (dlg.open) dlg.close(); }
+    },
+    agentUsageSwitchKeepsSecondAgent: async () => {
+      const h = heldReads(['/v1/agents/a1/usage', '/v1/agents/a2/usage', '/v1/usage/spend']);
+      const dlg = $('usageDlg'), body = $('usageBody');
+      try {
+        const first = openUsage('a1', 'Homework Helper');
+        await until(() => h.waiting.length === 1);
+        dlg.close();
+        const second = openUsage('a2', 'Soccer Schedule');
+        await until(() => h.waiting.length === 2);
+        eq('the two totals reads ask for A and B in order', h.waiting.map(r => new URL(r.url, location.href).pathname),
+          ['/v1/agents/a1/usage', '/v1/agents/a2/usage']);
+        h.waiting[1].answer({ sessions: 2, totalTokens: 222 });
+        await second;
+        await until(() => h.waiting.length === 3);
+        eq('the chart requests B', new URL(h.waiting[2].url, location.href).searchParams.get('agent'), 'a2');
+        h.waiting[2].answer({ range: 'week', totals: { cost: 2, tokens: 17 }, models: [], buckets: [], bucketHours: 3 });
+        await until(() => body.querySelector('.su-period.on'));
+        const chart = body.querySelector('.spendchart');
+        h.waiting[0].answer({ sessions: 1, totalTokens: 111 });
+        await first;
+        ok('B keeps its totals', body.firstElementChild.textContent.trim() === '222 tokens in all' && $('usageAgent').textContent === 'Soccer Schedule');
+        ok('B keeps its rendered chart', chart.dataset.agent === 'a2' && chart === body.querySelector('.spendchart'));
+      } finally { h.end(); if (dlg.open) dlg.close(); }
+    },
+    agentUsageChartEndsWithRead: async () => {
+      const h = heldReads(['/v1/agents/a1/usage', '/v1/usage/spend']);
+      const dlg = $('usageDlg'), body = $('usageBody');
+      const totals = { sessions: 1, totalTokens: 123 };
+      const finishChart = async (request, box) => {
+        const res = trackedAnswer(JSON.stringify({ range: 'week', totals: { cost: 1 }, models: [], buckets: [], bucketHours: 3 }));
+        request.resolve(res); await res.handled();
+        ok('the obsolete chart stays undrawn and unobserved', box.isConnected && box.textContent.includes('Loading') && !spendChartsSeen.has(box));
+      };
+      try {
+        const opening = openUsage('a1', 'Homework Helper');
+        await until(() => h.waiting.length === 1);
+        h.waiting[0].answer(totals); await opening;
+        await until(() => h.waiting.length === 2);
+        const oldChart = body.querySelector('.spendchart');
+        const refresh = loadUsage();
+        await until(() => h.waiting.length === 3);
+        await finishChart(h.waiting[1], oldChart);
+        h.waiting[2].answer(totals); await refresh;
+        await until(() => h.waiting.length === 4);
+        const currentChart = body.querySelector('.spendchart');
+        dlg.close();
+        dlg.dispatchEvent(new Event('close')); // Finish close-time pruning before the late chart can draw.
+        await finishChart(h.waiting[3], currentChart);
+      } finally { h.end(); if (dlg.open) dlg.close(); }
+    },
+    agentUsageRangeErrorAfterRefresh: async () => {
+      const h = heldReads(['/v1/agents/a1/usage', '/v1/usage/spend']);
+      const body = $('usageBody'), dlg = $('usageDlg'), savedRange = spendRange, stored = localStorage.getItem('hb-spend-range');
+      try {
+        spendRange = 'week';
+        const opening = openUsage('a1', 'Homework Helper');
+        await until(() => h.waiting.length === 1);
+        h.waiting[0].answer({ sessions: 1, totalTokens: 123 }); await opening;
+        await until(() => h.waiting.length === 2);
+        h.waiting[1].answer({ range: 'week', totals: { cost: 1 }, models: [], buckets: [], bucketHours: 3 });
+        await until(() => body.querySelector('.su-period.on'));
+        const chart = body.querySelector('.spendchart'), selected = chart.querySelector('.su-period.on');
+        const day = [...chart.querySelectorAll('.su-period')].find(b => b.textContent === '1 day');
+        day.click();
+        await until(() => h.waiting.length === 3);
+        eq('the held read is the selected range', new URL(h.waiting[2].url, location.href).searchParams.get('range'), 'day');
+        const refresh = loadUsage();
+        await until(() => h.waiting.length === 4);
+        const failure = trackedAnswer(JSON.stringify({ error: 'Earlier range failed' }), { status: 503 });
+        h.waiting[2].resolve(failure); await failure.handled();
+        ok('the displayed chart survives the obsolete range error', chart.isConnected && chart.querySelector('.su-period.on') === selected &&
+          spendChartsSeen.has(chart) && !chart.textContent.includes('Earlier range failed'));
+        h.waiting[3].answer({ sessions: 0 }); await refresh;
+        ok('the fresh totals replace the previous chart', body.textContent.includes('No sessions yet'));
+      } finally {
+        h.end(); if (dlg.open) dlg.close(); spendRange = savedRange;
+        if (stored === null) localStorage.removeItem('hb-spend-range'); else localStorage.setItem('hb-spend-range', stored);
+      }
+    },
     auditShowsItsOwnFilter: async () => {
       // HB-0913: an agent picked in the full log, then another before the first answered: the log is the one picked, in either order.
-      const h = heldReads(/^\/v1\/events$/);
+      const h = heldReads('/v1/events');
       const ev = (name) => [{ at: new Date().toISOString(), event: 'agent.started', agentName: name }];
       const list = () => $('auditList').textContent;
       const pick = (id) => { $('auditAgent').value = id; $('auditAgent').dispatchEvent(new Event('change', { bubbles: true })); };
@@ -49,7 +411,7 @@
       // HB-1043: a runner offline and a late backup, then a read of the machine that fails: both stay, on the line and in Alerts.
       const now = Date.now(), owner = myAccount.hostOwner, was = v2MachineInfo;
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 }, { id: 'h2', name: 'Laptop runner', kind: 'cloud', agentCount: 2, reachable: false }];
-      window.__override['/v1/backups'] = { backups: [{ date: new Date(now - 5 * 864e5).toISOString().slice(0, 10), hasKey: true, complete: true }], keepDays: 14, missing: [] };
+      window.__override['/v1/backups'] = { backups: [{ date: new Date(now - 5 * 864e5).toISOString().slice(0, 10), hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14, missing: [] };
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
       const keys = () => v2MachineAlerts().map((x) => x.key.split(':')[0]).sort();
       myAccount.hostOwner = true;
@@ -78,7 +440,7 @@
       // sign-in limit. The account says so for the machine's owner, and Alerts carry it with what to change.
       const owner = myAccount.hostOwner, was = v2MachineInfo, pa = myAccount.proxyOnAppPort;
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 }];
-      window.__override['/v1/backups'] = { backups: [{ date: new Date().toISOString().slice(0, 10), hasKey: true, complete: true }], keepDays: 14, missing: [] };
+      window.__override['/v1/backups'] = { backups: [{ date: new Date().toISOString().slice(0, 10), hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14, missing: [] };
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
       myAccount.hostOwner = true;
       try {
@@ -100,7 +462,7 @@
       const owner = myAccount.hostOwner, was = v2MachineInfo, pa = myAccount.proxyOnAppPort, today = new Date().toISOString().slice(0, 10);
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 3 },
         { id: 'h2', name: 'Laptop runner', kind: 'runner', reachable: false, agentCount: 2 }];
-      window.__override['/v1/backups'] = { backups: [{ date: today, hasKey: true, complete: true }], keepDays: 14, missing: [] };
+      window.__override['/v1/backups'] = { backups: [{ date: today, hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14, missing: [] };
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
       window.__override['/v1/backups/readiness'] = { newestSet: today, newestFresh: true, staleDays: 2, canRestore: true, agents: [],
         drill: { every: 'off', hours: { from: 5, to: 7 }, run: { status: 'idle' }, last: { at: today + 'T05:20:00Z', set: today, passed: false, checked: 12, failed: 1, restored: 11, database: 'ok', key: 'ok' } } };
@@ -190,7 +552,7 @@
         ok('its ids in the tip', rows[3].querySelector('[title]').title === 'Telegram id 13 · Discord id dc-made-up-lee');
         ok('never messaged: said, and the door offered: ' + maria, maria.includes("hasn't messaged yet") && maria.includes('Let them in again') && !maria.includes('linked'));
       } finally {
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents/a1/members'];
       }
     },
@@ -208,7 +570,7 @@
         ok('came in on Telegram, then web chat: the door is offered: ' + sam, sam.includes("hasn't messaged yet") && sam.includes('Let them in again'));
         ok('web chat alone: no bot to message: ' + jo, !jo.includes("hasn't messaged yet") && !jo.includes('Let them in again'));
       } finally {
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents/a1/members'];
       }
     },
@@ -229,20 +591,20 @@
       let h;
       try {
         // The inbox count.
-        let r = await two(/^\/v1\/inbox$/, refreshInboxBadge, refreshInboxBadge); h = r.h;
+        let r = await two('/v1/inbox', refreshInboxBadge, refreshInboxBadge); h = r.h;
         r.b.answer({ shares: [], total: 1 }); await r.newer;
         eq('the newer count', $('v2InboxCount').textContent, '1');
         r.a.answer({ shares: [], total: 3 }); await r.older;
         eq('the older count, answered last, is not drawn', $('v2InboxCount').textContent, '1');
         h.end();
         // Who is signed in: the same person's account read twice.
-        r = await two(/^\/v1\/account$/, loadMyAccount, loadMyAccount); h = r.h;
+        r = await two('/v1/account', loadMyAccount, loadMyAccount); h = r.h;
         r.b.answer({ ...was, email: 'newer@example.com' }); await r.newer;
         r.a.answer({ ...was, email: 'older@example.com' }); await r.older;
         eq('the account is the newer read', myAccount.email, 'newer@example.com');
         h.end();
         // The report's drafts: the list read as it opens, then again.
-        r = await two(/^\/v1\/problem-reports$/, () => openReport(), reportLoadDrafts); h = r.h;
+        r = await two('/v1/problem-reports', () => openReport(), reportLoadDrafts); h = r.h;
         r.b.answer([{ id: 'd2', title: 'Newer draft', createdAt: at }]); await r.newer;
         ok('the newer list: ' + drafts().join(' | '), drafts().some((t) => t.includes('Newer draft')));
         r.a.answer([{ id: 'd1', title: 'Older draft', createdAt: at }]); await r.older;
@@ -260,7 +622,7 @@
       const native = window.setTimeout, waits = [];
       window.setTimeout = function (f, ms, ...args) { if (Number(ms) === 3000 && f.name === 'run') { waits.push(f); return -1; } return native.call(window, f, ms, ...args); };
       window.__override[K] = running;
-      const h = heldReads(/^\/v1\/runtime\/build$/);
+      const h = heldReads('/v1/runtime/build');
       try {
         if (aiDlg.open) aiDlg.close();
         void openAiDlg('runtime');
@@ -285,9 +647,59 @@
         if (aiDlg.open) aiDlg.close();
       }
     },
+    healthDisposesItsRead: async () => {
+      const real = window.__reply, route = 'GET /v1/agents/a1/health';
+      let release;
+      try {
+        for (const leave of ['switch', 'close', 'dismiss']) {
+          openV2Agent('a1', 'overview');
+          let started, signal;
+          const reading = new Promise(resolve => { started = resolve; });
+          const held = window.__heldReply(resolve => { release = resolve; });
+          window.__intercept(route, async (input, init) => {
+            signal = init.signal;
+            started();
+            await held;
+            return new Response(JSON.stringify({ reachable: false, status: 'unreachable' }));
+          });
+          const first = v2InlineHealth('a1', 'Homework Helper');
+          await reading;
+          const neighbor = v2Find('a2'), group = neighbor.group;
+          try {
+            neighbor.group = 'Made-up group';
+            v2RefreshSheet();
+            ok('a household poll keeps the open Health check', !signal.aborted && !$('v2HealthSlot').hidden);
+          } finally { neighbor.group = group; }
+          const old = $('healthBody');
+          if (leave === 'dismiss') {
+            byText('#v2HealthSlot button', 'Close').click();
+            ok('dismiss cancels this read before another begins', signal.aborted && document.activeElement.dataset.onClick === 'v2InlineHealth');
+          } else if (leave === 'switch') openV2Agent('a2', 'overview'); else v2Close();
+          ok(leave + ' cancels the health request and removes its controls', signal.aborted && !old.isConnected);
+          window.__reply = real;
+          if (leave !== 'dismiss') openV2Agent('a1', 'overview');
+          window.__override['/v1/agents/a1/health'] = { reachable: true, status: 'healthy', doctor: { checksRun: 0, findings: [] } };
+          await v2InlineHealth('a1', 'Homework Helper');
+          const focus = document.activeElement;
+          release(); await first;
+          if (leave === 'dismiss') ok('the old reply leaves focus on Check health', document.activeElement === focus && focus.dataset.onClick === 'v2InlineHealth');
+          eq(leave + ' ignores the late answer in the detached form', old.textContent, 'Checking…');
+          ok(leave + ' leaves the new Health result intact', $('healthBody').textContent.includes('Responding') && !$('healthBody').textContent.includes('Not answering'));
+          const agent = v2Find('a1'), model = agent.model;
+          try {
+            agent.model = 'model-after-health'; v2RefreshSheet();
+            const ai = [...$('v2Pane').querySelectorAll('.v2row')].find(row => row.querySelector('.v2k')?.textContent === 'AI');
+            ok('Overview shows the changed model', ai?.textContent.includes(agent.model));
+            ok('the completed Health result stays visible', !$('v2HealthSlot').hidden && $('healthBody').textContent.includes('Responding'));
+          } finally { agent.model = model; }
+          byText('#v2HealthSlot button', 'Close').click();
+          ok('Close dismisses Health and returns focus within Overview', v2AgentDlg.open && $('v2HealthSlot').hidden && document.activeElement.dataset.onClick === 'v2InlineHealth');
+        }
+      } finally { release?.(); window.__reply = real; delete window.__override['/v1/agents/a1/health']; v2Close(); }
+    },
     healthStaysWithItsAgent: async () => {
       // HB-1046: A's health checked, then B's before A's answered: B's sheet shows B's answer, in either order, and never A's error.
-      const h = heldReads(/^\/v1\/agents\/a[12]\/health$/);
+      const h = heldReads(['/v1/agents/a1/health', '/v1/agents/a2/health']);
       const body = () => $('healthBody').textContent.replace(/\s+/g, ' ');
       const lint = { findings: [], checksRun: 3, mutedCount: 0 };
       const check = async (id) => {
@@ -320,9 +732,11 @@
         await until(() => body().includes('Responding'));
         a.answer({ error: 'The gateway check failed, for the test.' }, 500); await sleep(50);
         ok("nor an older check's error", body().includes('Responding') && !body().includes('failed, for the test'));
-      } finally { h.end(); try { v2Close(); } catch {} }
+      } finally { h.end(); v2Close(); }
     },
     budgetsKeepOtherRowsDrafts: async () => {
+      budgetReply('a1');
+      spendAlertReply('a2');
       // HB-1051: drafts in two rows of All budgets; saving one keeps the other's, and the row saved shows what the server keeps.
       const month = new Date().toISOString().slice(0, 7);
       const row = (id, name, usd, every) => ({ id, name, state: 'RUNNING', billing: 'api', spent: 4, lastMonth: 3, monthlyNow: 6, suggested: 10,
@@ -362,6 +776,8 @@
       }
     },
     budgetReadsDrawTheNewest: async () => {
+      budgetReply('a1');
+      budgetReply('a2');
       // HB-1051: two rows of All budgets saved one after the other, their reads answered in either order: only the newest
       // is drawn, and both rows saved show what the server keeps.
       const month = new Date().toISOString().slice(0, 7);
@@ -372,7 +788,7 @@
       // The agent sheet's own budget row reads the same list: out of the way, so each save here makes one read.
       const sheetRow = $('v2BudgetRow');
       sheetRow?.removeAttribute('id');
-      const h = heldReads(/^\/v1\/budgets$/);
+      const h = heldReads('/v1/budgets');
       const save = async (id, usd) => {
         const n = h.waiting.length;
         f('bgUsd_' + id).value = String(usd);
@@ -441,8 +857,9 @@
       const chat = agents.filter((a) => a.state === 'RUNNING' && v2ChannelKinds(a).length && v2Mine(a) && !a.ops).slice(0, 2);
       ok('two chat agents in the stub', chat.length === 2);
       const [x, y] = chat;
+      scenarioReply('POST /v1/agents/' + y.id + '/pairing/deny', { denied: true });
       const knock = (a, code, who, kind = 'telegram') => ({ agentId: a.id, agentName: a.name, kind, code, channelUserId: 'u-' + code, ...(kind === 'telegram' ? { telegramId: 'u-' + code } : {}), username: who.toLowerCase(), firstName: who });
-      const h = heldReads(/^\/v1\/pending$/);
+      const h = heldReads('/v1/pending');
       const joins = () => $('v2JoinList')?.textContent.replace(/\s+/g, ' ') ?? '';
       // A poll started, once its knock read is waiting: { done } settles when the poll does (returned bare, the promise was awaited).
       const poll = async () => { const n = h.waiting.length; pairTick = 0; const done = refresh(false); await until(() => h.waiting.length === n + 1); return { done }; };
@@ -485,7 +902,7 @@
         eq('read again after a turn-away', pairings[y.id], undefined);
       } finally {
         h.end(); window.__confirmAnswer = answer; window.__confirms.length = confirms;
-        try { v2Close(); } catch {}
+        v2Close();
         pairings = {}; pairTick = 0;
         await refresh(false);
       }
@@ -496,9 +913,12 @@
       const chat = agents.filter((a) => a.state === 'RUNNING' && v2ChannelKinds(a).length && v2Mine(a) && !a.ops).slice(0, 2);
       ok('two chat agents in the stub', chat.length === 2);
       const [x, y] = chat;
+      scenarioReply('POST /v1/agents/' + y.id + '/pairing/deny', { denied: true });
+      scenarioReply('POST /v1/agents/' + x.id + '/pairing/approve', { approved: true, member: { displayName: 'Maria' } });
+      scenarioReply('POST /v1/agents/' + x.id + '/pairing/deny', { denied: true });
       const knock = (a, code, who, kind = 'telegram') => ({ agentId: a.id, agentName: a.name, kind, code, channelUserId: 'u-' + code, ...(kind === 'telegram' ? { telegramId: 'u-' + code } : {}), username: who.toLowerCase(), firstName: who });
       const list = await (await fetch('/v1/agents')).json();
-      const h = heldReads(/^\/v1\/pending$/);
+      const h = heldReads('/v1/pending');
       let lists = null;
       const joins = () => $('v2JoinList')?.textContent.replace(/\s+/g, ' ') ?? '';
       const codes = (id) => (pairings[id] ?? []).map((p) => p.code);
@@ -528,7 +948,7 @@
         pairTick = 0;
         const before = refresh(false);
         await until(() => h.waiting.length === 1);
-        lists = heldReads(/^\/v1\/agents$/);
+        lists = heldReads('/v1/agents');
         const after = denyPair(x.id, 'K2', 'Sam', 'discord');
         await until(() => lists.waiting.length === 1);
         h.waiting.shift().answer([knock(x, 'K2', 'Sam', 'discord')]); await before;
@@ -549,9 +969,11 @@
       const toastText = () => $('toastBox').textContent;
       const tax = agents.find((a) => a.name === 'Tax Filing'), run = agents.find((a) => a.id === 'a1');
       ok('a stopped and a running agent in the stub', tax?.state === 'STOPPED' && run?.state === 'RUNNING');
-      const sel = $('editImage'), tag = 'hatchabot/runtime:trial';
+      const tag = 'hatchabot/runtime:trial';
       const pin = async (a, state, rebuild) => {
-        editAgentId = a.id;
+        openV2Agent(a.id, 'advanced');
+        const sel = $('editImage');
+        await until(() => !sel.dataset.loading);
         const o = document.createElement('option'); o.value = tag; sel.replaceChildren(o); sel.value = tag;
         sel.dataset.agent = a.id; delete sel.dataset.loading;
         window.__answer = { ['PATCH /v1/agents/' + a.id]: [{ status: 200, body: { ...a, image: tag, state, runtimeRef: a.runtimeRef || 'made-up-ref', sameImage: false } }],
@@ -580,7 +1002,7 @@
         await until(() => toastText().includes('it moves onto it when it next starts'));
       } finally {
         window.__confirmAnswer = true; window.__answer = {}; window.__confirms.length = confirms;
-        editAgentId = null; delete sel.dataset.agent; delete sel.dataset.loading; sel.replaceChildren();
+        v2Close();
       }
     },
     statusSectionsNameTheirKind: async () => {
@@ -688,7 +1110,7 @@
         const shown = ownersShown();
         window.__override['/v1/agents'] = list.map((a) => ({ ...a, ownerId: 'someone-else' }));
         renderV2 = (...args) => { if (agents.some((a) => a.ownerId === 'someone-else')) drawnFor.push(pagePerson); return realRender(...args); };
-        h = heldReads(/^\/v1\/account$/);
+        h = heldReads('/v1/account');
         // A poll: who it is says someone else; the read of their account then fails.
         const poll = refresh(false);
         await until(() => h.waiting.length === 1);
@@ -706,6 +1128,7 @@
         await sleep(200);
         eq('read, and not drawn before the account is', [ownersShown(), drawnFor], [shown, []]);
         h.waiting.shift().answer(theirs);
+        await until(() => h.waiting.length === 1); h.waiting.shift().answer(theirs);
         await meta;
         eq('the page is theirs', [pagePerson, myAccount.ownerId], ['someone-else', 'someone-else']);
         ok('and their agents are drawn for them only: ' + JSON.stringify([...new Set(drawnFor)]), drawnFor.length > 0 && drawnFor.every((p) => p === 'someone-else'));
@@ -725,56 +1148,56 @@
   // A slow answer for what was open before lands nowhere: logs, a file save, a report, a web-chat link, proposals, a spend range.
   Object.assign(T, {
     slowAnswersStayWithTheirOwn: async () => {
+      scenarioReply('PUT /v1/agents/a1/files/SOUL.md', { saved: true });
       // A slow answer for what was open before lands nowhere: the logs and the setup log of agent A over B's,
       // A's file save closing the editor B is open in, A's report save over draft B (review, 2026-10-22, A37 A38 B43).
-      const real = window.fetch, held = [];
-      const hold = (re, method = 'GET') => { window.fetch = (input, init = {}) => {
+      const real = window.__reply, held = [];
+      const hold = (path, method = 'GET') => { window.__intercept(method + ' ' + path, (input, init = {}) => {
         const url = String(typeof input === 'string' ? input : input.url);
-        if ((init.method || 'GET').toUpperCase() === method && re.test(url.split('?')[0])) return new Promise((res) => held.push(() => res(real(input, init))));
+        if ((init.method || 'GET').toUpperCase() === method) return window.__heldReply((res) => held.push(() => res(real(input, init))));
         return real(input, init);
-      }; };
-      const free = async () => { window.fetch = real; while (held.length) held.shift()(); await sleep(150); };
+      }); };
+      const free = async () => { window.__reply = real; while (held.length) held.shift()(); await sleep(150); };
       try {
         window.__override['/v1/agents/a1/logs'] = { text: 'logs of A' };
         window.__override['/v1/agents/a2/logs'] = { text: 'logs of B' };
-        hold(/\/v1\/agents\/a1\/logs$/);
+        hold('/v1/agents/a1/logs');
         logsAgentId = 'a1'; const a = loadLogs();
         await until(() => held.length === 1);
-        window.fetch = real; logsAgentId = 'a2'; await loadLogs();
+        window.__reply = real; logsAgentId = 'a2'; await loadLogs();
         eq('B shows its logs', $('logsText').textContent, 'logs of B');
         await free(); await a;
         eq("A's late answer leaves B's", $('logsText').textContent, 'logs of B');
         window.__override['/v1/agents/a1/events'] = { events: [{ at: new Date().toISOString(), label: 'event of A' }] };
         window.__override['/v1/agents/a2/events'] = { events: [{ at: new Date().toISOString(), label: 'event of B' }] };
-        hold(/\/v1\/agents\/a1\/events$/);
+        hold('/v1/agents/a1/events');
         setupLogAgentId = 'a1'; const s1 = loadSetupLog();
         await until(() => held.length === 1);
-        window.fetch = real; setupLogAgentId = 'a2'; await loadSetupLog();
+        window.__reply = real; setupLogAgentId = 'a2'; await loadSetupLog();
         await free(); await s1;
         ok("the setup log stays B's: " + $('setupLogBody').textContent, $('setupLogBody').textContent.includes('event of B') && !$('setupLogBody').textContent.includes('event of A'));
         // The editor: A saves slowly, B opens in it and is typed in.
         window.__override['/v1/agents/a1/files/SOUL.md'] = { content: 'soul of A' };
         window.__override['/v1/agents/a2/files/SOUL.md'] = { content: 'soul of B' };
-        editAgentId = 'a1'; $('editFile').value = 'SOUL.md'; await loadEditFile();
-        if (!editDlg.open) editDlg.showModal();
-        hold(/\/v1\/agents\/a1\/files\/SOUL\.md$/, 'PUT');
+        openV2Agent('a1', 'personality'); $('editFile').value = 'SOUL.md'; await loadEditFile();
+        hold('/v1/agents/a1/files/SOUL.md', 'PUT');
         const saving = saveEditFile();
         await until(() => held.length === 1);
-        window.fetch = real; editAgentId = 'a2'; await loadEditFile();
+        window.__reply = real; openV2Agent('a2', 'personality'); await loadEditFile();
         $('editContent').value = 'B, being typed';
-        await free(); await saving;
-        ok("B's editor stays open", editDlg.open);
+        $('toastBox').textContent = ''; await free(); await saving;
+        ok("B's editor stays open", v2AgentDlg.open);
         eq('with what is typed in it', $('editContent').value, 'B, being typed');
-        ok("A's save is said", $('toastBox').textContent.includes('SOUL.md saved'));
+        eq("a disposed editor stays silent", $('toastBox').textContent, '');
         // A report: draft A saves slowly, draft B is opened meanwhile.
         const draft = (id, title) => ({ id, title, body: 'body of ' + title, by: 'person', createdAt: new Date().toISOString(), issueUrl: 'https://example.com/' + id, fileName: id + '.md' });
         reportPaint(draft('r-a', 'Draft A'));
         $('reportBody').value = 'A, edited';
         window.__answer = { 'PATCH /v1/problem-reports/r-a': [{ body: { ...draft('r-a', 'Draft A'), body: 'A, edited' } }] };
-        hold(/\/v1\/problem-reports\/r-a$/, 'PATCH');
+        hold('/v1/problem-reports/r-a', 'PATCH');
         const rs = reportSaveEdits();
         await until(() => held.length === 1);
-        window.fetch = real;
+        window.__reply = real;
         window.__override['/v1/problem-reports/r-b'] = draft('r-b', 'Draft B');
         await reportShow('r-b');
         $('reportBody').value = 'B, edited';
@@ -783,10 +1206,10 @@
         eq('B stays the draft shown', reportCur.id, 'r-b');
         eq('with its text', [$('reportRTitle').value, $('reportBody').value], ['Draft B', 'B, edited']);
       } finally {
-        window.fetch = real; window.__answer = {};
+        window.__reply = real; window.__answer = {};
         for (const k of ['/v1/agents/a1/logs', '/v1/agents/a2/logs', '/v1/agents/a1/events', '/v1/agents/a2/events', '/v1/agents/a1/files/SOUL.md', '/v1/agents/a2/files/SOUL.md', '/v1/problem-reports/r-b']) delete window.__override[k];
         logsAgentId = null; setupLogAgentId = null; reportCur = null; latest('report');
-        if (editDlg.open) editDlg.close(); if (reportDlg.open) reportDlg.close();
+        v2Close(); if (reportDlg.open) reportDlg.close();
       }
     },
     auditSlowAnswersLandNowhere: async () => {
@@ -800,7 +1223,7 @@
         // Invite: a web-chat link made for one agent, while another agent's invite was opened.
         await invite(piano.id, piano.name);
         window.__answer = { ['POST /v1/agents/' + piano.id + '/invites']: [{ body: { url: 'https://hatchabot.example/join?code=made-up-piano' } }] };
-        h.once(new RegExp('/v1/agents/' + piano.id + '/invites$'), 'POST');
+        h.once('/v1/agents/' + piano.id + '/invites', 'POST');
         const making = makeWebChatInvite();
         await until(() => h.held.length === 1);
         inviteDlg.close(); await invite(garden.id, garden.name);
@@ -812,7 +1235,7 @@
         // Proposals: master A's list answers after master B's opened.
         window.__override['/v1/agents/a1/proposals'] = { proposals: [{ id: 'pr-a', childName: 'Math', text: 'Show the working', createdAt: new Date().toISOString() }] };
         window.__override['/v1/agents/a2/proposals'] = { proposals: [{ id: 'pr-b', childName: 'Soccer U10', text: 'Practice moves to Thursday', createdAt: new Date().toISOString() }] };
-        h.once(/\/v1\/agents\/a1\/proposals$/);
+        h.once('/v1/agents/a1/proposals');
         const pa = openProposals('a1', 'Homework Helper');
         await until(() => h.held.length === 1);
         proposalsDlg.close(); await openProposals('a2', 'Soccer Schedule');
@@ -821,16 +1244,16 @@
         proposalsDlg.close();
         // The spend chart: a week asked first, a day after; the week answers last.
         const series = (range) => ({ range, bucketHours: 1, planShare: 0, monthly: 0, models: [], choices: [], buckets: [], totals: { cost: range === 'week' ? 70 : 1, tokens: 1 } });
-        let releaseWeek; const weekHeld = new Promise((r) => { releaseWeek = r; });
-        window.fetch = async (input, init = {}) => {
+        let releaseWeek; const weekHeld = window.__heldReply((r) => { releaseWeek = r; });
+        window.__intercept('GET /v1/usage/spend', async (input, init = {}) => {
           const url = String(typeof input === 'string' ? input : input.url);
-          if (url.split('?')[0].endsWith('/v1/usage/spend')) {
+          if (url.split('?')[0] === '/v1/usage/spend') {
             const range = new URLSearchParams(url.split('?')[1] || '').get('range');
             if (range === 'week') await weekHeld;
             return new Response(JSON.stringify(series(range)), { status: 200, headers: { 'content-type': 'application/json' } });
           }
           return h.real(input, init);
-        };
+        });
         box.innerHTML = spendChartBox(''); document.body.append(box);
         const el = box.firstElementChild;
         spendRange = 'week'; const week = loadSpendChart(el);

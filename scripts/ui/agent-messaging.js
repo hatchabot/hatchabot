@@ -52,7 +52,7 @@
         ok('an answer asking for a token opens the box', $('v2TgToken').hidden === false);
       } finally {
         delete window.__override['/v1/agents']; delete window.__override['/v1/agents/a1/channels'];
-        try { v2Close(); v2SheetNotes.clear(); } catch {}
+        v2Close();
         await refresh(false);
       }
     },
@@ -60,7 +60,7 @@
       // Ninth review: Group chats and the room picker only show or hide fields, and Save is its own press: a change there
       // is unsaved, so the messaging tab is not drawn over under it when the agent's state changes. Only a control whose
       // change saves it (marked data-saves) is not counted.
-      const shut = () => { v2Close(); v2AgentId = null; v2EditFor = null; v2SheetNotes.clear(); if (typeof v2NotesFor !== 'undefined') v2NotesFor = null; };
+      const shut = v2Close;
       const change = (el, v) => { el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); };
       const list = await (await fetch('/v1/agents')).json();
       try {
@@ -80,7 +80,7 @@
         change(mode, 'members');
         ok('put back: nothing unsaved', !v2SheetUnsaved());
         const knocks = document.getElementById('chanKnocks-telegram');
-        ok('Who can reach it saves on its change: marked, and not counted', !!knocks && knocks.hasAttribute('data-saves') && !v2SheetCounts(knocks));
+        ok('Who can reach it saves on its change: marked, and not counted', !!knocks && knocks.hasAttribute('data-saves') && !v2SheetEdits(knocks));
         shut(); delete window.__override['/v1/agents']; await refresh(false);
         // The room picker (Discord's servers), the same.
         window.__override['/v1/agents/a2/channels'] = { channels: [{ kind: 'discord', rooms: { mode: 'room', roomId: 'srv-made-up-1' }, servers: [{ id: 'srv-made-up-1', name: 'Made-up Club' }, { id: 'srv-made-up-2', name: 'Made-up Team' }] }], imageSupports: ['discord'] };
@@ -94,7 +94,7 @@
       } finally {
         delete window.__override['/v1/agents/a1/channels']; delete window.__override['/v1/agents/a2/channels']; delete window.__override['/v1/agents'];
         await refresh(false);
-        shut(); editAgentId = null;
+        shut();
       }
     },
     connectedSheetFollowsTheAgent: async () => {
@@ -161,7 +161,7 @@
       const list = await (await fetch('/v1/agents')).json();
       const a = list.find((x) => x.name === 'Tax Filing');
       const chans = '/v1/agents/' + a.id + '/channels', one = '/v1/agents/' + a.id;
-      const realInterval = window.setInterval, realFetch = window.fetch;
+      const realInterval = window.setInterval, realFetch = window.__reply;
       let tick;
       window.__override[chans] = { channels: [{ kind: 'discord', youAreLinked: true }], imageSupports: [] };
       try {
@@ -173,11 +173,10 @@
         window.setInterval = realInterval;
         // The older check's read of the agent is held until the newer one has answered.
         let release;
-        window.fetch = (input, init = {}) => {
-          if (!String(input).endsWith(one)) return realFetch(input, init);
-          window.fetch = realFetch;
-          return new Promise((r) => { release = () => r(new Response(JSON.stringify({ ...a, state: 'REBUILDING' }), { status: 200 })); });
-        };
+        window.__intercept(`GET ${one}`, () => {
+          window.__reply = realFetch;
+          return window.__heldReply((r) => { release = () => r(new Response(JSON.stringify({ ...a, state: 'REBUILDING' }), { status: 200 })); });
+        });
         const older = tick();
         await until(() => release);
         window.__override[one] = { ...a, state: 'RUNNING' };
@@ -187,7 +186,7 @@
         await older;
         eq('the older one changes nothing', $('chanWait').textContent.trim(), '✓ Linked. It answers you on Discord now.');
       } finally {
-        window.setInterval = realInterval; window.fetch = realFetch;
+        window.setInterval = realInterval; window.__reply = realFetch;
         if (chanDlg.open) chanDlg.close();
         delete window.__override[chans]; delete window.__override[one];
       }
@@ -216,38 +215,38 @@
         rich.value = 'off'; rich.dispatchEvent(new Event('change', { bubbles: true }));
         await until(() => document.getElementById('toastBox').textContent.includes('Restarting again, for the test.'));
         eq('Rich messages too', rich.value, 'on');
-      } finally { window.__answer = {}; delete window.__override['/v1/agents/a1/channels']; try { v2Close(); } catch {} }
+      } finally { window.__answer = {}; delete window.__override['/v1/agents/a1/channels']; v2Close(); }
     },
     findRoomsStaysWithItsAgent: async () => {
       // HB-0990: Find rooms for A, the sheet moved to B before the answer came: B's room stays B's.
-      const shut = () => { v2Close(); v2AgentId = null; v2EditFor = null; v2SheetNotes.clear(); if (typeof v2NotesFor !== 'undefined') v2NotesFor = null; };
+      const shut = v2Close;
       const h = auditHold();
       const roomsOf = (roomId) => ({ channels: [{ kind: 'telegram', rooms: { mode: 'room', roomId } }], imageSupports: [] });
-      window.__override['/v1/agents/a1/channels'] = roomsOf('-1001000000001');
-      window.__override['/v1/agents/a2/channels'] = roomsOf('-1001000000002');
-      window.__override['/v1/agents/a1/group-chats'] = { rooms: [{ id: '-1001000000009' }] };
+      window.__override['/v1/agents/a1/channels'] = roomsOf('-101');
+      window.__override['/v1/agents/a2/channels'] = roomsOf('-102');
+      window.__override['/v1/agents/a1/group-chats'] = { rooms: [{ id: '-109' }] };
       const shows = (id, roomId) => $('v2Chans')?.dataset.agent === id && $('chanRoom-telegram')?.value === roomId && !!$('chanRoomFind-telegram');
       try {
         shut();
         openV2Agent('a1', 'messaging');
-        await until(() => shows('a1', '-1001000000001'));
-        h.once(/\/v1\/agents\/a1\/group-chats$/);
+        await until(() => shows('a1', '-101'));
+        h.once('/v1/agents/a1/group-chats');
         $('chanRoomFind-telegram').click();
         await until(() => h.held.length === 1);
         openV2Agent('a2', 'messaging');
-        await until(() => shows('a2', '-1001000000002'));
+        await until(() => shows('a2', '-102'));
         await h.free();
-        eq("B's room ID and picker stay B's", [$('chanRoom-telegram').value, $('chanRoomPick-telegram').value], ['-1001000000002', '-1001000000002']);
+        eq("B's room ID and picker stay B's", [$('chanRoom-telegram').value, $('chanRoomPick-telegram').value], ['-102', '-102']);
         // For the agent it was asked for, the answer goes in.
         openV2Agent('a1', 'messaging');
-        await until(() => shows('a1', '-1001000000001'));
+        await until(() => shows('a1', '-101'));
         $('chanRoomFind-telegram').click();
-        await until(() => $('chanRoom-telegram').value === '-1001000000009');
-        eq('its own sheet gets its rooms', $('chanRoomPick-telegram').value, '-1001000000009');
+        await until(() => $('chanRoom-telegram').value === '-109');
+        eq('its own sheet gets its rooms', $('chanRoomPick-telegram').value, '-109');
       } finally {
         await h.free();
         for (const k of ['/v1/agents/a1/channels', '/v1/agents/a2/channels', '/v1/agents/a1/group-chats']) delete window.__override[k];
-        shut(); editAgentId = null;
+        shut();
         await refresh(false);
       }
     },

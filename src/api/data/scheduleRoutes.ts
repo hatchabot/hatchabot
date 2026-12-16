@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
@@ -53,12 +54,13 @@ function refuse(reply: FastifyReply, r: ScheduleRefusal): FastifyReply {
  * Each route reads its request and words the answer; the rules are the
  * schedules service's (`ctx.schedules.tasks`, src/orchestrator/schedules/).
  * Every one needs the agent RUNNING (`runningAgent`), and a change needs it
- * free (`busyNow`), checked here first, in the order they always were. The
+ * free (`refuseAgentWork`), checked here first, in the order they always were. The
  * sweeps and the event-trigger permission are the service's too, with no
  * route of their own here: PATCH /v1/agents/:id saves the permission.
  */
 export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { runningAgent, busyNow } = ctx;
+  const { refuseAgentWork } = ctx;
+  const runningAgent = ownerReplyLookup(ctx.runningAgent);
   const { tasks } = ctx.schedules;
 
   app.get<{ Params: { id: string } }>('/v1/agents/:id/crons', async (req, reply) => {
@@ -96,7 +98,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
     // Like enable, edit and delete: an agent being moved, exported or rebuilt
     // is refused, or the new task lands in a runtime that is going away and
     // never reaches the copy that carries on.
-    if (busyNow(agent, reply)) return reply;
+    if (refuseAgentWork(agent, reply)) return reply;
     let out: Awaited<ReturnType<typeof tasks.add>>;
     try {
       out = await tasks.add(agent, parsed.data);
@@ -138,7 +140,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
         // An edit that also turns it on or off does both (it used to drop the switch).
         if (body.enabled !== undefined && typeof body.enabled !== 'boolean') return reply.code(400).send({ error: 'enabled must be true or false.' });
         const turn = body.enabled as boolean | undefined;
-        if (busyNow(agent, reply)) return reply;
+        if (refuseAgentWork(agent, reply)) return reply;
         try {
           const out = await tasks.edit(agent, req.params.jobId, parsed.data, turn, notify);
           if ('refused' in out) return refuse(reply, out);
@@ -153,7 +155,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
       if (typeof enabled !== 'boolean') {
         return reply.code(400).send({ error: 'enabled must be true or false.' });
       }
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       try {
         const ok = await tasks.setEnabled(agent, req.params.jobId, enabled, notify);
         if (!ok) {
@@ -175,7 +177,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
     async (req, reply) => {
       const agent = runningAgent(req, req.params.id, reply);
       if (!agent) return reply;
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       try {
         const ok = await tasks.runNow(agent, req.params.jobId);
         if (!ok) return reply.code(502).send({ error: "Couldn't run that task — it may no longer exist." });
@@ -211,7 +213,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
     async (req, reply) => {
       const agent = runningAgent(req, req.params.id, reply);
       if (!agent) return reply;
-      if (busyNow(agent, reply)) return reply;
+      if (refuseAgentWork(agent, reply)) return reply;
       try {
         const ok = await tasks.remove(agent, req.params.jobId);
         if (!ok) return reply.code(502).send({ error: "Couldn't delete that task — it may no longer exist." });

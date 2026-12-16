@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { createOpsPush, type OpsPush } from '../src/ops/push.js';
+import { gate } from './support/patchWorld.js';
+import { AppShutdown } from '../src/util/appShutdown.js';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { MemSecrets, testWorld } from './helpers/testWorld.js';
@@ -33,8 +36,8 @@ import { join as joinPath } from 'node:path';
  * the ids and the agent are made up.
  */
 const OWNER = 'user-owner';
-const OWNER_TG = '5550000001'; // the owner's own Telegram, linked: the door rests at the allowlist
-const JOINER_TG = '5550000002';
+const OWNER_TG = '50001'; // the owner's own Telegram, linked: the door rests at the allowlist
+const JOINER_TG = '50002';
 const BOT = 'homework_helper_bot';
 const MIN = 60_000;
 /** The owner's word when a join's window ended unanswered (members/invitations.ts neverMessaged). */
@@ -89,6 +92,7 @@ function machine(path?: string) {
     waiting?: (() => unknown[]) | 'no answer';
     /** Hears what the process logs as an error (a watch that failed). */
     failed?: (err: unknown) => void;
+    opsPush?: OpsPush;
   } = {}): Life => {
     const store = new Store(db);
     const life = { store, told: [], details: [], woken: [] } as unknown as Life;
@@ -101,7 +105,7 @@ function machine(path?: string) {
       authMode: () => 'identity', localAccountsOn: () => false,
       consoleAccess: { ensureReady: async () => ({ ok: true }) as never, dropGuests: () => 0 },
       restDoor: async () => {}, forgetKnocks: () => {},
-      opsPush: { waiting: async (_owner, headline, detail) => { life.told.push(headline); life.details.push(detail ?? ''); return true; } },
+      opsPush: opts.opsPush ?? { waiting: async (_owner, headline, detail) => { life.told.push(headline); life.details.push(detail ?? ''); return true; } },
       wake: async (agent) => { life.woken.push(agent.id); },
       telegramFetch: async (url) => {
         if (waiting === 'no answer' || url !== 'https://api.telegram.org/botmade-up-bot-token/getUpdates?limit=100&timeout=0') throw new Error('Telegram did not answer');
@@ -187,6 +191,40 @@ describe('a join to an agent that is not running (HB-0992)', () => {
     expect(next.told).toEqual([]);
   });
 
+  it('a resumed watch sends the unused invite to the current owner under admission', async () => {
+    const m = machine(), first = m.boot({ dead: true });
+    await m.agent(first.store);
+    await m.join(first, '@made_up_guest');
+    const waiting = gate(), sending = gate(), recipients: string[] = [];
+    const next = m.boot({ gate: async () => { waiting.reach(); await waiting.held; },
+      opsPush: createOpsPush({
+        chatId: ownerId => ownerId === OWNER ? '111' : ownerId === 'user-next' ? '222' : undefined,
+        botToken: async () => 'fixture-bot',
+        fetchImpl: async (_url, request) => {
+          recipients.push(JSON.parse(String(request?.body)).chat_id);
+          sending.reach(); await sending.held;
+          return Response.json({ ok: true });
+        },
+      }) });
+    const shutdown = new AppShutdown(() => {});
+    shutdown.adoption = next.store.adoption;
+    await shutdown.run(async () => next.members.invites.resumePendingJoins());
+    try {
+      await waiting.reached;
+      await next.store.adoption.exclusive(() => next.store.adoptLocalOwnerData('user-next', OWNER));
+      expect(next.store.getAgent('a1')?.ownerId).toBe('user-next');
+      next.store.setAgentState('a1', 'FAILED');
+      waiting.open();
+      await sending.reached;
+      expect(recipients).toEqual(['222']);
+      let moved = false;
+      const move = next.store.adoption.exclusive(() => { moved = true; });
+      expect(moved).toBe(false);
+      sending.open();
+      await move;
+    } finally { waiting.open(); sending.open(); await shutdown.stop(); m.db.close(); }
+  });
+
   /**
    * A join to a running agent, the process the join came to ending after its
    * watch's first look (a restart), and the next one `after` that later (HB-0838).
@@ -261,7 +299,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
 
   it('HB-0838: open to anyone, its half hour run out while Hatchabot was down: not opened again, and a stranger who writes is not let in', async () => {
     const { m, member } = await restartedWhileRunning(45 * MIN);
-    m.theyWrite('5550000099', 'someone_else');
+    m.theyWrite('50099', 'someone_else');
     const next = m.boot();
     next.members.invites.resumePendingJoins();
     // Let go at once, as the watch would have at its half hour: the owner is told, and nothing is watched.
@@ -293,7 +331,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
     void claimFirstContact({ store: m.boot({ dead: true }).store, provider: m.provider, sleep: () => new Promise(() => {}) },
       { agentId: 'a1', runtimeRef: ref, accountId: BOT, forUserId: member.userId, expect: '@made_up_guest', timeoutMs: 30 * MIN });
     await settle(() => m.provider.execLog.slice(before).some((c) => c[0] === 'sh' && c[1]!.includes('channel_pairing_requests')));
-    m.theyWrite('5550000099', 'someone_else');
+    m.theyWrite('50099', 'someone_else');
     const next = m.boot();
     next.members.invites.resumePendingJoins();
     // The Reopen's watch, resumed: the stranger's knock is there for its first looks; its person writes at the third.
@@ -432,7 +470,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
     const t0 = Date.now();
     let endedAt = 0;
     // The wake came to nothing: it starts three days on, and Telegram hands over a stranger's DM.
-    const life = m.boot({ onWait: (store) => { if (store.getAgent('a1')!.state === 'STOPPED' && Date.now() >= t0 + 3 * 24 * 60 * MIN) { m.theyWrite('5550000099', 'someone_else'); m.start(store, ref); } } });
+    const life = m.boot({ onWait: (store) => { if (store.getAgent('a1')!.state === 'STOPPED' && Date.now() >= t0 + 3 * 24 * 60 * MIN) { m.theyWrite('50099', 'someone_else'); m.start(store, ref); } } });
     ref = await m.agent(life.store, { asleep: true });
     const { joined, member } = await m.join(life);
     expect(joined).toMatchObject({ notRunning: true });
@@ -461,14 +499,14 @@ describe('a join to an agent that is not running (HB-0992)', () => {
 
   /** A DM waiting for the bot, sent at `date` (Telegram's seconds), as getUpdates gives it; or a message in a group the bot is in. */
   const dm = (updateId: number, from: string, date: number, chat: 'private' | 'group' = 'private') => ({ update_id: updateId, message: {
-    message_id: updateId, date, chat: chat === 'private' ? { id: Number(from), type: 'private' } : { id: -1009990001, type: 'group', title: 'Made-up Club' },
+    message_id: updateId, date, chat: chat === 'private' ? { id: Number(from), type: 'private' } : { id: -109, type: 'group', title: 'Made-up Club' },
     from: { id: Number(from), is_bot: false, first_name: 'Someone' }, text: 'hello' } });
   /** At the wake, OpenClaw's list: the stranger who wrote while it slept first, then the joiner. */
   const strangerFirst = (m: ReturnType<typeof machine>, stranger: string) => m.provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [
     { id: stranger, code: 'CODE0099', meta: { firstName: 'Someone' } }, { id: JOINER_TG, code: 'CODE0002', meta: { firstName: 'Guest', username: 'made_up_guest' } }] }), stderr: '' });
 
   it('HB-1221: open to anyone, to a sleeping agent: a stranger who wrote while it slept, handed over first at the wake, is not let in; the joiner is', async () => {
-    const STRANGER = '5550000099';
+    const STRANGER = '50099';
     const m = machine();
     let ref = '';
     const t0 = Date.now();
@@ -499,7 +537,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
   });
 
   it('HB-1441: a message to a Telegram Business account the bot is connected to, sent before the join, passes its sender over too', async () => {
-    const STRANGER = '5550000099';
+    const STRANGER = '50099';
     const m = machine();
     const t0 = Date.now();
     const life = m.boot({ dead: true, waiting: () => [{ update_id: 700, business_message: {
@@ -513,7 +551,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
   });
 
   it('HB-1221: restarted before the wake, the next process still passes over who wrote while it slept', async () => {
-    const STRANGER = '5550000099';
+    const STRANGER = '50099';
     const m = machine();
     let ref = '';
     const t0 = Date.now();
@@ -530,7 +568,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
   });
 
   it('HB-1221 review: its window run out with nobody let in, after passing over someone who had written first: the owner is told that, not that nobody wrote', async () => {
-    const STRANGER = '5550000099';
+    const STRANGER = '50099';
     const m = machine();
     let ref = '';
     const t0 = Date.now();
@@ -550,7 +588,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
   });
 
   it('HB-1221 review: who is let in on the agent already (its owner, a member) is nobody passed over, though their messages are still in the page: the owner is told only that nobody wrote', async () => {
-    const KID_TG = '5550000003';
+    const KID_TG = '50003';
     const m = machine();
     let ref = '';
     const t0 = Date.now();
@@ -611,7 +649,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
   });
 
   it('HB-1221 review: a full page of messages waiting may hide another sender: the join cannot tell, says so on the trail, and passes nobody over', async () => {
-    const CHATTY = '5550000077';
+    const CHATTY = '50077';
     const m = machine();
     const t0 = Date.now();
     const events: string[] = [];
@@ -628,7 +666,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
   });
 
   it('someone known from another of the owner\'s agents, by an invite that names nobody, is let in once it runs, and only they are: stopped, or asleep', async () => {
-    const STRANGER = '5550000099';
+    const STRANGER = '50099';
     for (const asleep of [false, true]) {
       const m = machine();
       let ref = '';
@@ -838,7 +876,7 @@ describe('what the owner is told when a join ends (HB-1219, HB-1223, HB-1412)', 
         if (removed || !member || Date.now() < t0 + 10 * MIN) return;
         removed = true;
         store.revokeMembership('a1', member.userId);
-        if (knock) m.theyWrite('5550000099', 'someone_else');
+        if (knock) m.theyWrite('50099', 'someone_else');
       } });
       const ref = await m.agent(life.store);
       m.start(life.store, ref);
@@ -854,7 +892,7 @@ describe('what the owner is told when a join ends (HB-1219, HB-1223, HB-1412)', 
   });
 
   it('HB-1412 review: a join that passed someone over, its window run out and closed just before a restart: the next start says no message from them was let in, as the watch would have', async () => {
-    const STRANGER = '5550000099';
+    const STRANGER = '50099';
     const m = machine();
     let ref = '';
     const t0 = Date.now();

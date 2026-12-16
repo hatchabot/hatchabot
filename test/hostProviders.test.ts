@@ -82,7 +82,7 @@ describe('host providers', () => {
     expect([...remote.keys()]).toEqual(['r10:tcp://10.0.0.6:2376']);
   });
 
-  it('a runner\'s provider is made with HATCHABOT_IMAGE and HATCHABOT_PREFIX as the service started with them: unset, the defaults; empty or spaced, as written; a later change is not followed (HB-1650)', () => {
+  it('a runner\'s provider is made with HATCHABOT_IMAGE and HATCHABOT_PREFIX as the service started with them: unset or empty, the defaults (HB-1731); spaced, as written; a later change is not followed (HB-1650)', () => {
     /** A registry made now, from the settings as they are (or those handed in): each runner() is a new runner's provider, its image and prefix. */
     const made = (deps: { defaultBase?: string; prefix?: string } = {}) => {
       const store = new Store(new Database(':memory:'));
@@ -112,7 +112,8 @@ describe('host providers', () => {
         vi.stubEnv('HATCHABOT_PREFIX', prefix);
         const registry = made();
         changeLater();
-        const want = { image: image ?? 'hatchabot-runtime:latest', prefix: prefix ?? 'hatchabot' };
+        // Empty is the default, as docker refuses an empty name (HB-1731).
+        const want = { image: image || 'hatchabot-runtime:latest', prefix: prefix || 'hatchabot' };
         expect(registry.runner(), JSON.stringify([image, prefix])).toEqual(want);
         expect(registry.runner(), JSON.stringify([image, prefix])).toEqual(want);
       }
@@ -141,6 +142,7 @@ describe('host providers', () => {
       expect(fleetDefaultImage({ HATCHABOT_IMAGE: 'registry.example.org/given/runtime:latest' })).toBe('registry.example.org/given/runtime:latest');
       expect(fleetDefaultImage({ HATCHABOT_IMAGE: ' registry.example.org/given/runtime:latest ' })).toBe(' registry.example.org/given/runtime:latest ');
       expect(fleetDefaultImage({})).toBe('hatchabot-runtime:latest');
+      expect(fleetDefaultImage({ HATCHABOT_IMAGE: '' })).toBe('hatchabot-runtime:latest');
     } finally {
       vi.unstubAllEnvs();
     }

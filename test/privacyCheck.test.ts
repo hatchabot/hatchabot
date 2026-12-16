@@ -54,8 +54,8 @@ beforeEach(() => {
   d.prepare('insert into agents values (?, ?)').run('Mapleford Helper', 'mapleford-helper');
   d.prepare('insert into agents values (?, ?)').run('Condo B', 'condo-b');
   d.prepare('insert into agents values (?, ?)').run('Test', 'test');
-  d.prepare('insert into accounts values (?, ?)').run('someone@example.org', '987654321');
-  d.prepare('insert into memberships values (?, ?)').run('123456789012', 'Quillon Varga');
+  d.prepare('insert into accounts values (?, ?)').run('someone@example.org', 'acctAA');
+  d.prepare('insert into memberships values (?, ?)').run('membAA', 'Quillon Varga');
   d.close();
   env = join(dir, '.env');
   writeFileSync(env, 'HATCHABOT_SECRET_KEY=made-up-secret-value-0001\nHATCHABOT_AUTH=identity\n');
@@ -72,7 +72,7 @@ describe('the pre-push check', () => {
   });
 
   it('finds slugs, emails, ids and .env secrets, and never prints a secret', () => {
-    const line = commit('t.ts', "const a = 'mapleford-helper';\nconst b = 'someone@example.org';\nconst c = '123456789012';\nconst k = 'made-up-secret-value-0001';\n");
+    const line = commit('t.ts', "const a = 'mapleford-helper';\nconst b = 'someone@example.org';\nconst c = 'membAA';\nconst k = 'made-up-secret-value-0001';\n");
     const r = run(['--pre-push', 'origin', 'x'], line);
     expect(r.status).toBe(1);
     for (const cat of ['agent slug', 'email', 'person id', 'secret']) expect(r.stderr).toContain(`[${cat}]`);
@@ -120,7 +120,7 @@ describe('the pre-push check', () => {
     // invite.ts names such a member "Guest"; the word is all over the code.
     expect(readFileSync(join(__dirname, '..', 'src', 'orchestrator', 'members', 'invite.ts'), 'utf8')).toMatch(/\|\| 'Guest'/);
     const d = new Database(db);
-    d.prepare('insert into memberships values (?, ?)').run('123456789013', 'Guest');
+    d.prepare('insert into memberships values (?, ?)').run('m2', 'Guest');
     d.close();
     const line = commit('doc.md', "const name = displayName.trim() || 'Guest'; // Guest is in\n");
     expect(run(['--pre-push', 'origin', 'x'], line).status).toBe(0);
@@ -597,8 +597,8 @@ describe('a value written another way is still found (HB-0070)', () => {
 
   it('a name with a typographic apostrophe, where the install has a plain one (and the other way round)', () => {
     const d = new Database(db);
-    d.prepare('insert into memberships values (?, ?)').run('123456789013', "Ilse O'Rourke");
-    d.prepare('insert into memberships values (?, ?)').run('123456789014', 'Bram D\u2019Souza');
+    d.prepare('insert into memberships values (?, ?)').run('m2', "Ilse O'Rourke");
+    d.prepare('insert into memberships values (?, ?)').run('m3', 'Bram D\u2019Souza');
     d.close();
     for (const body of ['Thanks to Ilse O\u2019Rourke.', 'Thanks to Ilse O\u02bcRourke.', "Thanks to Bram D'Souza."]) {
       const r = textOf(body);

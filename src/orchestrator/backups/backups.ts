@@ -1,3 +1,4 @@
+import { factoryPhases, type FactoryStartup } from '../../util/startPhases.js';
 import { createAgentSnapshots, type AgentSnapshots, type AgentSnapshotsDeps } from './agentSnapshots.js';
 import { createBackupSets, type BackupSets, type BackupSetsDeps } from './backupSets.js';
 import { createRestoreDrills, type RestoreDrills, type RestoreDrillsDeps } from './restoreDrills.js';
@@ -34,11 +35,14 @@ export interface Backups {
 }
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
-export type BackupsDeps = BackupSetsDeps & RestoreDrillsDeps & AgentSnapshotsDeps;
+export type BackupsDeps = { factoryStartup?: FactoryStartup } & BackupSetsDeps & RestoreDrillsDeps & AgentSnapshotsDeps;
+
+export const snapshotStartup = factoryPhases<void>([{ name: 'snapshots', needs: [], run() {} }]);
 
 export function createBackups(deps: BackupsDeps): Backups {
   const sets = createBackupSets(deps);
   const snapshots = createAgentSnapshots(deps);
+  snapshotStartup.bind(deps.factoryStartup);
   // Start the recurring drill only after the other children have been built.
   const drills = createRestoreDrills(deps);
   return {

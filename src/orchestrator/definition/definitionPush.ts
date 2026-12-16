@@ -8,7 +8,8 @@ import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 import { workspacePath } from '../files/coreFiles.js';
 import { CORE_FILES_WAIT_MS } from '../files/coreFileTurns.js';
-import { operationRefusal } from '../coordination/operations.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
+import { agentOwnerId } from '../../store/agentWorkState.js';
 import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
 import { applyParamValues, pushedParameters, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
 import { TransferError } from '../transfer/transfer.js';
@@ -108,6 +109,7 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
       });
       assertMasterCurrent();
     } catch (err) {
+      if (agentOwnerId(store, master.id) !== ownerId) return refused(404, 'Not found');
       if (err instanceof AgentBusyError) return refused(409, err.userMessage);
       if (err instanceof TransferError) return refused(400, err.userMessage);
       if (err instanceof SnapshotError) return refused(502, `Couldn't read the master's files: ${err.userMessage}`);
@@ -121,12 +123,8 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
     // behind several slow ones waited a turn's whole bound for each. A slot
     // first, then the child's turn, so one waiting for a slot holds nothing
     // of the child's; every turn is waited for until one shared deadline.
-    const working = semaphore(4);
+    const working = semaphore(4, 'definitionSlots');
     const deadline = Date.now() + CORE_FILES_WAIT_MS;
-    const inSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
-      await working.acquire();
-      try { return await fn(); } finally { working.release(); }
-    };
     const settled = await Promise.allSettled(children.map(async (child): Promise<Pushed> => {
       if (child.state !== 'RUNNING' || !child.runtimeRef) {
         return { id: child.id, name: child.name, ok: false, error: `not running (${child.state})` };
@@ -136,10 +134,12 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
       // flag below is empty after a restart, and the push wrote under the
       // recovery (review 2026-10-23). Refused in the operation's words, as
       // every other file-writing route does.
-      const onDisk = operationRefusal(store, child.id);
-      if (onDisk) return { id: child.id, name: child.name, ok: false, error: onDisk };
+      const onDisk = agentWorkRefusal(child.id, { store, requesterId: ownerId, ownerRequired: true, operationOnly: true });
+      if (onDisk) return { id: child.id, name: child.name, ok: false, error: onDisk.message };
+      let pushedTo: Agent;
+      await working.acquire();
       try {
-        const pushedTo = await inSlot(() => withCoreFilesTurn(child.id, () => whileBusy(child.id, 'definition-push', async () => {
+        pushedTo = await withCoreFilesTurn(child.id, () => whileBusy(child.id, 'definition-push', async () => {
           // The child as it is at its turn, not as read before the wait: its
           // own values applied meanwhile went back to the old ones.
           const fresh = freshRunning(child.id, (a) => `not running (${a.state})`);
@@ -301,22 +301,29 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
             store.setAgentParamState(child.id, values, { ...files, originalHashes });
           });
           return fresh;
-        }), Math.max(0, deadline - Date.now())));
-        // Its OWN managed sections back (its peers, data sources, operator,
-        // memory rules): the master's came along in the pushed file and stood
-        // until the child's next rebuild (2026-09-28). Best-effort, off the reply.
-        if (pushedTo.runtimeRef && pushedTo.state === 'RUNNING') void syncDocsHeld(pushedTo);
-        trace(child.id)('definition.pushed', { from: master.id });
-        return { id: child.id, name: child.name, ok: true };
-      } catch (err) {
-        // 200: a too-long description's reason (146) and renderedTooBig's were cut mid-word at 120 (HB-0309).
-        return { id: child.id, name: child.name, ok: false, error: String((err as Error).message ?? err).slice(0, 200) };
-      }
+        }), Math.max(0, deadline - Date.now()));
+      } finally { working.release(); }
+      // Its OWN managed sections back (its peers, data sources, operator,
+      // memory rules): the master's came along in the pushed file and stood
+      // until the child's next rebuild (2026-09-28). Best-effort, off the reply.
+      if (pushedTo.runtimeRef && pushedTo.state === 'RUNNING') void syncDocsHeld(pushedTo);
+      trace(child.id)('definition.pushed', { from: master.id });
+      return { id: child.id, name: child.name, ok: true };
     }));
-    const results = settled.map((r, i): Pushed => (r.status === 'fulfilled'
-      ? r.value
-      : { id: children[i]!.id, name: children[i]!.name, ok: false, error: String((r.reason as Error)?.message ?? r.reason).slice(0, 200) }));
-    return said({ pushed: results.filter((r) => r.ok).length, results });
+    const report = () => {
+      if (agentOwnerId(store, master.id) !== ownerId) return refused(404, 'Not found');
+      const results = settled.map((r, i): Pushed => {
+        const { id, name } = children[i]!;
+        // A sibling can keep the whole answer waiting after this child finishes.
+        if (agentOwnerId(store, id) !== ownerId) {
+          return { id, name, ok: false, error: 'Not found' };
+        }
+        return r.status === 'fulfilled' ? r.value
+          : { id, name, ok: false, error: String((r.reason as Error)?.message ?? r.reason).slice(0, 200) };
+      });
+      return said({ pushed: results.filter((r) => r.ok).length, results });
+    };
+    return store.transact(report);
   };
 
   return { push };

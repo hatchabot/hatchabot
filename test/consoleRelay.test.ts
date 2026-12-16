@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { request, type ClientRequest } from 'node:http';
 import type { FastifyReply } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import { consoleRedirect, consoleRelayType, decodeConsoleSettings, readConsoleSettings } from '../src/api/console/consoleRelay.js';
+import { consoleRedirect, consoleRelayType, consoleRelayBody, decodeConsoleSettings, readConsoleSettings } from '../src/api/console/consoleRelay.js';
 
 vi.mock('node:http', async importOriginal => {
   const http = await importOriginal<typeof import('node:http')>();
@@ -20,6 +20,25 @@ describe('the HTTP relay supplies one browser MIME type', () => {
     [undefined, 'application/octet-stream'],
   ] as const)('canonicalizes %j to %s', (header, expected) => {
     expect(consoleRelayType(header)).toBe(expected);
+  });
+});
+
+describe('console HTTP diagnostics', () => {
+  const identity = ['owner-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@');
+  it.each([undefined, 'gzip', 'br'])('masks the diagnostic and keeps its refusal status (%s)', async encoding => {
+    const json = Buffer.from(JSON.stringify({ message: 'refused ' + identity }).replace('@', '\\u0040'));
+    const body = encoding === 'gzip' ? gzipSync(json) : encoding === 'br' ? brotliCompressSync(json) : json;
+    const response = { status: 403, headers: { 'content-type': 'application/problem+json', 'content-encoding': encoding }, body };
+    const safe = await consoleRelayBody(response);
+    expect(safe.body.toString()).toBe('{"message":"refused <redacted>"}');
+    expect(safe.status).toBe(403);
+    expect(safe.headers['content-encoding']).toBeUndefined();
+  });
+
+  it('keeps successful binary media byte for byte', async () => {
+    const body = Buffer.concat([Buffer.from([0, 128, 255]), Buffer.from(identity)]);
+    const response = { status: 200, headers: { 'content-type': 'audio/wav' }, body };
+    expect(await consoleRelayBody(response)).toBe(response);
   });
 });
 

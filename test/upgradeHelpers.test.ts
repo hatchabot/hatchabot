@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { hangingStep, scriptEnv } from './helpers/scriptEnv.js';
+import { hangingStep, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 
 /**
  * scripts/upgrade-helpers.sh: the helpers upgrade.sh and deploy-release.sh
@@ -19,8 +18,8 @@ import { hangingStep, scriptEnv } from './helpers/scriptEnv.js';
  */
 vi.setConfig({ testTimeout: 60_000 });
 
-const REAL_GIT = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-const BASH = spawnSync('sh', ['-c', 'command -v bash'], { encoding: 'utf8' }).stdout.trim();
+const REAL_GIT = systemTool('git');
+const BASH = systemTool('bash');
 const LIB = readFileSync('scripts/upgrade-helpers.sh', 'utf8');
 /** scripts/service-env.sh, read with it by its own id (HB-1634). */
 const SVC = readFileSync('scripts/service-env.sh', 'utf8');
@@ -66,14 +65,14 @@ type Files = Record<string, string | null>;
  * checked out serves (deploy-release.sh's serving check).
  */
 function world(tags: Array<[string, Files]>) {
-  const root = mkdtempSync(join(tmpdir(), 'hb-helpers-')); dirs.push(root);
+  const root = readerHome('hb-helpers-'); dirs.push(root);
   const home = join(root, 'home'), bin = join(root, 'bin'), tmp = join(root, 'tmp');
   for (const d of [home, bin, tmp]) mkdirSync(d, { recursive: true });
   const log = join(root, 'calls.log');
-  writeFileSync(join(bin, 'systemctl'), `#!/usr/bin/env bash\necho "systemctl $*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
-  writeFileSync(join(bin, 'npm'), `#!/usr/bin/env bash\necho "npm $*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'systemctl'), `#!/usr/bin/env bash\necho "systemctl $*" >> ${shellWord(log)}\nexit 0\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'npm'), `#!/usr/bin/env bash\necho "npm $*" >> ${shellWord(log)}\nexit 0\n`, { mode: 0o755 });
   writeFileSync(join(bin, 'curl'), '#!/usr/bin/env bash\nv="$(sed -n \'s/.*"version":"\\([^"]*\\)".*/\\1/p\' package.json)"\necho "<script>window.HATCHABOT_VERSION=\\"$v\\"</script>"\n', { mode: 0o755 });
-  writeFileSync(join(bin, 'fake-restart'), `#!/usr/bin/env bash\necho restart >> ${JSON.stringify(log)}\nexit "\${FAKE_RESTART_RC:-0}"\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'fake-restart'), `#!/usr/bin/env bash\necho restart >> ${shellWord(log)}\nexit "\${FAKE_RESTART_RC:-0}"\n`, { mode: 0o755 });
   symlinkSync(process.execPath, join(bin, 'node'));
   const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp });
   const git = (cwd: string, ...args: string[]) => execFileSync(REAL_GIT, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env }).trim();
@@ -102,7 +101,7 @@ function world(tags: Array<[string, Files]>) {
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
   /** upgrade.sh of the release checked out, as the channel timer and `hatchabot upgrade` run it. */
   const upgrade = (extra: Record<string, string> = {}, args = ['stable'], from?: { cwd: string; script: string }) => spawnSync('bash', [from?.script ?? join(prod, 'scripts', 'upgrade.sh'), ...args], {
-    cwd: from?.cwd, encoding: 'utf8', env: { ...env, HATCHABOT_RESTART_CMD: join(bin, 'fake-restart'), HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', ...extra },
+    cwd: from?.cwd, encoding: 'utf8', env: { ...env, HATCHABOT_RESTART_CMD: 'fake-restart', HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_INSTALL_CMD: 'true', ...extra },
   });
   return { root, home, bin, tmp, env, git, src, prod, state, at, calls, upgrade };
 }
@@ -251,7 +250,7 @@ describe('deploy-release.sh reads its helpers as every release\'s timer runs it 
     writeFileSync(copy, w.git(w.prod, 'show', 'v1.1.0:scripts/deploy-release.sh') + '\n');
     const started = join(w.root, 'started');
     writeFileSync(join(w.bin, 'hanging-step'), hangingStep(started), { mode: 0o755 });
-    const p = spawn('bash', [copy, 'v1.1.0'], { detached: true, stdio: 'ignore', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod, HATCHABOT_INSTALL_CMD: join(w.bin, 'hanging-step') } });
+    const p = spawn('bash', [copy, 'v1.1.0'], { detached: true, stdio: 'ignore', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod, HATCHABOT_INSTALL_CMD: 'hanging-step' } });
     await new Promise<void>((resolve, reject) => {
       const t0 = Date.now();
       const poll = setInterval(() => {
@@ -345,7 +344,7 @@ describe('upgrade.sh puts its helpers in the temporary copy it runs from (HB-063
   });
 
   it('a bundle install with no file beside it stops the same way; a copy run without its helpers too', () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-helpers-bundle-')); dirs.push(root);
+    const root = readerHome('hb-helpers-bundle-'); dirs.push(root);
     const home = join(root, 'home'), tmp = join(root, 'tmp'), bin = join(root, 'bin'), app = join(root, 'hatchabot');
     for (const d of [home, tmp, bin, join(app, 'scripts')]) mkdirSync(d, { recursive: true });
     writeFileSync(join(bin, 'curl'), '#!/usr/bin/env bash\necho "curl: no network in a test" >&2\nexit 7\n', { mode: 0o755 });

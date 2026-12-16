@@ -1,13 +1,13 @@
 import type { AppShutdown } from '../../util/appShutdown.js';
-import { buildRecommendations, inRecommended } from '../../orchestrator/usage/recommendations.js';
+import { buildRecommendations, inRecommended, type InRecommendedStore, type RecommendationsStore } from '../../orchestrator/usage/recommendations.js';
 import { publicReplayHeaders } from '../trust.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Store } from '../../store/store.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import { quoteOutput } from '../../ops/notify.js';
 import { Broker } from '../../mgmt/broker.js';
-import type { PendingConfirm } from '../../mgmt/pendingStore.js';
-import type { MgmtCards } from '../../orchestrator/ops/mgmtCards.js';
+import { FilingRefused, type PendingConfirm } from '../../mgmt/pendingStore.js';
+import { OPEN_CARDS_CAP, RefiledMeanwhile, type MgmtCards } from '../../orchestrator/ops/mgmtCards.js';
 import { HttpApiClient, type Requester } from '../../mgmt/apiClient.js';
 import { toolDef } from '../../mgmt/tools.js';
 import { safeEqual } from '../../util/safeEqual.js';
@@ -15,8 +15,9 @@ import { internalHeaders, ownerIdOf } from '../principal.js';
 import { OpsAuthError, type OpsHandlers } from '../../ops/opsServer.js';
 import { makeOpsWeb, type OpsWebDeps } from '../../ops/opsWeb.js';
 import { opsDoorTools } from '../../ops/opsTools.js';
+import { noteToolsListed, type NoteListedStore } from '../../orchestrator/ops/opsToolsRefresh.js';
 import { SEARCH_KEY_REF } from '../../orchestrator/settings/fleetKeys.js';
-import { voiceNetworkHosts } from '../../orchestrator/voice/voiceNetwork.js';
+import { voiceNetworkHosts, type VoiceNetworkStore } from '../../orchestrator/voice/voiceNetwork.js';
 import { keyedLock } from '../../util/queues.js';
 
 /**
@@ -45,10 +46,27 @@ interface Confirmer {
   setProposal: (id: string | undefined) => void;
 }
 
+/**
+ * What the cards routes read of the store: a card and an owner's cards, and
+ * what Recommended (buildRecommendations) and whether a card can show there
+ * (inRecommended) read; nothing else (test/mgmtChatStore.test.ts, HB-1762).
+ */
+export type MgmtChatStore = Pick<Store, 'getMgmtProposal' | 'listMgmtProposals'> & RecommendationsStore & InRecommendedStore;
+
+/**
+ * What the management agents' door reads of the store: the live manager a
+ * key belongs to, its AI source and chat apps, the hosts its Talk grant
+ * admits (voiceNetworkHosts, which may write a grant again bound as grants
+ * are now), the note of its tools list (noteToolsListed), and the doormen's
+ * keys; nothing else (test/mgmtChatStore.test.ts, HB-1762).
+ */
+export type OpsDoorStore = Pick<Store, 'opsAgentForToken' | 'getAIProfile' | 'getChannelForAgent' | 'listDoormanKeys'>
+  & NoteListedStore & VoiceNetworkStore;
+
 export interface MgmtChatDeps {
   shutdown?: AppShutdown;
-  /** For what the routes read: a card, an owner's cards, their agents. */
-  store: Store;
+  /** For what the routes read: a card, an owner's cards, their agents (MgmtChatStore). */
+  store: MgmtChatStore;
   /** The cards and each change of one (orchestrator/ops/mgmtCards.ts, HB-1621). */
   cards: MgmtCards;
   /** Tell the owner's management agent what happened to a change it filed
@@ -61,8 +79,8 @@ export interface MgmtChatDeps {
 /** What the management agents' door answers with is built from (createOpsDoorHandlers). */
 export interface OpsDoorDeps {
   shutdown?: AppShutdown;
-  /** The agent a key belongs to, its owner's cards and agents, the doormen's keys. */
-  store: Store;
+  /** The agent a key belongs to, what its jail admits, the doormen's keys (OpsDoorStore). */
+  store: OpsDoorStore;
   /** The cards its changes are filed as (the same as the routes': routes.ts builds one). */
   cards: MgmtCards;
   secrets: SecretStore;
@@ -80,11 +98,6 @@ export interface OpsDoorDeps {
  *  is satisfied without pretending the web is Telegram. */
 const WEB_WHO = { chatId: 0, fromUserId: 0 };
 
-/** At most this many of an owner's cards wait at once: the door files no more, and File it again refuses. */
-const OPEN_PROPOSALS_CAP = 20;
-const openProposals = (store: Store, ownerId: string): number =>
-  store.listMgmtProposals<PendingConfirm>(ownerId, Date.now()).filter((p) => p.status === 'pending').length;
-
 
 export { interruptedConfirmsNote } from '../../orchestrator/ops/mgmtCards.js';
 
@@ -99,7 +112,7 @@ export { interruptedConfirmsNote } from '../../orchestrator/ops/mgmtCards.js';
 export function createOpsDoorHandlers(app: FastifyInstance, deps: OpsDoorDeps): OpsHandlers {
   const { store, secrets } = deps;
   const pendingStore = deps.cards.pending;
-  const TOO_MANY_OPEN = `There are already ${OPEN_PROPOSALS_CAP} proposals waiting for the owner. Ask them to confirm or cancel some first.`;
+  const TOO_MANY_OPEN = `There are already ${OPEN_CARDS_CAP} proposals waiting for the owner. Ask them to confirm or cancel some first.`;
   const opsWeb = makeOpsWeb({ braveKey: () => secrets.get(SEARCH_KEY_REF).catch(() => undefined), ...deps.opsWeb });
   const opsBrokers = new Map<string, Broker>();
   const opsBrokerFor = (ownerId: string): Broker => {
@@ -123,7 +136,10 @@ export function createOpsDoorHandlers(app: FastifyInstance, deps: OpsDoorDeps): 
         audit: (event, detail) => app.log.info({ ...detail, via: 'ops-agent' }, event),
         // Counted again as the card is filed: two calls that each saw 19
         // waiting both filed theirs once their agents were resolved (HB-0942).
-        admit: (who) => (openProposals(store, who.ownerId) >= OPEN_PROPOSALS_CAP ? TOO_MANY_OPEN : undefined),
+        // The filing itself counts too, in its insert (HB-1762): another
+        // process's card filed after this count is counted there.
+        admit: (who) => (deps.cards.waiting(who.ownerId) >= OPEN_CARDS_CAP ? TOO_MANY_OPEN : undefined),
+        full: TOO_MANY_OPEN,
       });
       b.setMode(true);
       opsBrokers.set(ownerId, b);
@@ -143,13 +159,15 @@ export function createOpsDoorHandlers(app: FastifyInstance, deps: OpsDoorDeps): 
       case 'ping':
         return ok({});
       case 'tools/list':
+        // Written down: a start can tell a manager that asked while no door was up (HB-1721).
+        noteToolsListed(store, agent.id);
         // Change tools take one extra argument, the agent's reason (opsTools.ts).
         return ok({ tools: opsDoorTools() });
       case 'tools/call': {
         const name = String(m.params?.name ?? '');
         const text = (t: string, isError = false) => ok({ content: [{ type: 'text', text: t }], isError });
         // Before anything is resolved, so a full list costs nothing; the broker counts again as it files (admit).
-        if (toolDef(name)?.tier === 'mutate' && openProposals(store, agent.ownerId) >= OPEN_PROPOSALS_CAP) return text(TOO_MANY_OPEN, true);
+        if (toolDef(name)?.tier === 'mutate' && deps.cards.waiting(agent.ownerId) >= OPEN_CARDS_CAP) return text(TOO_MANY_OPEN, true);
         const { why, ...args } = (m.params?.arguments ?? {}) as Record<string, unknown>;
         if (name === 'web_search' || name === 'read_result') {
           const out = await opsWeb(agent.ownerId, name, args).catch((e) => ({ text: `Error: ${String((e as Error).message ?? e)}`, isError: true }));
@@ -335,7 +353,12 @@ export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void
         error: out.reason === 'expired' ? 'That card expired — ask again.' : out.reason === 'missing' ? 'No such proposal.' : 'Already handled.',
       });
     }
-    cards.recordOutcome(id, out.text);
+    // Over the answer this claim wrote only: a card marked or answered elsewhere meanwhile keeps what it says (HB-1762).
+    // Kept, it is another process's start that marked this live confirm Interrupted: the log says
+    // so, beside the broker's mgmt.confirmed / mgmt.failed line with the real result (HB-1762 review).
+    if (!cards.recordOutcome(id, out.rec.status, out.text)) {
+      app.log.warn({ id, ownerId, status: out.rec.status }, 'proposals.outcome_kept');
+    }
     // A card the management agent filed: tell it how it went, in its own chat.
     // Confirming used to be silent there — the owner had to ask it later what
     // had happened (2026-09-19). Only its own cards, so a change the owner made
@@ -415,14 +438,30 @@ export function registerMgmtChat(app: FastifyInstance, deps: MgmtChatDeps): void
     const old = store.getMgmtProposal<PendingConfirm>(req.params.id);
     if (!old || old.ownerId !== ownerId) return reply.code(404).send({ error: 'No such proposal.' });
     if (old.status !== 'confirmed' || !old.interrupted) return reply.code(409).send({ error: 'Only a change a restart cut off can be filed again.' });
-    if (old.refiledAs) {
-      const card = store.getMgmtProposal<PendingConfirm>(old.refiledAs);
+    // Filed again already: where its card is, or that it waits no more.
+    const refiledAlready = (refiledAs: string | undefined) => {
+      const card = refiledAs ? store.getMgmtProposal<PendingConfirm>(refiledAs) : undefined;
       const waits = card?.status === 'pending' && card.expiresAtMs > Date.now();
       return reply.code(409).send({ error: waits ? `It was filed again already: its card is ${PLACE_WORDS[cardPlace(req, ownerId, card)]}.` : 'It was filed again already, and that card is not waiting any more.' });
+    };
+    if (old.refiledAs) return refiledAlready(old.refiledAs);
+    const full = `There are already ${OPEN_CARDS_CAP} changes waiting for you. Confirm or cancel some first.`;
+    if (cards.waiting(ownerId) >= OPEN_CARDS_CAP) return reply.code(409).send({ error: full });
+    // The new card, the old one marked and the guard's ledger moved, in one transaction; the new card only while
+    // the list has room, counted in its insert (another process's card filed after the look above is counted, HB-1762).
+    // Another Hatchabot process on this data folder that filed it again after the look above is answered as that look would have been (HB-1765).
+    let fresh: PendingConfirm;
+    try { fresh = cards.refile(ownerId, old); }
+    catch (err) {
+      if (err instanceof FilingRefused) return reply.code(409).send({ error: full });
+      if (err instanceof RefiledMeanwhile) {
+        // Gone (swept or its account deleted) is the first look's answer; filed again is the other's card.
+        const now = store.getMgmtProposal<PendingConfirm>(old.id);
+        if (!now || now.ownerId !== ownerId) return reply.code(404).send({ error: 'No such proposal.' });
+        if (now.refiledAs) return refiledAlready(now.refiledAs);
+      }
+      throw err;
     }
-    if (openProposals(store, ownerId) >= OPEN_PROPOSALS_CAP) return reply.code(409).send({ error: `There are already ${OPEN_PROPOSALS_CAP} changes waiting for you. Confirm or cancel some first.` });
-    // The new card, the old one marked and the guard's ledger moved, in one transaction.
-    const fresh = cards.refile(ownerId, old);
     return { confirmId: fresh.id, summary: fresh.summary.split('\n')[0], where: cardPlace(req, ownerId, fresh) };
   });
   app.post<{ Params: { id: string; verb: string } }>('/v1/proposals/:id/:verb', async (req, reply) => {

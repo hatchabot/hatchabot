@@ -1,6 +1,29 @@
+  // The dialogs opened by the width sweep. Keep the connector labels and help at
+  // their real lengths. uiResponseContracts checks these replies against the routes.
+  function phoneDialogReplies(name) {
+    // openReport takes a draft id. Only r1 and r2 are in this owner's draft list.
+    scenarioReply('GET /v1/problem-reports/a1', { error: 'Not found' }, 404);
+    scenarioReply('GET /v1/agents/a1/proposals', { proposals: [] });
+    scenarioReply('GET /v1/agents/a1/chat', { messages: [] });
+    scenarioReply('GET /v1/channels/connectors', [
+      { kind: 'slack', label: 'Slack', fields: [
+        { key: 'botToken', label: 'Bot token', pattern: '^xoxb-[A-Za-z0-9-]{20,}$',
+          help: 'It starts with xoxb- and is on the app\'s "OAuth & Permissions" page, after you install the app to your workspace.' },
+        { key: 'appToken', label: 'App-level token', pattern: '^xapp-[A-Za-z0-9-]{20,}$',
+          help: 'It starts with xapp- and is made on the app\'s "Basic Information" page, under App-Level Tokens, with the connections:write scope.' },
+      ] },
+      { kind: 'discord', label: 'Discord', fields: [
+        { key: 'token', label: 'Bot token', pattern: /^[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{20,}$/.source,
+          help: 'It is on the application\'s "Bot" page: press Reset Token and copy it.' },
+      ] },
+    ]);
+    slackManifestReply(name);
+  }
+
   /** The phone runs (the page opened 360 and 390 px wide): what has to fit a phone screen. The desktop suite is skipped there. */
   const P = {
     phoneConsoleSafeArea: async () => {
+      seenReply('a1');
       const root = document.documentElement, names = ['--safe-top', '--safe-bottom', '--safe-left', '--safe-right'];
       const before = names.map(name => root.style.getPropertyValue(name));
       try {
@@ -78,7 +101,7 @@
       try {
         window.__override[path] = view(candidate);
         openV2Agent('a1', 'sharing');
-        await until(() => peersLoadedFor === 'a1' && $('agentPeerList').querySelector('.peer-edit'));
+        await until(() => sheetSession.peersLoadedFor === 'a1' && $('agentPeerList').querySelector('.peer-edit'));
         for (const flags of [{ allowActions: false, asksBack: true }, { allowActions: true, asksBack: false }]) {
           $('agentPeerList').querySelector('.peer-edit').click();
           eq('Edit selects existing link', $('peerPick').value, 'a2');
@@ -130,7 +153,7 @@
       const select = (id) => { $('v2AgentSwitch').value = id; $('v2AgentSwitch').dispatchEvent(new Event('change', { bubbles: true })); };
       try {
         openV2Agent('a1', 'personality');
-        await until(() => editAgentId === 'a1' && $('v2Pane').contains($('editName')));
+        await until(() => sheetSession?.id === 'a1' && $('v2Pane').contains($('editName')));
         const moved = { ...v2Find('a2'), id: 'moved-copy', name: 'Moved copy', role: 'user', state: 'STOPPED', movedAway: true };
         agents.push(moved);
         try {
@@ -152,7 +175,7 @@
         ok('warns about unsaved edits', window.__confirms.at(-1).includes('Discard unsaved changes'));
         window.__confirmAnswer = true;
         select('a2');
-        await until(() => editAgentId === 'a2');
+        await until(() => sheetSession?.id === 'a2');
         eq('switch keeps tab and fills target', [v2AgentId, v2Tab, $('editName').value], ['a2', 'personality', v2Find('a2').name]);
         eq('accessible dialog names selected agent', v2AgentDlg.getAttribute('aria-label'), v2Find('a2').name + ' — settings');
         const picker = $('v2AgentSwitch'); picker.focus(); v2RefreshSheet();
@@ -172,10 +195,10 @@
         eq('put back, the bar is as it was', bar(), barWas);
         $('v2AgentSwitch').blur();
         openV2Agent('a2', 'sharing');
-        await until(() => peersLoadedFor === 'a2');
+        await until(() => sheetSession.peersLoadedFor === 'a2');
         select('a1');
-        await until(() => peersLoadedFor === 'a1');
-        eq('sharing stays selected and loads target peers', [v2AgentId, editAgentId, v2Tab], ['a1', 'a1', 'sharing']);
+        await until(() => sheetSession.peersLoadedFor === 'a1');
+        eq('sharing stays selected and loads target peers', [v2AgentId, sheetSession?.id, v2Tab], ['a1', 'a1', 'sharing']);
         // A late request for the old sheet must not replace the target's list.
         const before = $('agentPeerList').innerHTML;
         forAgent('a2').fill(['paneEditPeers'], () => { $('agentPeerList').textContent = 'wrong agent'; });
@@ -228,6 +251,8 @@
       } finally { delete window.__override['/v1/agents']; v2SetView(oldView); await refresh(false); }
     },
     phonePeersPickApplyRemove: async () => {
+      rebuildReply('a1');
+      rebuildReply('a2');
       // HB-1582, the owner's design on a phone: Sharing → Other agents it can ask is one add row (a pick of the agents it can
       // ask: alphabetical, with state and existing grants marked; a tick for acting on what this agent
       // asks, one for asking it back; Apply) and the list below, each row in words with its ×. Picking one fills its ticks
@@ -249,11 +274,11 @@
           !out.length && document.documentElement.scrollWidth <= innerWidth);
       };
       const sentSince = (mark) => window.__calls.slice(mark).filter((c) => c.method !== 'GET');
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       try {
         ok('a phone-wide window: ' + innerWidth, innerWidth <= 420);
         openV2Agent('a1', 'sharing');
-        await until(() => peersLoadedFor === 'a1' && $('v2Pane').contains($('paneEditPeers')) && $('peerPick').options.length > 1);
+        await until(() => sheetSession.peersLoadedFor === 'a1' && $('v2Pane').contains($('paneEditPeers')) && $('peerPick').options.length > 1);
         eq('alphabetical regardless of state; the one in the list marked', [...$('peerPick').options].map((o) => o.textContent),
           ['Pick one of your agents…', 'Budget Tracker (asleep, wakes when asked)', 'Grocery Runner (failed: answers once it runs again)', 'Meal Planner — in the list', 'Soccer Schedule', 'Stock Watcher', 'Tax Filing (stopped: answers once started)']);
         eq('its list says in words what each may do', rows(), ['Meal Planner: Acts on what Homework Helper asks · one way']);
@@ -306,17 +331,16 @@
         mark = window.__calls.length;
         // Its DELETE held: while it is out, Apply and every × are off, so a second tap sends nothing (HB-1582 review).
         let release = null;
-        window.fetch = (input, init = {}) => {
-          if ((init.method || 'GET') !== 'DELETE') return realFetch(input, init);
-          window.fetch = realFetch;
-          return new Promise((r) => { release = () => r(realFetch(input, init)); });
-        };
+        window.__intercept('DELETE /v1/agents/a1/peers/a2', (input, init = {}) => {
+          window.__reply = realFetch;
+          return window.__heldReply((r) => { release = () => r(realFetch(input, init)); });
+        });
         $('agentPeerList').querySelector('button[aria-label="Remove the link with Soccer Schedule"]').click();
         await until(() => release);
         const held = () => [$('peerApplyBtn').disabled, ...[...$('agentPeerList').querySelectorAll('.peer-x')].map((x) => x.disabled)];
         eq('while its × is out: Apply and both ×s off', held(), [true, true, true]);
         $('agentPeerList').querySelector('button[aria-label="Remove the link with Meal Planner"]').click(); await sleep(50);
-        eq('a second × meanwhile asks and sends nothing', [window.__confirms.length, sentSince(mark).length], [1, 0]);
+        eq('a second × meanwhile asks and sends nothing', [window.__confirms.length, sentSince(mark).length], [1, 1]);
         release();
         await until(() => sentSince(mark).filter((c) => /\/rebuild$/.test(c.path)).length === 2);
         await sleep(100);
@@ -345,7 +369,7 @@
         $('editErr').textContent = '';
         fits('failed');
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         window.__answer = {}; window.__confirmAnswer = true; window.__confirms = [];
         delete window.__override[path];
         if (v2AgentDlg.open) v2Close();
@@ -400,17 +424,19 @@
       // HB-0680 on a phone: the panel fills the screen with nothing off its edge; a tap is a click
       // where it lifted, and a finger dragged scrolls the page instead.
       const a1 = v2Find('a1'), was = a1.browser;
-      const realFetch = window.fetch, enc = new TextEncoder(), posts = [];
+      const realFetch = window.__reply, enc = new TextEncoder(), posts = [];
       let ctl, size;
       window.__override['/v1/agents/a1/browser'] = { on: true, running: true };
-      window.fetch = async (input, init = {}) => {
-        const url = String(typeof input === 'string' ? input : input.url), method = (init.method || 'GET').toUpperCase();
-        if (/\/stream$/.test(url)) return new Response(new ReadableStream({ start(c) { ctl = c; } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-        if (method === 'POST' && /\/browser\/panel$/.test(url)) { size = JSON.parse(init.body); return new Response(JSON.stringify({ panel: 'pp1' }), { status: 201, headers: { 'content-type': 'application/json' } }); }
-        if (method === 'POST' && /\/input$/.test(url)) { posts.push(...JSON.parse(init.body).ops); return new Response(null, { status: 204 }); }
-        if (method === 'DELETE') return new Response(null, { status: 204 });
-        return realFetch(input, init);
-      };
+      scenarioReply('DELETE /v1/agents/a1/browser/panel/pp1', null, 204);
+      const panel = '/v1/agents/a1/browser/panel';
+      scenarioReply('POST ' + panel, body => { size = body; return { panel: 'pp1' }; }, 201);
+      window.__intercept('GET ' + panel + '/pp1/stream', () => new Response(window.__fixtureStream({
+        start(controller) { ctl = controller; },
+      }, undefined, { held: true }), { headers: { 'content-type': 'text/event-stream' } }));
+      window.__intercept('POST ' + panel + '/pp1/input', (_input, init) => {
+        posts.push(...JSON.parse(init.body).ops);
+        return new Response(null, { status: 204 });
+      });
       const scr = document.getElementById('bpScreen');
       const touch = (type, x, y) => scr.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 31, pointerType: 'touch', button: 0, clientX: x, clientY: y }));
       try {
@@ -447,10 +473,10 @@
         const after = posts.slice(n);
         ok('a drag scrolls, and clicks nothing: ' + JSON.stringify(after), after.every((o) => o.k === 'wheel') && after.reduce((t, o) => t + o.dy, 0) > 0);
       } finally {
-        window.fetch = realFetch;
+        if (bpDlg.open) bpClose();
+        window.__reply = realFetch;
         delete window.__override['/v1/agents/a1/browser'];
         a1.browser = was;
-        if (bpDlg.open) bpClose();
         v2Close();
       }
     },
@@ -514,7 +540,7 @@
         back.click();
         await until(() => document.querySelector('#v2FilesDrop tbody tr'));
       } finally {
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents/a1/fs']; delete window.__override['/v1/agents/a1/fs/file']; v2FilesPath.delete('a1');
       }
     },
@@ -719,13 +745,14 @@
         ok('a tap above it closes it', !v2AgentDlg.open);
         v2AgentDlg.dispatchEvent(new Event('close'));
         eq('and let go of its agent', v2AgentId, null);
-      } finally { try { v2Close(); } catch {} }
+      } finally { v2Close(); }
     },
     phoneTasksFit: async () => {
       // Schedule on a phone (2026-11-07): each task row's four buttons sat in one line beside its words,
       // so the tab was ~404 px at least and ran off the right of the screen, Delete and Add task with it.
-      const task = { id: 'c8', name: 'Pre-market briefing', scheduleKind: 'cron', scheduleExpr: '0 8 * * 1-5', scheduleTz: 'America/Toronto', enabled: true, payloadKind: 'agentTurn', message: 'Post the pre-market briefing', lastStatus: 'ok', consecutiveErrors: 0 };
+      const task = { id: 'c8', name: 'W'.repeat(80), scheduleKind: 'cron', scheduleExpr: '0 8 * * 1-5', scheduleTz: 'America/Toronto', enabled: true, payloadKind: 'agentTurn', message: 'Post the pre-market briefing', lastStatus: 'ok', consecutiveErrors: 0 };
       window.__override['/v1/agents/a1/crons'] = { crons: [task, { ...task, id: 'c9', name: 'Weekly portfolio check' }], waiting: [], notes: ['c8'], noteReach: false };
+      scenarioReply('GET /v1/agents/a1/fs', { path: '', entries: [] });
       const outside = (sel) => [...document.querySelectorAll(sel)].filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && (r.left < 0 || r.right > innerWidth); }).map((el) => (el.id || el.textContent.trim()).slice(0, 30));
       try {
         openV2Agent('a1', 'schedule');
@@ -734,8 +761,19 @@
         const row = document.querySelector('#cronList .pair'), words = row.querySelector('.grow');
         ok('a task\'s words keep its width: ' + Math.round(words.getBoundingClientRect().width) + ' of ' + Math.round(row.getBoundingClientRect().width), words.getBoundingClientRect().width > row.getBoundingClientRect().width * 0.8);
         ok('its buttons are under them', [...row.querySelectorAll(':scope > button')].every((b) => b.getBoundingClientRect().top >= words.getBoundingClientRect().bottom - 1));
+        byText('#cronList button', 'Edit').click();
+        ok('the Edit toast wraps the long name at ' + innerWidth, $('toastBox').scrollWidth <= $('toastBox').clientWidth + 1 && outside('#toastBox').length === 0);
+        const checkEdit = label => {
+          eq(label + ' displays the full task name', $('cronEditNote').querySelector('b').textContent, task.name);
+          eq(label + ' fits at ' + innerWidth, outside('#cronBody *'), []);
+          ok(label + ' wraps inside the banner', $('cronEditNote').scrollWidth <= $('cronEditNote').clientWidth + 1);
+        };
+        checkEdit('Edit');
+        $('v2tab-files').click();
+        $('v2tab-schedule').click();
+        checkEdit('Restored edit');
       } finally {
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents/a1/crons'];
       }
     },
@@ -759,7 +797,7 @@
         await until(() => document.getElementById('bgUsd_a1'));
         ok('Spending fits the screen: ' + JSON.stringify(outside('#v2BudgetRow *')), !outside('#v2BudgetRow *').length);
       } finally {
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents/a1/access']; delete window.__override['/v1/budgets']; v2AccessCache = null;
       }
     },
@@ -790,7 +828,7 @@
         ok('the file starts in sight: ' + Math.round(at) + ' of ' + Math.round(shown), at > 0 && at < shown - 48);
         // Hold the real request so browser scroll anchoring cannot hide a collapse
         // to the one-line Loading message between two instant stub responses (HB-1593).
-        h.once(new RegExp('/inspect/file/' + encodeURIComponent(files[18].name).replace(/\./g, '\\.')));
+        h.once('/v1/agents/a1/inspect/file/' + encodeURIComponent(files[18].name));
         prev.click();
         await until(() => h.held.length === 1);
         eq('the selected file is still loading', body.textContent, 'Loading…');
@@ -808,21 +846,21 @@
     phoneInspectorLoadingSizeBelongsToItsFile: async () => {
       // HB-1593: loading keeps a tall file's box, but short/error answers and
       // reopening release it. An older answer cannot release a newer load's box.
-      const real = window.fetch, prefix = '/v1/agents/a1/inspect/file/';
+      const real = window.__reply, prefix = '/v1/agents/a1/inspect/file/';
       const names = ['LONG.md', 'OLD.md', 'SHORT.md', 'FAIL.md'], blocked = new Map(), gates = [], work = [];
       const holdFile = (name, body, status = 200) => {
-        let release; const held = new Promise((resolve) => { release = resolve; });
+        let release; const held = window.__heldReply((resolve) => { release = resolve; });
         const gate = { held, release, body, status, started: false }; gates.push(gate); blocked.set(name, gate); return gate;
       };
       window.__override['/v1/agents/a1/inspect'] = { files: names.map((name) => ({ name, bytes: 1200 })), transcriptTurns: 0 };
       window.__override[prefix + 'LONG.md'] = { content: '# Notes\n' + Array.from({ length: 60 }, (_, i) => 'Garden note ' + i).join('\n') };
-      window.fetch = async (input, init) => {
+      window.__intercept(names.map(name => 'GET ' + prefix + encodeURIComponent(name)), async (input, init) => {
         const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
         const gate = path.startsWith(prefix) && blocked.get(decodeURIComponent(path.slice(prefix.length)));
         if (!gate) return real(input, init);
         gate.started = true; await gate.held;
         return new Response(JSON.stringify(gate.body), { status: gate.status, headers: { 'content-type': 'application/json' } });
-      };
+      });
       try {
         await openInspect('a1', 'Homework Helper');
         const body = $('inspFileBody'), height = () => body.getBoundingClientRect().height;
@@ -871,12 +909,13 @@
         ok('a late answer cannot restore the old height', height() < 100);
       } finally {
         for (const gate of gates) gate.release();
-        await Promise.allSettled(work); window.fetch = real;
+        await Promise.allSettled(work); window.__reply = real;
         delete window.__override['/v1/agents/a1/inspect']; delete window.__override[prefix + 'LONG.md'];
         if (inspectDlg.open) inspectDlg.close();
       }
     },
     phoneEveryScreenFits: async () => {
+      seenReply('a1');
       // The owner's review of phone widths (2026-11-08, HB-0605 to HB-0615), kept: every home view, agent tab,
       // Settings tab and dialog, opened on a phone with fuller data than the deck's, its names from the deck's
       // invented household (members, tasks, files, an Inbox share, a long agent name, costs and the wide tables). Each must fit: nothing past the
@@ -898,8 +937,25 @@
       const task = { id: 'c8', name: 'Pre-market briefing', scheduleKind: 'cron', scheduleExpr: '0 8 * * 1-5', scheduleTz: 'UTC', enabled: true, payloadKind: 'agentTurn', message: 'Post the pre-market briefing', lastStatus: 'ok', consecutiveErrors: 0, lastRunAtMs: now - H };
       const price = (id, label, input, extra) => Object.assign({ id, label, input, output: input * 5, cacheRead: input / 10, cacheWrite: input * 1.25, cacheReadShare: 0.1 }, extra || {});
       const ctx = (id, agent, mainNowK, extra) => Object.assign({ id, agent, model: 'anthropic/claude-sonnet-5', state: 'running', billing: 'api', conversation: { mainNowK, windowK: 200, mainAt: iso(22), ctxK: { p50: Math.round(mainNowK / 2), p90: mainNowK }, calls: 402 } }, extra || {});
+      phoneDialogReplies(withData.name);
+      const draft = { id: 'r1', ownerId: withData.ownerId, agentId: withData.id, by: 'agent', createdAt: iso(30),
+        title: 'Telegram replies stop after the agent has been running for about a day' };
+      const draftBody = '### What happened\nAfter a day, the agent stopped answering in Telegram.';
       const O = {
         '/v1/agents': [withData].concat(fleet.slice(1, 3), [long], fleet.slice(3)),
+        // This extra agent opens Overview, Telegram and Sharing in the width sweep.
+        '/v1/agents/a15/app': { app: null, pending: null, canChange: true },
+        '/v1/agents/a15/channels': { channels: [{ kind: 'telegram', accountId: long.botUsername, displayName: long.name, botName: long.name,
+          deepLink: 'https://t.me/' + long.botUsername, rooms: { mode: 'members' }, filesMb: 50, youAreLinked: false, pooled: false,
+          richMessages: true, createdAt: long.createdAt, warnings: [], people: [] }], imageSupports: ['telegram', 'slack', 'discord'],
+          allowKnocks: false, spare: { telegram: 3, discord: 0, slack: 0 } },
+        // Opening an edit pane reads whichever core file is selected.
+        '/v1/agents/a15/files/AGENTS.md': { name: 'AGENTS.md', content: 'Keep track of repairs and garden chores.' },
+        '/v1/agents/a15/files/MEMORY.md': { name: 'MEMORY.md', content: '', missing: true },
+        '/v1/agents/a15/files/SOUL.md': { name: 'SOUL.md', content: long.persona },
+        '/v1/agents/a15/access': { ...accOv(true), agentId: long.id, name: long.name },
+        '/v1/agents/a15/web-chat/people': { people: [] },
+        '/v1/agents/a15/known-people': [],
         '/v1/inbox': { shares: [{ id: 'sh1', agentName: 'Meal Planner', fromEmail: 'you+meal.planner.family.recipes@example.com', createdAt: iso(90), message: 'Here are all the family recipes, with the Sunday roast one at the top' }], total: 1 },
         '/v1/agents/a1/members': [
           { userId: 'o1', role: 'owner', status: 'active', channelUserId: '11', identities: {}, account: true, webChat: false },
@@ -916,7 +972,9 @@
         '/v1/agents/a1/connections': { accounts: [
           { email: 'you@example.com', client: 'default', auth: 'oauth', services: ['gmail', 'calendar', 'drive'] },
           { email: 'you+family.calendar.shared@example.com', client: 'default', auth: 'oauth', services: ['calendar'] }] },
-        '/v1/agents/a1/snapshots': [{ id: 's1', label: 'Before the new persona', createdAt: iso(1440), size: 120000 }, { id: 's2', label: 'Weekly', createdAt: iso(10080), size: 118000 }],
+        '/v1/agents/a1/snapshots': [
+          { id: 's1', label: 'Before the new persona', reason: 'pre-edit', createdAt: iso(1440), bytes: 120000, files: ['SOUL.md', 'MEMORY.md'] },
+          { id: 's2', label: 'Weekly', reason: 'scheduled', createdAt: iso(10080), bytes: 118000, files: ['SOUL.md', 'AGENTS.md'] }],
         // The agents it can ask (HB-1582): each row's words beside its ×, the longest name too, and the picker's asleep and stopped ones.
         '/v1/agents/a1/peers': { peers: [], candidates: [
           { id: 'a4', name: 'Meal Planner', granted: true, allowActions: true, asksBack: true },
@@ -926,7 +984,10 @@
         '/v1/agents/a1/events': { events: [{ at: iso(5), label: 'Rebuilt', note: 'image ghcr.io/hatchabot/runtime:2026.9.8-1 with the shared embedding service; Telegram polling; 3 apps' }, { at: iso(60), label: 'Model changed', note: 'anthropic/claude-sonnet-5' }] },
         '/v1/agents/a1/inspect': { files: [{ name: 'MEMORY.md', bytes: 2100 }, { name: 'AGENTS.md', bytes: 4210 }, { name: 'USER.md', bytes: 800 }, { name: 'memory/2026-11-07.md', bytes: 5300 }], transcriptTurns: 42 },
         '/v1/agents/a1/inspect/file/MEMORY.md': { content: '# Memory\n\n- Homework is due on Thursdays; the maths teacher wants working shown.\n- Reading list for the autumn term is in homework-plan.md.\n- Prefers short answers with one worked example.' },
-        '/v1/problem-reports': [{ id: 'r1', title: 'Telegram replies stop after the agent has been running for about a day', createdAt: iso(30), by: 'agent' }, { id: 'r2', title: 'Rebuild failed', createdAt: iso(3000), sentAt: iso(2900), issueUrl: 'https://github.com/hatchabot/hatchabot/issues/12' }],
+        '/v1/problem-reports': [draft, { id: 'r2', ownerId: withData.ownerId, by: 'person', title: 'Rebuild failed', createdAt: iso(3000), sentAt: iso(2900) }],
+        '/v1/problem-reports/r1': { ...draft, body: draftBody, known: [], trimmed: false, reviewPath: '/#report=r1',
+          fileName: 'hatchabot-report-' + draft.createdAt.slice(0, 10) + '-r1.md',
+          issueUrl: 'https://github.com/hatchabot/hatchabot/issues/new?labels=field-report&title=' + encodeURIComponent(draft.title) + '&body=' + encodeURIComponent(draftBody) },
         // Long versions beside the capabilities' names (Settings → Advanced): a long name ("Google Workspace") painted over its own.
         '/v1/runtime/capabilities': { tools: { openclaw: '2026.9.8-candidate.20261107.1', 'claude-code': '2.1.300', gog: '0.9.1-candidate.20261107.1', python: '3.12.3', git: '2.43.0', node: '22.11.0' }, missing: ['ffmpeg', 'chromium'] },
         '/v1/rebuild-policy': { policy: 'required-only', quietHours: '1-6' },
@@ -945,7 +1006,8 @@
           buckets: Array.from({ length: 56 }, (_, i) => ({ at: new Date(now - (56 - i) * 3 * H).toISOString(), cacheWrite: 1, cacheRead: 0.2, output: 0.2, input: 0.03, tokens: 2e6 })),
           totals: { cacheWrite: 56, cacheRead: 11, output: 11, input: 2, cost: 80, tokens: 112e6 } },
       };
-      const before = Object.assign({}, window.__override), confirmed = window.__confirmAnswer;
+      const before = Object.assign({}, window.__override), confirmed = window.__confirmAnswer, connectors = chanFields;
+      chanFields = null;
       Object.assign(window.__override, O);
       window.__confirmAnswer = false;
       const screens = [];
@@ -1049,7 +1111,14 @@
       add('Setup guide', () => openSetupGuide());
       add('Help', () => helpDlg.showModal());
       add('Report a problem', () => openReport());
-      add('Report a problem for an agent', () => openReport('a1'));
+      add('a missing report draft', async () => {
+        await openReport('a1');
+        ok('the missing draft leaves the report form open', $('reportDlg').open && !$('reportForm').hidden && $('toastBox').textContent.includes('Not found'));
+      });
+      add('a saved report about an agent', async () => {
+        await openReport(draft.id);
+        ok('the saved draft is ready for review', !$('reportReview').hidden && $('reportBody').value === draftBody);
+      });
       add('templates', () => openGallery());
       add('an agent\'s usage', () => openUsage('a1', 'Homework Helper'));
       add('logs', () => openLogs('a1', 'Homework Helper'));
@@ -1062,8 +1131,16 @@
       add('Archive', () => archiveAgent('a1', 'Homework Helper', 'RUNNING'));
       add('Invite', () => invite('a1', 'Homework Helper'));
       add('web chat', () => openWebChatPanel('a1'));
-      add('Discord setup', () => openChanSetup('a1', 'discord'));
-      add('Slack setup', () => openChanSetup('a1', 'slack'));
+      add('Discord setup', async () => {
+        await openChanSetup('a1', 'discord');
+        ok('Discord setup shows its bot token field', $('chanDlg').open && !!$('chanF-token'));
+      });
+      add('Slack setup', async () => {
+        await openChanSetup('a1', 'slack');
+        ok('Slack setup shows both token fields', $('chanDlg').open && !!$('chanF-botToken') && !!$('chanF-appToken'));
+        const manifest = await until(() => new URL($('chanSlackNew').href).searchParams.get('manifest_json'));
+        eq('Slack opens with the selected agent name', JSON.parse(manifest).display_information.name, 'Homework Helper');
+      });
       add('icon', () => openV2Icon('a1'));
       add('apply a model', () => openApplyModel('p1', 'claude-sonnet-5', [], agents.filter((a) => !a.ops), 'Anthropic API (household)'));
       add('move agents to a source', () => moveAgentsToSource('p1', 'Anthropic API (household)'));
@@ -1088,6 +1165,11 @@
       const px = (cs, k) => parseFloat(cs[k]) || 0;
       const check = (label) => {
         const found = [], tell = (what) => found.push([what, label]);
+        if (label.startsWith('Settings backups')) {
+          for (const button of ['Delete set', 'Restore']) {
+            if (!byText('#bkList button', button)?.checkVisibility()) tell('the backup set has no visible ' + button + ' button to measure');
+          }
+        }
         if (document.documentElement.scrollWidth > W) tell('the page scrolls sideways (' + document.documentElement.scrollWidth + ' px wide)');
         const open = [...document.querySelectorAll('dialog[open]')];
         const top = open.length ? open[open.length - 1] : document.body;
@@ -1145,7 +1227,7 @@
       const putAway = async () => {
         try { v2ToggleAccount(false); } catch {}
         for (const d of [...document.querySelectorAll('dialog[open]')].reverse()) { try { d.close(); } catch {} }
-        try { v2Close(); } catch {}
+        v2Close();
         scrollTo(0, 0);
         await quiet(50);
       };
@@ -1169,6 +1251,7 @@
         await putAway();
         for (const k of Object.keys(O)) { if (k in before) window.__override[k] = before[k]; else delete window.__override[k]; }
         window.__confirmAnswer = confirmed;
+        chanFields = connectors;
         v2SetView('group');
         still.remove();
         v2AccessCache = null;

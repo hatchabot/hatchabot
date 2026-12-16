@@ -10,6 +10,7 @@ import { type RuntimeProvider, ProviderError } from '../../providers/provider.js
 import type { ChannelProvisioner } from '../../channels/channel.js';
 import { briefCause } from '../../domain/redact.js';
 import type { OperationRecorder } from '../coordination/operations.js';
+import type { JudgedImage } from '../coordination/judgedImage.js';
 import type { OpsDoor } from '../../ops/opsServer.js';
 
 export interface ProvisionDeps {
@@ -39,8 +40,23 @@ export interface ProvisionDeps {
    * summary is what survives the reset. Best-effort; never blocks the rebuild.
    */
   checkpointMemory?: boolean;
-  /** Called once the checkpoint turn is over (it may have failed): the caller frees its checkpoint slot for the next agent. */
-  afterCheckpoint?: () => void;
+  /** The queue owns cleanup until the checkpoint ends and gives its slot back early. */
+  checkpointTurn?: { checkpointSlot?: { release(): void } };
+  /**
+   * A rebuild's: may it run once it is up? Judged under the write lock in the
+   * transaction that says RUNNING (a budget's resume that queued it,
+   * HB-1763). False: its new container is stopped again and it is STOPPED;
+   * one that cannot be confirmed stopped is RUNNING, for the budget's next pass.
+   */
+  keepRunning?: () => boolean;
+  /**
+   * A rebuild's: the image a check judged it on (a source switch's, HB-1763):
+   * the tag, null for the fleet default, and the id it named then. The image
+   * it would be built on is read again just before its render; not that one,
+   * the agent's model is judged again on it, and one it cannot run there is a
+   * refusal at render (the agent kept as it was).
+   */
+  judgedImage?: JudgedImage;
   /**
    * The machine's embedding service (src/embedder), for agents switched to
    * it: bring it up, and mint this agent's key. Absent (a runner, a test):
@@ -67,6 +83,9 @@ export interface ProvisionDeps {
    */
   webOnlyIfNoBot?: boolean;
 }
+
+/** The image a check judged a rebuild on (ProvisionDeps.judgedImage): kept on the agent for its rebuild (coordination/judgedImage.ts, HB-1772). */
+export type { JudgedImage } from '../coordination/judgedImage.js';
 
 export const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 

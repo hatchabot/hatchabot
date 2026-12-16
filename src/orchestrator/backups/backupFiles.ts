@@ -1,3 +1,5 @@
+import { requireSettledClass } from '../coordination/classDetach.js';
+import { envSettings } from '../../config/envCatalog.js';
 import { serviceEnvironment } from '../../config/liveSettings.js';
 import { currentShutdown } from '../../util/appShutdown.js';
 /**
@@ -16,7 +18,7 @@ import { parseEnv } from 'node:util';
 import { defaultBackupsDir, defaultDbPath } from '../../envCompat.js';
 import { fileURLToPath } from 'node:url';
 import { isDiskFull, OneShotNotGoneError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, type RuntimeProvider } from '../../providers/provider.js';
-import { DEFAULT_PREFIX, dockerNames } from '../../domain/dockerNames.js';
+import { dockerNames } from '../../domain/dockerNames.js';
 import type { Store } from '../../store/store.js';
 import { moveCopyFolder } from '../../store/folderMark.js';
 import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
@@ -172,7 +174,7 @@ function safeStatSize(p: string): number {
  */
 export function listBackups(base = backupsDir(), opts: { others?: boolean; limit?: number } = {}): BackupSet[] {
   if (!existsSync(base)) return [];
-  const prefixes = [`${process.env.HATCHABOT_PREFIX || 'hatchabot'}-`, 'agentclaw-'];
+  const prefixes = [`${envSettings.prefix.read()}-`, 'agentclaw-'];
   const mark = ownerMark();
   const sets: BackupSet[] = [];
   // The names are dates (YYYY-MM-DD): sorted as text, newest first.
@@ -633,7 +635,7 @@ export class RestoreError extends Error {
  * by design, like the rest of the backup subsystem (the script, exportState,
  * importState); another kind of ref (a test's mock) is `<name>-vol`.
  */
-export function agentArchiveName(runtimeRef: string, prefix = process.env.HATCHABOT_PREFIX ?? DEFAULT_PREFIX): string {
+export function agentArchiveName(runtimeRef: string, prefix = envSettings.prefix.read()): string {
   const volume = runtimeRef.startsWith('docker://') ? dockerNames(runtimeRef, prefix).volume : `${runtimeRef.replace(/^\w+:\/\//, '')}-vol`;
   return `${volume}.tgz`;
 }
@@ -780,7 +782,7 @@ export interface RestoreDeps {
    * accounts detached or queued for removal come off, web chat and pins
    * follow. A restored volume needs it as much as a started one (B022).
    */
-  afterStart?: (agentId: string) => void;
+  afterStart: (agentId: string) => void;
   /** Who asked, for the operation's record. */
   requestedBy?: string;
   /** Told the operation's id once it begins (the route answers 202 with it). */
@@ -799,6 +801,7 @@ export async function restoreAgentFromBackup(
 
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new RestoreError('This agent has no runtime yet. Finish provisioning the agent, then retry the restore.', 'no_runtime');
+  requireSettledClass(store, agent);
   // FAILED too: a restore that could not be undone leaves the agent FAILED
   // (below), and restoring a backup again is how it gets its memory back.
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED' && agent.state !== 'FAILED') {
@@ -1102,7 +1105,7 @@ async function restartAfterRestore(deps: RestoreDeps, agentId: string, runtimeRe
     (deps.log ?? (() => {}))('restore.restart_failed', { agentId, error: String(startErr) });
     return startErr ?? new Error('start failed');
   }
-  deps.afterStart?.(agentId);
+  deps.afterStart(agentId);
   return undefined;
 }
 
@@ -1300,6 +1303,7 @@ export async function recoverBackupRestore(deps: RestoreDeps, opId: string, acti
   const p = row.params as { date?: string; wasRunning?: boolean; safetyFile?: string; appliedCuratedSkillsBefore?: string[] };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
   if (!agent?.runtimeRef) throw new RestoreError('The agent is gone.');
+  requireSettledClass(deps.store, agent);
   const date = String(p.date ?? '');
   const ref = agent.runtimeRef;
   if (backupRunning()) throw new RestoreError(BACKUP_UNDER_WAY.replace('nothing was changed', 'nothing was changed and it stays held'));

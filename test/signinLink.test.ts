@@ -1,4 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { adoptionWait } from './helpers/adoptionWait.js';
+import { envSettings } from '../src/config/envCatalog.js';
+import { clearLiveSettings, setLiveSetting } from '../src/config/liveSettings.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import Database from 'better-sqlite3';
 import { Writable } from 'node:stream';
@@ -76,9 +79,10 @@ async function accountsApp(opts: { ownerPassword?: boolean } = {}) {
   };
   const ownerId = await mk('owner@example.com', true, opts.ownerPassword === false ? undefined : pw('owner'));
   const memberId = await mk('member@example.com', false, pw('member'));
-  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: () => undefined });
+  const wait = adoptionWait(store);
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, onAuthenticated: wait.authenticated, cliToken: () => undefined });
   f.get('/v1/whoami', async (req) => principalOf(req));
-  return { f, store, ownerId, memberId, logs };
+  return { f, store, ownerId, memberId, logs, wait };
 }
 
 describe('a sign-in link (accounts mode)', () => {
@@ -94,6 +98,12 @@ describe('a sign-in link (accounts mode)', () => {
     expect((await whoami(f, cookie)).json()).toMatchObject({ ownerId });
     // Recorded: who the link named, and when.
     expect(store.recentSigninLinks()).toEqual([expect.objectContaining({ sub: 'owner' })]);
+  });
+
+  it('a local sign-in link waits for a pending reader', async () => {
+    const { f, store, wait } = await accountsApp();
+    try { expect((await wait.check(() => open(f, tok()))).statusCode).toBe(303); }
+    finally { await f.close(); store.rawDb().close(); }
   });
 
   it('a member by username (their email), case-insensitively', async () => {
@@ -184,6 +194,27 @@ describe('a sign-in link (accounts mode)', () => {
     expect(res.body).toMatch(/your Example Cloud account page/);
     expect(res.body).toContain('href="https://help.example.com/hatchabot"');
     expect(res.headers['content-type']).toMatch(/text\/html/);
+  });
+
+  it('takes who runs it and the support link from the catalogue when unset, and a live value over the inherited one (HB-1731)', async () => {
+    const { f } = await accountsApp();
+    const was = [envSettings.managedBy.default, envSettings.supportUrl.default] as const;
+    try {
+      envSettings.managedBy.default = ' Example Hosting ';
+      envSettings.supportUrl.default = 'https://help.example.org/default';
+      const res = await open(f, 'nope.nope');
+      expect(res.body).toMatch(/your Example Hosting account page/);
+      expect(res.body).toContain('href="https://help.example.org/default"');
+    } finally { [envSettings.managedBy.default, envSettings.supportUrl.default] = was; }
+    process.env.HATCHABOT_MANAGED_BY = 'Example Cloud';
+    process.env.HATCHABOT_SUPPORT_URL = 'https://help.example.com/hatchabot';
+    try {
+      setLiveSetting('HATCHABOT_MANAGED_BY', 'Example Live Hosting');
+      setLiveSetting('HATCHABOT_SUPPORT_URL', undefined);
+      const res = await open(f, 'nope.nope');
+      expect(res.body).toMatch(/your Example Live Hosting account page/);
+      expect(res.body).not.toContain('Get help');
+    } finally { clearLiveSettings(); }
   });
 
   it('is rate-limited per client: after repeated failures even a good link waits', async () => {
@@ -287,10 +318,26 @@ describe('identity mode', () => {
     store.recordAccount('user-g-kid-2', 'kid@example.com');
     const verifier = { verify: async () => { throw new Error('not used'); } };
     const f = Fastify();
-    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+    const wait = adoptionWait(store);
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, onAuthenticated: wait.authenticated, verifier: verifier as never, cliToken: () => undefined });
     f.get('/v1/whoami', async (req) => principalOf(req));
-    return { f, store };
+    return { f, store, wait };
   }
+  it('a local sign-in link in identity mode waits for a pending reader', async () => {
+    process.env.HATCHABOT_LOCAL_ACCOUNTS = '1';
+    const { f, store, wait } = await identityApp();
+    const pwHash = await hashPassword(pw('guest'));
+    store.insertLocalAccount({ id: 'acct-guest', username: 'guest', pwHash: pwHash.hash, pwSalt: pwHash.salt,
+      hostOwner: false, disabled: false, createdAt: 'then' });
+    try { expect((await wait.check(() => open(f, tok({ account: 'guest' })))).statusCode).toBe(303); }
+    finally { await f.close(); store.rawDb().close(); }
+  });
+
+  it('an identity sign-in link waits for a pending reader', async () => {
+    const { f, store, wait } = await identityApp();
+    try { expect((await wait.check(() => open(f, tok()))).statusCode).toBe(303); }
+    finally { await f.close(); store.rawDb().close(); }
+  });
   it('signs in the machine\'s Google owner, or a Google account by its recorded email', async () => {
     const { f } = await identityApp();
     const owner = await open(f, tok());

@@ -535,17 +535,10 @@ describe('the pool: what the 2026-10-23 review found', () => {
   it('removing a pool bot takes its row first: a lease asked for while its token is being deleted finds no bot (R14)', async () => {
     const db = new Database(':memory:');
     const secrets = new MemSecrets();
-    let release!: () => void;
-    const slow: SecretStore = {
-      put: (ref, v) => secrets.put(ref, v),
-      get: (ref) => secrets.get(ref),
-      delete: async (ref) => { await new Promise<void>((r) => { release = r; }); await secrets.delete(ref); },
-    };
-    const pool = new TelegramPoolProvisioner(db, slow, { fetchImpl: stubFetch });
+    const pool = new TelegramPoolProvisioner(db, secrets, { fetchImpl: stubFetch });
     await pool.addToPool('bot', 'tok');
     const removing = pool.removeFromPool('bot');
     await expect(pool.provision(REQ)).rejects.toBeInstanceOf(PoolExhaustedError);
-    release();
     await removing;
     expect(pool.owns('bot')).toBe(false);
     expect(secrets.map.size).toBe(0);

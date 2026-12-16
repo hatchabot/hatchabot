@@ -1,3 +1,4 @@
+import { requireSettledClass } from '../coordination/classDetach.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Agent } from '../../domain/types.js';
 import { isDiskFull, type RuntimeProvider } from '../../providers/provider.js';
@@ -53,6 +54,13 @@ export interface MoveDeps extends Omit<ProvisionDeps, 'provider'> {
   rebuildWaiting?: () => boolean;
   /** Rejudge the route's configuration checks after daemon probes, before any mutation. */
   preflightRefusal?: () => string | undefined;
+  /**
+   * What a Start runs once it is up (the after-start's startHooksFor), for
+   * an agent this move leaves running: on the target, or on its source again
+   * when the move is undone. Its waiting app install among it, which nothing
+   * ran until the next start of Hatchabot (HB-1756).
+   */
+  afterStart: (agentId: string) => void;
 }
 
 export async function moveAgentToHost(
@@ -80,6 +88,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
 
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new TransferError('This agent has no runtime to move yet.');
+  requireSettledClass(store, agent);
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
     throw new TransferError(`Can't move while the agent is ${agent.state}.`);
   }
@@ -200,6 +209,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
       }
     }
     keepPin(store, agentId, p, log);
+    if (wasRunning && cameBack) deps.afterStart(agentId);
     // Not "nothing was changed" about an agent the move stopped (HB-0416).
     if (!cameBack) {
       store.markNotStarted(agentId, notStartedReason(p));
@@ -230,7 +240,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   //    second provision re-applies this install's config over openclaw.json.
   const progress: { newRef?: string; targetMayRun: boolean } = { targetMayRun: false };
   try {
-    const tdeps: ProvisionDeps = { ...deps, provider: target };
+    const tdeps: ProvisionDeps & Pick<MoveDeps, 'afterStart'> = { ...deps, provider: target };
     const spec = await buildRuntimeSpec(tdeps, agentId, targetHost);
     ({ runtimeRef: progress.newRef } = await target.provision(spec));
     op.step('target-created', { newRef: progress.newRef });
@@ -313,7 +323,7 @@ function keepPin(store: Store, agentId: string, p: MoveParams, log: (event: stri
  * settle it. Idempotent, so a restart can run it again.
  */
 async function completeOnTarget(
-  tdeps: ProvisionDeps,
+  tdeps: ProvisionDeps & Pick<MoveDeps, 'afterStart'>,
   op: OpHandle,
   agentId: string,
   p: MoveParams,
@@ -357,6 +367,7 @@ async function completeOnTarget(
     await waitForSkillsSettled(target, newRef, agent.slug, sleep, log);
     await reindexMemoryIfSwitched(tdeps, agentId, newRef, log);
     if (store.getAgent(agentId)!.state !== 'RUNNING') store.setAgentState(agentId, 'RUNNING');
+    tdeps.afterStart(agentId);
   }
   op.step('settled');
   // Settled there: the removal is recorded done only now, by scrubbing the
@@ -407,7 +418,7 @@ async function retireSource(
  * target. `sourceStartFailed`: it was running and did not come back.
  */
 async function putBack(
-  deps: { store: Store; embedder?: ProvisionDeps['embedder']; log?: (event: string, detail: Record<string, unknown>) => void },
+  deps: { store: Store; embedder?: ProvisionDeps['embedder']; log?: (event: string, detail: Record<string, unknown>) => void } & Pick<MoveDeps, 'afterStart'>,
   source: RuntimeProvider | undefined,
   target: RuntimeProvider | undefined,
   agentId: string,
@@ -472,6 +483,7 @@ async function putBack(
       store.markNotStarted(agentId, notStartedReason(p));
       log('move.source_restart_failed', { agentId, error: String(err) });
     }
+    if (!sourceStartFailed) deps.afterStart(agentId);
   }
   return { orphaned, leftover, sourceStartFailed };
 }
@@ -483,6 +495,8 @@ export interface MoveResumeDeps extends Omit<ProvisionDeps, 'provider'> {
   answers?: (p: RuntimeProvider) => Promise<boolean>;
   /** Tell the owner on their chat app: a restart's undo happens with nobody watching (notify.ts, tellOwner). */
   tell?: (ownerId: string, agentId: string, text: string) => Promise<boolean>;
+  /** What a Start runs once it is up, for an agent the move's finish or undo leaves running (MoveDeps' afterStart). */
+  afterStart: (agentId: string) => void;
 }
 
 /** A restart undid a move and the agent did not come back: it has stopped answering, and nobody is on the page. */

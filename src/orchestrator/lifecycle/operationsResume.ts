@@ -1,27 +1,31 @@
+import { PendingClassDetachError } from '../coordination/classDetach.js';
 import type { AppShutdown } from '../../util/appShutdown.js';
 import type { ChannelProvisioner } from '../../channels/channel.js';
 import type { Agent } from '../../domain/types.js';
-import type { RuntimeProvider } from '../../providers/provider.js';
+import type { RuntimeProvider, RuntimeStatus } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
-import type { Store } from '../../store/store.js';
+import type { AgentHoldKind, BudgetPauseRow, Store } from '../../store/store.js';
 import type { InstallDeps } from '../apps/apps.js';
 import { recoverAppOperation, resumeAppOperation } from '../apps/appOperations.js';
 import { resumeArchive, type ArchiveDeps } from './archive.js';
 import { recoverBackupRestore, resumeBackupRestore } from '../backups/backupFiles.js';
 import { AgentBusyError, whileBusy, type Reservation } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { recoverMigrate, resumeMigrate, type MigrateDeps } from '../transfer/migrate.js';
 import { recoverMoveHost, resumeMoveHost } from '../transfer/moveHost.js';
-import { atPointForTests, BACKGROUND_KINDS, currentBootId, FILES_REPLACED_BY, handleFor, isFinished, markInterrupted, noteFilesReplacing, rethrowIfCrash, settleOwedStart, startOwedIn, type Operation, type OperationRecorder, type StartAfter } from '../coordination/operations.js';
-import { finishInterruptedRebuild } from '../provisioning/rebuild.js';
+import { atPointForTests, BACKGROUND_KINDS, currentBootId, FILES_REPLACED_BY, handleFor, isFinished, markInterrupted, noteFilesReplacing, rethrowIfCrash, settleOwedStart, startOwedIn, type OpKind, type Operation, type OperationRecorder, type StartAfter } from '../coordination/operations.js';
+import { finishInterruptedRebuild, unidentifiedRebuild } from '../provisioning/rebuild.js';
 import { reapplyCurrentSettings } from '../provisioning/runtimeSpec.js';
 import { runProvisionSteps } from '../provisioning/setup.js';
-import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import type { JudgedImage, ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 import { applyReconcileRule } from './reconcile.js';
 import { recoverSnapshotRestore, resumeSnapshotRestore } from '../files/snapshots.js';
 import { resumeImport, resumeShareImport, startCutOffDownloads } from '../transfer/transfer.js';
 import { recoverAdoptWorkspace, resumeAdoptWorkspace } from '../transfer/adopt.js';
+import { stopAndConfirm } from '../coordination/quiesce.js';
 import { underWay } from '../../util/queues.js';
+import { machineTz, monthKey, pausedOverRebuild, resumeStillAuthorized } from '../usage/budgets.js';
 
 /**
  * After a restart: settle every operation the last process left running
@@ -35,6 +39,7 @@ export interface ResumeContext {
   store: Store;
   /** Who records the operations being settled: the one the process begins them with (their rows, and its journal). */
   operations: OperationRecorder;
+  resumeBaseBuild?: (op: Operation) => Promise<void>;
   secrets: SecretStore;
   channel: ChannelProvisioner;
   embedder?: ProvisionDeps['embedder'];
@@ -59,13 +64,13 @@ export interface ResumeContext {
    * service's history.afterRebuild), for one this pass finishes itself: run
    * once `done` settles, if the rebuild put it on its new source.
    */
-  recoverAfterRebuild?: (agentId: string, done: Promise<unknown>) => void;
+  recoverAfterRebuild?: (agentId: string, done: Promise<unknown>, opId?: string) => void;
   /** How to reach an agent's apps (the apps service's appDeps); undefined when it has no runtime. */
   appDeps?: (agentId: string) => InstallDeps | undefined;
   /** Tell an owner on their chat app (tellOwner, src/channels/notify.ts), for what a restart settles with nobody watching. */
   tellOwner?: (ownerId: string, agentId: string, text: string) => Promise<boolean>;
   /** What a Start runs once it is up (the after-start's startHooksFor), for an agent a recovery started. */
-  afterStart?: (agentId: string) => void;
+  afterStart: (agentId: string) => void;
   /**
    * Start a stopped agent as the Start button does (power.ts startStopped:
    * the rebuild it is owed, its limits, its sleep mark), for a choice or a
@@ -101,15 +106,15 @@ export interface OperationsResume {
   retryLoop(intervalMs?: number, shutdown?: AppShutdown): NodeJS.Timeout;
 }
 
-export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'operations' | 'opsDoor' | 'secrets' | 'channel' | 'embedder' | 'peerFetch' | 'tellOwner' | 'isInFlight' | 'parkOtherChannels'> {
+export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'operations' | 'opsDoor' | 'secrets' | 'channel' | 'embedder' | 'peerFetch' | 'tellOwner' | 'isInFlight' | 'parkOtherChannels' | 'resumeBaseBuild'> {
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
   /** A rebuild through the queue (the setup and rebuild queue's kickRebuild). */
-  kickRebuild: (agentId: string, opts: { checkpoint?: boolean; recoverOn?: string; resume?: { opId: string; was: Agent } }) => boolean;
+  kickRebuild: (agentId: string, opts: { checkpoint?: boolean; recoverOn?: string; judgedImage?: JudgedImage; resume?: { opId: string; was: Agent } }) => boolean;
   /** The recovery a source switch chains after its rebuild (the memory service's history.afterRebuild). */
-  afterRebuild: (agentId: string, done?: Promise<unknown>) => void;
+  afterRebuild: (agentId: string, done?: Promise<unknown>, opId?: string) => void;
   /** How to reach a running agent's apps (the apps service's appDeps). */
   appDepsOf: (a: Agent) => InstallDeps;
   /** What a Start runs once it is up (the after-start's startHooksFor). */
@@ -121,20 +126,22 @@ export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'ope
 export function createOperationsResume(deps: OperationsResumeDeps): OperationsResume {
   const { store, providerFor, trace, kickRebuild } = deps;
   const ctx: ResumeContext = {
-    store, operations: deps.operations, secrets: deps.secrets, channel: deps.channel, embedder: deps.embedder, opsDoor: deps.opsDoor, peerFetch: deps.peerFetch,
+    store, operations: deps.operations, resumeBaseBuild: deps.resumeBaseBuild, secrets: deps.secrets, channel: deps.channel, embedder: deps.embedder, opsDoor: deps.opsDoor, peerFetch: deps.peerFetch,
     providerForHost: (hostId) => { try { return providerFor(hostId); } catch { return undefined; } },
     logFor: (agentId) => trace(agentId ?? undefined),
     // A rebuild queued before the restart takes its place in the queue again.
     requeueRebuild: (op) => {
-      const p = op.params as { checkpoint?: boolean; was?: Partial<Agent>; recoverOn?: string };
-      const kicked = kickRebuild(op.agentId!, { checkpoint: p.checkpoint === true, ...(p.recoverOn ? { recoverOn: p.recoverOn } : {}), resume: { opId: op.id, was: (p.was ?? {}) as Agent } });
+      const p = op.params as { checkpoint?: boolean; was?: Partial<Agent>; recoverOn?: string; judgedImage?: JudgedImage };
+      // The image a source switch's check judged it on, judged on it again at its render (HB-1763).
+      const judgedImage = p.judgedImage && typeof p.judgedImage === 'object' ? { judgedImage: p.judgedImage } : {};
+      const kicked = kickRebuild(op.agentId!, { checkpoint: p.checkpoint === true, ...(p.recoverOn ? { recoverOn: p.recoverOn } : {}), ...judgedImage, resume: { opId: op.id, was: (p.was ?? {}) as Agent } });
       // The recovery a source switch chained after it (HB-0832): chained again, while the agent is
       // on the source it was asked for (switched again since, that switch says what follows).
       if (kicked && p.recoverOn && store.getAgent(op.agentId!)?.aiProfileId === p.recoverOn) deps.afterRebuild(op.agentId!);
       return kicked;
     },
     // The same for a rebuild the pass finishes itself (HB-1445).
-    recoverAfterRebuild: (agentId, done) => deps.afterRebuild(agentId, done),
+    recoverAfterRebuild: (...args) => deps.afterRebuild(...args),
     appDeps: (agentId) => { const a = store.getAgent(agentId); return a?.runtimeRef ? deps.appDepsOf(a) : undefined; },
     tellOwner: deps.tellOwner,
     afterStart: deps.afterStart,
@@ -175,6 +182,8 @@ function depsFor(ctx: ResumeContext, op: Operation): MigrateDeps | undefined {
     store: ctx.store, operations: ctx.operations, secrets: ctx.secrets, provider, channel: ctx.channel, embedder: ctx.embedder, opsDoor: ctx.opsDoor,
     log: ctx.logFor?.(op.agentId), ...(ctx.sleep ? { sleep: ctx.sleep } : {}),
     ...(ctx.peerFetch ? { peerFetch: ctx.peerFetch } : {}),
+    // A move to another Hatchabot undone, its agent started here again: what follows a start (HB-1756).
+    afterStart: ctx.afterStart,
   };
 }
 
@@ -229,93 +238,156 @@ async function startsStillOwed(ctx: ResumeContext): Promise<void> {
   }));
 }
 
+type ResumeRule = (ctx: ResumeContext, op: Operation, action?: string, askAttempts?: number, held?: Reservation) => ChoiceThen | Promise<ChoiceThen>;
+
+const resumeApp: ResumeRule = (ctx, op, action) => {
+  const install = op.agentId ? ctx.appDeps?.(op.agentId) : undefined;
+  if (!install) throw new Error('its agent cannot be reached to compare its app with the record');
+  const adeps = { store: ctx.store, operations: ctx.operations, install };
+  return action ? recoverAppOperation(adeps, op.id, action) : resumeAppOperation(adeps, op.id);
+};
+
+const resumeBuild: ResumeRule = (ctx, op, _action, _attempts, held) => resumeBackground(ctx, op, held);
+
+const operationRules = {
+  'move-host'(ctx, op, action) {
+    const log = ctx.logFor?.(op.agentId);
+    const deps = {
+      // A move never takes the management agent (transferRoutes.ts refuses it): no door.
+      store: ctx.store, operations: ctx.operations, opsDoor: NO_OPS_DOOR, secrets: ctx.secrets, channel: ctx.channel, embedder: ctx.embedder,
+      providerForHost: ctx.providerForHost, answers: ctx.answers, log, ...(ctx.sleep ? { sleep: ctx.sleep } : {}),
+      // The owner's own choice has them on the page: only what a restart settles is told.
+      ...(!action && ctx.tellOwner ? { tell: ctx.tellOwner } : {}),
+      // Finished there or undone here, running: what follows a start (HB-1756).
+      afterStart: ctx.afterStart,
+    };
+    return action ? recoverMoveHost(deps, op.id, action) : resumeMoveHost(deps, op.id);
+  },
+  migrate(ctx, op, action, askAttempts) {
+    const deps = depsFor(ctx, op);
+    if (!deps) throw new Error('the machine it is on is not known here any more');
+    return action ? recoverMigrate(deps, op.id, action) : resumeMigrate(deps, op.id, askAttempts);
+  },
+  import(ctx, op) {
+    if (typeof op.params.shareId === 'string') return resumeShareImport(ctx, handleFor(ctx.operations, op.id));
+    const deps = depsFor(ctx, op);
+    if (!deps) throw new Error('the machine it was being imported onto is not known here any more');
+    return resumeImport(deps, op.id);
+  },
+  'restore-backup'(ctx, op, action) {
+    const log = ctx.logFor?.(op.agentId);
+    const deps = depsFor(ctx, op);
+    if (!deps) throw new Error('the machine it is on is not known here any more');
+    const rdeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log, reapply: () => reapplyCurrentSettings(deps, op.agentId!), afterStart: ctx.afterStart };
+    return action ? recoverBackupRestore(rdeps, op.id, action) : resumeBackupRestore(rdeps, op.id);
+  },
+  'restore-snapshot'(ctx, op, action) {
+    const log = ctx.logFor?.(op.agentId);
+    const deps = depsFor(ctx, op);
+    if (!deps) throw new Error('the machine it is on is not known here any more');
+    const sdeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log };
+    return action ? recoverSnapshotRestore(sdeps, op.id, action) : resumeSnapshotRestore(sdeps, op.id);
+  },
+  'adopt-workspace'(ctx, op, action) {
+    const log = ctx.logFor?.(op.agentId);
+    const deps = depsFor(ctx, op);
+    if (!deps) throw new Error('the machine it is on is not known here any more');
+    // Its starts are a Start's (StartAfter), run by recoverOperation or resumeOne once the busy flag is let go;
+    // its record put right over a container still running has what follows a start (afterStart, HB-1756).
+    const adeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log, afterStart: ctx.afterStart };
+    return action ? recoverAdoptWorkspace(adeps, op.id, action) : resumeAdoptWorkspace(adeps, op.id);
+  },
+  archive(ctx, op) {
+    const log = ctx.logFor?.(op.agentId);
+    const deps = depsFor(ctx, op);
+    if (!deps) throw new Error('the machine it is on is not known here any more');
+    return resumeArchive({
+      store: ctx.store, operations: ctx.operations, secrets: ctx.secrets, provider: deps.provider, channel: ctx.channel as never, log: log ?? (() => {}),
+      parkOtherChannels: ctx.parkOtherChannels, afterStart: ctx.afterStart,
+    }, op.id);
+  },
+  'install-image'(ctx, op) {
+    handleFor(ctx.operations, op.id).fail('The image copy was interrupted by a restart — install it again.', {
+      actions: [{ action: 'install-again', label: 'Install again' }], recommended: 'install-again',
+    });
+  },
+  'backup-run'(ctx, op) {
+    handleFor(ctx.operations, op.id).fail("The backup run was interrupted by a restart, so the set it was writing is incomplete — run Back up now again, or wait for tonight's run.");
+  },
+  'restore-drill'(ctx, op) {
+    // Nothing live was touched; its throwaway volume goes at the next drill's start.
+    handleFor(ctx.operations, op.id).fail('The restore drill was interrupted by a restart, so it proved nothing — run a drill again (Settings → Backups).');
+  },
+  'app-install': resumeApp,
+  'app-update': resumeApp,
+  'app-rollback': resumeApp,
+  rebuild: resumeBuild,
+  provision: resumeBuild,
+  // The image service claims the row before this pass and compares the candidate
+  // with the actual default tag. It also owns any build process left running.
+  'base-build'(ctx, op) {
+    if (!ctx.resumeBaseBuild) throw new Error('The image service is unavailable');
+    return ctx.resumeBaseBuild(op);
+  },
+  // Unarchive now begins a provision operation. A standalone row has no build to finish.
+  unarchive(ctx, op) {
+    handleFor(ctx.operations, op.id).fail('Restore from the archive was interrupted. Check the agent and retry its setup.');
+  },
+} satisfies Record<OpKind, ResumeRule>;
+
+type OwnerStarts = { settleOwnerStarts(): Promise<string[]> };
+type HoldRule =
+  | { resume: string | typeof startCutOffDownloads | ((deps: OwnerStarts) => Promise<string[]>) }
+  | { beforeOperations: string; error: string }
+  | { leave: string };
+
+/** Recovery owned by the boot pass, or by the feature named here. A kept
+ * fact or guard has no work to dispatch at boot. The three synchronous
+ * sweeps before operations run in declaration order, after owner-start. */
+export const RECOVERY_AT_START = {
+  operations: operationRules,
+  holds: {
+    'owner-start': { resume: (deps: OwnerStarts) => deps.settleOwnerStarts() },
+    'budget-pause': { beforeOperations: 'recordCutOffPauses', error: 'cut-off budget pauses could not be recorded' },
+    'pending-joins': { beforeOperations: 'resumePendingJoins', error: 'pending joins could not be taken up' },
+    'first-contact': { beforeOperations: 'resumeContacts', error: 'first-contact watches could not be taken up' },
+    'download-stop': { resume: startCutOffDownloads },
+    'model-apply': { resume: 'resumeSettings' },
+    'docs-sync': { resume: 'resumeDocs' },
+    'knock-door': { resume: 'resumeKnockDoors' },
+    'bot-handover': { resume: 'handoversCutOff' },
+    'docker-elsewhere': { leave: 'The first reconcile already tested the volume on its own machine. Keep the hold until it returns.' },
+    'class-limits': { leave: 'The settings factory schedules the surviving container’s limits after account cleanup. Its retry drains them after settings resume.' },
+    'class-detach': { leave: 'The settings factory already ran decideDetach. The settings pass applies the resulting limits.' },
+    'ops-tools-restart': { leave: 'The manager tools refresh consumes this intent after owner Starts settle, including through whileClosed when the management door is still closed.' },
+    'ops-tools-listed': { leave: 'The manager tools refresh compares its saved list with the door now open.' },
+    'embed-reindex': { leave: 'The build or its interrupted finish reindexes once the new engine is up.' },
+    'skip-pool': { leave: 'Setup and Retry respect the owner’s refusal of a pooled bot.' },
+    'judged-image': { leave: 'The next rebuild checks its image against the current model.' },
+    'model-waits-image': { leave: 'The model must wait for the rebuild that installs a compatible image.' },
+    'setup-purged': { leave: 'The initial reconcile (sweepDockerHolds) clears this mark when the volume exists again and the agent is free. With its volume still absent, setup may create it again.' },
+    'capability-alerts': { leave: 'Keep confirmed missing features until the next successful capability check.' },
+  } as const satisfies Record<AgentHoldKind, HoldRule>,
+} as const;
+
 /**
  * `held`: the caller's own reservation of the agent (the owner's choice runs
  * under it), which a setup's or rebuild's restart rule goes on under
  * (`reuse`) rather than take the agent again.
  */
 async function runKind(ctx: ResumeContext, op: Operation, action: string | undefined, askAttempts?: number, held?: Reservation): Promise<ChoiceThen> {
-  const log = ctx.logFor?.(op.agentId);
   // Started again: a snapshot by hand reading its files meanwhile is not
   // kept, as when it first began. A rebuild or setup counts where it runs
   // its steps again, or at its start once queued again (resumeBackground).
   if (op.agentId && FILES_REPLACED_BY.has(op.kind) && !BACKGROUND_KINDS.includes(op.kind)) noteFilesReplacing(op.agentId);
-  switch (op.kind) {
-    case 'move-host': {
-      const deps = {
-        // A move never takes the management agent (transferRoutes.ts refuses it): no door.
-        store: ctx.store, operations: ctx.operations, opsDoor: NO_OPS_DOOR, secrets: ctx.secrets, channel: ctx.channel, embedder: ctx.embedder,
-        providerForHost: ctx.providerForHost, answers: ctx.answers, log, ...(ctx.sleep ? { sleep: ctx.sleep } : {}),
-        // The owner's own choice has them on the page: only what a restart settles is told.
-        ...(!action && ctx.tellOwner ? { tell: ctx.tellOwner } : {}),
-      };
-      return action ? recoverMoveHost(deps, op.id, action) : resumeMoveHost(deps, op.id);
-    }
-    case 'migrate': {
-      const deps = depsFor(ctx, op);
-      if (!deps) throw new Error('the machine it is on is not known here any more');
-      return action ? recoverMigrate(deps, op.id, action) : resumeMigrate(deps, op.id, askAttempts);
-    }
-    case 'import': {
-      if (typeof op.params.shareId === 'string') return resumeShareImport(ctx, handleFor(ctx.operations, op.id));
-      const deps = depsFor(ctx, op);
-      if (!deps) throw new Error('the machine it was being imported onto is not known here any more');
-      return resumeImport(deps, op.id);
-    }
-    case 'restore-backup': {
-      const deps = depsFor(ctx, op);
-      if (!deps) throw new Error('the machine it is on is not known here any more');
-      const rdeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log, reapply: () => reapplyCurrentSettings(deps, op.agentId!), afterStart: ctx.afterStart };
-      return action ? recoverBackupRestore(rdeps, op.id, action) : resumeBackupRestore(rdeps, op.id);
-    }
-    case 'restore-snapshot': {
-      const deps = depsFor(ctx, op);
-      if (!deps) throw new Error('the machine it is on is not known here any more');
-      const sdeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log };
-      return action ? recoverSnapshotRestore(sdeps, op.id, action) : resumeSnapshotRestore(sdeps, op.id);
-    }
-    case 'adopt-workspace': {
-      const deps = depsFor(ctx, op);
-      if (!deps) throw new Error('the machine it is on is not known here any more');
-      // Its starts are a Start's (StartAfter), run by recoverOperation or resumeOne once the busy flag is let go.
-      const adeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log };
-      return action ? recoverAdoptWorkspace(adeps, op.id, action) : resumeAdoptWorkspace(adeps, op.id);
-    }
-    case 'archive': {
-      const deps = depsFor(ctx, op);
-      if (!deps) throw new Error('the machine it is on is not known here any more');
-      return resumeArchive({
-        store: ctx.store, operations: ctx.operations, secrets: ctx.secrets, provider: deps.provider, channel: ctx.channel as never, log: log ?? (() => {}),
-        parkOtherChannels: ctx.parkOtherChannels,
-      }, op.id);
-    }
-    case 'app-install':
-    case 'app-update':
-    case 'app-rollback': {
-      const install = op.agentId ? ctx.appDeps?.(op.agentId) : undefined;
-      if (!install) throw new Error('its agent cannot be reached to compare its app with the record');
-      const adeps = { store: ctx.store, operations: ctx.operations, install };
-      return action ? recoverAppOperation(adeps, op.id, action) : resumeAppOperation(adeps, op.id);
-    }
-    case 'rebuild':
-    case 'provision':
-      return resumeBackground(ctx, op, held);
-    case 'install-image':
-      handleFor(ctx.operations, op.id).fail('The image copy was interrupted by a restart — install it again.', {
-        actions: [{ action: 'install-again', label: 'Install again' }], recommended: 'install-again',
-      });
-      return;
-    case 'backup-run':
-      handleFor(ctx.operations, op.id).fail("The backup run was interrupted by a restart, so the set it was writing is incomplete — run Back up now again, or wait for tonight's run.");
-      return;
-    case 'restore-drill':
-      // Nothing live was touched; its throwaway volume goes at the next drill's start.
-      handleFor(ctx.operations, op.id).fail('The restore drill was interrupted by a restart, so it proved nothing — run a drill again (Settings → Backups).');
-      return;
-    default:
-      // A kind not instrumented: recorded as interrupted, nothing guessed.
-      handleFor(ctx.operations, op.id).fail(`Interrupted by a restart.`);
+  const rules = RECOVERY_AT_START.operations;
+  if (!Object.hasOwn(rules, op.kind)) {
+    // Only a row written by a newer release can have a kind outside this release's table.
+    handleFor(ctx.operations, op.id).fail('Interrupted by a restart.');
+    return;
   }
+  const rule: ResumeRule = rules[op.kind as OpKind];
+  return rule(ctx, op, action, askAttempts, held);
 }
 
 /**
@@ -329,6 +401,14 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
   const h = handleFor(ctx.operations, op.id);
   const agent = op.agentId ? ctx.store.getAgent(op.agentId) : undefined;
   const what = op.kind === 'rebuild' ? 'rebuild' : 'setup';
+  if (op.kind === 'rebuild' && op.step === 'rebuilt' && typeof op.params.rebuildOutcome === 'string') {
+    if (op.status !== 'succeeded') h.done(op.params.rebuildOutcome);
+    if (op.params.recoverOn && !op.params.contextTaken && agent?.state === 'RUNNING'
+        && agent.aiProfileId === op.params.recoverOn && agent.appliedProfileId === op.params.recoverOn) {
+      ctx.recoverAfterRebuild?.(agent.id, Promise.resolve(), op.id);
+    } else if (op.params.contextPending) h.step('rebuilt', { contextPending: false });
+    return;
+  }
   if (!agent || agent.state === 'DELETED' || agent.state === 'ARCHIVED') {
     h.rolledBack(`Not finished: the agent was ${agent?.state === 'ARCHIVED' ? 'archived' : 'deleted'} meanwhile.`);
     return;
@@ -352,15 +432,28 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
   }
   const provider = ctx.providerForHost(agent.hostId);
   if (!provider) throw new Error('the machine it is on is not known here any more');
-  const status = agent.runtimeRef ? await provider.status(agent.runtimeRef) : undefined;
+  // Boot and retry may both be waiting for this reply. Discard a late
+  // observation, including an error, if another pass owns or finished the build.
+  const stillRecovering = () => {
+    const current = ctx.store.getAgent(agent.id);
+    return (held?.held || !agentWorkRefusal(agent.id)) && ctx.store.getOperation(op.id)?.status === op.status
+      && current?.state === busyState && current.hostId === agent.hostId && current.runtimeRef === agent.runtimeRef;
+  };
+  let status: RuntimeStatus | undefined;
+  try { status = agent.runtimeRef ? await provider.status(agent.runtimeRef, op.kind === 'rebuild') : undefined; } catch (err) {
+    rethrowIfCrash(err);
+    if (stillRecovering()) throw err;
+    return;
+  }
+  if (!stillRecovering()) return;
   const base = ctx.logFor?.(agent.id) ?? (() => {});
   // "Not answering" is said by reconcile's own sweep; asked again every 10 minutes, it would repeat.
   const log = (e: string, d: Record<string, unknown>) => { if (e !== 'reconcile.host_unreachable') base(e, d); };
   // Up is not set up: a gateway that answers says nothing of the steps after
   // it — its git sources, connections, rebuild hook, schedules. Marked
   // running on health alone, a repo source was never cloned (audit #082).
-  // Its steps run again, as Retry runs them: the volume is kept, and each
-  // step leaves what is done as it is.
+  // Provision resumes setup on the existing volume. A rebuild also checks
+  // the replacement revision and the recorded hook attempt below.
   // Each counts as replacing its files under its own take, not before it (HB-1491).
   if (op.kind === 'provision' && !agent.pendingAction && status?.phase === 'running' && status.healthy) {
     const r = await runProvisionSteps({
@@ -373,23 +466,79 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
     else h.fail('Setup was interrupted by a restart.');
     return;
   }
+  // A budget resume's rebuild whose budget pause is in force again now
+  // (HB-1763 review 1): its end is judged as in the process, where the check
+  // that judged it did not outlive the restart. Only one a resume asked for
+  // (`budgetResume`, HB-1763 review 2): an owner's Rebuild of an agent its
+  // budget paused ends as it would have, for the next pass. An operation an
+  // older release made has no key; there a stopped agent's rebuild stands for one.
+  const rp = op.params as { was?: { state?: unknown }; budgetResume?: unknown };
+  const budgetResume = op.kind === 'rebuild' && ('budgetResume' in rp ? rp.budgetResume === true : rp.was?.state === 'STOPPED');
+  const pause = op.params.budgetPause as BudgetPauseRow | undefined;
+  const pausedNow = () => {
+    if (pause) return !resumeStillAuthorized(ctx.store, pause, monthKey(Date.now(), machineTz()), 'rebuilt');
+    const a = ctx.store.getAgent(agent.id);
+    return !!a && pausedOverRebuild(ctx.store, a) !== undefined;
+  };
   // A rebuild likewise: up after its new container was made, its steps after
   // health (sources, hook, parked schedules) had not run (HB-0301).
+  if (op.kind === 'rebuild' && status && (status.phase === 'running' || status.phase === 'stopped')) {
+    const replacement = !!status.instanceRef && !!op.params.buildRevision && status.buildRevision === op.params.buildRevision
+      && status.instanceRef === op.params.replacementRef;
+    const predecessor = !!status.instanceRef && status.instanceRef === op.rebuildPredecessor;
+    if (!replacement && !predecessor) {
+      unidentifiedRebuild(ctx.store, agent.id, h);
+      return;
+    }
+  }
   if (op.kind === 'rebuild' && status?.phase === 'running' && status.healthy) {
+    if (!op.params.buildRevision || status.buildRevision !== op.params.buildRevision || status.instanceRef !== op.params.replacementRef) {
+      await whileBusy(agent.id, 'rebuild', async () => {
+        const stop = budgetResume && pausedNow();
+        if (stop) await stopAndConfirm(provider, status.instanceRef!);
+        ctx.store.transact(() => {
+          if (!ctx.store.getAgent(agent.id)?.rebuildOnStart) ctx.store.setRebuildOnStart(agent.id, new Date().toISOString());
+          ctx.store.setAgentState(agent.id, stop ? 'STOPPED' : 'RUNNING');
+          h.rolledBack('The container could not be verified as this rebuild. Its next Start will rebuild it.');
+        }, 'immediate');
+      }, { reuse: held });
+      return;
+    }
     const finishing = finishInterruptedRebuild({
       store: ctx.store, operations: ctx.operations, secrets: ctx.secrets, provider, channel: ctx.channel, embedder: ctx.embedder, opsDoor: ctx.opsDoor, log: base,
       ...(ctx.sleep ? { sleep: ctx.sleep } : {}),
-    }, agent.id, { reuse: held });
+      // Judged in the write that would say RUNNING, after its steps ran again.
+      ...(budgetResume ? { keepRunning: () => !pausedNow() } : {}),
+    }, agent.id, { reuse: held, op: h, verifiedRef: status.instanceRef });
     // The recovery its switch chained after it (HB-0832), while the agent is
     // on the source it was asked for: requeueRebuild chains it for a rebuild
     // queued again, and one finished here had none (HB-1445). Its slot is
     // reserved now, as a live switch's is; it runs once the rebuild put the
     // agent on that source, and never on a rebuild that failed.
     const recoverOn = (op.params as { recoverOn?: unknown }).recoverOn;
-    if (typeof recoverOn === 'string' && recoverOn && agent.aiProfileId === recoverOn) ctx.recoverAfterRebuild?.(agent.id, finishing.catch(() => undefined));
+    if (typeof recoverOn === 'string' && recoverOn && agent.aiProfileId === recoverOn) ctx.recoverAfterRebuild?.(agent.id, finishing.catch(() => undefined), op.id);
     const r = await finishing;
-    if (r?.state === 'RUNNING') h.done('Interrupted by a restart after it came up; the rest of its rebuild ran again, and it is running.');
+    const outcome = h.get().params.rebuildOutcome;
+    if (typeof outcome === 'string') h.done(outcome);
     else h.fail(r?.stateReason ?? 'The rebuild was interrupted by a restart — tap Retry.');
+    return;
+  }
+  // A budget resume's rebuild, its container made and stopped, its pause in
+  // force again: a restart while its end stopped it again, or before its new
+  // container answered. It stays
+  // stopped, as its pause has it, and owes the rebuild to its next start, so
+  // a container whose steps after health may not have run is never started
+  // as it is. Before, it was FAILED ("tap Retry"), and Retry ran it over its
+  // budget (HB-1763 review 1).
+  if (budgetResume && status?.phase === 'stopped' && ctx.store.transact(() => {
+    if (!pausedNow() || ctx.store.getAgent(agent.id)?.state !== 'REBUILDING') return false;
+    const before = Date.parse(ctx.store.getAgent(agent.id)?.rebuildOnStart ?? '') || 0;
+    ctx.store.setRebuildOnStart(agent.id, new Date(Math.max(Date.now(), before + 1)).toISOString());
+    ctx.store.setAgentState(agent.id, 'STOPPED');
+    h.done('Interrupted by a restart; its budget pause is in force again, so it stays stopped, and it is rebuilt at its next start.');
+    return true;
+  }, 'immediate')) {
+    base('budget.resume_called_off', { agentId: agent.id, stopped: true, rebuilt: true, afterRestart: true });
     return;
   }
   if (applyReconcileRule(ctx.store, agent, status, log) === 'unknown') return; // still interrupted: the next pass asks again
@@ -432,13 +581,20 @@ async function resumeOne(ctx: ResumeContext, op: Operation, askAttempts?: number
     rethrowIfCrash(err);
     if (err instanceof AgentBusyError) return; // someone else is on it; the next pass will see
     const h = handleFor(ctx.operations, op.id);
-    if (['interrupted', 'running', 'held'].includes(h.get().status)) {
-      h.hold(
-        `Putting it right after a restart failed: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
-        { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' },
-      );
+    const was = h.get();
+    // SQLite may still refuse the image service's claim. Keep the old row
+    // eligible for the retry timer as soon as storage is writable.
+    if (op.kind === 'base-build') return;
+    const outcome = `Putting it right after a restart failed: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`;
+    if (['interrupted', 'running', 'held'].includes(was.status)) {
+      if (op.kind === 'rebuild' && (was.step === 'hook-attempted' || was.step === 'hook-pending')) ctx.store.updateOperation(op.id, { status: 'interrupted' });
+      else h.hold(outcome, { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
     }
-    ctx.logFor?.(op.agentId)('op.resume_failed', { op: op.id, error: String(err).slice(0, 300) });
+    // A held share import out of its recipient's sight is run again at each
+    // start and every ten minutes (HB-1714): its failure is logged when its
+    // words change, not at every pass (HB-1714 review 1 #5).
+    const sameAgain = op.status === 'held' && op.kind === 'import' && typeof op.params.shareId === 'string' && was.outcome === outcome;
+    if (!sameAgain) ctx.logFor?.(op.agentId)('op.resume_failed', { op: op.id, error: String(err).slice(0, 300) });
   }
 }
 
@@ -467,18 +623,40 @@ export interface ResumingOperations {
   settledFor(agentId: string): Promise<void>;
 }
 
+/**
+ * Share imports held with Try again whose draft is gone (HB-1714): an older
+ * release held one when the runner it was imported onto was removed, and
+ * deleted its draft. Its recipient cannot see it or its Try again, which the
+ * operations list shows only on an agent they still have. Its restart rule
+ * needs nothing but the store and the secrets now (resumeShareImport), so it
+ * runs again at each start and in the ten-minute pass, as Try again would:
+ * the draft's credentials go, and the delivery goes back to the inbox (or,
+ * for an older release's, its words reach the recipient in Activity). One
+ * whose draft is still there waits for its recipient's own Try again.
+ */
+function heldShareImportsOutOfSight(ctx: ResumeContext): Operation[] {
+  return ctx.store.operationsWithStatus(['held']).filter((op) => {
+    if (op.kind !== 'import' || typeof op.params.shareId !== 'string') return false;
+    if (!op.recovery?.actions.some((a) => a.action === 'retry')) return false;
+    const draft = op.agentId ? ctx.store.getAgent(op.agentId) : undefined;
+    return !draft || draft.state === 'DELETED';
+  });
+}
+
 // A budget stop can defer these past boot. A queue owned by this process
 // already has its worker, including while it waits for a slot.
 function queuedBeforeBoot(ctx: ResumeContext): Operation[] {
-  return ctx.store.operationsWithStatus(['queued']).filter(op => op.bootId !== currentBootId() && op.kind === 'rebuild');
+  return ctx.store.operationsWithStatus(['queued']).filter(op => op.bootId !== currentBootId() && (op.kind === 'rebuild' || op.kind === 'base-build' || !Object.hasOwn(operationRules, op.kind)));
 }
 
 /** resumeOperations, with each agent's own part of it to wait for. */
 export function startResumeOperations(ctx: ResumeContext): ResumingOperations {
+  ctx.store.moveReceipts.endInterruptedMoveLeases(currentBootId());
   markInterrupted(ctx.operations);
   // Rebuilds still waiting their turn when the last process ended: queued again.
   const queued = queuedBeforeBoot(ctx);
-  const ops = ctx.store.operationsWithStatus(['interrupted']);
+  const ops = [...ctx.store.operationsWithStatus(['interrupted']), ...heldShareImportsOutOfSight(ctx),
+    ...ctx.store.rebuildsOwingContext()];
   const byAgent = new Map<string, Array<Promise<void>>>();
   const settling = [...queued, ...ops].map((op) => {
     const p = resumeOne(ctx, op);
@@ -487,7 +665,7 @@ export function startResumeOperations(ctx: ResumeContext): ResumingOperations {
   });
   // Then the downloads a restart cut off, each started again (HB-1479).
   const all = Promise.allSettled(settling).then(() => startsStillOwed(ctx))
-    .then(() => startCutOffDownloads({ store: ctx.store, startStopped: ctx.startStopped, isInFlight: ctx.isInFlight, logFor: (id) => ctx.logFor?.(id) ?? (() => {}) }));
+    .then(() => RECOVERY_AT_START.holds['download-stop'].resume({ store: ctx.store, startStopped: ctx.startStopped, isInFlight: ctx.isInFlight, logFor: (id) => ctx.logFor?.(id) ?? (() => {}) }));
   const owesStart = (agentId: string): boolean => {
     try {
       return ctx.store.operationsOwingStart().some((op) => op.agentId === agentId && startOwedIn(op) !== currentBootId())
@@ -524,6 +702,7 @@ export async function recoverOperation(ctx: ResumeContext, opId: string, action:
   try {
     then = op.agentId ? await whileBusy(op.agentId, 'recover-operation', run) : await run();
   } catch (err) {
+    if (err instanceof PendingClassDetachError) throw new RecoverError(err.userMessage);
     if (err instanceof AgentBusyError) throw new RecoverError('It is busy with this already — wait a moment.');
     const msg = (err as { userMessage?: string }).userMessage;
     if (msg) throw new RecoverError(msg);
@@ -545,12 +724,21 @@ export async function recoverOperation(ctx: ResumeContext, opId: string, action:
  */
 export async function retryHeldOperations(ctx: ResumeContext): Promise<void> {
   for (const op of queuedBeforeBoot(ctx)) await resumeOne(ctx, op);
+  for (const op of ctx.store.operationsWithStatus(['running'])) {
+    if (op.kind === 'base-build' && op.step === 'checking-tags') await resumeOne(ctx, op);
+    if (op.kind === 'rebuild' && op.agentId && op.step && !ctx.isInFlight?.(op.agentId)
+        && (op.step === 'rebuilt' || ctx.store.getAgent(op.agentId)?.state === 'REBUILDING')) await resumeOne(ctx, op);
+  }
   // One the boot pass could not take (the agent was busy then) is settled now.
   for (const op of ctx.store.operationsWithStatus(['interrupted'])) await resumeOne(ctx, op);
+  for (const op of ctx.store.rebuildsOwingContext()) await resumeOne(ctx, op);
+  // A share import out of its recipient's sight, whose last try failed (HB-1714).
+  for (const op of heldShareImportsOutOfSight(ctx)) await resumeOne(ctx, op);
   for (const op of ctx.store.operationsWithStatus(['held'])) {
     if (op.kind !== 'migrate' || !op.recovery?.actions.some((a) => a.action === 'retry')) continue;
     await resumeOne(ctx, { ...op }, 1);
   }
+  ctx.store.moveReceipts.maintainMoveReceipts();
 }
 
 export function startOperationRetryLoop(ctx: ResumeContext, intervalMs = 10 * 60_000, shutdown?: AppShutdown): NodeJS.Timeout {

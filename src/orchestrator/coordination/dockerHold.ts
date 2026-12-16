@@ -73,6 +73,20 @@ export interface DockerHold {
    * finished still says why (HB-1739 review 1 #2).
    */
   setupError?: string;
+  /**
+   * Its volume was there at the last look, but containers that are not
+   * Hatchabot's could still write into it (a copy made by hand, HB-1743): the
+   * names, which its words give, so its reason and every refusal say why it
+   * is still held (S14 review 1 #2). Gone when its volume is not there again.
+   */
+  copying?: string[];
+  /**
+   * The docker context Hatchabot was on when those names were seen, which
+   * they are on, for the command its words give: not `context`, the one the
+   * hold was made on, which the move its words ask for leaves (S14 review 2
+   * #1). None with DOCKER_HOST set.
+   */
+  copyingContext?: string;
   at: string;
 }
 
@@ -150,13 +164,36 @@ export function volumesUnansweredWords(context?: string): string {
   return `Hatchabot's Docker (${which}) did not answer whether its volume is there, so nothing was made: a volume made now could be an empty one in place of its own. Try again once that Docker answers (hatchabot doctor says why it does not).`;
 }
 
-/** The words a hold answers with: of its own volume, or of the Docker having none of the agents. */
-export function holdWords(hold: Pick<DockerHold, 'context' | 'alone' | 'volume'>): string {
+/**
+ * The words a hold answers with: of its own volume, or of the Docker having
+ * none of the agents. While a copy into its volume may still be under way
+ * (its volume there, names noted), the containers that can still write into
+ * it, alone: the hold's own words said to move Hatchabot or copy the volume,
+ * which its owner has just done, and named the Docker it was held on, which
+ * the move leaves (S14 review 2 #1).
+ */
+export function holdWords(hold: Pick<DockerHold, 'context' | 'alone' | 'volume' | 'copying' | 'copyingContext'>): string {
+  if (hold.copying?.length) return copyingWords(hold.copying, hold.copyingContext);
   return hold.alone ? volumeGoneWords(hold) : dockerHoldWords(hold.context);
 }
 
+/**
+ * Why a held agent whose volume is there now is still held (HB-1743, S14
+ * review 1 #2): the containers that are not Hatchabot's that can still write
+ * into it, named, and when it is let go. Its hold's words alone said to set
+ * DOCKER_CONTEXT and restart, or to copy its volume, which its owner may
+ * just have done.
+ */
+export function copyingWords(names: string[], context?: string): string {
+  const one = names.length === 1;
+  const which = names.map((n) => n.slice(0, 120)).join(', ');
+  const docker = context ? `Hatchabot's Docker (the docker context "${context}")` : "Hatchabot's Docker";
+  const stop = `docker${context ? ` --context ${context}` : ''} stop ${one ? which : '<each>'}${context ? '' : `, with the DOCKER_HOST Hatchabot's .env sets, if it sets one`}`;
+  return `Held: its volume is on ${docker} now, but ${one ? `a container that is not Hatchabot's (${which}) can` : `containers that are not Hatchabot's (${which}) can`} still write into it, so a copy into it may not have finished: it is let go once ${one ? 'that container has' : 'they have'} stopped. If ${one ? 'it is' : 'they are'} no copy, stop ${one ? 'it' : 'them'} (${stop}).`;
+}
+
 /** The reason a held agent shows: the hold's words, and beside them its last setup's own error when that failed (review 1 #2). */
-export function heldReason(hold: Pick<DockerHold, 'context' | 'alone' | 'volume' | 'setupError'>): string {
+export function heldReason(hold: Pick<DockerHold, 'context' | 'alone' | 'volume' | 'setupError' | 'copying' | 'copyingContext'>): string {
   return hold.setupError ? `${holdWords(hold)} Its last setup had failed: ${hold.setupError}` : holdWords(hold);
 }
 
@@ -183,8 +220,9 @@ function readHold(raw: string): DockerHold {
     const v = JSON.parse(raw) as Partial<DockerHold> | null;
     if (v && typeof v === 'object' && typeof v.was === 'string') {
       const text = (k: 'volume' | 'setupError') => (typeof v[k] === 'string' && v[k] ? { [k]: v[k] } : {});
+      const copying = Array.isArray(v.copying) ? v.copying.filter((n): n is string => typeof n === 'string' && !!n).slice(0, 5) : [];
       return { was: v.was, at: String(v.at ?? ''), ...(typeof v.context === 'string' ? { context: v.context } : {}), ...(v.here === true ? { here: true as const } : {}), ...(v.alone === true ? { alone: true as const } : {}),
-        ...text('volume'), ...text('setupError') };
+        ...text('volume'), ...text('setupError'), ...(copying.length ? { copying, ...(typeof v.copyingContext === 'string' && v.copyingContext ? { copyingContext: v.copyingContext } : {}) } : {}) };
     }
   } catch { /* a hold all the same */ }
   return { was: 'STOPPED', at: '' };
@@ -247,7 +285,13 @@ export function holdOnDocker(store: DockerHoldStore, listed: Pick<Agent, 'id' | 
       hold = { was: now.state, at: new Date().toISOString(), ...(context ? { context } : {}), ...(how.alone ? { alone: true as const, ...how.copy } : {}), ...(setupError ? { setupError } : {}) };
       store.setAgentHold(agentId, DOCKER_HOLD, JSON.stringify(hold));
     } else if (how.alone && !kept.alone && !kept.here && showable) {
-      hold = { ...kept, alone: true, ...how.copy };
+      const { copying: _gone, copyingContext: _was, ...rest } = kept;
+      hold = { ...rest, alone: true, ...how.copy };
+      if (!store.replaceAgentHold(agentId, DOCKER_HOLD, raw!, JSON.stringify(hold))) return false;
+    } else if (kept.copying) {
+      // Its volume is not there (again): no copy into it is under way here, and its words say so no more.
+      const { copying: _gone, copyingContext: _was, ...rest } = kept;
+      hold = rest;
       if (!store.replaceAgentHold(agentId, DOCKER_HOLD, raw!, JSON.stringify(hold))) return false;
     } else hold = kept;
     if (!hold.here && showable) showHeld(store, now, heldReason(hold));
@@ -292,6 +336,32 @@ export function allowEmptyHere(store: Pick<Store, 'agentHold' | 'replaceAgentHol
   return hold.here ? true : store.replaceAgentHold(agentId, DOCKER_HOLD, raw, JSON.stringify({ ...hold, here: true }));
 }
 
+/**
+ * A held agent whose volume is there now, kept while containers that are not
+ * Hatchabot's can still write into it (`copyUnderWay`): their names go on the
+ * hold, so its reason and every refusal name them (S14 review 1 #2), with
+ * the context Hatchabot is on now, which they are on (S14 review 2 #1), and
+ * its reason is shown again with them. The hold as it is now, or undefined
+ * when it was let go meanwhile.
+ */
+export function noteCopying(store: DockerHoldStore, agentId: string, others: string[], context: string | undefined): DockerHold | undefined {
+  return store.transact(() => {
+    const raw = store.agentHold(agentId, DOCKER_HOLD);
+    if (raw === undefined) return undefined;
+    const kept = readHold(raw);
+    const copying = others.slice(0, 5);
+    let hold = kept;
+    if ((kept.copying ?? []).join('\n') !== copying.join('\n') || kept.copyingContext !== context) {
+      const { copyingContext: _was, ...rest } = kept;
+      hold = { ...rest, copying, ...(context ? { copyingContext: context } : {}) };
+      if (!store.replaceAgentHold(agentId, DOCKER_HOLD, raw, JSON.stringify(hold))) return dockerHoldOf(store, agentId);
+    }
+    const now = store.getAgent(agentId);
+    if (now && !hold.here && !isBusy(agentId) && !store.activeOperationFor(agentId)) showHeld(store, now, heldReason(hold));
+    return hold;
+  }, 'immediate');
+}
+
 /** Why a setup or a rebuild must not make this agent's volume now: its words, and which refusal it is (for its event). */
 export interface HoldLeft {
   words: string;
@@ -310,18 +380,52 @@ export interface HoldLeft {
  * go as reconcile would. A Docker that does not answer keeps it held. One
  * not held is not asked: that is `volumeHoldLeft`, at the start of the run.
  */
-export async function dockerHoldLeft(store: DockerHoldStore, provider: Pick<RuntimeProvider, 'volumesThere'>, agentId: string): Promise<HoldLeft | undefined> {
+export async function dockerHoldLeft(store: DockerHoldStore, provider: Pick<RuntimeProvider, 'volumesThere' | 'othersOnVolume' | 'dockerContext'>, agentId: string): Promise<HoldLeft | undefined> {
   const raw = store.agentHold(agentId, DOCKER_HOLD);
   if (raw === undefined) return undefined;
   const hold = readHold(raw);
   if (hold.here) return undefined;
   const ref = store.getAgent(agentId)?.runtimeRef;
   const there = ref ? await provider.volumesThere([ref]).then((s) => s.has(ref), () => false) : false;
-  if (there) {
+  // There, but a copy into it may still be under way: kept, nothing made, and its words name who writes (HB-1743).
+  const kept = there ? await copyUnderWay(provider, ref!) : undefined;
+  if (there && !kept) {
     releaseDockerHold(store, agentId);
     return undefined;
   }
-  return { words: heldReason(hold), why: hold.alone ? 'volume' : 'docker' };
+  const now = kept && 'others' in kept ? noteCopying(store, agentId, kept.others, provider.dockerContext()) ?? hold : hold;
+  return { words: heldReason(now), why: hold.alone ? 'volume' : 'docker' };
+}
+
+/** Why a held agent whose volume is there now stays held: containers that are not Hatchabot's have it mounted, or Docker did not say. */
+export type CopyUnderWay = { others: string[] } | { unanswered: string };
+
+/**
+ * Whether a held agent whose volume is there now must stay held (HB-1743):
+ * while a container that is not Hatchabot's can still write into that volume
+ * (running, paused, restarting, or made and not started, with it mounted
+ * read-write: an exited one, or a read-only mount, cannot, and kept for
+ * those the hold stayed for good, S14 review 1 #2). That is a copy into it
+ * made by hand while Hatchabot runs, which
+ * its words and its playbook entry say to make with Hatchabot stopped: the
+ * volume is there from the copy's first byte, and let go then, its page
+ * offered Retry and a setup waiting on its bot with its answer in was queued
+ * at once (`setupWaits`), seeding and starting on a half-copied volume (the
+ * provider's own writer check sees only Hatchabot's one-shots). Kept until
+ * that container has stopped, as a copy's does when it ends; its names go on
+ * the hold (`noteCopying`), so its reason and refusals give them. A
+ * Docker that does not say keeps it too: nothing is decided. Asked by
+ * reconcile's sweep and by the provision's guard (`dockerHoldLeft`) only for
+ * a held agent whose volume they found there: one `docker ps`, at the pass
+ * that would let it go. Undefined: it may go.
+ */
+export async function copyUnderWay(provider: Pick<RuntimeProvider, 'othersOnVolume'>, runtimeRef: string): Promise<CopyUnderWay | undefined> {
+  try {
+    const others = await provider.othersOnVolume(runtimeRef);
+    return others.length ? { others: others.slice(0, 5) } : undefined;
+  } catch (err) {
+    return { unanswered: String((err as Error)?.message ?? err).slice(0, 200) };
+  }
 }
 
 /**
@@ -353,7 +457,7 @@ export async function volumeHoldLeft(store: DockerHoldStore, provider: HoldProvi
 }
 
 /** What a hold asks of the agent's provider: whether its volume is there, and the context and volume its words name. */
-export type HoldProvider = Pick<RuntimeProvider, 'volumesThere' | 'dockerContext' | 'volumeName'>;
+export type HoldProvider = Pick<RuntimeProvider, 'volumesThere' | 'othersOnVolume' | 'dockerContext' | 'volumeName'>;
 
 /** Its volume's name, for the copy an agent held by itself is told of (review 1 #3). */
 export function copyOf(provider: Pick<RuntimeProvider, 'volumeName'>, a: Pick<Agent, 'runtimeRef'>): Pick<DockerHold, 'volume'> {
@@ -489,14 +593,32 @@ export function volumeMade(store: Pick<Store, 'agentHold' | 'clearAgentHold'>, a
 }
 
 /**
+ * Whether a downloaded copy (`a copy was downloaded`) or its container on
+ * its other Docker (`held`) may answer on an archived agent's Discord and
+ * Slack bots, as the archive's stop judged it (its `stopped` step's
+ * `othersElsewhere`), or neither (false). A finish after a restart parks
+ * them as the stop said, whatever the hold has become since (HB-1766 review
+ * 1 #3); undefined in an archive an older release began: judged again.
+ */
+export type OthersElsewhere = 'a copy was downloaded' | 'held' | false;
+
+/** A copy was downloaded while it stood stopped: its bot may be answering there. */
+export const copyElsewhere = (agent: { exportedAt?: string; state: string }): boolean => !!agent.exportedAt && agent.state !== 'RUNNING';
+
+/**
  * Its bot may still be answering from the other Docker: an agent held there,
  * whose container on the Docker that has its volume comes back at that
  * Docker's start and polls its bot. Archive and Delete do not give such a
  * bot to the pool, as for a downloaded copy (archive.ts `leaveBotToCopy`),
- * or the next agent here would poll it too (review 1 #5).
+ * or the next agent here would poll it too (review 1 #5). Not once its owner
+ * chose "Rebuild here, empty" (HB-1741): that choice was asked with the
+ * words to stop its container on the other Docker first, and its rebuild
+ * would have this machine poll the bot from then on; kept out of the pool,
+ * an archive or a delete before that rebuild lost the bot for good.
  */
 export function botMayAnswerElsewhere(store: Pick<Store, 'agentHold'>, agentId: string): boolean {
-  return store.agentHold(agentId, DOCKER_HOLD) !== undefined;
+  const hold = dockerHoldOf(store, agentId);
+  return !!hold && !hold.here;
 }
 
 /** The error a setup or a rebuild refused by the hold throws, with its words. */

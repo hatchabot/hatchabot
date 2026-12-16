@@ -2,7 +2,7 @@ import type { Agent, AIProfile } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
 import type { ModelProfile, WindowModelStats, TurnErrors } from './usage.js';
 import { modelKey, modelOption, priceMix, sourceModels, type TokenMix } from '../../domain/modelOptions.js';
-import { runningModelOf, type RunningSource } from './tokenHealth.js';
+import { runningModelOf, type RunningModelStore, type RunningSource } from './tokenHealth.js';
 
 /**
  * The model scorecard: one compact row per agent the caller owns, for the
@@ -195,11 +195,18 @@ export function scoreAgent(a: Agent, profile: RunningSource | undefined, stored:
 }
 
 /**
+ * What the scorecard reads of the store: the owner's agents and every
+ * active one (plan shares), their sources (runningModelOf), classes, stored
+ * profiles, hour buckets and practice runs; nothing else.
+ */
+export type ScorecardStore = RunningModelStore & Pick<Store, 'listAgents' | 'listAllActiveAgents' | 'listAgentClasses'
+  | 'modelProfiles' | 'modelCallHoursForAgents' | 'practiceUsageFor'>;
+/**
  * The scorecard for one owner: their own agents only (a member sees theirs,
  * the machine owner theirs — usage is what each one's plan spends). Plan
  * shares weigh every agent on the source, any account's, as totals only.
  */
-export function buildScorecard(store: Store, ownerId: string, opts: { now?: number; limit?: number } = {}): Scorecard {
+export function buildScorecard(store: ScorecardStore, ownerId: string, opts: { now?: number; limit?: number } = {}): Scorecard {
   const now = opts.now ?? Date.now();
   const limit = Math.min(Math.max(1, opts.limit ?? 40), 100);
   const mine = store.listAgents(ownerId).filter((a) => a.state !== 'DELETED');

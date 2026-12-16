@@ -68,7 +68,7 @@ export function queuesForTests(): Readonly<{ turns: number; waiting: number; run
  * nothing is left unhandled. `refusal`: what a waiter that gave up is
  * refused with.
  */
-export function keyedLock(opts: { refusal?: () => Error } = {}): KeyedLock {
+export function keyedLock(opts: { name?: string; refusal?: () => Error } = {}): KeyedLock {
   const refusal = opts.refusal ?? (() => new Error('It waited too long for its turn.'));
   /** Each key's last turn, settled once it and every turn before it have. Never rejects. */
   const tails = new Map<string, Promise<void>>();
@@ -176,7 +176,7 @@ export interface Coalescer<T, A = undefined> {
  * Not a queue: an ask while a run is under way joins it, never waits to run
  * again after it (that is `keyedLock`).
  */
-export function coalescer<T, A = undefined>(): Coalescer<T, A> {
+export function coalescer<T, A = undefined>(_name?: string): Coalescer<T, A> {
   const runs = new Map<string, { run: Promise<T>; about: A | undefined }>();
   return {
     run(key: string, fn: (current: () => boolean) => Promise<T>, about?: A): Promise<T> {
@@ -471,7 +471,7 @@ export function revisions(): Revisions {
  * The rebuild queue's two gates (orchestrator/lifecycle/rebuildQueue.ts), and
  * a pushed definition's children four at a time.
  */
-export const semaphore = (initial: number) => {
+export const semaphore = (initial: number, _name?: string) => {
   let limit = initial;
   let used = 0;
   const waiting: Array<() => void> = [];

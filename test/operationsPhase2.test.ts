@@ -36,6 +36,7 @@ const crashAt = (key: string) => setStepHookForTests((_op, k) => { if (k === key
 const reboot = (agentId: string) => { setStepHookForTests(undefined); clearBusy(agentId); newBootForTests(); };
 const keysOf = (kind: keyof typeof STEPS, last = '#succeeded') => [...STEPS[kind]!.map((s) => s.key), last];
 const ctxFor = (w: Pick<World, 'store' | 'secrets' | 'channel' | 'provider'>): ResumeContext => ({
+  afterStart: () => {},
   store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: () => w.provider,
 });
 
@@ -70,7 +71,7 @@ describe('restore from a backup: killed at every step, then a restart', () => {
     it(`at "${key}": ${before ? 'undone, started again as it was' : key === '#succeeded' ? 'finished' : 'held, stopped, Start refused'}`, async () => {
       const r = await backupWorld();
       crashAt(key);
-      await expect(restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
+      await expect(restoreAgentFromBackup({ afterStart: () => {}, store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
       reboot(r.id);
       await resumeOperations(r.ctx);
       const op = r.w.store.listOperations([r.id])[0]!;
@@ -105,7 +106,7 @@ describe('restore from a backup: killed at every step, then a restart', () => {
     it(`held, the owner chooses "${action}": ${action === 'put-back' ? 'the copy from before goes back' : "that night's copy, with today's settings"}, started again`, async () => {
       const r = await backupWorld();
       crashAt('reapplied');
-      await expect(restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
+      await expect(restoreAgentFromBackup({ afterStart: () => {}, store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
       reboot(r.id);
       await resumeOperations(r.ctx);
       const op = r.w.store.listOperations([r.id])[0]!;
@@ -122,7 +123,7 @@ describe('restore from a backup: killed at every step, then a restart', () => {
   it('the API: a held restore refuses Start, offers its choices, and Put back works', async () => {
     const r = await backupWorld();
     crashAt('replaced');
-    await expect(restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(restoreAgentFromBackup({ afterStart: () => {}, store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date)).rejects.toBeInstanceOf(SimulatedCrash);
     reboot(r.id);
     await r.w.routes!.resumeOperations();
     const start = await r.w.f.inject({ method: 'POST', url: `/v1/agents/${r.id}/start`, headers: as() });
@@ -142,14 +143,14 @@ describe('restore from a backup: killed at every step, then a restart', () => {
 
   it('a restore that finishes leaves no copy on disk; one whose undo fails keeps it (issue #12 unchanged)', async () => {
     const r = await backupWorld();
-    await restoreAgentFromBackup({ store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date);
+    await restoreAgentFromBackup({ afterStart: () => {}, store: r.w.store, operations: quietOperations(r.w.store), provider: r.w.provider }, r.id, r.date);
     const done = r.w.store.listOperations([r.id])[0]!;
     expect(done).toMatchObject({ kind: 'restore-backup', status: 'succeeded' });
     expect(existsSync(String(done.params.safetyFile))).toBe(false);
     // The extract and the put-back both fail: stopped, FAILED, the copy kept, the record failed (not held).
     const r2 = await backupWorld();
     r2.w.provider.importState = async () => { throw new Error('disk failure'); };
-    await expect(restoreAgentFromBackup({ store: r2.w.store, operations: quietOperations(r2.w.store), provider: r2.w.provider }, r2.id, r2.date)).rejects.toThrow(/could not be put back/);
+    await expect(restoreAgentFromBackup({ afterStart: () => {}, store: r2.w.store, operations: quietOperations(r2.w.store), provider: r2.w.provider }, r2.id, r2.date)).rejects.toThrow(/could not be put back/);
     const op = r2.w.store.listOperations([r2.id])[0]!;
     expect(op.status).toBe('failed');
     expect(readFileSync(String(op.params.safetyFile), 'utf8')).toBe('current-memory');
@@ -180,7 +181,7 @@ async function snapshotWorld() {
   store.setAgentState('a1', 'RUNNING');
   const good = await captureSnapshot({ store, provider }, 'a1', { label: 'good state' });
   Object.assign(files, NEW);
-  const ctx: ResumeContext = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets: new MemSecrets(), channel: {} as never, providerForHost: () => provider };
+  const ctx: ResumeContext = { afterStart: () => {}, store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets: new MemSecrets(), channel: {} as never, providerForHost: () => provider };
   return { store, provider, files, snapId: good.id, ctx };
 }
 
@@ -419,7 +420,7 @@ describe('the rebuild queue survives a restart', () => {
       // The second stop took, but its status reply was lost before the SQLite write.
       await w.provider.stop(ref);
       expect(w.store.getAgent(id)?.state).toBe('RUNNING');
-      await reconcileAgents(w.store, w.providers, () => {});
+      await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
       expect(w.store.getAgent(id)?.state).toBe('STOPPED');
     }
     await budgets.runPass({ record: false });
@@ -470,13 +471,16 @@ describe('the rebuild queue survives a restart', () => {
       const w = await makeWorld();
       const id = await seedRunningAgent(w);
       const ref = w.store.getAgent(id)!.runtimeRef!;
-      const op = beginOperation(quietOperations(w.store), 'rebuild', id, {});
+      const op = beginOperation(quietOperations(w.store), 'rebuild', id, { buildRevision: 'replacement' });
+      const runtime = w.provider.runtimes.get(w.store.getAgent(id)!.runtimeRef!)!;
+      runtime.spec.buildRevision = 'replacement';
+      op.step('replacing', { replacementRef: runtime.instanceRef });
       w.store.setAgentState(id, 'REBUILDING');
       if (phase === 'stopped') await w.provider.stop(ref);
       newBootForTests();
       markInterrupted(quietOperations(w.store));
       // Reconcile leaves it to the recovery (the operation is not over).
-      await reconcileAgents(w.store, new Map([['mock', w.provider]]), () => {});
+      await reconcileAgents(w.store, new Map([['mock', w.provider]]), () => {}, { markedRunning: () => {} });
       expect(w.store.getAgent(id)!.state).toBe('REBUILDING');
       await resumeOperations(ctxFor(w));
       const after = w.store.getOperation(op.id)!;
@@ -493,7 +497,10 @@ describe('the rebuild queue survives a restart', () => {
   it("a rebuild cut off with its machine not answering stays interrupted (Start refused), and is settled when it answers", async () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w);
-    const op = beginOperation(quietOperations(w.store), 'rebuild', id, {});
+    const op = beginOperation(quietOperations(w.store), 'rebuild', id, { buildRevision: 'replacement' });
+    const runtime = w.provider.runtimes.get(w.store.getAgent(id)!.runtimeRef!)!;
+    runtime.spec.buildRevision = 'replacement';
+    op.step('replacing', { replacementRef: runtime.instanceRef });
     w.store.setAgentState(id, 'REBUILDING');
     newBootForTests();
     const status = w.provider.status.bind(w.provider);
@@ -513,7 +520,7 @@ describe('the rebuild queue survives a restart', () => {
     const op = beginOperation(quietOperations(w.store), 'provision', 'a2', {});
     newBootForTests();
     markInterrupted(quietOperations(w.store));
-    await reconcileAgents(w.store, new Map([['mock', w.provider]]), () => {});
+    await reconcileAgents(w.store, new Map([['mock', w.provider]]), () => {}, { markedRunning: () => {} });
     expect(w.store.getAgent('a2')!.state).toBe('PROVISIONING');
     await resumeOperations(ctxFor(w));
     expect(w.store.getAgent('a2')).toMatchObject({ state: 'FAILED', stateReason: 'Setup was interrupted — tap Retry.' });
@@ -612,6 +619,7 @@ afterEach(async () => {
 });
 
 const resumeCtx = (w: World): ResumeContext => ({
+  afterStart: () => {},
   store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: () => w.provider,
 });
 
@@ -655,7 +663,7 @@ describe('a setup or rebuild cut off with a dead container is FAILED, not busy f
     const id = await seedRunningAgent(w);
     w.store.setAgentState(id, 'REBUILDING');
     w.provider.status = async () => ({ phase: 'error', message: 'container state: dead' });
-    await reconcileAgents(w.store, w.providers, () => {});
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
     expect(w.store.getAgent(id)).toMatchObject({ state: 'FAILED', stateReason: expect.stringMatching(/rebuild was interrupted .* tap Retry/) });
   });
 });

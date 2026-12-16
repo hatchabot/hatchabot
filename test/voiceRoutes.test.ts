@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type Database from 'better-sqlite3';
 import type { AgentState } from '../src/domain/types.js';
 import { isBusy, markBusy } from '../src/orchestrator/coordination/busy.js';
@@ -141,8 +141,10 @@ describe('GET /v1/agents/:id/voice', () => {
 
   it.each(['PROVISIONING', 'REBUILDING', 'lock', 'operation'] as const)('reports %s as busy without contacting the runtime', async (kind) => {
     const w = await ready();
-    if (kind === 'lock') markBusy('a1');
-    else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true }).hold('private recovery detail', { actions: [] });
+    if (kind === 'lock') {
+      releasePending.push(markBusy('a1'));
+      vi.spyOn(w.store, 'activeOperationFor').mockImplementation(() => { throw Error('reserved voice queried operations'); });
+    } else if (kind === 'operation') beginOperation(quietOperations(w.store), 'move-host', 'a1', {}, { queued: true }).hold('private recovery detail', { actions: [] });
     else state(w, kind);
     const response = await read(w);
     expect(response.statusCode, response.body).toBe(200);

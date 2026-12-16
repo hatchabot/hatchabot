@@ -589,7 +589,7 @@ describe('a restore keeps its safety copy on disk', () => {
       held = { mode: statSync(join(restoreSafetyDir(), safety)).mode & 0o777, dir: statSync(restoreSafetyDir()).mode & 0o777, part: safety.endsWith('.part') };
       return importFile(r, file, o);
     };
-    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-01');
+    await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-01');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('that-night');
     expect(held).toEqual({ mode: 0o600, dir: 0o700, part: false });
     expect(existsSync(restoreSafetyDir())).toBe(false);
@@ -604,7 +604,7 @@ describe('a restore keeps its safety copy on disk', () => {
       if (owns.length === 1) throw new Error('torn');
       return importFile(r, file, o);
     };
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-02').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-02').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(owns).toEqual([undefined, true]);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
@@ -616,7 +616,7 @@ describe('a restore keeps its safety copy on disk', () => {
       writeFileSync(`${file}.part`, 'half');
       throw new ProviderError('saving the volume export failed: ENOSPC', 'disk');
     };
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-03').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-03').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/disk is too full.*nothing was changed.*Free some space/s);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
@@ -633,7 +633,7 @@ describe('a restore keeps its safety copy on disk', () => {
       if (calls === 1) throw new Error('volume import failed (1): cat: write error: No space left on device');
       return importFile(r, f, o);
     };
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-04').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-04').catch((e) => e);
     expect(err.userMessage).toMatch(/disk is full — the agent was left as it was/);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
   });
@@ -649,7 +649,7 @@ describe('a restore keeps its safety copy on disk', () => {
       if (o?.ownCopy) throw new Error('volume import failed (5): cat: write error: No space left on device');
       throw new VolumeUntouchedError('volume import failed (5): cat: write error: No space left on device', 'full');
     };
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-06').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-06').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/disk is full — the agent was left as it was/);
     expect(err.userMessage).not.toMatch(/half-restored/);
@@ -668,7 +668,7 @@ describe('a restore keeps its safety copy on disk', () => {
     const local = new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, reapRetryMs: 10 });
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
     let opId = '';
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-11').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-11').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/disk is full — the agent was left as it was/);
     expect(s.argv().match(/^run /gm)).toHaveLength(1); // nothing to put back, so no rollback
@@ -700,7 +700,7 @@ describe('a restore keeps its safety copy on disk', () => {
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
     Object.assign(provider, { oneShots: { sweepOneShots: async () => 0, stopVolumeWriters: (r: string) => local.stopVolumeWriters(r), forgetVolumeWriters: () => {} } });
     let opId = '';
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-12').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-12').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/could not be confirmed gone, so putting it back did not begin/);
     expect(err.userMessage).not.toMatch(/left as it was/);
@@ -716,7 +716,7 @@ describe('a restore keeps its safety copy on disk', () => {
     expect(store.getOperation(opId)?.status).toBe('failed');
 
     // Restore again while that one is still there and cannot be removed: nothing begins.
-    const again = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-12').catch((e) => e);
+    const again = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-12').catch((e) => e);
     expect(again).toBeInstanceOf(RestoreError);
     expect(again.userMessage).toMatch(/did not begin — nothing was changed/);
     expect(again.userMessage).toContain(stale);
@@ -725,7 +725,7 @@ describe('a restore keeps its safety copy on disk', () => {
 
     // Its machine answers: the one left is removed first, then the restore goes ahead.
     writeFileSync(awake, '');
-    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-12');
+    await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-12');
     const log = s.argv();
     expect(log.lastIndexOf(`rm -f ${stale}`)).toBeLessThan(log.lastIndexOf('\nrun '));
     expect(store.getAgent('a1')!.stateReason).toMatch(/Restored from the 2026-09-12 backup — tap Retry/);
@@ -739,7 +739,7 @@ describe('a restore keeps its safety copy on disk', () => {
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
     provider.start = async () => { throw new ProviderError('remote docker host unreachable', "Its machine isn't answering — it may be asleep or offline."); };
     let opId = '';
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-13').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-13').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/left as it was\. It could not be started again \(remote docker host unreachable\), so it is stopped: start it once its machine answers/);
     expect(s.argv()).not.toMatch(/(^| )run /m);
@@ -759,7 +759,7 @@ describe('a restore keeps its safety copy on disk', () => {
     const calls: string[] = [];
     provider.exportStateToFile = async () => { calls.push('copy'); };
     try {
-      const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-14').catch((e) => e);
+      const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-14').catch((e) => e);
       expect(err).toBeInstanceOf(RestoreError);
       expect(err.userMessage).toMatch(/A backup is being made right now.*nothing was changed/);
       expect(calls).toEqual([]);
@@ -771,7 +771,7 @@ describe('a restore keeps its safety copy on disk', () => {
     writeFileSync(join(lock, 'pid'), '2147483646');
     try {
       provider.exportStateToFile = async (_r, file) => { writeFileSync(file, 'current-memory', { mode: 0o600 }); };
-      await expect(restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-14')).resolves.toMatchObject({ date: '2026-09-14' });
+      await expect(restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-14')).resolves.toMatchObject({ date: '2026-09-14' });
     } finally { rmSync(join(base, today), { recursive: true, force: true }); }
   });
 
@@ -827,7 +827,7 @@ describe('a restore keeps its safety copy on disk', () => {
     const s = cidDocker(fresh(), { run: `cat >/dev/null; ${DOWN}`, rm: DOWN, inspect: DOWN });
     const local = new LocalDockerProvider({ volumeEvent: () => {}, docker: s.bin, host: 'ssh://runner.invalid', reapRetryMs: 10, reachProbe: async () => true });
     provider.importStateFromFile = (r, f, o) => local.importStateFromFile(r, f, o);
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-16').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-16').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).toMatch(/the agent was left as it was/);
     expect(err.userMessage).not.toMatch(/half-restored|docker rm -f/);
@@ -845,9 +845,9 @@ describe('a restore keeps its safety copy on disk', () => {
     let reached = () => {};
     const waiting = new Promise<void>((r) => { reached = r; });
     b.provider.exportStateToFile = async (ref, file) => { reached(); await gate; await exportB(ref, file); };
-    const slow = restoreAgentFromBackup({ store: b.store, operations: quietOperations(b.store), provider: b.provider }, 'a1', '2026-09-08');
+    const slow = restoreAgentFromBackup({ afterStart: () => {}, store: b.store, operations: quietOperations(b.store), provider: b.provider }, 'a1', '2026-09-08');
     await waiting; // its folder is made, its file is not
-    await restoreAgentFromBackup({ store: a.store, operations: quietOperations(a.store), provider: a.provider }, 'a1', '2026-09-07');
+    await restoreAgentFromBackup({ afterStart: () => {}, store: a.store, operations: quietOperations(a.store), provider: a.provider }, 'a1', '2026-09-07');
     expect(existsSync(restoreSafetyDir())).toBe(true);
     release();
     await expect(slow).resolves.toBeTruthy();
@@ -858,7 +858,7 @@ describe('a restore keeps its safety copy on disk', () => {
     const { store, provider, runtimeRef } = await agent('2026-09-05');
     provider.context = 'desktop-linux';
     provider.goneVolumes.add(runtimeRef);
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-05').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-05').catch((e) => e);
     expect(err.userMessage).toContain(volumeGoneWords({ context: 'desktop-linux', volume: provider.volumeName(runtimeRef) }));
     expect(err.userMessage).toMatch(/volume is gone.*nothing was changed.*To restore this backup here instead, choose "Rebuild here, empty" first, which makes a new, empty volume, then restore this backup\.$/s);
     // Its words name the playbook's file (docker-disk-and-memory.md), which is no word of the disk.
@@ -871,7 +871,7 @@ describe('a restore keeps its safety copy on disk', () => {
     provider.goneVolumes.add(runtimeRef);
     store.setAgentState('a1', 'FAILED');
     store.setAgentHold('a1', SETUP_PURGED, '2026-12-10T03:00:00.000Z');
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-10').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-10').catch((e) => e);
     expect(err.userMessage).toMatch(/Tap Retry on the agent.*then restore this backup/s);
     expect(err.userMessage).not.toMatch(/Rebuild the agent|Held/);
     expect(dockerHoldOf(store, 'a1')).toBeUndefined();
@@ -881,7 +881,7 @@ describe('a restore keeps its safety copy on disk', () => {
     const { store, provider, runtimeRef } = await agent('2026-09-12');
     provider.goneVolumes.add(runtimeRef);
     store.setAgentHold('a1', 'docker-elsewhere', JSON.stringify({ was: 'RUNNING', at: '2026-12-10T03:00:00.000Z', alone: true, here: true }));
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-12').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-12').catch((e) => e);
     expect(err.userMessage).toMatch(/Rebuild the agent, which makes a new, empty volume, then restore this backup/s);
     expect(err.userMessage).not.toMatch(/Held/);
   });
@@ -891,7 +891,7 @@ describe('a restore keeps its safety copy on disk', () => {
     provider.goneVolumes.add(runtimeRef);
     store.setAgentState('a1', 'FAILED');
     store.setAgentHold('a1', 'docker-elsewhere', JSON.stringify({ was: 'FAILED', at: '2026-12-10T03:00:00.000Z', context: 'desktop-linux' }));
-    const err = await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-11').catch((e) => e);
+    const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-11').catch((e) => e);
     expect(err.userMessage).toContain(dockerHoldWords('desktop-linux'));
     expect(err.userMessage).toMatch(/nothing was changed.*To restore this backup here instead, choose "Rebuild here, empty" first, which makes a new, empty volume, then restore this backup\.$/s);
     expect(err.userMessage).not.toMatch(/Tap Retry|Rebuild the agent/);
@@ -906,9 +906,9 @@ describe('a restore keeps its safety copy on disk', () => {
       writeFileSync(`${file}.part`, 'half');
       throw new SimulatedCrash();
     };
-    await expect(restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-06')).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-06')).rejects.toBeInstanceOf(SimulatedCrash);
     expect(existsSync(`${safetyFile}.part`)).toBe(true); // a dead process tidies nothing
-    await resumeBackupRestore({ store, operations: quietOperations(store), provider }, opId);
+    await resumeBackupRestore({ afterStart: () => {}, store, operations: quietOperations(store), provider }, opId);
     expect(store.getAgent('a1')!.state).toBe('RUNNING');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(existsSync(restoreSafetyDir())).toBe(false);
@@ -920,12 +920,12 @@ describe('a restore keeps its safety copy on disk', () => {
     const seen: Array<boolean | undefined> = [];
     const importFile = provider.importStateFromFile.bind(provider);
     provider.importStateFromFile = async () => { throw new SimulatedCrash(); }; // dies with the volume in question
-    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-07').catch(() => {});
+    await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-07').catch(() => {});
     provider.importStateFromFile = async (r, f, o) => { seen.push(o?.ownCopy); return importFile(r, f, o); };
     provider.exportState = async () => { throw new Error('asked for a Buffer'); };
-    await resumeBackupRestore({ store, operations: quietOperations(store), provider }, opId);
+    await resumeBackupRestore({ afterStart: () => {}, store, operations: quietOperations(store), provider }, opId);
     expect(store.listOperations(['a1'])[0]!.status).toBe('held');
-    await recoverBackupRestore({ store, operations: quietOperations(store), provider }, opId, 'put-back');
+    await recoverBackupRestore({ afterStart: () => {}, store, operations: quietOperations(store), provider }, opId, 'put-back');
     expect(seen).toEqual([true]);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(existsSync(restoreSafetyDir())).toBe(false);
@@ -936,11 +936,11 @@ describe('a restore keeps its safety copy on disk', () => {
     let opId = '';
     const importFile = provider.importStateFromFile.bind(provider);
     provider.importStateFromFile = async () => { throw new SimulatedCrash(); };
-    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-08').catch(() => {});
+    await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-08').catch(() => {});
     provider.importStateFromFile = importFile;
-    await resumeBackupRestore({ store, operations: quietOperations(store), provider }, opId);
+    await resumeBackupRestore({ afterStart: () => {}, store, operations: quietOperations(store), provider }, opId);
     provider.start = async () => { throw new Error('its machine did not answer'); };
-    await recoverBackupRestore({ store, operations: quietOperations(store), provider }, opId, 'put-back');
+    await recoverBackupRestore({ afterStart: () => {}, store, operations: quietOperations(store), provider }, opId, 'put-back');
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(store.getAgent('a1')!.state).toBe('STOPPED');
     const op = store.getOperation(opId)!;
@@ -952,9 +952,9 @@ describe('a restore keeps its safety copy on disk', () => {
     const { store, provider, runtimeRef } = await agent('2026-09-09');
     let opId = '';
     provider.exportStateToFile = async () => { throw new SimulatedCrash(); };
-    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-09').catch(() => {});
+    await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, onOperation: (id) => { opId = id; } }, 'a1', '2026-09-09').catch(() => {});
     provider.start = async () => { throw new Error('its machine did not answer'); };
-    await resumeBackupRestore({ store, operations: quietOperations(store), provider }, opId);
+    await resumeBackupRestore({ afterStart: () => {}, store, operations: quietOperations(store), provider }, opId);
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(store.getAgent('a1')!.state).toBe('STOPPED');
     const op = store.getOperation(opId)!;
@@ -969,7 +969,7 @@ describe('a restore keeps its safety copy on disk', () => {
   it('a review task made after the copy is made again by the next build, not kept as if the copy had it (HB-1123)', async () => {
     const { store, provider, runtimeRef } = await agent('2026-09-10');
     store.setManagedCron('a1', MODEL_REVIEW_NAME, 'job-made-later', '2026-10-01T09:00:00.000Z', reviewMessageHash());
-    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-10');
+    await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-10');
     provider.execResponses.set('cron add', { code: 0, stdout: '{"id":"job-again"}', stderr: '' });
     const n = provider.execLog.length;
     expect(await syncModelReviewCron({ store, provider }, manager, runtimeRef, 'weekly')).toBe('created');
@@ -981,7 +981,7 @@ describe('a restore keeps its safety copy on disk', () => {
     for (const edit of [{ code: 0, stdout: '', stderr: '' }, { code: 1, stdout: '', stderr: 'job not found' }]) {
       const { store, provider, runtimeRef } = await agent('2026-09-11');
       store.setManagedCron('a1', MODEL_REVIEW_NAME, 'job-before', '2026-08-01T09:00:00.000Z', reviewMessageHash());
-      await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-11');
+      await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-11');
       provider.execResponses.set('cron edit', edit);
       const n = provider.execLog.length;
       expect(await syncModelReviewCron({ store, provider }, manager, runtimeRef, 'weekly')).toBe(edit.code === 0 ? 'updated' : 'kept');
@@ -998,7 +998,7 @@ describe('a restore keeps its safety copy on disk', () => {
     const { store, provider, runtimeRef } = await agent('2026-09-17');
     // Recorded when a build found it by its name, after the copy was made; the owner renamed it since.
     store.setManagedCron('a1', MODEL_REVIEW_NAME, 'job-in-copy', '2026-10-01T09:00:00.000Z', reviewMessageHash());
-    await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-17');
+    await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-17');
     provider.execResponses.set('cron list', listing([{ id: 'job-in-copy', name: 'Monday token look' }]));
     const n = provider.execLog.length;
     expect(await syncModelReviewCron({ store, provider }, manager, runtimeRef, 'weekly')).toBe('present');
@@ -1026,7 +1026,7 @@ describe('a restore keeps its safety copy on disk', () => {
     for (const there of [true, false]) {
       const { store, provider, runtimeRef } = await agent('2026-09-18');
       store.setManagedCron('a1', MODEL_REVIEW_NAME, undefined, '2026-08-01T09:00:00.000Z', reviewMessageHash());
-      await restoreAgentFromBackup({ store, operations: quietOperations(store), provider }, 'a1', '2026-09-18');
+      await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider }, 'a1', '2026-09-18');
       provider.execResponses.set('cron list', listing(there ? [{ id: 'job-named', name: MODEL_REVIEW_NAME }] : [{ id: 'job-other', name: 'Water the plants' }]));
       const n = provider.execLog.length;
       expect(await syncModelReviewCron({ store, provider }, manager, runtimeRef, 'weekly')).toBe(there ? 'present' : 'kept');
@@ -1065,7 +1065,7 @@ describe('a move carries the volume in a private file', () => {
     const target = new MockProvider();
     w.provider.daemonId = async () => 'daemon-source';
     target.daemonId = async () => 'daemon-target';
-    const deps = { operations: quietOperations(w.store), store: w.store, secrets: w.secrets, channel: { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false } } as never, source: w.provider, target, sleep: async () => {} };
+    const deps = { afterStart: () => {}, operations: quietOperations(w.store), store: w.store, secrets: w.secrets, channel: { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false } } as never, source: w.provider, target, sleep: async () => {} };
     return { w, target, deps };
   }
 

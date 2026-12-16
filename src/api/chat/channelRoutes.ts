@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import QRCode from 'qrcode';
 import { z } from 'zod';
@@ -12,7 +13,9 @@ import { AdmitError, announceToMembers, denyPairing, waitingInvitee } from '../.
 import { SecretNotFoundError } from '../../secrets/secretStore.js';
 import { pinnedPeerFetch } from '../../util/peerAddress.js';
 import { sixAtATime } from '../../util/queues.js';
-import { ownerIdOf } from '../principal.js';
+import type { PublicAccessApi } from '../publicAccess.js';
+import { isPublic } from '../trust.js';
+import { internalPrincipal, ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
 
 /**
@@ -60,8 +63,9 @@ const DenyPairing = z.object({
  * Invites, the join page and members are memberRoutes.ts, web chat
  * webChat.ts; they reach the door through `ctx.channels.knocks` too.
  */
-export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { deps, store, secrets, trace, providerFor, ownedAgent, ownsLocalHost } = ctx;
+export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, gate?: Pick<PublicAccessApi, 'stepUpRefusal'>): void {
+  const { deps, store, secrets, trace, providerFor, ownsLocalHost } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
   const {
     connectorList, imageChannelsFor, renameChannelBot, forgetBotName, botSecretRefs,
   } = ctx.channels.bots;
@@ -191,16 +195,19 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
   // pasted BotFather token), or taken away (back to the pool, members told).
   // Both are the channels service's (botChanges.ts addTelegram, removeTelegram).
   app.post<{ Params: { id: string }; Body: { token?: string } }>('/v1/agents/:id/telegram', async (req, reply) => {
-    const agent = ownedAgent(req, req.params.id);
+    const agent = ctx.ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
+    if (ctx.movedAway(agent, reply)) return reply;
     const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
     const done = await changes.addTelegram(agent, { token }, caller(req));
+    if (done.status !== 404 && !ctx.ownedAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
     return reply.code(done.status).send(done.body);
   });
 
   app.delete<{ Params: { id: string } }>('/v1/agents/:id/telegram', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
+    if (ctx.movedAway(agent, reply)) return reply;
     const done = await changes.removeTelegram(agent);
     return reply.code(done.status).send(done.body);
   });
@@ -325,6 +332,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
   app.delete<{ Params: { id: string; kind: string } }>('/v1/agents/:id/channels/:kind', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
+    if (ctx.movedAway(agent, reply)) return reply;
     const done = await changes.removeApp(agent, req.params.kind);
     return reply.code(done.status).send(done.body);
   });
@@ -409,6 +417,10 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
     if (row.ownerId && row.ownerId !== ownerIdOf(req)) return reply.code(403).send({ error: `@${username} belongs to another person on this machine; its token is theirs to see.` });
     const token = await secrets.get(row.secretRef).catch(() => undefined);
     if (!token) return reply.code(409).send({ error: 'The stored token is missing.' });
+    const current = botSecretRefs().get(username);
+    if (current?.secretRef !== row.secretRef || current.ownerId !== row.ownerId || !ownsLocalHost(req)) {
+      return reply.code(409).send({ error: 'The credential owner changed. Refresh the inventory.' });
+    }
     app.log.warn({ username, where: row.where, ownerId: ownerIdOf(req) }, 'telegram.bot_token_revealed');
     return { username, where: row.where, token };
   });
@@ -467,23 +479,33 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
   // Owner-facing reveal of the agent's bot token — for recycling a hand-made
   // bot into a new agent after deleting this one. Owner-authed like all /v1.
   app.get<{ Params: { id: string } }>('/v1/agents/:id/bot-token', async (req, reply) => {
-    const agent = ownedAgent(req, req.params.id);
-    const channel = agent && store.getChannelForAgent(agent.id);
-    if (!agent || !channel) return reply.code(404).send({ error: 'Not found' });
-    // A house bot (shared pool) or another person's pool bot is only leased:
-    // its token outlives this agent's lease, so only the machine's owner may
-    // see it (use-case audit, 2026-09-27; the inventory's rule).
-    const poolOwner = (deps.channel.pool as { ownerOf?: (u: string) => string | null | undefined }).ownerOf?.(channel.accountId);
-    if (poolOwner !== undefined && poolOwner !== agent.ownerId && !ownsLocalHost(req)) {
-      return reply.code(403).send({ error: 'This is a shared house bot, lent to this agent: only the machine\'s owner can see its token.' });
-    }
-    app.log.warn({ agentId: agent.id, username: channel.accountId, ownerId: ownerIdOf(req) }, 'telegram.bot_token_revealed');
+    const credential = () => {
+      const current = ownedAgent(req, req.params.id);
+      if (!current) { reply.code(404).send({ error: 'Not found' }); return; }
+      if (ctx.movedAway(current, reply)) return;
+      const held = ctx.channels.bots.telegramCredential(current);
+      if (!held) { reply.code(404).send({ error: 'Not found' }); return; }
+      if (held.ownerId !== current.ownerId && !ownsLocalHost(req)) {
+        reply.code(403).send({ error: "This is a shared house bot, lent to this agent: only the machine's owner can see its token." });
+        return;
+      }
+      return held;
+    };
+    const initial = credential();
+    if (!initial) return reply;
+    const { channel } = initial;
+    const token = await secrets.get(channel.secretRef);
+    // A move or ownership change may have completed while the vault answered.
+    const current = credential();
+    if (!current) return reply;
+    if (current.channel.id !== channel.id || current.channel.secretRef !== channel.secretRef) return reply.code(409).send({ error: 'The bot changed. Refresh its card.' });
+    app.log.warn({ agentId: channel.agentId, username: channel.accountId, ownerId: ownerIdOf(req) }, 'telegram.bot_token_revealed');
     return {
       accountId: channel.accountId,
-      botToken: await secrets.get(channel.secretRef),
+      botToken: token,
       // Pool bots recycle automatically on delete; manual bots don't — the
       // app uses this to tell the owner which kind they're looking at.
-      pooled: deps.channel.pool.owns(channel.accountId),
+      pooled: current.pooled,
     };
   });
 
@@ -501,7 +523,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
     return { unlinked: true };
   });
   /** A person's own preferences (Settings → Messaging → Telegram: own bots only). Each key optional; the answer is the whole set. */
-  app.patch<{ Body: { ownBotsOnly?: boolean } }>('/v1/account/prefs', async (req, reply) => {
+  app.patch('/v1/account/prefs', async (req, reply) => {
     const parsed = z.object({ ownBotsOnly: z.boolean().optional() }).strict().safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
     const me = ownerIdOf(req);
@@ -554,6 +576,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
       margin: 1,
       errorCorrectionLevel: 'M',
     });
+    if (!ctx.ownedAgent(req, req.params.id)) return reply.code(404).send({ error: 'Not found' });
     return reply.type('image/svg+xml').send(svg);
   });
 
@@ -602,7 +625,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
         }
       },
     );
-    return perAgent.flat();
+    return perAgent.flatMap((rows, i) => rows.length && ctx.ownedAgent(req, mine[i]!.id) ? rows : []);
   });
 
   /** Let a pending request in (pairingChanges.ts approve): the route asks whose agent it is and reads the body. */
@@ -612,6 +635,15 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext): 
       const agent = ownedAgent(req, req.params.id);
       if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
       const sent = ApprovePairing.safeParse(req.body ?? {});
+      // “That's me” authorizes this person's recovery destination as well as their chat seat.
+      if (sent.success && sent.data.asSelf && sent.data.kind !== 'slack') {
+        if (internalPrincipal(req)) return reply.code(403).send({ error: 'Sign in to your own account to link its recovery destination.' });
+        if (isPublic(req)) {
+          if (!gate) return reply.code(403).send({ error: 'Not at the public address.' });
+          const refusal = gate.stepUpRefusal(req);
+          if (refusal) return reply.code(refusal.code).send(refusal.body);
+        }
+      }
       const ask = sent.success ? sent.data : { refusal: zodMessage(sent.error) };
       const done = await pairing.approve({ ...agent, runtimeRef: agent.runtimeRef }, ask, () => ownedAgent(req, agent.id));
       return reply.code(done.status).send(done.body);

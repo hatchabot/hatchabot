@@ -261,7 +261,7 @@ describe('identity auth mode', () => {
       secret: Buffer.alloc(32, 3),
       mode: 'identity',
       verifier: verifier(),
-      onAuthenticated: (p) => { store.adoptLocalOwnerData(p.ownerId); },
+      onAuthenticated: (p) => store.adoption.exclusive(() => { store.adoptLocalOwnerData(p.ownerId); }),
     });
     await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: makeToken() } });
 
@@ -271,7 +271,7 @@ describe('identity auth mode', () => {
     expect(store.listMemberships('a1')[0]!.userId).toBe('user-uid-abc');
 
     // a second, different account must NOT inherit anything
-    expect(store.adoptLocalOwnerData('user-someone-else')).toBe(0);
+    expect(store.adoptLocalOwnerData('user-someone-else').adopted).toBe(0);
     expect(store.getAgent('a1')!.ownerId).toBe('user-uid-abc');
   });
 
@@ -287,7 +287,7 @@ describe('identity auth mode', () => {
       id: 'peer1', ownerId: 'dev-owner', name: 'Laptop', url: 'http://laptop:8080',
       secretRef: 'peer/x', createdAt: 'now',
     });
-    expect(store.adoptLocalOwnerData('user-real')).toBeGreaterThan(0);
+    expect(store.adoptLocalOwnerData('user-real').adopted).toBeGreaterThan(0);
     // Without the peers re-key, listPeers(newOwner) came back empty and every
     // configured migration target silently vanished.
     expect(store.listPeers('user-real').map((p) => p.id)).toContain('peer1');
@@ -517,7 +517,7 @@ async function identityApp(token: Record<string, unknown>) {
   const store = new Store(new Database(':memory:'));
   const verifier = { verify: async () => ({ sub: 'g-someone', email: 'someone@example.com', expMs: Date.now() + 3_600_000, ...token }) };
   const f = Fastify();
-  const { sessions } = await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+  const { sessions } = await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliToken: () => undefined });
   f.get('/v1/whoami', async (req) => principalOf(req));
   return { f, sessions };
 }

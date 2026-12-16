@@ -13,6 +13,10 @@ export { ProviderError, type ContainerStats } from '../domain/runtimeHost.js';
 export { EmbedderUntouchedError, type ContainerState, type EmbedderHost, type EmbedderSpec, type EmbedderStatus, type EmbedKeyFiles } from '../domain/embedding.js';
 
 export interface RuntimeSpec {
+  /** Revision stamped on this replacement when the provider creates it. */
+  buildRevision?: string;
+  /** Container the rebuild is authorized to remove at previousRef. */
+  predecessorRef?: string | null; // null when the tracked rebuild observed no predecessor
   /** Stable id of the agent this runtime serves. */
   agentId: string;
   /** OpenClaw agent id / workspace directory name. */
@@ -81,6 +85,8 @@ export interface ProvisionSpec extends RuntimeSpec {
     script: string;
     /** Indexed by the command number in the seed's stderr marker. */
     optionalWarnings: Array<string | undefined>;
+    /** Exact ERR trap labels emitted for this workspace. */
+    failureSteps?: readonly string[];
   };
 }
 
@@ -245,11 +251,16 @@ export type RuntimeStatus =
   | { phase: 'unknown' }
   | { phase: 'absent' }
   | { phase: 'starting' }
-  | { phase: 'running'; healthy: boolean }
-  | { phase: 'stopped' }
+  | { phase: 'running'; healthy: boolean; buildRevision?: string; instanceRef?: string }
+  | { phase: 'stopped'; buildRevision?: string; instanceRef?: string }
   | { phase: 'error'; message: string };
 
+/** The provider positively knows it never dispatched the command. */
+export class CommandNotStartedError extends ProviderError {}
+
 export interface ExecResult {
+  /** The client lost part of the output. Its captured text may end inside a credential. */
+  incomplete?: boolean;
   code: number;
   stdout: string;
   stderr: string;
@@ -289,7 +300,7 @@ export interface RuntimeProvider {
    * leave it stopped. Must be idempotent: calling twice with the same spec
    * returns the same ref without creating a second runtime.
    */
-  provision(spec: ProvisionSpec): Promise<{ runtimeRef: string }>;
+  provision(spec: ProvisionSpec): Promise<{ runtimeRef: string; instanceRef?: string }>;
 
   /** The ref provision() would answer for this agent, before it has run: so a
    *  provision that failed after making the volume can still be torn down. */
@@ -301,7 +312,7 @@ export interface RuntimeProvider {
   /** Tear down the runtime. The workspace volume survives unless purge=true. */
   destroy(runtimeRef: string, opts?: { purge?: boolean }): Promise<void>;
 
-  status(runtimeRef: string): Promise<RuntimeStatus>;
+  status(runtimeRef: string, identify?: boolean): Promise<RuntimeStatus>;
 
   /**
    * Which of these runtimes' volumes are on this provider's Docker now, from
@@ -311,6 +322,19 @@ export interface RuntimeProvider {
    * setup or a rebuild before it makes an agent's volume again (HB-1739).
    */
   volumesThere(runtimeRefs: string[]): Promise<Set<string>>;
+
+  /**
+   * The containers on this provider's Docker that can still write into this
+   * runtime's volume and are not Hatchabot's own (the agent's own container,
+   * or a one-shot this install labelled): running, paused, restarting, or
+   * made and not started (`docker cp` writes into its mounts), with the
+   * volume mounted read-write; an exited one, or a read-only mount, cannot
+   * (S14 review 1 #2). A copy into the volume made by hand, which may not
+   * have finished (HB-1743): a held agent is not let go while one is there,
+   * as its volume is there from the copy's first byte. One `docker ps`, and
+   * one inspect of those it lists; throws when Docker does not answer.
+   */
+  othersOnVolume(runtimeRef: string): Promise<string[]>;
 
   /**
    * The docker context this provider's calls go to, named in what a person
@@ -343,7 +367,7 @@ export interface RuntimeProvider {
    * and never appears on a command line — argv is readable by every local
    * user through /proc (2026-09-30).
    */
-  execShell(runtimeRef: string, script: string, opts?: { timeoutMs?: number; secret?: boolean }): Promise<ExecResult>;
+  execShell(runtimeRef: string, script: string, opts?: { timeoutMs?: number; secret?: boolean; imageShell?: boolean }): Promise<ExecResult>;
 
   /**
    * Run a shell script against the agent's VOLUME in a one-shot container,
@@ -414,7 +438,7 @@ export interface RuntimeProvider {
    * gzipped tarball. The runtime should be stopped first for a consistent
    * snapshot — the orchestrator owns that dance, not the provider.
    */
-  exportState(runtimeRef: string): Promise<Buffer>;
+  exportState(runtimeRef: string, options?: { omitBotConfig?: boolean }): Promise<Buffer>;
 
   /**
    * The same snapshot streamed to `file` (created owner-only), for a caller
@@ -700,6 +724,8 @@ export function parseByteSize(s: string): number {
 }
 
 export interface RuntimeInfo {
+  /** The inspected image’s org.hatchabot.build-inputs label, when present. */
+  buildInputs?: string;
   imageId?: string;
   openclawVersion?: string;
   /** Messaging plugins baked into the image (label org.hatchabot.channels), e.g. ['slack', 'discord']. */

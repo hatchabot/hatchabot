@@ -289,20 +289,20 @@ describe('group access over HTTP', () => {
       code: 0,
       stdout: JSON.stringify({ sessions: [
         { key: 'agent:kitchen:main' },
-        { key: 'agent:kitchen:telegram:group:-1000000000001' },
-        { key: 'agent:kitchen:telegram:group:-1000000000001' },
+        { key: 'agent:kitchen:telegram:group:-101' },
+        { key: 'agent:kitchen:telegram:group:-101' },
       ] }),
       stderr: '',
     });
     const rooms = (await f.inject({ method: 'GET', url: '/v1/agents/a1/group-chats', headers: H })).json().rooms;
-    expect(rooms).toEqual([{ id: '-1000000000001', key: 'agent:kitchen:telegram:group:-1000000000001' }]);
+    expect(rooms).toEqual([{ id: '-101', key: 'agent:kitchen:telegram:group:-101' }]);
 
     const ok = await f.inject({
       method: 'PATCH', url: '/v1/agents/a1', headers: H,
-      payload: { groupAccess: { mode: 'room', roomId: '-1000000000001' } },
+      payload: { groupAccess: { mode: 'room', roomId: '-101' } },
     });
     expect(ok.statusCode).toBe(200);
-    expect(store.getAgent('a1')!.groupAccess).toEqual({ mode: 'room', roomId: '-1000000000001' });
+    expect(store.getAgent('a1')!.groupAccess).toEqual({ mode: 'room', roomId: '-101' });
   });
 });
 

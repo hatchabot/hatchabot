@@ -33,7 +33,7 @@ async function fleet(n: number, env: Record<string, string> = {}) {
     await new Promise<void>((r) => release.push(() => { running--; r(); }));
     return { runtimeRef: `docker://${spec.agentId}` };
   });
-  await register({
+  const routes = await register({
     channel: { kind: 'telegram', pool: { owns: () => false } } as never,
   });
   const ids: string[] = [];
@@ -52,7 +52,7 @@ async function fleet(n: number, env: Record<string, string> = {}) {
     .filter((a) => a.queuedForRebuild).length;
   /** The rebuild.skipped reasons of these agents, sorted. */
   const skipped = (of: string[]) => store.listEvents(of).filter((e) => e.event === 'rebuild.skipped').map((e) => (e.detail as { why?: string }).why).sort();
-  return { store, f, ids, provider, peak: () => peak, running: () => running, queued, skipped, releaseAll: () => release.splice(0).forEach((r) => r()) };
+  return { store, f, ids, provider, queue: routes.services.lifecycle.queue, peak: () => peak, running: () => running, queued, skipped, releaseAll: () => release.splice(0).forEach((r) => r()) };
 }
 
 /** Every checkpoint turn of the fleet held open, and counted: how many now, the most at once, and letting go of those held. */
@@ -103,6 +103,46 @@ describe('rebuilding the fleet', () => {
     } finally {
       w.releaseAll();
       delete process.env.HATCHABOT_REBUILD_CONCURRENCY;
+    }
+  });
+
+  it('admits the queued waiter when a callback throws before releasing its checkpoint slot', async () => {
+    vi.stubEnv('HATCHABOT_CHECKPOINT_CONCURRENCY', '1');
+    const w = await fleet(2).finally(() => vi.unstubAllEnvs());
+    w.queue.setAtOnce(1);
+    const [first, second] = w.ids as [string, string];
+    const order: string[] = [];
+    expect(w.queue.kickRebuild(first, { checkpoint: true, atTurn() { order.push(first); throw Error('fixture refusal'); } })).toBe(true);
+    expect(w.queue.kickRebuild(second, { checkpoint: true, atTurn() { order.push(second); return false; } })).toBe(true);
+    expect(order).toEqual([]);
+    await w.queue.inFlight(first);
+    await until('second rebuild entered after the first threw', () => order.includes(second));
+    await w.queue.inFlight(second);
+    expect(order).toEqual([first, second]);
+  });
+
+  it('finishing a rebuild after early release leaves the next checkpoint holder its slot', async () => {
+    vi.stubEnv('HATCHABOT_CHECKPOINT_CONCURRENCY', '1');
+    const w = await fleet(3).finally(() => vi.unstubAllEnvs());
+    w.queue.setAtOnce(3);
+    const turns = holdCheckpointTurns(w);
+    const [first, second, third] = w.ids as [string, string, string];
+    try {
+      for (const id of [first, second, third]) expect(w.queue.kickRebuild(id, { checkpoint: true })).toBe(true);
+      await until('first checkpoint', () => turns.turns() === 1);
+      turns.release();
+      await until('second checkpoint held while the first rebuild is at the provider', () => w.running() === 1 && turns.turns() === 1);
+      w.releaseAll();
+      await w.queue.inFlight(first);
+      expect(await w.queued()).toBe(1);
+      expect(turns.peak()).toBe(1);
+      expect(w.queue.inFlight(third)).toBeDefined();
+    } finally {
+      await until('all three rebuilds finished', () => {
+        turns.release();
+        w.releaseAll();
+        return w.ids.every(id => !w.queue.inFlight(id));
+      });
     }
   });
 

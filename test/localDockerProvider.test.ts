@@ -1,17 +1,23 @@
 import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, statSync, watch, readdirSync, symlinkSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { ChildProcess, execFile, execFileSync, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
+import { fixtureShell, readerOptions, shellWord } from './helpers/scriptEnv.js';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { renderSeedScript } from '../src/openclaw/seedScript.js';
 import { CONTROL_UI_INVENTORY_SCRIPT } from '../src/providers/controlUiInventory.js';
-import { isDiskFull, ProviderError, VolumeGoneError, VolumeUntouchedError } from '../src/providers/provider.js';
+import { CommandNotStartedError, isDiskFull, ProviderError, VolumeGoneError, VolumeUntouchedError } from '../src/providers/provider.js';
+import { NO_OPS_DOOR, OPS_DOOR_UNOPENED, OpsDoorUnread, opsDoorCandidates } from '../src/ops/opsServer.js';
 import { dockerMemoryBytes, LocalDockerProvider, remoteTarget, SEED_STEP_MARK, secretValuesOf, seedFailure, seedStepLabel, sshReachProbe, tcpReachable, THIS_PROCESS } from '../src/providers/localDockerProvider.js';
 import { createServer } from 'node:net';
 import { firstThen, heldPort, listenOnFreePort } from './helpers/ports.js';
 import { GATEWAY_TOKEN } from './support/fixtures.js';
 import { seedRunningAgent } from './support/world.js';
+import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
+import { runRebuildHook } from '../src/orchestrator/provisioning/readiness.js';
 import { archiveAgent, ArchiveError } from '../src/orchestrator/lifecycle/archive.js';
 import { setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
 import { dirs, worlds, world, tempDir } from './helpers/trackedWorlds.js';
@@ -21,19 +27,30 @@ import { quietOperations } from './helpers/quietOperations.js';
 // The docker processes the provider starts, as it starts them: the real node:child_process, each execFile kept
 // with its answer and each spawn with its arguments, so a test waits for a call to have answered and asserts
 // what was started, not what a stub wrote in time (HB-1631).
-const procs = vi.hoisted(() => ({ files: [] as Array<{ argv: readonly string[]; done: Promise<unknown> }>, spawned: [] as Array<readonly string[]> }));
+const procs = vi.hoisted(() => ({ files: [] as Array<{ argv: readonly string[]; timeout: number | undefined; done: Promise<unknown> }>, spawned: [] as Array<readonly string[]> }));
+let runnerFixture: { file: string; shell: ReturnType<typeof fixtureShell> };
+function dockerOptions(file: unknown, opts: { env?: NodeJS.ProcessEnv }) {
+  if (file !== runnerFixture?.file) return opts;
+  if (Object.values(opts.env ?? {}).some(value => /(?:guest|owner)-[a-f0-9]{24}@hatchabot[.]invalid/i.test(value ?? ''))) {
+    throw new Error('Fixture identity in Docker environment');
+  }
+  return { ...opts, env: runnerFixture.shell.env, cwd: runnerFixture.shell.cwd };
+}
 vi.mock('node:child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:child_process')>();
   const { promisify } = await import('node:util');
   const execFile = ((...a: unknown[]) => (real.execFile as (...b: unknown[]) => unknown)(...a)) as unknown as typeof real.execFile;
   Object.assign(execFile, {
-    [promisify.custom]: (file: string, argv: readonly string[], opts: unknown) => {
-      const done = (promisify(real.execFile) as (...b: unknown[]) => Promise<unknown>)(file, argv, opts);
-      procs.files.push({ argv, done });
+    [promisify.custom]: (file: string, argv: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
+      const done = (promisify(real.execFile) as (...b: unknown[]) => Promise<unknown>)(file, argv, dockerOptions(file, opts));
+      procs.files.push({ argv, timeout: (opts as { timeout?: number })?.timeout, done });
       return done;
     },
   });
-  const spawn = ((...a: unknown[]) => { procs.spawned.push((Array.isArray(a[1]) ? a[1] : []) as string[]); return (real.spawn as (...b: unknown[]) => unknown)(...a); }) as unknown as typeof real.spawn;
+  const spawn = ((file: string, argv: string[], opts: { env?: NodeJS.ProcessEnv }) => {
+    procs.spawned.push(argv);
+    return real.spawn(file, argv, dockerOptions(file, opts));
+  }) as typeof real.spawn;
   return { ...real, execFile, spawn };
 });
 
@@ -47,32 +64,32 @@ vi.mock('node:child_process', async (importOriginal) => {
  */
 const dir = mkdtempSync(join(tmpdir(), 'acl-docker-'));
 const LOG = join(dir, 'argv.log');
-const SEED_COPY = join(dir, 'seed.sh');
+const seedInput = join(dir, 'seed.json.gz');
 
 const stub = join(dir, 'docker');
 writeFileSync(
   stub,
   `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(LOG)}
-# stash the staged seed script before the provider deletes its tmpdir
-for a in "$@"; do
-  case "$a" in
-    *:/seed:ro) cp "\${a%%:*}/seed.sh" ${JSON.stringify(SEED_COPY)} 2>/dev/null || true ;;
-  esac
-done
+case "$*" in *seed.sh*) cat > ${JSON.stringify(seedInput)} ;; esac
 exit 0
 `,
   { mode: 0o755 },
 );
 chmodSync(stub, 0o755);
 
-// These tests read the bind-mounted seed. A process that is not uid 1000 (the
-// image's `node`) streams the seed over stdin instead — covered by the remote
-// tests below — and GitHub's runner is uid 1001: red CI from 2026-09-28 on.
-vi.spyOn(process, 'getuid').mockReturnValue(1000);
 const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: stub, image: 'test-image:latest' });
 const argv = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8') : '');
-const seed = () => (existsSync(SEED_COPY) ? readFileSync(SEED_COPY, 'utf8') : '');
+const seed = (): string => JSON.parse(gunzipSync(readFileSync(seedInput)).toString('utf8')).script;
+
+it('reads the selected image’s build inputs alongside its release label', async () => {
+  const docker = join(dir, 'inspect-build-inputs');
+  writeFileSync(docker, `#!/bin/sh
+case "$4" in *org.hatchabot.build-inputs*) echo 'image-id|nightly|||||v1;openclaw=2026.7.1';; esac
+`, { mode: 0o755 });
+  const p = new LocalDockerProvider({ docker, image: 'test-image:latest', volumeEvent: () => {} });
+  expect(await p.currentImageInfo()).toMatchObject({ openclawVersion: 'nightly', buildInputs: 'v1;openclaw=2026.7.1' });
+});
 
 const spec = (over: Record<string, unknown> = {}) => ({
   renderSeedScript,
@@ -88,9 +105,45 @@ const spec = (over: Record<string, unknown> = {}) => ({
 
 beforeEach(() => {
   writeFileSync(LOG, '');
+  writeFileSync(seedInput, '');
 });
 
 describe('seed script — the guards that protect an agent’s memory', () => {
+  it.each(['local', 'SSH', 'rootless'])('has no host seed at the instant Docker is interrupted on %s', async mode => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-seed-interrupt-'));
+    const staging = join(root, 'staging');
+    mkdirSync(staging);
+    const seen = join(root, 'seen');
+    const changes: Array<string | null> = [];
+    const watcher = watch(staging, (_event, name) => changes.push(name));
+    const docker = join(root, 'docker');
+    writeFileSync(docker, `#!/bin/sh
+case "$*" in
+  *seed.sh*) /bin/ls -A "\${0%/*}/staging" > "\${0%/*}/seen"; kill -TERM $$ ;;
+esac
+exit 0
+`, { mode: 0o700 });
+    vi.stubEnv('TMPDIR', staging);
+    vi.stubEnv('HATCHABOT_DOCKER_ROOTLESS', mode === 'rootless' ? '1' : '0');
+    try {
+      const p = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'test-image:latest',
+        host: mode === 'SSH' ? 'ssh://garden.invalid' : undefined, reachProbe: async () => true });
+      expect(await p.rootless()).toBe(mode === 'rootless');
+      const ownerIdentity = 'owner-' + 'a'.repeat(24) + '@hatchabot.invalid';
+      await expect(p.provision(spec({
+        workspace: { files: { 'SOUL.md': 'garden' }, configPatch: { agentId: 'garden', authMode: 'api-key',
+          gatewayToken: 'made-up-garden', console: { ownerIdentity, guestIdentities: [], trustedProxies: [] } } },
+      }) as any)).rejects.toThrow();
+      expect(readFileSync(seen, 'utf8')).toBe('');
+      expect(readdirSync(staging)).toEqual([]);
+      // A create followed by unlink before dispatch is still reported. Wait for an event
+      // made after dispatch so the observer has delivered the earlier events as well.
+      writeFileSync(join(staging, 'observer-finished'), '');
+      await until('the staging observer to catch up', () => changes.includes('observer-finished'));
+      expect(changes.filter(name => name !== 'observer-finished')).toEqual([]);
+    } finally { watcher.close(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('never copies a workspace file unconditionally', async () => {
     await provider.provision(spec() as any);
     const script = seed();
@@ -143,7 +196,7 @@ describe('seed script — the guards that protect an agent’s memory', () => {
     const path = join(dir, 'check.sh');
     writeFileSync(path, seed());
     // bash -n catches any quoting break wholesale
-    execFileSync('bash', ['-n', path]);
+    execFileSync('bash', ['-n', path], fixtureShell(tempDir('hb-seed-syntax-'), ['bash']));
     // The payload may appear — but only INERT, single-quote escaped, so it
     // can never break out of its argument and execute.
     expect(seed()).toContain(`'\\''`);
@@ -163,7 +216,10 @@ describe('seed script — the guards that protect an agent’s memory', () => {
     const lines = seed().split('\n').filter((l) => l.includes(bot) || l.includes(gw));
     expect(lines.length).toBeGreaterThan(0);
     for (const l of lines) {
-      expect(l).toMatch(/^\{ __hb_f=\$\(mktemp\); printf %s '[^']*' > "\$__hb_f"; __hb_rc=0; openclaw config set --batch-file "\$__hb_f" --replace/);
+      const publicCommands = l.replace(/builtin printf %s '[^']*' >&3/, '');
+      expect(publicCommands).not.toContain(bot);
+      expect(publicCommands).not.toContain(gw);
+      expect(publicCommands).toContain('/usr/local/bin/openclaw config set --batch-file');
     }
   });
 });
@@ -232,8 +288,18 @@ describe('a failed seed names the step it died in (To Do Agent, 2026-09-25)', ()
     // Run it for real with an `openclaw` that fails on that step: the trap line names it.
     const d = mkdtempSync(join(tmpdir(), 'acl-seedrun-'));
     writeFileSync(join(d, 'openclaw'), '#!/usr/bin/env bash\nif [ "$1 $2 $3" = "plugins enable duckduckgo" ]; then echo "Plugin not found" ; exit 1; fi\nexit 0\n', { mode: 0o755 });
-    const r = spawnSync('bash', [SEED_COPY], { encoding: 'utf8', env: { ...process.env, PATH: `${d}:${process.env.PATH}`, HOME: d } });
-    expect(r.status).toBe(1);
+    const shell = fixtureShell(d, ['bash']);
+    shell.env.PATH = './bin';
+    symlinkSync(join(d, 'openclaw'), join(d, 'bin/openclaw'));
+    const lines = script.split('\n');
+    const label = lines.indexOf("__hb_step='openclaw plugins enable duckduckgo'");
+    expect(label).toBeGreaterThan(0);
+    const path = join(d, 'seed.sh');
+    // Exercise the emitted trap and failing step only. No setup or cache commands run on the host.
+    writeFileSync(path, ['set -euo pipefail', lines.find(l => l.startsWith('trap ')),
+      'hb_already() { return 1; }', lines[label], lines[label + 1]].join('\n'));
+    const r = spawnSync('/bin/bash', ['seed.sh'], { ...shell, encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(1);
     expect(r.stderr).toContain(`${SEED_STEP_MARK}openclaw plugins enable duckduckgo`);
     expect(seedFailure(r)).toMatch(/^seed failed at "openclaw plugins enable duckduckgo": /);
   });
@@ -247,6 +313,30 @@ describe('a failed seed names the step it died in (To Do Agent, 2026-09-25)', ()
     expect(out).toContain('refused value "<redacted>"');
     expect(out).toContain('token <redacted> rejected');
   });
+  it('masks a six-character token in a failed seed', async () => {
+    const docker = join(dir, 'short-token');
+    writeFileSync(docker, '#!/bin/sh\ncase "$*" in *seed.sh*) echo "refused acorns" >&2; exit 1 ;; esac\n', { mode: 0o700 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'fixture' });
+    const { store, secrets, channel, provider: machine, owner } = await world();
+    await secrets.put('ai/garden', 'acorns');
+    store.insertAIProfile({ id: 'garden-plan', ownerId: owner, name: 'Garden', vendor: 'anthropic',
+      kind: 'subscription', model: 'claude-opus-4-8', secretRef: 'ai/garden', createdAt: 'now' });
+    store.insertAgent({ id: 'garden', ownerId: owner, name: 'Garden', slug: 'garden', state: 'PROVISIONING',
+      aiProfileId: 'garden-plan', hostId: 'h1', webOnly: true, sharedMemory: false, persona: '', createdAt: 'now', updatedAt: 'now' });
+    vi.spyOn(machine, 'provision').mockImplementation(input => p.provision({ ...input, renderSeedScript }));
+    const log = vi.fn();
+    await runProvisionSteps({ store, secrets, channel, provider: machine, log, opsDoor: NO_OPS_DOOR,
+      operations: quietOperations(store) }, 'garden');
+    expect(log).toHaveBeenCalledWith('provision.failed', expect.objectContaining({ error: expect.stringContaining('seed failed: refused <redacted>') }));
+    expect(JSON.stringify(log.mock.calls)).not.toContain('acorns');
+  });
+
+  it('masks a seed credential overlapping a console identity from the previous build', () => {
+    const localPart = 'owner-' + 'a'.repeat(24);
+    const secret = '@hatchabot.invalid/garden';
+    expect(seedFailure({ stderr: 'refused ' + localPart + secret, stdout: '' }, [secret]))
+      .toBe('seed failed: refused <redacted>');
+  });
   it('the error leads with the step and keeps stdout, where OpenClaw puts many of its errors', async () => {
     expect(seedFailure({ stderr: `[skills] noise\n${SEED_STEP_MARK}shell: V=$(node -p ...)\n`, stdout: 'Updated 24 config paths.\nnpm error something\n' }))
       .toBe('seed failed at "shell: V=$(node -p ...)": [skills] noise\n--- stdout ---\nUpdated 24 config paths.\nnpm error something');
@@ -258,9 +348,9 @@ describe('a failed seed names the step it died in (To Do Agent, 2026-09-25)', ()
     // The provider surfaces it: a docker whose seed run fails with a marked stderr.
     const dd = mkdtempSync(join(tmpdir(), 'acl-seedfail-'));
     const st = join(dd, 'docker');
-    writeFileSync(st, `#!/usr/bin/env bash\ncase "$*" in *seed.sh*) echo "Updated 3 config paths."; echo "${SEED_STEP_MARK}openclaw plugins enable discord" >&2; exit 1;; esac\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(st, `#!/usr/bin/env bash\ncase "$*" in *seed.sh*) echo "Updated 3 config paths."; echo "${SEED_STEP_MARK}workspace" >&2; exit 1;; esac\nexit 0\n`, { mode: 0o755 });
     await expect(new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' }).provision(spec() as any))
-      .rejects.toThrow('seed failed at "openclaw plugins enable discord": Updated 3 config paths.'); // stdout alone needs no divider
+      .rejects.toThrow('seed failed at "workspace": Updated 3 config paths.'); // stdout alone needs no divider
   });
 });
 
@@ -360,21 +450,34 @@ describe('HB-1603: optional setup failures are visible and chat routes are requi
     } finally { rmSync(box.root, { recursive: true, force: true }); }
   });
 
-  it('reports a fixed step name from successful and failed seeds, never command arguments or output', async () => {
-    const input = spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key', displayName: 'private fixture value' } } });
+  it.each(['stdout', 'stderr'])('reports a fixed step name on %s overflow and keeps late warnings', async pipe => {
+    const input = spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key', openclawVersion: '2026.9.8', displayName: 'private fixture value' } } });
     await provider.provision(input as any);
     const identity = seed().split('\n').find((l) => l.includes("'set-identity'"))!;
     const mark = identity.match(/__hb_seed_optional_failed__: \d+/)![0];
+    const otherLine = seed().split('\n').find(l => l.includes("'doctor'") && l.includes('__hb_seed_optional_failed__:'))!;
+    const afterFlood = otherLine.match(/__hb_seed_optional_failed__: \d+/)![0];
+    expect(afterFlood).not.toBe(mark);
     const root = mkdtempSync(join(tmpdir(), 'hb-seed-warning-'));
     try {
       const docker = join(root, 'docker');
       for (const code of [0, 1]) {
-        writeFileSync(docker, `#!/usr/bin/env bash\ncase "$*" in *seed.sh*) echo 'private fixture value'; echo '${mark}' >&2; echo '__hb_seed_optional_failed__: 999999' >&2; echo '__hb_seed_optional_failed__: private fixture value' >&2; exit ${code};; esac\nexit 0\n`, { mode: 0o755 });
+        writeFileSync(docker, `#!/bin/sh\ncase "$*" in *seed.sh*)
+          cat >/dev/null
+          echo '${mark}' >&2
+          head -c 9000000 /dev/zero ${pipe === 'stderr' ? '>&2' : ''}
+          echo >&2
+          echo '${SEED_STEP_MARK}workspace' >&2
+          echo '${SEED_STEP_MARK}unrecognized label' >&2
+          echo >&2
+          echo '${afterFlood}' >&2
+          echo '__hb_seed_optional_failed__: 999999' >&2
+          exit ${code} ;; esac\nexit 0\n`, { mode: 0o755 });
         const warning = vi.fn();
         const result = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'test-image:latest' }).provision({ ...input, onSetupWarning: warning } as any);
-        if (code) await expect(result).rejects.toThrow('seed failed');
+        if (code) await expect(result).rejects.toThrow(/seed failed at "workspace":[\s\S]*output omitted: seed output exceeded its capture limit/);
         else await result;
-        expect(warning.mock.calls).toEqual([['openclaw agents set-identity']]);
+        expect(warning.mock.calls).toEqual([['openclaw agents set-identity'], [expect.stringContaining('doctor')]]);
       }
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -630,60 +733,91 @@ exit 0
     }
   });
 
-  it('a value with line breaks reaches the container without appearing on the docker command line (#203)', async () => {
+  /**
+   * A create through a stand-in docker that keeps what it was given (HB-1729): its arguments, NUL-separated so a
+   * value with line breaks stays whole; the names of the agent's values found in its own environment, which must
+   * be none; and the env file's contents. `container(argv)` then runs, on this machine's own /bin/sh and with the
+   * env file's values as the container's whole environment (docker reads one NAME=value per line), the command the
+   * create gave after its image, its last two words (openclaw gateway) swapped for `argv`: what the gateway would get.
+   */
+  async function createThrough(env: Record<string, string>) {
     const d = mkdtempSync(join(tmpdir(), 'acl-envml-'));
+    dirs.push(d);
     const out = (n: string) => join(d, n);
     const st = join(d, 'docker');
-    // The stub keeps what `create` was given: its arguments (NUL-separated, so a
-    // value with line breaks stays whole), the variable from its own
-    // environment, and the env file's contents.
+    const names = Object.keys(env).filter((k) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
     writeFileSync(st, `#!/usr/bin/env bash
 if [ "$1" = create ]; then
   printf '%s\\0' "$@" > ${JSON.stringify(out('args'))}
-  printf '%s' "\${SERVICE_KEY_JSON-unset}" > ${JSON.stringify(out('childenv'))}
-  prev=; for a in "$@"; do [ "$prev" = --env-file ] && cat "$a" > ${JSON.stringify(out('envfile'))}; prev=$a; done
-fi
-exit 0
-`, { mode: 0o755 });
-    const multiline = '{\n  "fixture": "line one",\n  "also": "fixture line two"\n}';
-    await new LocalDockerProvider({ volumeEvent: () => {}, docker: st, image: 'test-image:latest' })
-      .provision(spec({ env: { BRAVE_API_KEY: 'brave-fixture', SERVICE_KEY_JSON: multiline } }) as any);
-    const args = readFileSync(out('args'), 'utf8');
-    expect(args).not.toContain('fixture line two');
-    expect(args).not.toContain('brave-fixture');
-    expect(args).toContain('\0-e\0SERVICE_KEY_JSON\0'); // a bare -e: docker reads the value from its environment
-    expect(readFileSync(out('childenv'), 'utf8')).toBe(multiline);
-    expect(readFileSync(out('envfile'), 'utf8')).toBe('BRAVE_API_KEY=brave-fixture\n');
-  });
-
-  it('a value with a line break reaches the client only under a name it neither reads nor has, and the agent\'s trail names the rest; a one-line one goes in the env file whatever its name (HB-1727)', async () => {
-    const d = mkdtempSync(join(tmpdir(), 'acl-envdocker-'));
-    const out = (n: string) => join(d, n);
-    const st = join(d, 'docker');
-    // As above, and the client's own settings at the create.
-    writeFileSync(st, `#!/usr/bin/env bash
-if [ "$1" = create ]; then
-  printf '%s\\0' "$@" > ${JSON.stringify(out('args'))}
-  printf '%s|%s|%s' "\${DOCKER_HOST-unset}" "\${GODEBUG-unset}" "\${HOME-unset}" > ${JSON.stringify(out('client'))}
-  printf '%s' "\${SERVICE_KEY_JSON-unset}" > ${JSON.stringify(out('childenv'))}
+  : > ${JSON.stringify(out('client'))}
+  for n in ${names.join(' ')}; do [ -z "\${!n+x}" ] || printf '%s=%s\\0' "$n" "\${!n}" >> ${JSON.stringify(out('client'))}; done
   prev=; for a in "$@"; do [ "$prev" = --env-file ] && cat "$a" > ${JSON.stringify(out('envfile'))}; prev=$a; done
 fi
 exit 0
 `, { mode: 0o755 });
     const events: Array<[string, Record<string, unknown>]> = [];
+    await new LocalDockerProvider({ volumeEvent: (e, detail) => events.push([e, detail]), docker: st, image: 'test-image:latest' }).provision(spec({ env }) as any);
+    const args = readFileSync(out('args'), 'utf8').split('\0').slice(0, -1);
+    const envFile = existsSync(out('envfile')) ? readFileSync(out('envfile'), 'utf8') : '';
+    const container = (argv: string[]) => {
+      const command = args.slice(args.indexOf('test-image:latest') + 1);
+      expect(command.slice(-2)).toEqual(['openclaw', 'gateway']);
+      const vars = Object.fromEntries(envFile.split('\n').filter(Boolean).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+      const [file, ...rest] = [...command.slice(0, -2), ...argv];
+      // The image's sh is dash (Debian); the decode is POSIX sh, so any sh runs it where dash is missing (the exec test is skipped there).
+      const r = spawnSync(file === 'sh' ? (existsSync('/bin/dash') ? '/bin/dash' : '/bin/sh') : file!, rest, { env: { PATH: '/usr/bin:/bin', ...vars }, encoding: 'utf8' });
+      expect(r.status, r.stderr).toBe(0);
+      return { stdout: r.stdout, pid: r.pid };
+    };
+    return { args, client: readFileSync(out('client'), 'utf8'), envFile, events, container };
+  }
+  /** The environment the gateway would start with, as JSON. */
+  const gatewayEnv = ['node', '-e', 'process.stdout.write(JSON.stringify(process.env))'];
+
+  it('a value with line breaks reaches the container whole, never on the docker command line nor in the docker client\'s environment: it rides in the env file encoded, and the container decodes it before its gateway starts (#203, HB-1729)', async () => {
+    const multiline = '{\n  "fixture": "line one",\n  "also": "fixture line two"\n}\n';
+    const c = await createThrough({ BRAVE_API_KEY: 'brave-fixture', SERVICE_KEY_JSON: multiline, PEM_FIXTURE: 'line one\r\nline two' });
+    const joined = c.args.join('\0');
+    for (const secret of ['fixture line two', 'brave-fixture', 'line two', Buffer.from(multiline).toString('base64')]) expect(joined, secret).not.toContain(secret);
+    expect(c.args).not.toContain('-e');
+    // The client ran with none of the agent's names in its environment.
+    expect(c.client).toBe('');
+    expect(c.envFile.split('\n')).toEqual([
+      'BRAVE_API_KEY=brave-fixture', 'HATCHABOT_ENV_B64=SERVICE_KEY_JSON PEM_FIXTURE',
+      `HATCHABOT_ENV_B64_SERVICE_KEY_JSON=${Buffer.from(multiline).toString('base64')}`, `HATCHABOT_ENV_B64_PEM_FIXTURE=${Buffer.from('line one\r\nline two').toString('base64')}`, '',
+    ]);
+    const got = JSON.parse(c.container([process.execPath, ...gatewayEnv.slice(1)]).stdout) as Record<string, string>;
+    expect(got).toMatchObject({ BRAVE_API_KEY: 'brave-fixture', SERVICE_KEY_JSON: multiline, PEM_FIXTURE: 'line one\r\nline two' });
+    expect(Object.keys(got).filter((k) => k.startsWith('HATCHABOT_ENV_B64'))).toEqual([]);
+    expect(c.events).toEqual([]);
+  });
+
+  // Only under dash, the image's sh: bash and busybox exec a last command by themselves, so elsewhere the PIDs match with
+  // `exec` gone too, and this would pass proving nothing. Skipped there, said as skipped (review 2 #3).
+  it.skipIf(!existsSync('/bin/dash'))('the gateway takes the decoding shell\'s place (exec): it is the process Docker started, so a stop\'s SIGTERM reaches it and the container\'s exit is its own (HB-1729 review 1 #5; needs /bin/dash)', async () => {
+    const c = await createThrough({ SERVICE_KEY_JSON: '{\n  "type": "service_account"\n}\n' });
+    expect(c.args.slice(c.args.indexOf('test-image:latest') + 1, -2).slice(0, 2)).toEqual(['sh', '-c']);
+    // A stand-in gateway that prints its own PID.
+    const own = c.container(['/bin/sh', '-c', 'echo $$']);
+    expect(Number(own.stdout.trim())).toBe(own.pid);
+  });
+
+  it('values with a line break under names the docker client reads ride in the env file too, so none is ever its own setting; a name no variable can have, or a carrier\'s own, is left out and named on the agent\'s trail; with none, the command is the gateway\'s own (HB-1727, HB-1729)', async () => {
     const multiline = '{\n  "fixture": "line one"\n}';
-    await new LocalDockerProvider({ volumeEvent: (e, detail) => events.push([e, detail]), docker: st, image: 'test-image:latest' })
-      .provision(spec({ env: {
-        DOCKER_HOST: 'tcp://fixture.invalid:2375\n', GODEBUG: 'madvdontneed=1\n', HOME: '/fixture/home\n',
-        SERVICE_KEY_JSON: multiline, DOCKER_PASSWORD: 'fixture-registry-secret',
-      } }) as any);
-    const args = readFileSync(out('args'), 'utf8');
-    for (const name of ['DOCKER_HOST', 'GODEBUG', 'HOME']) expect(args, name).not.toContain(`\0${name}\0`);
-    expect(args).toContain('\0-e\0SERVICE_KEY_JSON\0');
-    expect(readFileSync(out('client'), 'utf8')).toBe([process.env.DOCKER_HOST ?? 'unset', process.env.GODEBUG ?? 'unset', process.env.HOME ?? 'unset'].join('|'));
-    expect(readFileSync(out('childenv'), 'utf8')).toBe(multiline);
-    expect(readFileSync(out('envfile'), 'utf8')).toBe('DOCKER_PASSWORD=fixture-registry-secret\n');
-    expect(events).toEqual([['runtime.env_left_out', { runtimeRef: expect.any(String), agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', names: 'DOCKER_HOST, GODEBUG, HOME' }]]);
+    const c = await createThrough({
+      DOCKER_HOST: 'tcp://fixture.invalid:2375\n', GODEBUG: 'madvdontneed=1\n', SERVICE_KEY_JSON: multiline, DOCKER_PASSWORD: 'fixture-registry-secret',
+      'bad-name': 'x\ny', HATCHABOT_ENV_B64_SERVICE_KEY_JSON: Buffer.from('forged').toString('base64'),
+    });
+    expect(c.client).toBe('');
+    for (const name of ['DOCKER_HOST', 'GODEBUG', 'SERVICE_KEY_JSON']) expect(c.args, name).not.toContain(name);
+    const got = JSON.parse(c.container([process.execPath, ...gatewayEnv.slice(1)]).stdout) as Record<string, string>;
+    expect(got).toMatchObject({ DOCKER_HOST: 'tcp://fixture.invalid:2375\n', GODEBUG: 'madvdontneed=1\n', SERVICE_KEY_JSON: multiline, DOCKER_PASSWORD: 'fixture-registry-secret' });
+    expect(Object.keys(got).filter((k) => k.startsWith('HATCHABOT_ENV_B64') || k === 'bad-name')).toEqual([]);
+    expect(c.events).toEqual([['runtime.env_left_out', { runtimeRef: expect.any(String), agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', names: 'bad-name, HATCHABOT_ENV_B64_SERVICE_KEY_JSON' }]]);
+    // One-line values only: the gateway's own command, nothing in front of it.
+    const plain = await createThrough({ DOCKER_PASSWORD: 'fixture-registry-secret' });
+    expect(plain.args.slice(plain.args.indexOf('test-image:latest') + 1)).toEqual(['openclaw', 'gateway']);
+    expect(plain.envFile).toBe('DOCKER_PASSWORD=fixture-registry-secret\n');
   });
 
   it('runs with an init process, so orphaned grandchildren get reaped', async () => {
@@ -737,7 +871,8 @@ exit 0
   it('reuses the same volume on re-provision (memory survives rebuilds)', async () => {
     const { runtimeRef } = await provider.provision(spec() as any);
     writeFileSync(LOG, '');
-    await provider.provision(spec({ previousRef: runtimeRef }) as any);
+    await provider.provision(spec({ previousRef: runtimeRef, buildRevision: 'replacement' }) as any);
+    expect(argv().split('\n').find(l => l.startsWith('create '))).toContain('--label hatchabot.build-revision=replacement');
     const created = argv().split('\n').filter((l) => l.startsWith('volume create'));
     expect(created).toHaveLength(1);
     expect(created[0]).toContain('kitchen-helper');
@@ -863,18 +998,22 @@ describe('a running container is judged by the gateway\'s HTTP health (2026-09-2
   };
   it('one GET to the container\'s address, no process in the container; a refusal is unhealthy', async () => {
     const calls: string[] = [];
-    const ok = { st: inspectStub('running 172.18.0.25 '), fetchImpl: (async (u: string) => { calls.push(u); return new Response('ok', { status: 200 }); }) as never };
+    const ok = { st: inspectStub('running 172.18.0.25 |||replacement|' + 'a'.repeat(64)), fetchImpl: (async (u: string) => { calls.push(u); return new Response('ok', { status: 200 }); }) as never };
     const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: ok.st.st, image: 'test-image:latest', fetchImpl: ok.fetchImpl });
-    expect(await p.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: true });
+    expect(await p.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper', true)).toEqual({ phase: 'running', healthy: true, buildRevision: 'replacement', instanceRef: 'df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper#' + 'a'.repeat(64) });
     expect(calls).toEqual(['http://172.18.0.25:18789/health']);
     expect(ok.st.argv()).not.toContain('exec');
+    expect(ok.st.argv()).toContain('{{.Id}}');
+    const unlabelled = new LocalDockerProvider({ volumeEvent: () => {}, docker: inspectStub('running 172.18.0.25 ').st, image: 'test-image:latest', fetchImpl: ok.fetchImpl });
+    expect(await unlabelled.status('docker://hatchabot-garden', true)).toEqual({ phase: 'running', healthy: true });
     const down = new LocalDockerProvider({ volumeEvent: () => {}, docker: inspectStub('running 172.18.0.25 ').st, image: 'test-image:latest', fetchImpl: (async () => new Response('', { status: 503 })) as never });
     expect(await down.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: false });
   });
   it('falls back to the CLI when the address is unreachable or absent', async () => {
-    const noIp = inspectStub('running ');
+    const noIp = inspectStub('running |||replacement');
     const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: noIp.st, image: 'test-image:latest', fetchImpl: (async () => { throw new Error('never called'); }) as never });
-    expect(await p.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: true });
+    expect(await p.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: true, buildRevision: 'replacement' });
+    expect(noIp.argv()).toContain('hatchabot.build-revision');
     expect(noIp.argv()).toMatch(/exec .* openclaw health/);
     const unreachable = inspectStub('running 10.9.9.9 ');
     const q = new LocalDockerProvider({ volumeEvent: () => {}, docker: unreachable.st, image: 'test-image:latest', fetchImpl: (async () => { throw new TypeError('fetch failed'); }) as never });
@@ -910,7 +1049,7 @@ describe('a stalled daemon is not a missing container', () => {
 describe('remote (fleet) provider — points docker at a remote daemon', () => {
   const rdir = mkdtempSync(join(tmpdir(), 'acl-rdocker-'));
   const RLOG = join(rdir, 'argv.log');
-  const seedArchive = join(rdir, 'seed.tar.gz');
+  const seedArchive = join(rdir, 'seed.json.gz');
   const rstub = join(rdir, 'docker');
   writeFileSync(rstub, `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(RLOG)}
@@ -923,11 +1062,72 @@ fi
   const remote = new LocalDockerProvider({ volumeEvent: () => {}, docker: rstub, image: 'test-image:latest', host: HOST, reachProbe: async () => true });
   const rargv = () => (existsSync(RLOG) ? readFileSync(RLOG, 'utf8') : '');
 
+  runnerFixture = { file: rstub, shell: fixtureShell(rdir, ['bash', 'cat']) };
   beforeEach(() => writeFileSync(RLOG, ''));
 
   it('advertises itself as remote-docker', () => {
     expect(remote.key).toBe('remote-docker');
     expect(remote.remote).toBe(true);
+  });
+
+  it.each([false, true])('passes the hook deadline to the Docker process (SSH %s)', async ssh => {
+    const call = ssh ? remote : provider;
+    const { store, secrets } = await world();
+    await runRebuildHook({ provider: call, store, secrets }, 'garden', 'docker://garden', () => {});
+    expect(procs.files.at(-1)).toMatchObject({
+      argv: [...(ssh ? ['-H', HOST] : []), 'exec', call.containerName('docker://garden'), 'bash', '-c', expect.stringContaining('timeout 300 bash')], timeout: 330_000,
+    });
+  });
+
+  it.each(['stdout', 'stderr'])('flags an incomplete Docker %s capture', async stream => {
+    const docker = join(rdir, 'over-limit');
+    const identity = 'guest-' + 'e'.repeat(24) + '@hatchabot.invalid';
+    writeFileSync(docker, `#!/bin/sh
+{ head -c ${8 * 1024 * 1024 - 36} /dev/zero; printf '%s' '${identity} end'; } ${stream === 'stderr' ? '>&2' : ''}
+`, { mode: 0o700 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'fixture' });
+    const result = await p.exec('docker://garden', ['devices', 'approve', 'garden-request']);
+    expect(result).toMatchObject({ code: 1, incomplete: true });
+    expect(result.stdout + result.stderr).not.toContain('guest-');
+  });
+
+  it('discards a short lost reply during seed and device approval', async () => {
+    const docker = join(rdir, 'lost-reply');
+    const fragment = 'guest-' + 'e'.repeat(24) + '@hatch';
+    writeFileSync(docker, `#!/bin/sh
+case "$*" in *seed.sh*|*"devices approve"*) printf '%s' '${fragment}' >&2; exit 255 ;; esac
+exit 0
+`, { mode: 0o700 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'fixture', host: HOST, reachProbe: async () => true });
+    const result = await p.exec('docker://garden', ['devices', 'approve', 'garden-request']);
+    expect(result).toMatchObject({ code: 255, incomplete: true });
+    expect(result.stderr + result.stdout).not.toContain(fragment);
+    await expect(p.provision(spec() as any)).rejects.toThrow(/^seed failed: .*incomplete[^:]*$/i);
+  });
+
+  it('a Docker executable that cannot start leaves the hook retryable', async () => {
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: join(rdir, 'missing-client'), image: 'fixture' });
+    await expect(p.execShell('docker://garden', 'true')).rejects.toBeInstanceOf(CommandNotStartedError);
+  });
+
+  it('a synchronous EAGAIN before Docker starts leaves the hook retryable', async () => {
+    const boundary = vi.spyOn(ChildProcess.prototype as ChildProcess & { spawn(): number }, 'spawn').mockImplementationOnce(() => {
+      throw Object.assign(new Error('fixture process limit'), { code: 'EAGAIN' });
+    });
+    try {
+      await expect(provider.execShell('docker://garden', 'true')).rejects.toBeInstanceOf(CommandNotStartedError);
+      expect(boundary).toHaveBeenCalledOnce();
+    } finally { boundary.mockRestore(); }
+  });
+
+  it('gives the platform repair message when the client disappears at seed dispatch', async () => {
+    const docker = join(rdir, 'vanishing-client');
+    writeFileSync(docker, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'fixture', platform: 'darwin' });
+    const render: typeof renderSeedScript = (...args) => { rmSync(docker); return renderSeedScript(...args); };
+    await expect(p.provision(spec({ renderSeedScript: render }) as any)).rejects.toMatchObject({
+      userMessage: expect.stringContaining('scripts/setup-host.sh'),
+    });
   });
 
   it('prepends -H <host> to every docker command', async () => {
@@ -937,21 +1137,91 @@ fi
     }
   });
 
+  it('tells the owner when the runner went offline before the seed was dispatched', async () => {
+    let online = true;
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: rstub, image: 'fixture', host: HOST, reachProbe: async () => true });
+    vi.spyOn(p, 'reachable').mockImplementation(async () => online);
+    const render: typeof renderSeedScript = (...args) => { online = false; return renderSeedScript(...args); };
+    await expect(p.provision(spec({ renderSeedScript: render }) as any)).rejects.toMatchObject({
+      userMessage: "Its machine isn't answering — it may be asleep or offline.",
+    });
+    expect(rargv()).not.toContain('--tmpfs');
+  });
+
+  it('runs the runner wrapper with a large seed and rejects a cut stream before it has any effect', async () => {
+    const startup = join(rdir, 'fixture-startup'), ranStartup = join(rdir, 'startup-ran');
+    const coverage = join(rdir, 'coverage');
+    writeFileSync(startup, `: > ${shellWord(ranStartup)}\n`);
+    vi.stubEnv('BASH_ENV', startup);
+    vi.stubEnv('NODE_V8_COVERAGE', coverage);
+    try {
+      const contents = randomBytes(1024 * 1024).toString('base64');
+      const identity = 'guest-' + 'b'.repeat(24) + '@hatchabot.invalid';
+      await remote.provision(spec({
+        workspace: { files: { 'notes.txt': contents }, configPatch: { agentId: 'garden', authMode: 'api-key' } },
+        renderSeedScript: () => ({
+          script: `set -eu\n# ${identity}\n[ "$HOME" = "$PWD" ] && [ "$PATH" = "./bin" ] || exit 3\nif read -r line; then exit 4; fi\ncp workspace/notes.txt effect`,
+          optionalWarnings: [],
+        }),
+      }) as any);
+      const archive = readFileSync(seedArchive);
+      expect(archive.length).toBeGreaterThan(512 * 1024);
+      const args = procs.spawned.findLast(argv => argv.includes(HOST) && argv.includes('--tmpfs'))!;
+      const command = args.slice(args.indexOf('test-image:latest') + 1);
+      expect(command.at(-1)).toBe('/seed');
+      for (const cut of [false, true]) {
+        const stage = mkdtempSync(join(rdir, 'wrapper-'));
+        const box = fixtureShell(stage, ['node', 'bash', 'cp']);
+        box.env.PATH = './bin';
+        const run = promisify(execFile)(command[0]!, [...command.slice(1, -1), '.'], box);
+        run.child.stdin!.on('error', () => {});
+        run.child.stdin!.end(cut ? archive.subarray(0, archive.length / 2) : archive);
+        if (cut) {
+          await expect(run).rejects.toThrow();
+          expect(readdirSync(stage)).toEqual(['bin']);
+        } else {
+          await run;
+          expect(readFileSync(join(stage, 'effect'), 'utf8')).toBe(contents);
+          expect(statSync(join(stage, 'seed.sh')).mode & 0o777).toBe(0o600);
+          expect(statSync(join(stage, 'workspace')).mode & 0o777).toBe(0o700);
+        }
+      }
+      expect(existsSync(ranStartup)).toBe(false);
+      expect(existsSync(coverage)).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('seeds over stdin (no bind-mount of this box\'s seed dir) and skips host mounts', async () => {
+    const owner = 'owner-' + 'd'.repeat(24) + '@hatchabot.invalid';
+    const guest = 'guest-' + 'e'.repeat(24) + '@hatchabot.invalid';
     await remote.provision(spec({
+      workspace: {
+        files: { 'SOUL.md': '# soul', 'skills/garden/SKILL.md': 'garden\n' },
+        configPatch: { agentId: 'garden', authMode: 'api-key', gatewayToken: 'made-up-garden',
+          console: { trustedProxies: [], ownerIdentity: owner, guestIdentities: [guest] } },
+      },
       hostMounts: [{ source: '/home/me/docs', target: '/home/me/docs', readonly: true }],
     }) as any);
     const log = rargv();
     // remote seed is streamed in, not bind-mounted
     expect(log).not.toContain(':/seed:ro');
-    // …and extracted to a world-writable path: the runtime runs as a NON-ROOT
-    // user and can't `mkdir /seed` at the root fs — that was a real "Setting up
-    // the agent workspace failed" on a live runner.
-    const extractionDir = '/tmp/hatchabot-seed';
-    expect(log).toContain(`mkdir -p ${extractionDir} && tar xz -C ${extractionDir}`);
-    const { stdout: script } = await promisify(execFile)('tar', ['-xzOf', seedArchive, './seed.sh']);
-    expect(script).toContain(`cp '${extractionDir}/workspace/SOUL.md' `);
-    expect(log).not.toContain('mkdir -p /seed');
+    expect(log).toContain('--tmpfs /seed:mode=1777');
+    const call = procs.spawned.findLast(argv => argv.includes(HOST) && argv.includes('--tmpfs'))!;
+    const unpacker = call.at(-2)!;
+    // Run the image's unpacker with just the fixture stdin and a private
+    // destination standing in for the tmpfs. Inspect the script without executing it.
+    const stage = mkdtempSync(join(rdir, 'stage-'));
+    const unpack = promisify(execFile)(process.execPath, ['-e', unpacker, stage], readerOptions(stage));
+    unpack.child.stdin!.end(readFileSync(seedArchive));
+    await unpack;
+    const script = readFileSync(join(stage, 'seed.sh'), 'utf8');
+    expect(script).toContain("cp '/seed/workspace/SOUL.md' ");
+    for (const identity of [owner, guest]) {
+      expect(script).toContain(identity);
+      expect(log).not.toContain(identity);
+    }
+    expect(readFileSync(join(stage, 'workspace/skills/garden/SKILL.md'), 'utf8')).toBe('garden\n');
+    expect(readFileSync(join(stage, 'workspace/SOUL.md'), 'utf8')).toBe('# soul');
     // the control-plane host path is NOT mounted into the remote container
     expect(log).not.toContain('/home/me/docs:/home/me/docs');
     // and everything still targeted the remote daemon
@@ -962,6 +1232,11 @@ fi
 // 2026-09-30: a Google refresh token or a deploy key rode `docker exec … bash
 // -c '<script>'`, readable by any local user's ps. A secret script goes over stdin.
 describe('execShell with a secret sends the script over stdin', () => {
+  it('starts a capability probe with the image shell by absolute path and ignores shell startup files', async () => {
+    await provider.execShell('rt-1', 'true', { secret: true, imageShell: true });
+    expect(procs.files.at(-1)?.argv.slice(-3)).toEqual(['/bin/bash', '-p', '-s']);
+  });
+
   it('argv carries no script; bash -s runs it whole, with nothing left for its commands to read', async () => {
     const d = mkdtempSync(join(tmpdir(), 'acl-stdin-'));
     const log = join(d, 'argv'), input = join(d, 'stdin');
@@ -989,7 +1264,8 @@ describe('execShell with a secret sends the script over stdin', () => {
     expect(args).not.toContain(b64);
     // What the container's bash would read: run it the same way here.
     const out = join(d, 'out');
-    const r = spawnSync('bash', ['-s'], { input: readFileSync(input, 'utf8'), encoding: 'utf8', env: { PATH: process.env.PATH, OUT: out } });
+    const shell = fixtureShell(d, ['bash', 'base64', 'cat']);
+    const r = spawnSync('bash', ['-s'], { ...shell, input: readFileSync(input, 'utf8'), encoding: 'utf8', env: { ...shell.env, OUT: out } });
     expect(readFileSync(out, 'utf8')).toBe(secret);
     expect(r.stdout).toBe('no-input\nheredoc-ok\ncleaned\n');
     expect(r.status).not.toBe(0); // set -e still ends it at `false`
@@ -1183,6 +1459,10 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
     await provider.exportState('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper');
     expect(argv()).toMatch(/^volume inspect /m);
     expect(argv()).toMatch(/^run .*:\/vol:ro alpine tar cz/m);
+    expect(argv()).not.toContain('--exclude=./.openclaw/openclaw.json*');
+    await provider.exportState('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper', { omitBotConfig: true });
+    expect(argv()).toContain('--exclude=./.openclaw/openclaw.json*');
+    expect(argv()).toContain('--exclude=./openclaw.json*');
   });
 });
 
@@ -1209,6 +1489,22 @@ describe('a download stream from a volume (#178)', () => {
 });
 
 describe('HB-0065: a pre-rename daemon gets the new image name before the seed runs in it', () => {
+  it('inspects the legacy-only runner image without creating the alias', async () => {
+    const dd = tempDir('legacy-runner-');
+    const log = join(dd, 'calls');
+    const cli = join(dd, 'docker');
+    writeFileSync(cli, `#!/bin/bash
+echo "$*" >> ${JSON.stringify(log)}
+case "\${!#}" in
+  agentclaw-runtime:latest) echo 'legacy-image|2026.9.6';;
+  *) exit 1;;
+esac
+`, { mode: 0o755 });
+    const provider = new LocalDockerProvider({ volumeEvent: () => {}, docker: cli, image: 'hatchabot-runtime:latest', host: 'ssh://runner@fixture', reachProbe: async () => true });
+    expect(await provider.currentImageInfo()).toMatchObject({ imageId: 'legacy-image', openclawVersion: '2026.9.6' });
+    expect(readFileSync(log, 'utf8')).not.toMatch(/ tag /);
+  });
+
   it('tags agentclaw-runtime:<tag> as hatchabot-runtime:<tag> before the seed one-shot', async () => {
     const dd = mkdtempSync(join(tmpdir(), 'acl-legacy-alias-'));
     const log = join(dd, 'argv.log');
@@ -1291,7 +1587,7 @@ describe('info() keeps only an answer, for its window from the start (HB-1622)',
 
 describe('HB-0278: an info() failure the caller handles does not end the process', () => {
   it('a missing docker binary rejects info() once, with no second, unhandled rejection', () => {
-    const dd = mkdtempSync(join(tmpdir(), 'acl-info-nodocker-'));
+    const dd = tempDir('acl-info-nodocker-');
     const mod = JSON.stringify(join(process.cwd(), 'src/providers/localDockerProvider.ts'));
     const code = `import { LocalDockerProvider } from ${mod};
 const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: ${JSON.stringify(join(dd, 'no-docker-here'))} });
@@ -1299,10 +1595,13 @@ await p.info('kitchen-helper-df918a55').catch(() => process.stdout.write('caught
 process.once('beforeExit', () => process.stdout.write('still here\\n'));`;
     // "Still here" once the process has nothing left to do: whatever info() set off has ended by then, and a
     // rejection of it nobody handled would have ended the process first. Not a time after the catch (HB-1631).
-    const r = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], { cwd: process.cwd(), env: { ...process.env, HOME: dd }, encoding: 'utf8', timeout: 30_000 });
+    const r = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', code], {
+      ...fixtureShell(dd, []), encoding: 'utf8', timeout: 30_000,
+    });
+    if (r.error) throw r.error;
+    expect(r.status, r.stderr).toBe(0);
     expect(r.stderr).not.toMatch(/Docker is not available/);
     expect(r.stdout).toBe('caught\nstill here\n');
-    expect(r.status).toBe(0);
   });
 });
 
@@ -1392,6 +1691,49 @@ exit 0
     expect((peers as ProviderError).userMessage).toBe(words);
     m.answer();
     expect(await m.p.hostGatewayAddress()).toBe('172.17.0.1');
+  });
+
+  // The way on names the script that writes the service's PATH there: the systemd unit's on Linux, the launchd job's on a Mac
+  // (review 1 #4). Patterns, not runs of the scripts.
+  const LINUX_WAY = /Run scripts\/install-service\.sh again, which writes the service's PATH, then restart Hatchabot\.$/;
+  const MAC_WAY = /Run scripts\/setup-host\.sh again, in a Terminal where docker works, which writes the launchd job's PATH and starts Hatchabot again\.$/;
+  it.each([
+    ['not on the service\'s PATH', 'linux', 'missing', 'cannot find'],
+    ['not executable for its user', 'linux', 'not-executable', 'is not allowed to run'],
+    ['not on the launchd job\'s PATH, on a Mac', 'darwin', 'missing', 'cannot find'],
+    ['not executable for its user, on a Mac', 'darwin', 'not-executable', 'is not allowed to run'],
+  ] as const)('a docker client the service cannot run (%s) is not a Docker that did not answer: the door\'s read and the sign-in\'s both say what to do, the door\'s refusal carries it, and once the client runs a daemon that does not answer is said as that (HB-1721)', async (_why, platform, kind, says) => {
+    const d = tempDir('hb-client-unrun-');
+    const bin = join(d, 'docker');
+    if (kind === 'not-executable') writeFileSync(bin, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', env: { PATH: '/usr/bin:/bin' }, platform });
+    const way = platform === 'darwin' ? MAC_WAY : LINUX_WAY;
+    const said = `Hatchabot's service ${says} the docker command ("${bin}"), so it cannot reach Docker at all. `;
+    const peers = await p.loopbackPeers().then((at) => ({ at }), (err: unknown) => err);
+    expect(peers).toBeInstanceOf(ProviderError);
+    const words = (peers as ProviderError).userMessage;
+    expect(words.startsWith(said), words).toBe(true);
+    expect(words).toMatch(way);
+    expect((peers as Error).message).toMatch(/^the docker client could not be run, so Docker was not asked whether it is rootless or Docker Desktop: docker unavailable: /);
+    if (platform === 'linux') {
+      const unread = await p.hostGatewayAddress().then((at) => ({ at }), (err: unknown) => err);
+      expect(unread).toBeInstanceOf(ProviderError);
+      expect((unread as ProviderError).userMessage).toBe(words);
+      expect((unread as Error).message).toMatch(/^docker unavailable: /);
+      const door = await opsDoorCandidates({ hostAddresses: p }).then((at) => ({ at }), (err: unknown) => err);
+      expect(door).toBeInstanceOf(OpsDoorUnread);
+      expect((door as OpsDoorUnread).userMessage).toBe(`${OPS_DOOR_UNOPENED} ${words}`);
+    } else {
+      // A Mac's Docker runs in a VM: its door takes loopback without asking (HB-1718), client or not.
+      expect(await p.hostGatewayAddress()).toBeUndefined();
+    }
+    // The client made runnable while Hatchabot runs, its daemon down: no longer the client's words (review 1 #6).
+    writeFileSync(bin, "#!/bin/sh\necho 'Cannot connect to the Docker daemon at unix:///made-up/docker.sock. Is the docker daemon running?' >&2\nexit 1\n", { mode: 0o755 });
+    chmodSync(bin, 0o755);
+    const down = await p.loopbackPeers().then((at) => ({ at }), (err: unknown) => err);
+    expect(down).toBeInstanceOf(ProviderError);
+    expect((down as Error).message).toMatch(/^docker did not answer whether it is rootless or Docker Desktop: Cannot connect to the Docker daemon/);
+    expect((down as ProviderError).userMessage).toBe('Docker did not answer. Try again once it is running.');
   });
 
   it('a daemon that answers with an error of its own (no `bridge` network): nothing to bind, as before, so a build keeps its fallback address', async () => {

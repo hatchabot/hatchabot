@@ -6,6 +6,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Memory and conversations
 
+### A restart during a source switch loses the requested conversation recovery
+
+- **Check:** Activity shows the rebuild finished on the requested source. The setup log has no completed conversation-recovery launch for that rebuild.
+- **Cause:** The history service acknowledged the request before staging the transcript. Restarting in that interval lost the request.
+- **Fix:** Upgrade. The request stays pending through staging. After a lost launch reply the service reads the existing worker's receipt. If a previous release already lost the request, use the agent's conversation recovery action.
+- **Fixed in:** — pending release (HB-1665).
+- **Code:** `src/orchestrator/memory/contextRecovery.ts` — `afterRebuild`. `src/orchestrator/memory/transcript.ts` — `recordedRecoveryLaunch`.
+
 ### After a quiet night the agent says it has no context ("this is a fresh session")
 - **Check:** the session folder holds a `<uuid>.jsonl.reset.<time>` file; nothing was rebuilt.
 - **Cause:** OpenClaw's idle reset started a new conversation after about a day without messages.
@@ -235,6 +243,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.191.0` (HB-0888).
 - **Code:** `src/orchestrator/memory/proposals.ts`
 
+### A child has four proposals waiting on its master, or Dismiss or Merge said it worked and the proposal is still on the list
+- **Symptom:** a master's Proposals list shows four (or more) proposals from one child, though Propose to master refuses a fourth; or **Dismiss** answered "Dismissed." and a merge took the proposal instead; or **Merge** answered "Merged" and the proposal is back on the list, its text already in AGENTS.md.
+- **Check:** for four, a merge of one of that child's proposals failed while the child was writing its distillation (its timeline has the proposal created right after); for the others, another tab or a second Hatchabot process on the same data was merging, dismissing or starting at the same moment.
+- **Cause:** the cap of three was counted before the child's model turn and not again at the insert, so a merge that failed during the turn put its proposal back and the insert made a fourth; Dismiss answered from nothing (its write is conditional, and it could lose); and a merge answered "merged" even when its finish changed nothing because another process's start had put the proposal back to waiting (HB-1719).
+- **Fix:** upgrade. Dismiss the extra proposal; one Merge said was merged while it stays listed is in AGENTS.md already, so merge it again (its text is not added twice, by its mark) or dismiss it. Since the fix the count, the look at the master and the insert run in one step under the writer lock and a fourth is refused ("already has 3 proposals waiting"), a Dismiss that lost answers 409 "That proposal is no longer waiting" and the dialog reads the list again, so the proposal taken elsewhere leaves it, and such a Merge answers 409 saying its text is in and the proposal was put back to waiting.
+- **Fixed in:** — (HB-1719, unreleased)
+- **Code:** `src/orchestrator/memory/proposals.ts` — `distill`, `merge`; `src/store/memoryProposalStore.ts` — `finishProposalMerge`; `src/api/chat/memoryRoutes.ts` — `'/v1/agents/:id/proposals/:pid/resolve'`; `web/app/templates.js` — `resolveProposal`
+
 ### Cost and context grow past the cap after saving a new source
 - **Symptom:** after saving a new AI source, without rebuilding, the agent's context grows past its cap and costs more.
 - **Check:** the cap names the new source's model while a rebuild is still owed.
@@ -265,7 +281,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** nothing marked the guest's own conversation read.
 - **Fix:** upgrade.
 - **Fixed in:** `v2.191.0` (HB-1139).
-- **Code:** `web/app/console.js` — `markConsoleSeen`; `web/app/sheet.js` — `openGuestConsole`, `webChatSeen`
+- **Code:** `web/app/console.js` — `markConsoleSeen`, `openGuestConsole`; `web/app/sheet.js` — `webChatSeen`
 
 ### An agent with many scheduled runs keeps its machine busy every minute
 - **Symptom:** the machine works every minute for an agent that is quiet, reading conversation transcripts though nothing is new.
@@ -330,6 +346,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** press **Recover context** on the agent's Personality tab: the old conversation is still on disk. After upgrading, the skipped recovery sets the offer itself when there is a conversation the new source lacks, with the messages the recovery would have restored, so the card offers Recover context (the timeline says "Recover context offered: the earlier conversation was not restored after the source switch"). An offer you dismissed is not made again for the same conversations.
 - **Fixed in:** `v2.193.0` (HB-1176).
 - **Code:** `src/orchestrator/memory/contextRecovery.ts` — `afterRebuild`, `offerRecovery`; `src/orchestrator/lifecycle/rebuildQueue.ts` — `checkContextAfterRebuild`
+
+### The "Its chat started fresh" offer went away for a reset you never saw, or a dismissed offer came back after a switch
+- **Symptom:** an agent lost its context twice in quick succession; you pressed **Dismiss** (or **Recover context**) on the offer the page showed, and the offer for the second, newer reset was gone too, without ever showing. Or, after a source switch whose recovery was skipped, an offer you had just dismissed was offered again.
+- **Check:** the agent's timeline has two resets (or a "Recover context offered" line) close together, the second after the page last refreshed; for the second case, two Hatchabot processes on the same data, or a Dismiss pressed while the switch's rebuild was finishing.
+- **Cause:** Dismiss and Recover context dismissed whatever offer the row held when they ran, not the one the page showed; and the look again after a switch's rebuild checked for a dismissal only when an offer had shown before it read the agent's context (HB-1757).
+- **Fix:** upgrade. A newer reset dismissed unseen is still in the agent's history: press **Recover context** on the agent's Personality tab. Since the fix the page sends the reset it showed, Dismiss and Recover context take that one (and an older one) only, a newer one stays offered (Dismiss then says "Its chat started fresh again after the one you dismissed" and the page shows the newer offer; a `resetAt` that is not such a time is refused, 400, rather than compared as text), an offer whose agent was deleted while the context was read is not written back, and an offer dismissed while the context is read after a switch stays dismissed whether or not one showed before.
+- **Fixed in:** — (HB-1757, unreleased)
+- **Code:** `src/store/contextResetStore.ts` — `clearContextReset`, `contextResetRow`; `src/orchestrator/memory/contextRecovery.ts` — `recover`, `dismiss`, `offerRecovery`; `src/api/chat/memoryRoutes.ts` — `'/v1/agents/:id/context-reset'`; `web/app/operations.js` — `dismissContextReset`, `recoverContext`
+
+### The "Its chat started fresh" offer moved back to an older reset, or one you dismissed came back by itself
+- **Symptom:** the offer on an agent's page changed to an earlier time and fewer lost messages, though you never dismissed it; or an offer you had dismissed came back with no newer reset. Or **Recover context** on the agent's own sheet (its Personality tab) took the offer of a reset newer than the one the page showed, and that offer went without ever showing.
+- **Check:** the agent's timeline has "started a fresh conversation after the rebuild" for a reset older than the one offered (a rebuild's look that read an old archive); for the sheet, a reset recorded after the page last refreshed.
+- **Cause:** a reset recorded again replaced the offer's time and count whatever their order, and with the row's reset lowered, the reset the owner had dismissed counted as newer and was news again; the sheet's Recover context sent no reset, so it took whatever offer the row held as it began (HB-1760).
+- **Fix:** upgrade. A newer reset taken unseen is still in the agent's history: press **Recover context** again. Since the fix only a newer reset replaces the offer (and is news again), the same or an older one written again changes nothing, and the sheet's button sends the reset of the offer in the agent row it was drawn from, as the offer's own button does since HB-1757 (none when that row had no offer).
+- **Fixed in:** — (HB-1760, unreleased)
+- **Code:** `src/store/contextResetStore.ts` — `setContextReset`; `web/app/sheet.js` — `renderV2Pane`; `web/app/operations.js` — `recoverContext`
 
 ### Memory search says "Couldn't read the memory search engine's settings to start it"
 - **Symptom:** pressing Start under Settings → Hosts → Memory search service, the start at boot, or the health check's start of the service fails, and the owner's Start answers "Couldn't read the memory search engine's settings to start it. Try again in a moment." Memory search is then stopped until the next health check (within about 5 minutes) or a Start. A Restart never says it: it stops the engine first, so there is nothing to read. Before `v2.193.0` such a start said it was up, and an engine whose key or memory limit had changed kept its old ones.

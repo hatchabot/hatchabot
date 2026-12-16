@@ -103,6 +103,7 @@
       }
     },
     adoptKeepsAgentWhenHandOverIsNotKnown: async () => {
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       // HB-1277: no answer to any of the four bot hand-over posts. The agent is read: its step answered, it was
       // handed over (adopted, not removed); the step still open, it was not (removed, as before); not read either,
       // whether it has the bot is not known: kept and said, not removed with a bot it may hold.
@@ -170,6 +171,7 @@
     // shows open, the server's bound on a post (its look at the bot, its 10 s token check, a margin) is waited out
     // from the last post sent, and the agent read again. The adopt, and the paste-a-token box.
     handOverWaitsOutThePostBound: async () => {
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       window.__answer = window.__answer || {};
       const WS = '/home/tester/.openclaw/workspace-shed-helper';
       const bot = { accountId: 'made_up_shed_bot', sourceAgentId: 'shed', enabledInSource: false, polling: 'idle', allowFrom: [] };
@@ -269,6 +271,7 @@
       }
     },
     adoptUsesThePastedToken: async () => {
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       // HB-1144: a BotFather token pasted into a manual adopt is the bot it gets: no pool bot is taken first.
       window.__answer = window.__answer || {};
       const WS = '/home/tester/.openclaw/workspace-garden-notes';

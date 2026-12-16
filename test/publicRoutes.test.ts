@@ -1,10 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
+import { Readable } from 'node:stream';
 import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import vm from 'node:vm';
 import { join, resolve } from 'node:path';
+import { internalHeaders } from '../src/api/principal.js';
+import { gate } from './support/patchWorld.js';
 import { testWorld } from './helpers/testWorld.js';
 import { registerInstallSignIn } from '../src/api/routes.js';
 import { PUBLIC_RULES, publicClassFor, publicClassTable, publicRuleFor, type PublicClass } from '../src/api/publicRoutes.js';
@@ -16,6 +19,7 @@ import { readPage, readPageScripts } from '../scripts/page-source.mjs';
  * no rule fails here (and is refused at the public address meanwhile).
  */
 const routes = new Set<string>();
+const barrierAnswers = new Map<string, Array<{ status: number; matched?: string }>>();
 let dir: string;
 
 beforeAll(async () => {
@@ -29,7 +33,34 @@ beforeAll(async () => {
   try {
     for (const mode of ['accounts', 'identity', 'password'] as const) {
       const { store, f: app, register } = testWorld({ secrets: { put: async () => {}, get: async () => '', delete: async () => {} } });
-      app.addHook('onRoute', (r) => { for (const m of [r.method].flat()) routes.add(`${m} ${r.url}`); });
+      const registered = new Set<string>();
+      let matched: string | undefined;
+      let handling: ReturnType<typeof gate> | undefined;
+      let publishing: ReturnType<typeof gate> | undefined;
+      let streaming: ReturnType<typeof gate> | undefined;
+      app.addHook('onSend', async (_req, _reply, body) => {
+        if (publishing) { publishing.reach(); await publishing.held; }
+        return body;
+      });
+      app.addHook('onRequest', async req => { matched = req.routeOptions.url; });
+      app.addHook('onRoute', (r) => {
+        for (const m of [r.method].flat()) { registered.add(`${m} ${r.url}`); routes.add(`${m} ${r.url}`); }
+        // Keep the sweep harmless even if a route loses admission.
+        r.handler = async (_req, reply) => {
+          if (handling) { handling.reach(); await handling.held; }
+          const body = streaming;
+          if (!body) return reply.code(418).send();
+          // Returning the stream lets the handler settle before the last chunk.
+          // Awaiting Fastify's reply would hold a separate handler lease until finish.
+          reply.code(418).type('application/octet-stream');
+          return Readable.from((async function* () {
+            yield Buffer.from('first');
+            body.reach();
+            await body.held;
+            yield Buffer.from('last');
+          })());
+        };
+      });
       const signIn = await registerInstallSignIn(app, { password: 'x', secret: Buffer.alloc(32, 1), mode, store, verifier: { verify: async () => { throw new Error('unused'); } } as never });
       await register({ ...signIn,
         channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never,
@@ -39,14 +70,55 @@ beforeAll(async () => {
         publicUrl: 'https://box.example.com',
       });
       await app.ready();
+      await store.adoption.exclusive(async () => {
+        for (const line of registered) {
+          const [method, pattern] = line.split(' ') as [NonNullable<import('light-my-request').InjectOptions['method']>, string];
+          const url = pattern.replace(/:\w+|\*/g, 'example');
+          matched = undefined;
+          const res = await app.inject({ method, url });
+          const answers = barrierAnswers.get(line) ?? [];
+          answers.push({ status: res.statusCode, matched });
+          barrierAnswers.set(line, answers);
+        }
+      });
+      for (const line of registered) {
+        const [method, pattern] = line.split(' ') as [NonNullable<import('light-my-request').InjectOptions['method']>, string];
+        const url = pattern.replace(/:\w+|\*/g, 'example');
+        handling = gate(); publishing = gate();
+        streaming = method === 'HEAD' ? undefined : gate();
+        const answer = Promise.resolve(app.inject({ method, url, headers: internalHeaders('test-owner'), ...(String(method) === 'QUERY' ? { payload: {} } : {}) }));
+        try {
+          await Promise.race([handling.reached, publishing.reached.then(() => { throw Error('Handler skipped for ' + line); })]);
+          expect(matched, line).toBe(pattern);
+          let changed = false;
+          const move = store.adoption.exclusive(() => { changed = true; });
+          await new Promise(resolve => setImmediate(resolve));
+          expect(changed, 'ownership moved inside handler: ' + line).toBe(false);
+          handling.open();
+          await publishing.reached;
+          await new Promise(resolve => setImmediate(resolve));
+          expect(changed, 'ownership moved before publication: ' + line).toBe(false);
+          publishing.open();
+          if (streaming) {
+            await Promise.race([streaming.reached, answer.then(() => { throw Error('No stream for ' + line); })]);
+            await new Promise(resolve => setImmediate(resolve));
+            expect(changed, 'ownership moved while streaming: ' + line).toBe(false);
+            streaming.open();
+            expect((await answer).body, line).toBe('firstlast');
+          }
+          await answer; await move;
+          expect(changed).toBe(true);
+        } finally { handling.open(); publishing.open(); streaming?.open(); handling = publishing = streaming = undefined; await answer; }
+      }
       await app.close();
+      store.rawDb().close();
     }
   } finally {
     for (const k of ['HATCHABOT_LOCAL_ACCOUNTS', 'HATCHABOT_SIGNIN_KEY_FILE', 'HATCHABOT_PUBLIC_URL']) {
       if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
     }
   }
-});
+}, 60_000);
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const classOf = (line: string): PublicClass => { const [m, u] = line.split(' '); return publicClassFor(m!, u!); };
@@ -82,6 +154,16 @@ describe('public route classification', () => {
     expect(pinned, 'in order, one line a route').toEqual(now);
     // A HEAD is its GET: Fastify answers it with the GET's handler, so it has the GET's class.
     for (const l of all().filter((x) => x.startsWith('HEAD '))) expect(classOf(l), l).toBe(classOf(l.replace(/^HEAD /, 'GET ')));
+  });
+
+  it('every registered route and caller class runs behind first-account admission in each mode', () => {
+    const callerRoutes = readFileSync('test/fixtures/route-callers.txt', 'utf8').split('\n')
+      .filter(l => l && !l.startsWith('#')).map(l => l.slice(l.indexOf(' ') + 1));
+    for (const line of new Set([...all(), ...callerRoutes])) {
+      const answers = barrierAnswers.get(line);
+      expect(answers, line).toBeDefined();
+      for (const answer of answers!) expect(answer, line).toEqual({ status: 503, matched: line.slice(line.indexOf(' ') + 1) });
+    }
   });
 
   it('a route no rule names is refused', () => {

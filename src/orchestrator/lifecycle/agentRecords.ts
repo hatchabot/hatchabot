@@ -1,3 +1,5 @@
+import { DETACH_BUSY, pendingClassDetach } from '../coordination/classDetach.js';
+import { writeChatSecret, retireChatSecrets } from '../../store/chatSecrets.js';
 import { randomUUID } from 'node:crypto';
 import type { ChannelConnector } from '../../channels/connector.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
@@ -6,10 +8,11 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { dropAppPending } from '../apps/appPending.js';
-import { archiveAgent, ArchiveError, copyElsewhere, leaveBotToCopy } from './archive.js';
-import { botMayAnswerElsewhere } from '../coordination/dockerHold.js';
-import { AgentBusyError, isBusy, markBusy } from '../coordination/busy.js';
-import { parkDiscordBot } from '../channels/discordPool.js';
+import { archiveAgent, ArchiveError, leaveBotToCopy } from './archive.js';
+import { botMayAnswerElsewhere, copyElsewhere } from '../coordination/dockerHold.js';
+import { AgentBusyError, markBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
+import { sameParkedApp, removeParkedApp, parkDiscordBot } from '../channels/discordPool.js';
 import { eventLabel, IN_PROGRESS } from '../health/eventLabels.js';
 import { forgetFilesReplacing, handleFor, holdDeleteEnds, type OperationRecorder } from '../coordination/operations.js';
 import { checkpointMemory } from '../memory/checkpoint.js';
@@ -39,7 +42,7 @@ export type RecordRefusal = { ok: false; status: number; error: string };
  * create, archive and unarchive, and delete, with the two markers the list
  * and the other features read (`archiving`, `deletesRunning`). Part of the
  * agent lifecycle service (agentLifecycle.ts). Nothing here knows HTTP: who
- * may ask, the first checks (the agent's, `busyNow`, the agent cap's place)
+ * may ask, the first checks (the agent's, `refuseAgentWork`, the agent cap's place)
  * and the words of the answer are src/api/agents/lifecycleRoutes.ts's; a refusal is
  * a result with its status and words.
  *
@@ -72,14 +75,14 @@ export interface AgentRecords {
    * checked the cap, the state and the hold). `answer` is made as setup is
    * kicked, as the route's answer was.
    */
-  restore<T>(agent: Agent, answer: () => T): Promise<T>;
+  restore<T>(agent: Agent, answer: () => T): Promise<{ ok: true; value: T } | RecordRefusal>;
   /** Is a delete of it under way in this process? */
   isDeleting(agentId: string): boolean;
   /** Run `fn` as the agent's delete: marked meanwhile; a setup for an answered bot-token step skipped meanwhile goes on after. */
   whileDeleting<T>(agentId: string, fn: () => Promise<T>): Promise<T>;
   /**
    * Delete it, from waiting out its setup or rebuild to the tombstone. The
-   * route checked who asks and `busyNow`. `answer` is made from the tombstone
+   * route checked who asks and `refuseAgentWork`. `answer` is made from the tombstone
    * as it is written.
    */
   remove<T>(agent: Agent, opts: { recycleBot?: string }, answer: (tombstone: Agent) => T): Promise<{ ok: true; value: T } | RecordRefusal>;
@@ -313,7 +316,11 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // Reclaiming a parked bot waits for its platform. Keep Delete and other
     // lifecycle changes out until the channels and state are committed; a
     // deleted agent must never regain credentials after its scrub (HB-0702).
-    // busyNow was checked above with no await before this claim.
+    // refuseAgentWork was checked above with no await before this claim.
+    if (pendingClassDetach(store, agent)) return { ok: false, status: 409, error: DETACH_BUSY };
+    if (deps.channel.pool.restoreLeaseBlocked?.(agent.id)) {
+      return { ok: false, status: 409, error: 'Restart Hatchabot to finish checking its archived Telegram bot before restoring this agent.' };
+    }
     const release = markBusy(agent.id, 'unarchive');
     try {
     // The bots it left in the pool come back to it, if still there. Their
@@ -326,20 +333,23 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
       try {
         const secret = await secrets.get(kept.secretRef);
         const verified = await conn.verify(conn.credsFromSecret(secret));
-        const secretRef = `channel/${agent.id}/${kind}`;
-        await secrets.put(secretRef, secret);
-        store.insertChannel({
-          id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef,
-          deepLink: verified.deepLink, createdAt: new Date().toISOString(),
-          settings: { ...verified.settings, displayName: verified.displayName, ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
-            warnings: verified.warnings, rooms: { mode: 'off' }, ...(kept.ownerId === null ? { pooledShared: true } : {}) },
+        const restored = writeChatSecret(store.rawDb(), secrets, `channel/${agent.id}/${kind}`, secret, commit => {
+          if (verified.accountId !== kept.applicationId || !sameParkedApp(store.getDiscordBot(kept.applicationId), kept)) return false;
+          commit(ref => {
+            store.insertChannel({
+              id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef: ref,
+              deepLink: verified.deepLink, createdAt: new Date().toISOString(),
+              settings: { ...verified.settings, displayName: verified.displayName, ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
+                warnings: verified.warnings, rooms: { mode: 'off' }, ...(kept.ownerId === null ? { pooledShared: true } : {}) },
+            });
+            store.deleteDiscordBot(kept.applicationId);
+            return [kept.secretRef];
+          });
+          return true;
         });
-        store.deleteDiscordBot(kept.applicationId);
-        if (kept.secretRef !== secretRef) await secrets.delete(kept.secretRef).catch(() => {});
+        if (!restored) continue;
         trace(agent.id)('channel.attached', { kind, accountId: verified.accountId, fromPool: true, restored: true });
       } catch (err) {
-        // The token stored for a row that never came: not left behind (night review).
-        if (!store.getChannelForAgent(agent.id, kind)) await secrets.delete(`channel/${agent.id}/${kind}`).catch(() => {});
         deps.warn({ agentId: agent.id, kind, err: String(err) }, 'parked bot not restored');
       }
     }
@@ -350,7 +360,7 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // PROVISIONING until someone pastes a token (2026-10-07).
     // No await between releasing the restore's lock and provision taking it.
     kickProvision(agent.id, { webOnlyIfNoBot: true });
-    return answer();
+    return { ok: true, value: answer() };
   };
 
   const whileDeleting: AgentRecords['whileDeleting'] = async (agentId, fn) => {
@@ -375,7 +385,7 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // Re-check busy AFTER that wait: a migrate/adopt could have grabbed the
     // flag the instant the rebuild released it, and purging the volume under
     // an in-progress export is loss.
-    if (isBusy(agent.id)) {
+    if (agentWorkRefusal(agent.id)) {
       return { ok: false, status: 409, error: 'Another operation is already running on this agent.' };
     }
     if (agent.state !== 'DELETING') store.setAgentState(agent.id, 'DELETING');
@@ -396,13 +406,14 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // An adopt held on a torn copy ends here: the files it waited to put right
     // went with the volume (HB-0980). Only once the runtime is gone: a delete
     // that could not remove it leaves the hold, and Start still waits.
-    { const held = holdDeleteEnds(store, agent.id); if (held) handleFor(deps.operations, held.id).fail('The agent was deleted while this waited for your choice; its half-copied files went with it.'); }
+    { const held = holdDeleteEnds(store.activeOperationFor(agent.id)); if (held) handleFor(deps.operations, held.id).fail('The agent was deleted while this waited for your choice; its half-copied files went with it.'); }
     // A management agent takes its jail with it: the doorman and the network.
     if (agent.ops) await providerFor(agent.hostId).opsJails?.removeOpsJail(agent.id).catch(() => {});
     // The runtime is gone; everything below is idempotent, so a retry after an
     // interrupted delete safely finishes the teardown.
     const channel = store.getChannelForAgent(agent.id);
     if (channel) {
+      let leftToCopy = false;
       // A migrated-away agent's bot now belongs to the peer that received it.
       // Releasing it back into THIS pool would let a new local agent lease it
       // and fight the peer for the same token — release only when it stays ours.
@@ -425,7 +436,8 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
         const heldElsewhere = botMayAnswerElsewhere(store, agent.id);
         if ((copyElsewhere(agent) || heldElsewhere) && query.recycleBot !== '1') {
           trace(agent.id)('bot.not_parked', heldElsewhere ? { why: 'held' } : { why: 'a copy was downloaded', exportedAt: agent.exportedAt });
-          await leaveBotToCopy(deps.channel, channel.accountId, agent.id, (e, d) => trace(agent.id)(e, d));
+          leftToCopy = true;
+          await leaveBotToCopy(deps.channel, channel.accountId, agent.id, (e, d) => trace(agent.id)(e, d), channel.secretRef);
         } else {
           if (query.recycleBot !== '0') {
             try {
@@ -433,7 +445,7 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
                 // Parked under the AGENT'S OWNER: their token, their pool slot —
                 // never another user's next lease.
                 const token = await secrets.get(channel.secretRef);
-                await deps.channel.pool.addToPool(channel.accountId, token, agent.ownerId);
+                await deps.channel.pool.addToPool(channel.accountId, token, agent.ownerId, { handoff: { agentId: agent.id, secretRef: channel.secretRef } });
               }
             } catch (err) {
               deps.warn({ agentId: agent.id, err: String(err) }, 'bot recycle into pool failed');
@@ -442,18 +454,15 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
           // Name the agent: a pasted bot parked just above has no lease, and
           // without it the pool recorded no prior chatters (who could then win
           // the next lease's owner claim) and sent no goodbye (night review).
-          await deps.channel.release(channel.accountId, { reason: 'deleted', agentId: agent.id });
+          await deps.channel.release(channel.accountId, { reason: 'deleted', agentId: agent.id, rowSecretRef: channel.secretRef });
         }
       }
-      // An imported agent's token lives under channel/<agentId>/bot-token,
-      // which release() (keyed by username) never touches — scrub it here so
-      // deletion doesn't leave a live credential in the store. A moved-away
-      // agent's token, whatever its name, is the live one on the peer: it
-      // does not stay here either.
-      if (channel.secretRef.startsWith('channel/') || agent.migratedTo) {
-        await secrets.delete(channel.secretRef).catch(() => {});
-      }
-      store.deleteChannelForAgent(agent.id);
+      retireChatSecrets(store.rawDb(), secrets, () => {
+        const current = store.getChannelForAgent(agent.id);
+        store.deleteChannelForAgent(agent.id);
+        if (leftToCopy && deps.channel.pool.owns(channel.accountId)) deps.channel.pool.markLeftToCopy(channel.accountId, agent.id);
+        return [current?.secretRef];
+      });
     }
     // Slack's app belongs to the owner and its tokens must not outlive the
     // agent; a Discord bot is parked in the pool for the next agent (best
@@ -462,17 +471,51 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // goes back to it, as a Telegram pool bot does through release(), and a
     // house bot to the house (HB-1419 review: it was thrown away). One leased
     // before the pool marked it (fromPool) is taken for one the owner gave.
+    // Nor parked, as its Telegram bot is not, while a downloaded copy or its
+    // other Docker may answer on it, unless asked (?recycleBot=1): parked,
+    // the next agent answered on it beside the copy (HB-1766). Its token here
+    // goes; nobody is told it no longer answers, as it may.
+    const elsewhere = (copyElsewhere(agent) || botMayAnswerElsewhere(store, agent.id)) && query.recycleBot !== '1';
     for (const other of store.listChannelsForAgent(agent.id)) {
-      const told = await dmChannelPeople(agent, other.kind, other.secretRef, `👋 ${agent.name} has been deleted by its owner. This bot no longer answers for it.`);
-      if (told) trace(agent.id)('channel.farewell', { kind: other.kind, told });
       const st = (other.settings ?? {}) as Record<string, unknown>;
-      if (query.recycleBot !== '0' || st.pooledShared === true || st.fromPool === true) {
-        try { await parkDiscordBot({ store, secrets }, agent.ownerId, other); continue; }
-        catch (err) { deps.warn({ agentId: agent.id, err: String(err) }, 'discord bot park failed'); }
+      if (elsewhere) {
+        trace(agent.id)('bot.not_parked', { kind: other.kind, why: copyElsewhere(agent) ? 'a copy was downloaded' : 'held' });
+        try { store.reserveExistingSpare(other.accountId, other.kind, agent.id); }
+        catch {
+          store.setAgentState(agent.id, 'FAILED', 'Delete could not reserve its chat app — tap Delete again.');
+          return { ok: false, status: 502, error: "Couldn't reserve the agent's chat app. Try Delete again." };
+        }
+      } else {
+        const told = await dmChannelPeople(agent, other.kind, other.secretRef, `👋 ${agent.name} has been deleted by its owner. This bot no longer answers for it.`);
+        if (told) trace(agent.id)('channel.farewell', { kind: other.kind, told });
+        if (query.recycleBot !== '0' || st.pooledShared === true || st.fromPool === true) {
+          try { await parkDiscordBot({ store, secrets }, agent.ownerId, other); continue; }
+          catch (err) { deps.warn({ agentId: agent.id, err: String(err) }, 'discord bot park failed'); }
+        }
       }
-      await secrets.delete(other.secretRef).catch(() => {});
     }
-    store.deleteChannelForAgent(agent.id, 'all');
+    retireChatSecrets(store.rawDb(), secrets, () => {
+      const refs = store.listChannelsForAgent(agent.id).map(row => row.secretRef);
+      store.deleteChannelForAgent(agent.id, 'all');
+      return refs;
+    });
+    // Every spare Discord or Slack bot kept for it while it was archived (a
+    // restore that could not wear one leaves it kept, and the next archive
+    // keeps another): none is left kept for the tombstone (HB-1661 review 2).
+    // While a copy or its other Docker may answer on it, unless ?recycleBot=1,
+    // it is the copy's, as the bots it wore are (above): forgotten here, its
+    // token too. Otherwise offered to the next agent, on ?recycleBot=0 too:
+    // where it came from is not recorded, and a bot taken from the owner's
+    // own spare bots, so its token, could not be got back; the owner can
+    // remove it from the spare bots. The scrub leaves these rows to this
+    // (AGENT_CLEANUP). No lease takes a kept row, and each is written before
+    // its token is let go.
+    for (const kind of ['discord', 'slack'] as const) {
+      for (const spare of store.discordBotsArchivedFor(agent.id, kind)) {
+        if (!elsewhere) { store.upsertDiscordBot({ ...spare, archivedFor: undefined }); continue; }
+        await removeParkedApp(store, secrets, spare);
+      }
+    }
     // Scrub the agent's other stored secrets so a tombstone leaves no live
     // credentials: data-source deploy keys and env-var values (both keyed by
     // the source/var id, so release() never touches them).
@@ -480,19 +523,21 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // the last record of a live credential, so the delete parks in FAILED
     // (retryable, like a runtime that would not go) instead of DELETED.
     // Anything still missed is caught by the boot sweep (sweepOrphanAgentSecrets).
-    const refs = [
-      ...store.listDataSources(agent.id).map((d) => d.secretRef),
-      ...store.dataSourceRemovals(agent.id).map((r) => r.secretRef), // a removed source's key not yet scrubbed
-      ...store.listAgentEnv(agent.id).map((e) => e.secretRef),
-      `agent-call-token/${agent.id}`,
-    ].filter((r): r is string => !!r);
-    const kept: string[] = [];
-    for (const ref of refs) {
-      try { await secrets.delete(ref); } catch { kept.push(ref); }
-    }
-    if (kept.length) {
+    try {
+      await dropAppPending(store, secrets, agent.id);
+      retireChatSecrets(store.rawDb(), secrets, () => {
+        const refs = [
+          ...store.listDataSources(agent.id).map((d) => d.secretRef),
+          ...store.dataSourceRemovals(agent.id).map((r) => r.secretRef), // a removed source's key not yet scrubbed
+          ...store.listAgentEnv(agent.id).map((e) => e.secretRef),
+          `agent-call-token/${agent.id}`,
+        ].filter((r): r is string => !!r);
+        store.scrubAgentResidue(agent.id);
+        return refs;
+      });
+    } catch {
       store.setAgentState(agent.id, 'FAILED', 'Delete could not remove all of its stored keys — tap Delete again.');
-      deps.logError({ agentId: agent.id, kept: kept.length }, 'secret delete failed during delete');
+      deps.logError({ agentId: agent.id }, 'secret delete failed during delete');
       return { ok: false, status: 502, error: "Couldn't remove all of the agent's stored keys — try Delete again in a moment." };
     }
     store.deleteSnapshotsFor(agent.id);
@@ -500,13 +545,6 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     // Kill any outstanding invite links: redeeming one after deletion would
     // mint a membership against a tombstone with no bot to talk to.
     store.expireInvitesFor(agent.id);
-    // The tombstone keeps only the agent row (slug bookkeeping): drop gateway
-    // credentials and the child rows — memberships carry Telegram user IDs
-    // (PII), source/env/seed rows would dangle (their secrets were scrubbed
-    // above). Pre-fix tombstones are cleaned by the same scrub in #migrate.
-    // An app still waiting to go in, with any secret values it was given.
-    await dropAppPending(store, secrets, agent.id);
-    store.scrubAgentResidue(agent.id);
     forgetFilesReplacing(agent.id);
     deps.forgetSettings(agent.id);
     deps.forgetConversations(agent.id);

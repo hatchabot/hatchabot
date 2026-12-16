@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
+import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
+import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 
 /** Slack and Discord live beside Telegram: one channel of each kind per agent. */
 
@@ -120,5 +122,34 @@ describe('a deleted agent leaves nothing behind', () => {
     store.setAgentState('a1', 'DELETED');
     expect(store.getAgentSeen('o', 'a1')).toBeUndefined();
     expect(store.getMemberByIdentity('a1', 'slack', 'U0SIS')).toBeUndefined();
+  });
+});
+
+describe('the boot sweep of bot tokens nothing names', () => {
+  it('sweeps a Discord or Slack pool key no pool row and no channel names, and keeps one a row names (HB-1752 review 1)', async () => {
+    const db = new Database(':memory:');
+    const store = new Store(db);
+    const secrets = new LocalSecretStore(db, Buffer.alloc(32, 7));
+    new TelegramPoolProvisioner(db, secrets);
+    store.insertAgent({
+      id: 'a1', ownerId: 'o', name: 'A', slug: 'a', state: 'RUNNING', aiProfileId: 'p', hostId: 'h',
+      persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now',
+    } as never);
+    // A channel row an older release wrote, its key the pool's; and the agent's own key for its Slack app.
+    store.insertChannel({ id: 'c-d', agentId: 'a1', kind: 'discord', accountId: 'APPWORN', secretRef: 'discord-pool/APPWORN', deepLink: 'https://x/d', createdAt: 'now' });
+    store.insertChannel({ id: 'c-s', agentId: 'a1', kind: 'slack', accountId: 'U0WORN', secretRef: 'channel/a1/slack', deepLink: 'https://x/s', createdAt: 'now' });
+    for (const [applicationId, kind] of [['APPPARKED', 'discord'], ['U0PARKED', 'slack']] as const) {
+      store.upsertDiscordBot({ applicationId, secretRef: `${kind}-pool/${applicationId}`, ownerId: 'o', servers: [], warnings: [], addedAt: 'now', kind });
+    }
+    for (const ref of ['discord-pool/APPWORN', 'channel/a1/slack', 'discord-pool/APPPARKED', 'slack-pool/U0PARKED',
+      // Copies a swap staged and was cut off before it parked or dropped them, and an agent's key left behind.
+      'discord-pool/APPSTAGED', 'slack-pool/U0STAGED', 'channel/gone/discord',
+      // Not a bot token: never this sweep's.
+      'ai/p1']) {
+      await secrets.put(ref, 'FAKE-FIXTURE-VALUE');
+    }
+    expect(store.sweepOrphanBotSecrets().sort()).toEqual(['channel/gone/discord', 'discord-pool/APPSTAGED', 'slack-pool/U0STAGED']);
+    const left = (db.prepare('SELECT ref FROM secrets ORDER BY ref').all() as Array<{ ref: string }>).map((r) => r.ref);
+    expect(left).toEqual(['ai/p1', 'channel/a1/slack', 'discord-pool/APPPARKED', 'discord-pool/APPWORN', 'slack-pool/U0PARKED']);
   });
 });

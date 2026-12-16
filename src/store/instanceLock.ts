@@ -1,3 +1,5 @@
+import { AdoptionBarrier } from '../util/adoptionBarrier.js';
+import { offlineOwnerInstructions } from '../config/firstOwnerSetup.js';
 import Database from 'better-sqlite3';
 import { accessSync, constants, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -39,6 +41,8 @@ import { basename, dirname, join, resolve } from 'node:path';
  * FUSE or SMB mount; HB-1443).
  */
 export class InstanceLockedError extends Error {
+  readonly statusCode = 503;
+  readonly userMessage = 'Another Hatchabot service is using this database. Use the running service or stop it before trying again.';
   constructor(readonly dbPath: string) {
     super(
       `Another Hatchabot server is already running on this database (${dbPath}), so this one did not start: ` +
@@ -142,6 +146,9 @@ function realPlace(dbPath: string): string {
 export interface InstanceLock {
   /** The lock file, beside the database. */
   readonly path: string;
+  readonly adoption: AdoptionBarrier;
+  holds(dbPath: string): boolean;
+  retain(dbPath: string): InstanceLock;
   /** Lets go of the lock (at shutdown; the process's end does it too). */
   release(): void;
 }
@@ -151,9 +158,12 @@ export interface InstanceLock {
  * process that is ending (a restart whose old process is still closing).
  * Throws InstanceLockedError when another live process holds it.
  */
-export function holdInstanceLock(dbPath: string, waitMs = 10_000): InstanceLock {
+export function holdInstanceLock(dbPath: string, waitMs = 10_000, adoption = new AdoptionBarrier()): InstanceLock {
   // An in-memory database is this process's alone.
-  if (dbPath === ':memory:') return { path: '', release: () => {} };
+  if (dbPath === ':memory:') return { path: '', adoption, holds: p => p === dbPath, retain(p) {
+    if (p !== dbPath) throw new Error('Instance lock is for another database.');
+    return this;
+  }, release() {} };
   const path = `${realPlace(dbPath)}.lock`;
   // A link into a folder not there (moved, or not made yet): said in plain
   // words, not as better-sqlite3's TypeError with a stack at every restart
@@ -205,5 +215,31 @@ export function holdInstanceLock(dbPath: string, waitMs = 10_000): InstanceLock 
     throw err;
   }
   const held = lock;
-  return { path, release: () => { if (held.open) held.close(); } };
+  let users = 0;
+  const lease = (): InstanceLock => {
+    users++;
+    let active = true;
+    const holds = (db: string) => active && held.open && path === realPlace(db) + '.lock';
+    return { path, adoption, holds, retain(db) {
+      if (!holds(db)) throw new Error('A serving mount needs a live lock on its own database.');
+      return lease();
+    }, release() {
+      if (!active) return;
+      active = false;
+      if (--users === 0) held.close();
+    } };
+  };
+  return lease();
+}
+
+/** The first CLI account is created while the server is stopped. Keep the lock from
+ * opening the Store (which may run a migration) through committing the claim link. */
+export function offlineAdoptionLock(dbPath: string): InstanceLock & Disposable {
+  try {
+    const lock = holdInstanceLock(dbPath, 0);
+    return { ...lock, [Symbol.dispose]: lock.release };
+  } catch (err) {
+    if (err instanceof InstanceLockedError) throw new Error(offlineOwnerInstructions());
+    throw err;
+  }
 }

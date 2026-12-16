@@ -14,6 +14,15 @@ import type Database from 'better-sqlite3';
 export class PublicCleanupStore {
   constructor(private readonly db: Database.Database) {}
 
+  /**
+   * The database's file, beside which an Off nothing could keep leaves the
+   * doctor its mark while the process holds it (HB-1726,
+   * src/ops/publicOffMark.ts); undefined for a database in memory.
+   */
+  file(): string | undefined {
+    return this.db.memory || !this.db.name ? undefined : this.db.name;
+  }
+
   publicCleanup(): { targets: string; at: string } | undefined {
     return this.db.prepare('SELECT targets, at FROM public_cleanup WHERE id = 1').get() as { targets: string; at: string } | undefined;
   }

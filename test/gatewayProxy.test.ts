@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { onCommand } from './helpers/modelCommands.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import type { FastifyInstance } from 'fastify';
 import { createServer, request, type IncomingHttpHeaders, type Server } from 'node:http';
 import { createHash } from 'node:crypto';
+import { markBusy } from '../src/orchestrator/coordination/busy.js';
 import { encodeFrame, FrameReader } from '../src/api/console/consoleProxy.js';
 import { testWorld } from './helpers/testWorld.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
@@ -263,7 +265,7 @@ describe('approving the console for a new browser', () => {
   // host" — means a shell inside the agent's container. Hatchabot approves on
   // the owner's behalf instead, and only a request made in the last minutes.
   const setup = async () => {
-    const { store, provider, f: app, register } = testWorld();
+    const { store, provider, secrets, f: app, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'a', workspace: { files: {}, configPatch: { agentId: 'a', authMode: 'api-key' } as never }, env: {} } as never);
@@ -282,7 +284,7 @@ describe('approving the console for a new browser', () => {
     });
     provider.execResponses.set('devices approve', { code: 0, stdout: '', stderr: '' });
     await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as never });
-    return { app, provider, store };
+    return { app, provider, store, secrets };
   };
 
   it('approves only a recent request, for the owner', async () => {
@@ -394,6 +396,47 @@ describe('approving the console for a new browser', () => {
     }
   });
 
+  it.each(['stdout', 'stderr', 'exception', 'partial stdout', 'partial stderr'])('masks a device approval identity before shortening %s for the log and timeline', async stream => {
+    const { app, provider, store, secrets } = await setup();
+    const credential = 'first line\ngarden-credential';
+    await secrets.put('ai/p1', credential);
+    const guest = 'guest-' + 'c'.repeat(24) + '@hatchabot.invalid';
+    const owner = 'owner-' + 'a'.repeat(24) + '@hatchabot.invalid';
+    const prefix = 'refused '.repeat(19);
+    const info = vi.spyOn(app.log, 'info');
+    const message = `progress\n${prefix}${credential} ${owner} ${guest}`;
+    onCommand(provider, args => {
+      if (args[1] !== 'approve') return;
+      if (stream === 'exception') throw new Error(message);
+      const partial = stream.startsWith('partial');
+      return { code: 1, stdout: '', stderr: '', [stream.endsWith('stdout') ? 'stdout' : 'stderr']: partial ? owner.slice(0, -4) : message,
+        incomplete: partial };
+    });
+    const res = await app.inject({ method: 'POST', url: '/v1/agents/a1/console/approve', headers: { 'x-hatchabot-owner': OWNER } });
+    expect(res.statusCode).toBe(502);
+    const detail = { approved: 0, requested: 1, failed: 1, error: stream.startsWith('partial') ? 'OpenClaw output was incomplete.' : prefix + '<redacted> <redacted> <redacted>' };
+    expect(info).toHaveBeenCalledWith(detail, 'console.device_approved');
+    expect(store.listEvents(['a1']).find(e => e.event === 'console.device_approved')?.detail).toEqual(detail);
+  });
+
+  it('returns unreadable pending for either route when listing devices throws', async () => {
+    const { app, provider, store, secrets } = await setup();
+    const credential = 'first line\ngarden-credential';
+    await secrets.put('ai/p1', credential);
+    const identity = 'guest-' + 'd'.repeat(24) + '@hatchabot.invalid';
+    onCommand(provider, args => { if (args[1] === 'list') throw new Error('progress\nrefused ' + credential + ' ' + identity); });
+    const info = vi.spyOn(app.log, 'info');
+    for (const [method, action] of [['GET', 'pending'], ['POST', 'approve']] as const) {
+      const result = await app.inject({ method, url: '/v1/agents/a1/console/' + action, headers: { 'x-hatchabot-owner': OWNER } });
+      expect(result.statusCode).toBe(502);
+      expect(result.json().error).toContain('Could not read which browsers');
+    }
+    expect(info).toHaveBeenCalledWith({ error: 'refused <redacted> <redacted>' }, 'console.pending_unreadable');
+    expect(eventLabel('console.pending_unreadable', { error: 'refused <redacted> <redacted>' })).toContain('waiting for approval: refused <redacted> <redacted>');
+    expect(store.listEvents(['a1']).filter(e => e.event === 'console.pending_unreadable').map(e => e.detail))
+      .toEqual([{ error: 'refused <redacted> <redacted>' }, { error: 'refused <redacted> <redacted>' }]);
+  });
+
   it("the timeline counts the devices that could not be approved, and gives OpenClaw's error, not the noise it printed after (HB-1134 review)", async () => {
     const prev = process.env.HATCHABOT_ALLOW_OWNER_HEADER;
     process.env.HATCHABOT_ALLOW_OWNER_HEADER = '1';
@@ -421,7 +464,7 @@ describe('approving the console for a new browser', () => {
     }
   });
 
-  it.each(['owner', 'runtime', 'stopped'])('does not approve devices after %s changed during the pending read', async (kind) => {
+  it.each(['owner', 'runtime', 'stopped', 'reservation'])('does not approve devices after %s changed during the pending read', async (kind) => {
     const { app, provider, store } = await setup();
     let reached!: () => void, release!: () => void;
     const atRead = new Promise<void>((r) => { reached = r; });
@@ -434,11 +477,19 @@ describe('approving the console for a new browser', () => {
     await atRead;
     if (kind === 'owner') (store as unknown as { db: Database.Database }).db.prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('user-next-owner', 'a1');
     else if (kind === 'runtime') store.setAgentRuntimeRef('a1', 'mock://replacement');
-    else store.setAgentState('a1', 'STOPPED');
-    release();
-    expect((await response).statusCode).toBe(404);
-    expect(provider.execLog.filter((a) => a[0] === 'devices' && a[1] === 'approve')).toEqual([]);
-    await app.close();
+    else if (kind === 'stopped') store.setAgentState('a1', 'STOPPED');
+    const free = kind === 'reservation' ? markBusy('a1', 'stop') : undefined;
+    try {
+      const unread = () => { throw Error('reserved agent queried operations'); };
+      const read = vi.spyOn(store, 'activeOperationFor').mockImplementation(unread);
+      release();
+      const r = await response;
+      expect([r.statusCode, r.json()]).toEqual(free
+        ? [409, { error: 'The agent is busy. Try again when its operation finishes.' }]
+        : [404, { error: 'Not found' }]);
+      expect(read).not.toHaveBeenCalled();
+      expect(provider.execLog.filter((a) => a[0] === 'devices' && a[1] === 'approve')).toEqual([]);
+    } finally { free?.(); await app.close(); }
   });
 });
 

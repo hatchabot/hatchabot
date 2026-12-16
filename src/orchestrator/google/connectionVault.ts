@@ -1,3 +1,4 @@
+import { factoryPhases, type FactoryStartup } from '../../util/startPhases.js';
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
@@ -106,7 +107,12 @@ const REVOKE_TRIED_FOR_MS = REVOKE_TRIED_FOR_DAYS * DAY_MS;
  */
 export const REVOKE_TRIES_AT_LEAST = 144;
 
+export const googleStartup = factoryPhases<() => void>([
+  { name: 'google-token-cleanup', needs: ['base-build-claims'], run(startPass) { startPass(); } },
+]);
+
 interface ConnectionVaultDeps {
+  factoryStartup?: FactoryStartup;
   shutdown?: AppShutdown;
   store: Pick<ConnectionStore, 'connectionCleanupFailed' | 'giveUpConnectionCleanup' | 'settleConnectionCleanup'
     | 'connectionClientsOf' | 'connectionCleanups' | 'connectionCleanup' | 'getConnection'
@@ -249,12 +255,13 @@ export function createConnectionVault(deps: ConnectionVaultDeps, helpers: {
   // of its deps comes after, once registerRoutes has built every service
   // (test/wiringOrder.test.ts runs it so, with the sweeps on).
   let cleanupTimer: ReturnType<typeof setInterval> | undefined;
-  if (deps.sweepEveryMs > 0) {
+  googleStartup.bind(deps.factoryStartup, () => {
+    if (deps.sweepEveryMs <= 0) return;
     const pass = servicePass(deps.shutdown, () => retryCleanups().catch((err: unknown) => deps.warn({ err: String(err) }, 'connection cleanup pass failed')));
     pass();
     cleanupTimer = setInterval(pass, deps.sweepEveryMs);
     cleanupTimer.unref();
-  }
+  });
 
   const accountsIn: ConnectionVault['accountsIn'] = async (agent) => {
     // The same read as gogAccounts: its wrapper (which unlocks the keyring) when there is one.

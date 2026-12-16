@@ -186,8 +186,9 @@ describe('PATCH /v1/agents/:id: the source and the model', () => {
     fresh(w);
     const r = await w.patch(id, { aiProfileId: 'p2' });
     expect(r.json()).toMatchObject({ aiProfileId: 'p2' });
+    // A switch whose check read no image (an API key source) lets go of an earlier switch's, with the switch (HB-1772).
     expect(pick(w.log, 'tx{', 'set*', 'hold:*', 'unhold:*', '}tx', 'event:*', 'operation:*', 'reply'))
-      .toEqual(['tx{', 'setAgentAIProfile', 'setAgentModel:null', 'unhold:model-apply', '}tx', 'event:model.changed', 'reply']);
+      .toEqual(['tx{', 'setAgentAIProfile', 'unhold:judged-image', 'setAgentModel:null', 'unhold:model-apply', '}tx', 'event:model.changed', 'reply']);
     expect(w.store.agentHold(id, 'model-apply')).toBeUndefined();
     expect(w.store.listEvents([id]).find((e) => e.event === 'model.changed')?.detail).toMatchObject({ from: OTHER, to: 'claude-sonnet-5', source: 'source-switch' });
   });

@@ -1,4 +1,6 @@
 import { join } from 'node:path';
+import { renameSync } from 'node:fs';
+import { currentShutdown } from '../util/appShutdown.js';
 import { ENV_GROUPS, ENV_SETTINGS, type EnvSetting } from './envCatalog.js';
 import { keyedLock } from '../util/queues.js';
 
@@ -390,26 +392,45 @@ export async function withEnvFileLock<T>(path: string, fn: () => Promise<T>): Pr
   return envLocks.run(resolve(path), fn);
 }
 
-/** Write `text` to a staging file of its own beside `path`, then rename it over `path`. */
-export async function replaceEnvFile(path: string, text: string, mode: number): Promise<void> {
-  const { writeFile, rename, unlink } = await import('node:fs/promises');
+/**
+ * Write `text` to a staging file of its own beside `path`, then rename it over
+ * `path`. With `unchanged`, only while `path` still reads exactly that, looked at
+ * once the copy is written: otherwise the copy is removed, `path` left as it is,
+ * and false returned. The lock above orders this process's writers; a change by
+ * hand or by another process takes no lock, and this look is what keeps it
+ * (HB-1753). Only one made in the instant between that look and the rename is lost.
+ */
+export async function replaceEnvFile(path: string, text: string, mode: number, unchanged?: string): Promise<boolean> {
+  const { readFile, writeFile, unlink } = await import('node:fs/promises');
   const { randomUUID } = await import('node:crypto');
   // Never a shared `.env.tmp`: another writer (or another process) staging at
   // the same name could rename our half-written copy, or its own, into place.
   const tmp = `${path}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
   try {
     await writeFile(tmp, text, { mode, flag: 'wx' });
-    await rename(tmp, path);
+    if (unchanged !== undefined && await readFile(path, 'utf8').catch(() => undefined) !== unchanged) {
+      await unlink(tmp).catch(() => {});
+      return false;
+    }
+    // Keep permission to publish and the atomic replace in the same turn.
+    currentShutdown()?.deadlineSignal.throwIfAborted();
+    renameSync(tmp, path);
+    return true;
   } catch (err) {
     await unlink(tmp).catch(() => {});
     throw err;
   }
 }
 
+/** A tidy that finds the file changed under it starts again from what is there, this many times at most. */
+const TIDY_TRIES = 3;
+
 /**
  * Rewrite the .env at `path` in place, keeping its mode (0600), with a dated
  * copy of the old file beside it (the newest 3 kept). Never throws: a file
- * it can't read or write is left alone and the reason returned.
+ * it can't read or write is left alone and the reason returned. A file changed
+ * since it was read (by hand, or by another process) is never written over:
+ * the tidy starts again from what is there, and after TIDY_TRIES leaves it be.
  */
 export function syncEnvFile(path: string, now = new Date()): Promise<{ changed: boolean; error?: string; backup?: string }> {
   return withEnvFileLock(path, () => syncEnvFileNow(path, now));
@@ -418,23 +439,37 @@ export function syncEnvFile(path: string, now = new Date()): Promise<{ changed: 
 async function syncEnvFileNow(path: string, now: Date): Promise<{ changed: boolean; error?: string; backup?: string }> {
   const { readFile, writeFile, stat, readdir, unlink } = await import('node:fs/promises');
   const { dirname, basename, join } = await import('node:path');
-  let existing: string;
-  try { existing = await readFile(path, 'utf8'); } catch (err) { return { changed: false, error: `can't read ${path}: ${(err as Error).message}` }; }
-  const r = syncEnvText(existing);
-  if (!r.ok) return { changed: false, error: r.error };
-  if (!r.changed) return { changed: false };
-  try {
-    const mode = (await stat(path)).mode & 0o777;
-    const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-    const backup = `${path}.bak-${stamp}`;
-    await writeFile(backup, existing, { mode: 0o600 });
-    await replaceEnvFile(path, r.text, mode);
-    // Keep the newest three copies: they hold secrets, so not forever.
-    const dir = dirname(path), base = basename(path);
-    const olds = (await readdir(dir)).filter((f) => f.startsWith(`${base}.bak-`)).sort();
-    for (const f of olds.slice(0, Math.max(0, olds.length - 3))) await unlink(join(dir, f)).catch(() => {});
-    return { changed: true, backup };
-  } catch (err) {
-    return { changed: false, error: `can't write ${path}: ${(err as Error).message}` };
+  for (let tries = 1; ; tries++) {
+    let existing: string;
+    try { existing = await readFile(path, 'utf8'); } catch (err) { return { changed: false, error: `can't read ${path}: ${(err as Error).message}` }; }
+    const r = syncEnvText(existing);
+    if (!r.ok) return { changed: false, error: r.error };
+    if (!r.changed) return { changed: false };
+    try {
+      const mode = (await stat(path)).mode & 0o777;
+      const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+      // Written with `wx`: a copy already at the stamp (another process's tidy in the same second)
+      // is never taken over, and this try removes only a copy it wrote itself.
+      let backup = '';
+      for (let n = 0; !backup; n++) {
+        const name = n === 0 ? `${path}.bak-${stamp}` : `${path}.bak-${stamp}-${process.pid}${n === 1 ? '' : `-${n}`}`;
+        try { await writeFile(name, existing, { mode: 0o600, flag: 'wx' }); backup = name; }
+        catch (err) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST' || n >= 20) throw err; }
+      }
+      let replaced = false;
+      try { replaced = await replaceEnvFile(path, r.text, mode, existing); }
+      finally { if (!replaced) await unlink(backup); }
+      if (!replaced) {
+        if (tries < TIDY_TRIES) continue;
+        return { changed: false, error: `${path} kept changing while it was being put in order: left as it is` };
+      }
+      // Keep the newest three copies: they hold secrets, so not forever.
+      const dir = dirname(path), base = basename(path);
+      const olds = (await readdir(dir)).filter((f) => f.startsWith(`${base}.bak-`)).sort();
+      for (const f of olds.slice(0, Math.max(0, olds.length - 3))) await unlink(join(dir, f)).catch(() => {});
+      return { changed: true, backup };
+    } catch (err) {
+      return { changed: false, error: `can't write ${path}: ${(err as Error).message}` };
+    }
   }
 }

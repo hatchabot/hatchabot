@@ -22,6 +22,15 @@ export function noteRenderRefused(agentId: string, reason: string, opts: { trans
   renderRefused.set(agentId, { at: Date.now(), reason, ...(opts.transient ? { transient: true as const } : {}) });
 }
 
+/**
+ * Every refusal forgotten, for the tests: the Map is the process's, and each
+ * test file's worlds run in one process, so a refusal noted for an agent id
+ * in one test was still there for the next test's agent of that id (HB-1773).
+ */
+export function forgetAllRenderRefusalsForTests(): void {
+  renderRefused.clear();
+}
+
 /** A rebuild of this agent is being tried again: an earlier refusal no longer holds. */
 export function clearRenderRefused(agentId: string): void {
   renderRefused.delete(agentId);

@@ -6,7 +6,8 @@ import { ProviderError, type ContainerResources, type RuntimeProvider } from '..
 import type { Store } from '../../store/store.js';
 import { cachedReads, keyedLock, rounds, sixAtATimeWhenReady, type Asked } from '../../util/queues.js';
 import { containerUp, type UpWait } from '../coordination/afterRestart.js';
-import { busyDone, isBusy } from '../coordination/busy.js';
+import { busyDone } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { syncMemoryBudget } from '../files/agentsMd.js';
 
 /**
@@ -148,7 +149,8 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
    * `when` saying what moved them. Every class path puts limits on through
    * it: a detach, an edit's members, a class deleted, a join or a leave.
    */
-  const limitsTold = (agentId: string, opts: { when?: string; tellIf?: (now: Agent) => boolean } = {}): Promise<LimitsOut> => inLimitsTurn(agentId, () => applyCurrentLimits(agentId, { forClass: true })).then((r) => {
+  const limitsTold = (agentId: string, opts: { when?: string; tellIf?: (now: Agent) => boolean } = {}): Promise<LimitsOut> => inLimitsTurn<LimitsOut>(agentId, async () => stopped ? {} : applyCurrentLimits(agentId, { forClass: true })).then((r) => {
+    if (stopped) return r;
     const now = store.getAgent(agentId);
     if (r.applied) { if (now && (opts.tellIf?.(now) ?? true)) void tellMemoryBudget(agentId).catch(() => undefined); }
     else if (r.memoryPending) trace(agentId)('memory.limits_kept', { why: r.why ?? 'not applied', when: opts.when ?? 'its class was taken off' });
@@ -163,7 +165,7 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
   const limitsAfterDetach = (agentId: string): Promise<Kept> => limitsHeld.exit(() => {
     const rebuilding = inFlight(agentId);
     if (!rebuilding) return limitsTold(agentId);
-    void rebuilding.catch(() => undefined).then(() => limitsTold(agentId)).catch(() => undefined);
+    void rebuilding.catch(() => undefined).then(() => stopped ? {} : limitsTold(agentId)).catch(() => undefined);
     return Promise.resolve({});
   });
   /**
@@ -200,7 +202,7 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
    *   later one refused, or the change refused at its write, HB-0570):
    *   neither, which puts the container back on what the store says.
    */
-  const limitApplies = keyedLock();
+  const limitApplies = keyedLock({ name: 'limitApplies' });
   /**
    * The limits turns the code running now holds, each while its `fn` runs:
    * what it sets off and leaves running is not in it once it has settled.
@@ -310,7 +312,7 @@ export function createMemoryLimits(deps: MemoryLimitsDeps): MemoryLimits {
         if (!a?.runtimeRef || a.state !== 'RUNNING' || a.migratedTo) return;
         const rebuilding = inFlight(agentId);
         if (rebuilding) { await rebuilding.catch(() => undefined); asked.again = true; return; }
-        if (isBusy(agentId)) {
+        if (agentWorkRefusal(agentId)) {
           // Its wait ends with the agent free or the time limit, and a wait
           // that timed out is taken off the agent's waiters (busyDone's signal).
           const stop = new AbortController();

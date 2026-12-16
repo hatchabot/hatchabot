@@ -56,7 +56,7 @@ describe('cronAddArgs', () => {
         name: 'Board check', scheduleKind: 'cron', scheduleExpr: '0 9 * * *',
         payloadKind: 'agentTurn', payloadMessage: 'scan',
         sessionTarget: 'isolated', deliveryMode: 'announce',
-        deliveryChannel: 'telegram', deliveryTo: 'telegram:1000000001',
+        deliveryChannel: 'telegram', deliveryTo: 'telegram:10001',
       },
       'hoa-helper',
     );
@@ -64,8 +64,8 @@ describe('cronAddArgs', () => {
     expect(args).toContain('--announce');
     expect(args).toContain('--channel'); expect(args).toContain('telegram');
     // The telegram: prefix is stripped — --to wants the bare chat id.
-    expect(args).toContain('--to'); expect(args).toContain('1000000001');
-    expect(args).not.toContain('telegram:1000000001');
+    expect(args).toContain('--to'); expect(args).toContain('10001');
+    expect(args).not.toContain('telegram:10001');
   });
 
   it('maps every/command and returns null for an unrepresentable schedule', () => {
@@ -444,7 +444,7 @@ describe('readOpenclawCrons + workspace resolution', () => {
     expect(readOpenclawCronStore('garden-advisor', join(root, 'nope.sqlite'))).toEqual({ crons: [] });
   });
 
-  const CHAT = ['55', '50', '0', '03'].join(''); // made up, built at run time
+  const CHAT = '503';
   it('reads 2026.9\'s one-job_json-per-task store, skipping OpenClaw\'s own upkeep (review A45)', () => {
     const p = join(root, 'state-2026-9.sqlite');
     const s = new Database(p);
@@ -616,7 +616,7 @@ describe('readOpenclawCrons + workspace resolution', () => {
   }
 
   it('a task there already for another recipient is another task, and is added (HB-0287)', async () => {
-    const OTHER = ['55', '50', '0', '04'].join('');
+    const OTHER = '504';
     const brief = { name: 'Daily brief', schedule: { kind: 'every', everyMs: 3_600_000 }, payload: { kind: 'agentTurn', message: 'Write the brief' } };
     const { provider, adopt, adds } = await adoptWorld('recipients.sqlite', [{ ...brief, sessionTarget: 'isolated', delivery: { mode: 'announce', channel: 'telegram', to: CHAT } }]);
     provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [
@@ -918,7 +918,7 @@ describe('readOpenclawCrons + workspace resolution', () => {
     });
 
     it('in one run, a task naming its recipient takes the copy for it before one naming none takes any', async () => {
-      const ownerChat = ['55', '50', '0', '09'].join(''); // made up
+      const ownerChat = '509'; // made up
       const a = { name: 'Daily brief', ...brief, sessionTarget: 'isolated', delivery: { mode: 'announce' } };
       const b = { ...a, delivery: { mode: 'announce', channel: 'telegram', to: CHAT } };
       const { adopt, adds, list } = await adoptWorld('named-first.sqlite', [a, b], { before: true });
@@ -957,7 +957,7 @@ describe('readOpenclawCrons + workspace resolution', () => {
     });
 
     it('a task naming its recipient with no session of its own takes the copy for it, beside one naming none', async () => {
-      const ownerChat = ['55', '50', '0', '09'].join(''); // made up
+      const ownerChat = '509'; // made up
       const a = { name: 'Daily brief', ...brief, sessionTarget: 'isolated', delivery: { mode: 'announce' } };
       const b = { name: 'Daily brief', ...brief, delivery: { mode: 'announce', channel: 'telegram', to: CHAT } };
       // Both copies there (A's since pointed at the owner's chat): nothing is added.

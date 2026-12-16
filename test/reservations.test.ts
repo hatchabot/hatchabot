@@ -268,7 +268,7 @@ describe('a reservation held when the process ends', () => {
 
     w = await restart(w, id);
     // What src/index.ts does first: the record judged by its container.
-    await reconcileAgents(w.store, w.providers, () => {});
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
     expect(w.store.getAgent(id)?.state).toBe('STOPPED');
     const started = await send(w, 'POST', `/v1/agents/${id}/start`);
     expect(started.statusCode).toBe(200);
@@ -294,7 +294,7 @@ describe('a reservation held when the process ends', () => {
     w = await restart(w, id);
     // Reconcile judges nothing of an agent with an operation not over: the
     // stopped container of a record that still says RUNNING is the archive's.
-    await reconcileAgents(w.store, w.providers, () => {});
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
     expect(w.store.getAgent(id)?.state).toBe('RUNNING');
     await w.routes!.resumeOperations();
     expect(w.store.getOperation(op!.id)?.status).toBe('succeeded');
@@ -361,7 +361,7 @@ describe('a reservation held when the process ends', () => {
     cut = undefined;
 
     w = await restart(w, id);
-    await reconcileAgents(w.store, w.providers, () => {});
+    await reconcileAgents(w.store, w.providers, () => {}, { markedRunning: () => {} });
     // Nothing for the start to judge or settle: the record as it was, no operation.
     expect(w.store.getAgent(id)?.state).toBe('RUNNING');
     expect(w.store.listOperations([id])).toEqual([]);

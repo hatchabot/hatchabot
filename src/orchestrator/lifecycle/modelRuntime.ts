@@ -6,8 +6,11 @@ import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { coalescer, keyedLock, semaphore } from '../../util/queues.js';
 import { containerUp, type UpWait } from '../coordination/afterRestart.js';
-import { freedWithin, isBusy, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS } from '../coordination/busy.js';
-import { SUBSCRIPTION_MIN_OPENCLAW, subscriptionModelProblem } from '../../domain/modelOptions.js';
+import { freedWithin, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
+import { checkModelImage, SUBSCRIPTION_MIN_OPENCLAW, subscriptionModelProblem } from '../../openclaw/modelCompatibility.js';
+import { modelLandsOn, type RuntimeRead } from '../../domain/modelOptions.js';
+import { containerGeneration, containerRemade, imageMovedOn, IMAGE_MOVED_DURING_CHECK, judgedImageHeld, keepModelJudgedImage, MACHINE_GONE, MODEL_DESTINATION_CHANGED, modelDestinationKey } from '../coordination/judgedImage.js';
 import { recordApplied } from '../provisioning/runtimeSpec.js';
 import { effectiveModel, modelProviderOf, prefixedModelRef } from '../../domain/modelRefs.js';
 import { modelOverrideProblem, type ModelApplied, type OwedRefusal } from '../../domain/sourceRules.js';
@@ -91,15 +94,34 @@ export interface ModelRuntime {
   /** A model Anthropic refuses for the Claude Code version this agent's OpenClaw presents on a subscription. */
   subscriptionRuntimeProblem(agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null): Promise<string | undefined>;
   /**
+   * subscriptionRuntimeProblem, and what it read to say so (`read`; none: it
+   * asked no runtime). `runs`: what its refusal says of the image read
+   * (modelLandsOn's words for a rebuild that waits), else "this agent runs".
+   */
+  subscriptionRuntimeCheck(agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null, runs?: string): Promise<{ problem?: string; read?: RuntimeRead }>;
+  /**
    * The one check of what an agent will run once a change is stored: its
    * source, its model and the OpenClaw that model runs on. `unanswered`: a
    * runtime it asked gave no version, which passes (subscriptionModelProblem).
    */
-  finalModelCheck(a: Agent, target: AIProfile, next: { pin?: string | null; switching?: boolean; rebuildOn?: string | null }): Promise<{ dropPin?: boolean; problem?: string; unanswered?: true }>;
-  /** finalModelCheck for a source switch, which lands with a rebuild on the agent's own image. */
-  sourceSwitchRuntime(a: Agent, target: AIProfile, image?: string | null): Promise<{ dropPin?: boolean; problem?: string }>;
+  finalModelCheck(a: Agent, target: AIProfile, next: { pin?: string | null; switching?: boolean; rebuildOn?: string | null; runs?: string }): Promise<{ dropPin?: boolean; problem?: string; unanswered?: true; read?: RuntimeRead }>;
+  /** finalModelCheck for a source switch, which lands with a rebuild on the agent's own image; `read`: what it read (an image, or none). */
+  sourceSwitchRuntime(a: Agent, target: AIProfile, image?: string | null): Promise<{ dropPin?: boolean; problem?: string; unanswered?: true; read?: RuntimeRead }>;
   /** Why this agent may not be put on `model` now (null: back to its source's default). */
   modelChoiceProblem(agent: Agent, profile: AIProfile, model: string | null): Promise<{ status: 400 | 409; error: string } | undefined>;
+  /**
+   * modelChoiceProblem, and what its runtime check read (`read`): while a
+   * rebuild waits (modelLandsOn), the image that rebuild lands on, which the
+   * model's write keeps for it (keepModelJudged, HB-1787).
+   */
+  modelChoiceCheck(agent: Agent, profile: AIProfile, model: string | null): Promise<{ problem?: { status: 400 | 409; error: string }; read?: RuntimeRead; writeProblem?: () => string | undefined }>;
+  /**
+   * In the transaction that writes a model modelChoiceCheck passed: the image
+   * it read kept on the agent for the rebuild that waits (judged-image, by a
+   * model), so that rebuild judges an image moved since (HB-1787). A check
+   * that read no image keeps nothing and lets go of nothing.
+   */
+  keepModelJudged(agentId: string, read: RuntimeRead | undefined): void;
 }
 
 export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
@@ -114,7 +136,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
    * older `models set` still running when a newer choice was applied
    * finished last and left the runtime on the older model (HB-0323).
    */
-  const modelApplies = keyedLock();
+  const modelApplies = keyedLock({ name: 'modelApplies' });
   /**
    * A model to put on a runtime is asked for in the store before it is
    * queued here (HB-0809): a queue is gone after a restart, and a model
@@ -154,7 +176,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
       // The database may be closed by now (a shutdown while it worked): the ask is then still there, which is right.
       // During replay a definite refusal belongs to serveOwed. Keep the
       // unique request on disk until its maker has settled it.
-      const refusal = how === 'failed' || how === 'gone' || how === 'rebuild' ? how : undefined;
+      const refusal = how === 'rebuild-image' ? 'rebuild' : how === 'failed' || how === 'gone' || how === 'rebuild' ? how : undefined;
       if (served && refusal) onRefused?.(refusal);
       const callerSettles = deferBusy && refusal && asked?.startsWith(CHEAPER_ASK);
       if (served && !callerSettles && asked !== undefined) { try { store.clearAgentHold(agentId, 'model-apply', asked); } catch { /* still asked */ } }
@@ -185,7 +207,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
   // the ask it serves, which a newer ask that joins it replaces). The work it
   // owes is always in model-apply, and a new process finds it there.
   const modelWaits = coalescer<void, { ask: ModelAsk }>();
-  const slots = semaphore(6);
+  const slots = semaphore(6, 'modelSlots');
   const settledOrStopped = async (work: Promise<void>): Promise<void> => {
     if (stopped) return;
     let cancel!: () => void;
@@ -293,9 +315,11 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
       if (a.state === 'RUNNING' && !(await containerUp(provider, a.runtimeRef!, deps.upWait))) return false;
       // Held back until the image that can run it is on (classChanges.ts), or one
       // its runtime would refuse: never put on here. Its rebuild brings it.
-      const refused = store.agentHold(agentId, 'model-waits-image') === model ? 'it waits for the image that can run it' : await subscriptionRuntimeProblem(a, p, model);
+      const waitsForClassImage = store.agentHold(agentId, 'model-waits-image') === model;
+      const refused = waitsForClassImage ? 'it waits for the image that can run it' : await subscriptionRuntimeProblem(a, p, model);
       if (stopped || store.agentHold(agentId, 'model-apply') !== value) return false;
-      if (refused) {
+      // An image-approved choice still belongs to the writer: it records the rebuild even if a temporary stamp has gone.
+      if (refused && (waitsForClassImage || judgedImageHeld(store, agentId)?.judged.by !== 'model')) {
         // Still this ask, and nothing written since its look above (the waits for a flight, the machine, the container).
         refusedAsk('refused');
         nothingToTell();
@@ -337,19 +361,34 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     // own picker did not show (HB-0666). So the list goes first, as the build
     // writes it. Read before the busy check, so nothing waits between that
     // check and the write.
-    const version = await runtimeVersionOf(a);
+    if (!store.getHost(a.hostId)) return 'failed';
+    const provider = providerFor(a.hostId);
+    // A skills save can owe a rebuild even while the old container is running.
+    // Only write an image-approved model live if this container also answers for it.
+    const model = effectiveModel(a, p);
+    const constrained = p.kind === 'subscription' && !!SUBSCRIPTION_MIN_OPENCLAW[model];
+    const read: RuntimeRead | undefined = constrained ? { kind: 'container', generation: containerGeneration(store, agentId) } : undefined;
+    const version = constrained ? (await provider.info(a.runtimeRef).catch(() => undefined))?.openclawVersion : await runtimeVersionOf(a, provider);
     if (expectedAsk !== undefined && (stopped || store.agentHold(agentId, 'model-apply') !== expectedAsk)) return 'none';
-    if (isBusy(agentId) || !!inFlight(agentId)) {
+    const putOff = () => {
+      if (!agentWorkRefusal(agentId) && !inFlight(agentId) && !containerRemade(store, agentId, read)) return false;
       write.deferred = true;
       trace(agentId)('model.apply_deferred', { why: 'busy' });
-      return 'none';
+      return true;
+    };
+    if (putOff()) return 'none';
+    if (constrained && (subscriptionModelProblem(model, version) || (!version && (a.rebuildOnStart || judgedImageHeld(store, agentId)?.judged.by === 'model')))) {
+      // Give this model its own stamp: the trigger save may still be about to clear its earlier one.
+      const previous = Date.parse(store.getAgent(agentId)?.rebuildOnStart ?? '') || 0;
+      store.setRebuildOnStart(agentId, new Date(Math.max(Date.now(), previous + 1)).toISOString());
+      return 'rebuild-image';
     }
     const ref = prefixedModelRef(a, p);
-    const provider = providerFor(a.hostId);
     const list = hasModelPolicy(version) ? batchConfigCommands(switchableModelsFor(a, p, version))[0] : undefined;
     let res;
     if (a.state === 'RUNNING') {
       res = list ? await provider.exec(a.runtimeRef, list.argv) : undefined;
+      if (res?.code === 0 && constrained && putOff()) return 'none';
       if (!res || res.code === 0) res = await provider.exec(a.runtimeRef, ['models', 'set', ref]);
     } else {
       res = await provider.execShellOnVolume(a.runtimeRef, `${list ? `${seedInvocation(list)} >/dev/null && ` : ''}openclaw models set ${shellQuote(ref)} >/dev/null`, { image: a.image ?? undefined });
@@ -376,8 +415,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
    * The OpenClaw an agent's runtime runs: its container's label, else its
    * image's. Unknown when neither answers, which counts as old.
    */
-  const runtimeVersionOf = async (a: Agent): Promise<string | undefined> => {
-    const prov = providerFor(a.hostId);
+  const runtimeVersionOf = async (a: Agent, prov = providerFor(a.hostId)): Promise<string | undefined> => {
     const running = a.runtimeRef ? (await prov.info(a.runtimeRef).catch(() => undefined))?.openclawVersion : undefined;
     return running ?? (await prov.currentImageInfo(a.image ?? undefined).catch(() => undefined))?.openclawVersion;
   };
@@ -395,7 +433,7 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
     if (!a || !p || !a.runtimeRef || a.migratedTo || (a.state !== 'RUNNING' && a.state !== 'STOPPED')) return 'none';
     if (a.appliedProfileId !== a.aiProfileId || a.appliedModel !== effectiveModel(a, p)) return 'none';
     const version = await runtimeVersionOf(a);
-    if (isBusy(agentId) || !!inFlight(agentId)) return 'none';
+    if (agentWorkRefusal(agentId) || !!inFlight(agentId)) return 'none';
     const list = batchConfigCommands(switchableModelsFor(a, p, version))[0];
     if (!list) return 'none';
     const provider = providerFor(a.hostId);
@@ -456,17 +494,36 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
   const subscriptionRuntimeProblem = async (
     agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null,
   ): Promise<string | undefined> => (await subscriptionRuntime(agent, profile, model, rebuildOn)).problem;
-  /** subscriptionRuntimeProblem, and whether the runtime it asked gave no version (`unanswered`: passed, as an unknown version is not refused). */
+  const subscriptionRuntimeCheck = async (
+    agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null, runs?: string,
+  ): Promise<{ problem?: string; read?: RuntimeRead }> => {
+    const { problem, read } = await subscriptionRuntime(agent, profile, model, rebuildOn, runs);
+    return { ...(problem ? { problem } : {}), ...(read ? { read } : {}) };
+  };
+  /**
+   * subscriptionRuntimeProblem, whether the runtime it asked gave no version
+   * (`unanswered`: passed, as an unknown version is not refused), and what it
+   * read (`read`: the container, or the image and the id it named; none when
+   * it asked nothing, HB-1713 review 1). A deleted host refuses the change before any write, including when the
+   * model has no minimum. A registered runner may leave the check unanswered. `runs`: what a refusal says of what was read.
+   */
   const subscriptionRuntime = async (
-    agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null,
-  ): Promise<{ problem?: string; unanswered?: true }> => {
+    agent: Agent, profile: AIProfile, model: string | null | undefined, rebuildOn?: string | null, runs?: string,
+  ): Promise<{ problem?: string; unanswered?: true; read?: RuntimeRead }> => {
+    if (!store.getHost(agent.hostId)) return { problem: MACHINE_GONE };
     if (!model || profile.kind !== 'subscription' || !SUBSCRIPTION_MIN_OPENCLAW[model]) return {};
-    const prov = providerFor(agent.hostId);
-    const info = rebuildOn !== undefined
-      ? await prov.currentImageInfo(rebuildOn ?? undefined).catch(() => undefined)
-      : agent.runtimeRef ? await prov.info(agent.runtimeRef).catch(() => undefined) : undefined;
-    const problem = subscriptionModelProblem(model, info?.openclawVersion);
-    return { ...(problem ? { problem } : {}), ...(info?.openclawVersion ? {} : { unanswered: true as const }) };
+    let prov: RuntimeProvider | undefined;
+    try { prov = providerFor(agent.hostId); } catch { prov = undefined; }
+    let read: RuntimeRead | undefined;
+    let info: Awaited<ReturnType<RuntimeProvider['info']>> | undefined;
+    if (rebuildOn !== undefined) {
+      return checkModelImage(prov, model, rebuildOn, runs);
+    } else if (agent.runtimeRef) {
+      read = { kind: 'container', generation: containerGeneration(store, agent.id) };
+      info = await prov?.info(agent.runtimeRef).catch(() => undefined);
+    }
+    const problem = subscriptionModelProblem(model, info?.openclawVersion, runs);
+    return { ...(problem ? { problem } : {}), ...(info?.openclawVersion ? {} : { unanswered: true as const }), ...(read ? { read } : {}) };
   };
 
   /**
@@ -484,23 +541,29 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
    *   source's default stands in (`dropPin`, HB-0425); any other change that
    *   leaves it unable to run is refused.
    * - `rebuildOn`: the change lands with a rebuild (a source switch, a new
-   *   image), on this image (null = the fleet default); left out, the
-   *   container it runs now.
+   *   image, or one that waits: modelLandsOn), on this image (null = the
+   *   fleet default); left out, the container it runs now. `runs`: what a
+   *   refusal says of that image.
    * `problem`: what it would run cannot run there, so the change is refused.
    * `unanswered`: a runtime it asked gave no version (which passes), so
    * the verdict is not an answer to keep (a class edit's next try asks
    * again, HB-0642).
    */
   const finalModelCheck = async (
-    a: Agent, target: AIProfile, next: { pin?: string | null; switching?: boolean; rebuildOn?: string | null },
-  ): Promise<{ dropPin?: boolean; problem?: string; unanswered?: true }> => {
+    a: Agent, target: AIProfile, next: { pin?: string | null; switching?: boolean; rebuildOn?: string | null; runs?: string },
+  ): Promise<{ dropPin?: boolean; problem?: string; unanswered?: true; read?: RuntimeRead }> => {
     let unanswered = false;
+    // The first runtime read: a second (a pin, then the default) asks the
+    // same one, and an image id that moved between them shows when the first
+    // is read again (HB-1713 review 1).
+    let read: RuntimeRead | undefined;
     const problemOf = async (model: string | null | undefined): Promise<string | undefined> => {
-      const r = await subscriptionRuntime(a, target, model, next.rebuildOn);
+      const r = await subscriptionRuntime(a, target, model, next.rebuildOn, next.runs);
       if (r.unanswered) unanswered = true;
+      read ??= r.read;
       return r.problem;
     };
-    const said = (r: { dropPin?: boolean; problem?: string }) => (unanswered ? { ...r, unanswered: true as const } : r);
+    const said = (r: { dropPin?: boolean; problem?: string }) => ({ ...r, ...(unanswered ? { unanswered: true as const } : {}), ...(read ? { read } : {}) });
     if (next.pin !== undefined || !next.switching) {
       const runs = next.pin !== undefined ? next.pin ?? target.model : effectiveModel(a, target);
       const problem = await problemOf(runs);
@@ -523,22 +586,38 @@ export function createModelRuntime(deps: ModelRuntimeDeps): ModelRuntime {
    * A source switch lands with a rebuild, on the agent's own image (`image`:
    * the one being set with it): finalModelCheck, a pin it cannot use dropped.
    */
-  const sourceSwitchRuntime = (a: Agent, target: AIProfile, image: string | null = a.image ?? null): Promise<{ dropPin?: boolean; problem?: string }> =>
+  const sourceSwitchRuntime = (a: Agent, target: AIProfile, image: string | null = a.image ?? null): Promise<{ dropPin?: boolean; problem?: string; unanswered?: true; read?: RuntimeRead }> =>
     finalModelCheck(a, target, { switching: true, rebuildOn: image });
   /**
    * Why this agent may not be put on `model` now (null: back to its source's
    * default): the source's menu, then the runtime it runs. The model route
    * refuses with it, and the manager's card asks it first (model-check), so
    * a card is never filed for a change Confirm would refuse (HB-0597).
+   * While a rebuild waits (its source switch's, or a stopped agent's next
+   * start's), the model lands with it, on the agent's own image or the fleet
+   * default: judged there, not on the container it runs now (modelLandsOn,
+   * HB-1787), and what was read is kept with the write (keepModelJudged).
    */
-  const modelChoiceProblem = async (agent: Agent, profile: AIProfile, model: string | null): Promise<{ status: 400 | 409; error: string } | undefined> => {
+  const modelChoiceCheck = async (agent: Agent, profile: AIProfile, model: string | null): Promise<{ problem?: { status: 400 | 409; error: string }; read?: RuntimeRead; writeProblem?: () => string | undefined }> => {
     const menu = modelOverrideProblem(profile, model);
-    if (menu) return { status: 400, error: menu };
-    const r = await finalModelCheck(agent, profile, { pin: model });
-    return r.problem ? { status: 409, error: r.problem } : undefined;
+    if (menu) return { problem: { status: 400, error: menu } };
+    const destination = modelDestinationKey(agent, profile);
+    const r = await finalModelCheck(agent, profile, { pin: model, ...modelLandsOn(agent) });
+    if (!r.problem && await imageMovedOn(providerFor, agent.hostId, r.read)) return { problem: { status: 409, error: IMAGE_MOVED_DURING_CHECK } };
+    const writeProblem = () => {
+      if (containerRemade(store, agent.id, r.read)) return MODEL_DESTINATION_CHANGED;
+      const now = store.getAgent(agent.id);
+      if (now && !store.getHost(now.hostId)) return MACHINE_GONE;
+      const source = now && store.getAIProfile(now.aiProfileId);
+      return now && source && modelDestinationKey(now, source) === destination ? undefined : MODEL_DESTINATION_CHANGED;
+    };
+    return { writeProblem, ...(r.problem ? { problem: { status: 409 as const, error: r.problem } } : {}), ...(r.read ? { read: r.read } : {}) };
   };
+  const modelChoiceProblem = async (agent: Agent, profile: AIProfile, model: string | null): Promise<{ status: 400 | 409; error: string } | undefined> =>
+    (await modelChoiceCheck(agent, profile, model)).problem;
+  const keepModelJudged = (agentId: string, read: RuntimeRead | undefined): void => { keepModelJudgedImage(store, agentId, read); };
 
-  return { applyModelToRuntime, askToApply, applyOwed, stop: () => { stopped = true; waits.abort(); }, pushModelList, imagePinCheck, subscriptionRuntimeProblem, finalModelCheck, sourceSwitchRuntime, modelChoiceProblem };
+  return { applyModelToRuntime, askToApply, applyOwed, stop: () => { stopped = true; waits.abort(); }, pushModelList, imagePinCheck, subscriptionRuntimeProblem, subscriptionRuntimeCheck, finalModelCheck, sourceSwitchRuntime, modelChoiceProblem, modelChoiceCheck, keepModelJudged };
 }
 
 /**

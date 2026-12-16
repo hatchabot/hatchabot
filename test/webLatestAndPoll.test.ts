@@ -20,7 +20,7 @@ type Stop = (() => void) & { ended: Promise<unknown> };
 /** latest, sleep and poll in a context of their own, its timers the test's. */
 function helpers(): {
   latest: PageLatest;
-  sleep: (ms: number) => Promise<void>;
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   poll: (f: (stopped: () => boolean) => unknown, opts: { every: number | (() => number); until?: () => boolean; max?: number; now?: boolean }) => Stop;
 } {
   const src = [piece(/^const latestTurns = new Map\(\), latestOwned = new WeakMap\(\);$/m, 'latestTurns'), fn('latest'), piece(/^latest\.now = [^\n]*$/m, 'latest.now'),
@@ -114,6 +114,14 @@ describe('latest(key): only the newest answer draws', () => {
 });
 
 describe('sleep(ms)', () => {
+  it('releases the retry timer when its caller leaves', async () => {
+    const controller = new AbortController();
+    const waiting = helpers().sleep(15000, controller.signal);
+    controller.abort();
+    await expect(waiting).rejects.toBe(controller.signal.reason);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('resolves once ms have passed, not before', async () => {
     const { sleep } = helpers();
     let over = false;

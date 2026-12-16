@@ -1,7 +1,6 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync, chmodSync, symlinkSync, lstatSync, readdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import {
@@ -13,10 +12,11 @@ import {
   restartOpenclawGateway,
 } from '../src/orchestrator/transfer/openclawImport.js';
 import { openclawAgentIdForWorkspace } from '../src/orchestrator/transfer/cronImport.js';
+import { readerHome, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
-const root = mkdtempSync(join(tmpdir(), 'acl-oc-'));
+const root = readerHome('acl-oc-');
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 // Two real workspace dirs, one deliberately absent.
@@ -91,7 +91,7 @@ describe('discoverOpenclawAgents', () => {
   });
 
   it('reads a ~/ workspace from the home folder, not the server checkout (#175)', async () => {
-    const home = mkdtempSync(join(tmpdir(), 'acl-home-'));
+    const home = readerHome('acl-home-');
     mkdirSync(join(home, 'workspace-recipe-keeper'));
     const cfg = join(root, 'tilde.json');
     writeFileSync(cfg, JSON.stringify({ agents: { list: [{ id: 'recipe-keeper', workspace: '~/workspace-recipe-keeper' }] } }));
@@ -296,16 +296,18 @@ describe('the gateway restart on each platform (HB-0981)', () => {
     // the 200 ms, and short of a bound floored at 15 s, which a wait as long as the test's let pass (HB-1631 review).
     const box = mkdtempSync(join(root, 'stuck-'));
     const stuck = join(box, 'systemctl'), pidFile = join(box, 'pid');
-    writeFileSync(stuck, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 600\n`);
+    writeFileSync(stuck, `#!/bin/sh\necho $$ > ${shellWord(pidFile)}\nexec sleep 600\n`);
     chmodSync(stuck, 0o755);
+    let restarted: unknown;
     try {
-      let restarted: unknown;
       void restartOpenclawGateway({ cmd: stuck, args: [], name: 'openclaw-gateway', timeoutMs: 200 }).then(() => { restarted = 'ended by itself'; }, (e: unknown) => { restarted = e; });
       await until('the restart that does not end to be stopped at its bound', () => restarted, { ms: 10_000 });
       expect(String(restarted)).toMatch(/Couldn't restart openclaw-gateway \(stopped after/);
     } finally {
       // Left running (not stopped at its bound): ended here, by its own pid only.
-      if (existsSync(pidFile)) try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL'); } catch { /* gone */ }
+      // A pid is a whole integer above 1 (an empty file is 0: the test run's own group), and only while the bound has not ended it.
+      const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8').trim()) : 0;
+      if (restarted === undefined && Number.isInteger(pid) && pid > 1) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
     }
     // The config was changed before the restart failed: the answer says so, and what to run.
     const cfg = join(box, 'openclaw.json');

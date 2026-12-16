@@ -67,7 +67,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** from OpenClaw 2026.8 an image carries no memory search engine of its own, and before v2.147.0 the one memory search service was on the main machine, out of a runner's reach. Runner agents stayed on 2026.7 images, and no 2026.8+ agent could be built on a runner. The move check across the 2026.8 line was also inverted (it refused moving up and let a move down through).
 - **Fix:** upgrade. Each runner runs its own memory search service, which starts with the first agent built there (or Settings → Hosts → the runner's Memory search → Start; `hatchabot embedder start --host <runner>`). To move a runner agent to the current OpenClaw: Settings → Hosts → Check on the runner → **Update image** (a few minutes), then rebuild the agent. The first build there copies the model over, which takes a minute or two.
 - **Fixed in:** `v2.147.0`
-- **Code:** `src/orchestrator/memorySearch/memorySearch.ts` — `embedderFor`; `src/providers/localDockerProvider.ts` — `pushEmbedKeys`; `src/openclaw/configWriter.ts` — `moveCrossesDown`
+- **Code:** `src/orchestrator/memorySearch/memorySearch.ts` — `embedderFor`; `src/providers/localDockerProvider.ts` — `pushEmbedKeys`; `src/openclaw/compatibility.ts` — `moveCrossesDown`
 
 ### Install image fails after 15 minutes: "Timed out copying the image to the runner", or the button says it failed while the copy goes on
 - **Check:** Tailscale relays instead of connecting directly (`tailscale ping <runner>` says "via DERP"); the image is over 2 GB (`docker image ls hatchabot-runtime`).
@@ -93,7 +93,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### After "Move to another Hatchabot" failed with a gateway or server error (502, 503, 504), the agent runs on both machines, or two agents answer on one bot
 - **Check:** the move's error named an HTTP status such as "Gateway Timeout" and said "Your agent is unchanged", yet the other Hatchabot lists the agent RUNNING, and this one runs it too.
 - **Cause:** before v2.152.0 any error answer to the other Hatchabot's import was taken as proof it had rolled back, and the agent was restarted here at once. A proxy in front of it answers 502/503/504 when a long import outlasts its timeout, while the import goes on to finish and poll the same Telegram bot.
-- **Fix:** stop one of the two copies now (keep the one that is healthy there, then delete this one), and upgrade. Since v2.152.0 only a refusal from Hatchabot itself restarts the agent here; any other failure asks the other Hatchabot first: restarted only when the agent is confirmed absent there, left stopped and marked moved when it arrived, and left stopped with "couldn't confirm whether the agent arrived" otherwise.
+- **Fix:** stop one of the two copies now (keep the one that is healthy there, then delete this one), and upgrade. Since v2.152.0 a gateway or server error makes the source ask the destination before restarting. The source stays stopped and is marked moved when the agent arrived. An unconfirmed move stays stopped. The unreleased fix for resent restores also checks after a worded refusal.
 - **Fixed in:** `v2.152.0`
 - **Code:** `src/orchestrator/transfer/migrate.ts` — `isDefiniteRefusal`, `migrateAgent`
 
@@ -207,7 +207,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** versions were compared number by number, so "rc.1" read as a later build than the release it comes before.
 - **Fix:** upgrade the sending Hatchabot: since v2.160.0 a prerelease sorts before its release, and a numbered build ("-2") after it.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/transfer/migrate.ts` — `versionBehind`
+- **Code:** `src/openclaw/releaseLabel.mjs` — `versionBehind`
 
 ### A new runner never connects ("Permission denied (publickey)") when your home folder's name has a space
 - **Check:** in `~/.ssh/config`, the block under `# agentclaw-runner: <host>` has an `IdentityFile` line whose path has a space and no quotes around it.

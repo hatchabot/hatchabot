@@ -7,8 +7,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { listBackups } from '../src/orchestrator/backups/backupFiles.js';
 import { drillDue, drillEvery, drillRunState, listDrills, resetDrillStateForTests, startDrill, type DrillRunState } from '../src/orchestrator/backups/drills.js';
@@ -16,11 +15,12 @@ import { computeReadiness, usableFor, type ReadinessAgentIn } from '../src/orche
 import { newBootForTests, beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { as, makeWorld, seedRunningAgent } from './support/world.js';
 import { heldStep, loopTurns } from './helpers/heldStep.js';
+import { readerHome, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { quietOperations } from './helpers/quietOperations.js';
 
 const dirs: string[] = [];
-const tmp = (p: string) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push(d); return d; };
+const tmp = (p: string) => { const d = readerHome(p); dirs.push(d); return d; };
 afterAll(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 /** Local midnight `days` ago as a set date. */
@@ -302,7 +302,7 @@ describe('the drill schedule', () => {
 });
 
 describe('GET /v1/backups/readiness and the drill routes', () => {
-  const bdir = mkdtempSync(join(tmpdir(), 'hb-ready-route-'));
+  const bdir = readerHome('hb-ready-route-');
   dirs.push(bdir);
   const saved = { dir: process.env.HATCHABOT_BACKUP_DIR, env: process.env.HATCHABOT_ENV_FILE, every: process.env.HATCHABOT_DRILL_EVERY, script: process.env.HATCHABOT_DRILL_SCRIPT };
   beforeAll(() => { process.env.HATCHABOT_BACKUP_DIR = bdir; });
@@ -408,7 +408,7 @@ echo "made-up drill passed"
     // default three minutes on) never comes, so a drill that ends at all had
     // its TERM reach the step, however slow the machine (HB-1631).
     const dir = tmp('hb-drill-slow-'), script = join(dir, 'drill.sh'), began = join(dir, 'began');
-    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\nx=$(: > "${began}"; sleep 60; echo done)\necho "$x"\n`);
+    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\nx=$(: > ${shellWord(began)}; sleep 60; echo done)\necho "$x"\n`);
     chmodSync(script, 0o700);
     process.env.HATCHABOT_DRILL_SCRIPT = script;
     let done: DrillRunState | undefined;
@@ -432,7 +432,7 @@ echo "made-up drill passed"
     // the clean-up's call has begun, in that order however slow the machine;
     // the drill was settled by the KILL, as nothing else ends it (HB-1631).
     const began = join(dir, 'began');
-    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\ntrap 'sleep 60 & echo $! >> "${pids}"; wait $!' EXIT\nx=$(: > "${began}"; sleep 60; echo done)\necho "$x"\n`);
+    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\npids=${shellWord(pids)}\ntrap 'sleep 60 & echo $! >> "$pids"; wait $!' EXIT\nx=$(: > ${shellWord(began)}; sleep 60; echo done)\necho "$x"\n`);
     chmodSync(script, 0o700);
     process.env.HATCHABOT_DRILL_SCRIPT = script;
     let done: DrillRunState | undefined;
@@ -476,7 +476,7 @@ echo "made-up drill passed"
     const one = join(dir, 'one.sh');
     writeFileSync(one, `#!/bin/bash\ntrap 'exit 143' TERM\nx="$(${step.line})"\n`);
     const two = join(dir, 'two.sh');
-    writeFileSync(two, `#!/bin/bash\nn=0; until [ -e "${goTwo}" ] || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done\necho "drill two passed"\n`);
+    writeFileSync(two, `#!/bin/bash\nn=0; until [ -e ${shellWord(goTwo)} ] || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done\necho "drill two passed"\n`);
     chmodSync(one, 0o700); chmodSync(two, 0o700);
     const first: DrillRunState[] = [], second: DrillRunState[] = [];
     process.env.HATCHABOT_DRILL_SCRIPT = one;

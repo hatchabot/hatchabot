@@ -1,4 +1,6 @@
+import type { MgmtCardStore } from './mgmtCardStore.js';
 import type { ModelLedgerStore } from './modelLedgerStore.js';
+import type { PlannedAgentStore } from './plannedAgentStore.js';
 import type { ProblemReportStore } from './problemReportStore.js';
 import type { UsageStore } from './usageStore.js';
 
@@ -8,16 +10,17 @@ import type { UsageStore } from './usageStore.js';
  * still holds). Store is one.
  */
 export interface OwnerRowStores {
+  adoptionRecovery: { forget(ownerId: string): number };
   problemReports: Pick<ProblemReportStore, 'forgetOwnerReports'>;
-  usage: Pick<UsageStore, 'forgetUsageSnapshots' | 'forgetOwnerIncidents'>;
+  usage: Pick<UsageStore, 'forgetUsageSnapshots' | 'forgetOwnerIncidents' | 'forgetOwnerAlerts'>;
   modelLedger: Pick<ModelLedgerStore, 'forgetOwnerChanges'>;
+  plannedAgents: Pick<PlannedAgentStore, 'forgetAgentTodos'>;
+  mgmtCards: Pick<MgmtCardStore, 'forgetMgmtProposals'>;
   forgetAgentClasses(ownerId: string): number;
   forgetOperatorProfile(ownerId: string): number;
   forgetPostureSnapshots(ownerId: string): number;
-  forgetAgentTodos(ownerId: string): number;
   forgetGroupOrder(ownerId: string): number;
   forgetMgmtHeartbeat(ownerId: string): number;
-  forgetMgmtProposals(ownerId: string): number;
   forgetSeenMarks(ownerId: string): number;
   forgetTelegramUnlinks(ownerId: string): number;
   forgetOwnerPrefs(ownerId: string): number;
@@ -53,16 +56,16 @@ export type OwnerCleanup = { table: string; column: string } & (
 /** The delete route refuses while the account has one (src/api/signIn/accountsAuth.ts): a person deals with it first. */
 const REFUSED = 'the delete refuses while the account has one';
 /** A row about an agent, its owner copied from the agent's: the agent's clean-up's, not the account's (HB-1661). */
-const AGENTS = "about an agent, its owner copied from the agent's: the agent's own clean-up's (HB-1661), and the delete refuses a live agent";
+const AGENTS = "about an agent, its owner copied from the agent's: the agent's own clean-up's (AGENT_CLEANUP, agentCleanup.ts), and the delete refuses a live agent";
 /** A revoked seat's ids: a backup restored brings back the approvals of its night, and they are scrubbed again from these (revokedScrubTargets). */
 const RESCRUBBED = 'revokedScrubTargets (src/orchestrator/members/members.ts) reads a revoked seat\'s ids after a restore, to take the person off the agent again: cleared, an older backup would let them back in';
 /** A window for someone to pair with an agent by its chat app: the agent's. */
 const PAIRING = "a window for them to pair with another account's agent: closed when it is claimed or its time is up, and cleared with the agent (scrubAgentResidue)";
 
 export const OWNER_CLEANUP: readonly OwnerCleanup[] = [
-  { table: 'agents', column: 'persona', notAnId: "the agent's instructions, on its row (agents.owner_id): a deleted agent's are not yet blanked (HB-1661's agent half)" },
-  { table: 'agents', column: 'member_persona', notAnId: "the agent's words for its members, on its row (agents.owner_id): a deleted agent's are not yet blanked (HB-1661's agent half)" },
-  { table: 'agents', column: 'owner_id', keep: `${REFUSED} live; a deleted one's row is its tombstone (its id, slug and name, which its billing history shows). scrubAgentResidue clears its credentials and members, but not yet its persona, setup answers or other words (HB-1661's agent half)` },
+  { table: 'agents', column: 'persona', notAnId: "the agent's instructions, on its row (agents.owner_id): blanked when it is deleted (TOMBSTONE, agentCleanup.ts)" },
+  { table: 'agents', column: 'member_persona', notAnId: "the agent's words for its members, on its row (agents.owner_id): blanked when it is deleted (TOMBSTONE, agentCleanup.ts)" },
+  { table: 'agents', column: 'owner_id', keep: `${REFUSED} live; a deleted one's row is its tombstone (its id, slug and name, which its billing history shows), its words and credentials blanked (TOMBSTONE, agentCleanup.ts)` },
   { table: 'ai_profiles', column: 'owner_id', keep: `${REFUSED}: its key is deleted through the sources service` },
   { table: 'hosts', column: 'owner_id', keep: "only the machine's owner adds a machine, and the delete refuses that account" },
   { table: 'memberships', column: 'user_id', keep: `a seat on an agent: ${REFUSED} active on a live agent; a revoked one stays because ${RESCRUBBED}; a deleted agent's go with it` },
@@ -75,7 +78,7 @@ export const OWNER_CLEANUP: readonly OwnerCleanup[] = [
   { table: 'agent_classes', column: 'owner_id', forget: (s, id) => s.forgetAgentClasses(id) },
   { table: 'operator_profile', column: 'owner_id', forget: (s, id) => s.forgetOperatorProfile(id) },
   { table: 'posture_snapshots', column: 'owner_id', forget: (s, id) => s.forgetPostureSnapshots(id) },
-  { table: 'agent_todos', column: 'owner_id', forget: (s, id) => s.forgetAgentTodos(id) },
+  { table: 'agent_todos', column: 'owner_id', forget: (s, id) => s.plannedAgents.forgetAgentTodos(id) },
   { table: 'connections', column: 'owner_id', keep: `${REFUSED}: its Google token is ended through the connections service` },
   { table: 'connections', column: 'email', notAnId: `the Google address of a connection: ${REFUSED}` },
   { table: 'connection_cleanups', column: 'email', notAnId: 'the Google address a token still being ended was for, which the end needs: the row goes as connection_cleanups.owner_id says' },
@@ -98,9 +101,10 @@ export const OWNER_CLEANUP: readonly OwnerCleanup[] = [
   { table: 'discord_bots', column: 'owner_id', keep: `${REFUSED} (a spare bot)` },
   { table: 'discord_bots', column: 'bot_user_id', notAnId: "the spare bot's own Discord id" },
   { table: 'discord_bots', column: 'archived_for', notAnId: 'the agent a spare bot was kept for' },
-  { table: 'mgmt_proposals', column: 'owner_id', forget: (s, id) => s.forgetMgmtProposals(id) },
+  { table: 'mgmt_proposals', column: 'owner_id', forget: (s, id) => s.mgmtCards.forgetMgmtProposals(id) },
   { table: 'model_changes', column: 'owner_id', forget: (s, id) => s.modelLedger.forgetOwnerChanges(id) },
   { table: 'agent_seen', column: 'owner_id', forget: (s, id) => s.forgetSeenMarks(id) },
+  { table: 'adoption_recovery', column: 'owner_id', forget: (s, id) => s.adoptionRecovery.forget(id) },
   { table: 'telegram_unlinks', column: 'owner_id', forget: (s, id) => s.forgetTelegramUnlinks(id) },
   { table: 'telegram_unlinks', column: 'channel_user_id', notAnId: 'a Telegram id the account let go, on the row its step deletes (telegram_unlinks.owner_id)' },
   { table: 'ops_tokens', column: 'owner_id', keep: `${AGENTS}; the management agent's key, retired when it is archived or deleted` },
@@ -109,13 +113,15 @@ export const OWNER_CLEANUP: readonly OwnerCleanup[] = [
   { table: 'problem_reports', column: 'owner_id', forget: (s, id) => s.problemReports.forgetOwnerReports(id) },
   { table: 'budgets', column: 'owner_id', keep: `${AGENTS} (scope), or the machine's, set by its owner` },
   { table: 'spend_alerts', column: 'owner_id', keep: `${AGENTS} (scope), or the machine's, set by its owner` },
-  { table: 'usage_alerts', column: 'owner_id', keep: AGENTS },
+  { table: 'usage_alerts', column: 'owner_id', forget: (s, id) => s.usage.forgetOwnerAlerts(id) },
   { table: 'token_incidents', column: 'owner_id', forget: (s, id) => s.usage.forgetOwnerIncidents(id) },
   { table: 'token_actions', column: 'owner_id', forget: (s, id) => s.forgetTokenActions(id) },
-  { table: 'agent_events', column: 'detail', keep: "the agent's timeline, its owner's record of who used it (a web chat turn, a seat admitted or revoked), holding its newest 200; a deleted agent's events are HB-1661's agent half" },
+  { table: 'agent_events', column: 'detail', keep: "the agent's timeline, its owner's record of who used it (a web chat turn, a seat admitted or revoked), holding its newest 200; a deleted agent's go with it (AGENT_CLEANUP)" },
   { table: 'operations', column: 'params', keep: 'kept with operations.requested_by: a migrate operation names its owner there' },
   { table: 'agent_holds', column: 'value', keep: "a watch for their window on another account's agent (first-contact, pending-joins), let go once the removal has closed that window" },
   { table: 'operations', column: 'requested_by', keep: "the machine's record of work: recovery resumes from it, and it is pruned by age" },
+  { table: 'move_offers', column: 'owner_id', keep: 'first admission consumes the offer for this account, or it expires after 90 days' },
+  { table: 'move_cancellations', column: 'owner_id', keep: 'late deliveries remain blocked until the receipt expires after 90 days' },
   { table: 'move_receipts', column: 'owner_id', keep: 'a move another Hatchabot announced, which it asks after by this (work still owed); pruned after 90 days' },
   { table: 'security_log', column: 'owner_id', keep: "the machine's security record, which its owner reads; pruned after a year or 20,000 entries" },
   { table: 'security_log', column: 'detail', keep: "an event's details in the machine's security record (security_log.owner_id), which may name the account" },
@@ -128,6 +134,7 @@ export const OWNER_CLEANUP: readonly OwnerCleanup[] = [
   { table: 'session_epochs', column: 'owner_id', keep: "the delete's own bump, a number: a cookie of theirs is refused by its epoch, not only by the account being gone" },
   { table: 'second_factors', column: 'owner_id', account: 'deleted: an account made again with the name must not inherit them' },
   { table: 'second_factor_generations', column: 'owner_id', keep: 'a number: the generation a public pass is checked against' },
+  { table: 'agents', column: 'transferred_local_owner', notAnId: 'historical flag set when the shared-password agent changes hands' },
   { table: 'local_accounts', column: 'host_owner', notAnId: 'a flag; the delete removes the row itself' },
   { table: 'local_accounts', column: 'username', notAnId: 'their name, on the row the delete removes' },
   { table: 'pairing_windows', column: 'opened_for', keep: PAIRING },

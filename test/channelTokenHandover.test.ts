@@ -55,6 +55,7 @@ function channelOver(manual: TelegramManualProvisioner, provision: (req: { agent
     kind: 'telegram', pool: { owns: () => false, availableCount: () => 0 },
     submitToken: (id: string, token: string, checked?: string) => manual.submitToken(id, token, checked),
     discardPending: (id: string) => manual.discardPending(id),
+    consumeSubmission: (id: string, submission: string) => manual.consumeSubmission(id, submission),
     waitingFor: (id: string) => manual.waitingFor(id),
     loadHeld: (ids: string[]) => manual.loadHeld(ids),
     heldBot: (id: string, token: string) => manual.heldBot(id, token),
@@ -95,7 +96,7 @@ describe('a bot token taken: setup owns the step', () => {
     expect(seen.state).toBe('PROVISIONING');
     expect(seen.pendingAction).toBeUndefined();
     // However long setup takes, the health sweep does not call it interrupted.
-    await reconcileAgents(b.store, b.providers, () => {});
+    await reconcileAgents(b.store, b.providers, () => {}, { markedRunning: () => {} });
     expect(b.store.getAgent('park')!.state).toBe('PROVISIONING');
     // A second token while setup runs is not taken.
     expect((await b.f.inject({ method: 'POST', url: '/v1/agents/park/channel-token', headers: H, payload: { token: TOKEN } })).statusCode).toBe(409);
@@ -152,7 +153,7 @@ describe('a bot token taken: setup owns the step', () => {
     const after = Fastify();
     installErrorHandler(after);
     const handle = await register({ oauthFetch: telegramFetch, channel: channelOver(manual, (req) => manual.provision(req as never)) as never }, after);
-    await reconcileAgents(store, providers, () => {});
+    await reconcileAgents(store, providers, () => {}, { markedRunning: () => {} });
     expect(store.getAgent('restarted')!.state).toBe('PROVISIONING');
     await handle.resumeOperations();
     await vi.waitFor(() => expect(store.getChannelForAgent('restarted')?.accountId).toBe('made_up_bot'));

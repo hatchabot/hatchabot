@@ -2,9 +2,8 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: appConfig, askSecondFactor, claudePlanOffered, loadAccounts, loadConfig, loadMyAccount, loadReach,
-   loadSecondFactor, loadSecurityNotices, myAccount, pageHold, pagePerson, pagePersonAway, pageSecondFactorBusy,
-   pageSignedOut, sfFetch, sfShowBlock, showLogin */
+/* offers: appConfig, bindAccountWrite, claudePlanOffered, loadAccounts, loadMyAccount, loadReach, loadSecondFactor,
+   myAccount, pagePerson, pagePersonAway, pageSecondFactorBusy, pageSignedOut, rememberAppUrl, sfFetch, startPageSession */
 
 // ---- second factor (docs/public-access.md) ----------------------------------
 // Passkeys speak ArrayBuffers; the server speaks base64url.
@@ -25,13 +24,90 @@ function sfShowBlock(text) {
  * "not given", so no request of one person's is sent again under the next one's session.
  */
 let sfPending = null;
-function askSecondFactor(kind) {
+// A write from a fresh page needs an identity even if the first account shown later is someone else.
+function bindAccountWrite(path, session) {
+  if (pagePerson && !pagePersonAway) return;
+  // Establishing, finishing or ending a sign-in must work before the page can read an account.
+  if (/^\/v1\/(?:login|session|logout|second-factor\/(?:verify|challenge)|local-accounts\/(?:bootstrap|claim|recover|recover-with-code))$/.test(path)) return;
+  return identify();
+  async function identify() {
+    let ownerId;
+    try { ownerId = (await api('/v1/account', { noRetry: true, requestSession: session })).ownerId; }
+    catch (e) {
+      // A fresh link allows first-factor enrolment while the full account view is still locked.
+      if (e.status !== 403 || e.data?.secondFactor !== 'enrol' || !e.data.ownerId) throw e;
+      ownerId = e.data.ownerId;
+    }
+    session.bind(ownerId, () => !!ownerId && (pagePersonAway || !pagePerson || pagePerson === ownerId));
+  }
+}
+function signInFailure({ path, status, data, session, retrySignal, checkCancelled, retry }) {
+  // At the public address: signed in, and the second factor is wanted (at
+  // sign-in, or again before a sensitive action). Ask for it, then make the
+  // same request once more. The second-factor calls themselves never loop.
+  if (status === 401 && (data.secondFactor === 'required' || data.secondFactor === 'step-up')
+      && retry && !path.startsWith('/v1/second-factor/verify') && !path.startsWith('/v1/second-factor/challenge')) {
+    return confirmAndRetry();
+  }
+  if (!session.ok()) return; // keep the route's refusal, without changing the current page
+  // Everyone is asked for a second factor here and this person has none yet:
+  // take them to where one is added (once; the calls behind it just fail).
+  if (status === 403 && data.secondFactor === 'enrol' && !window.__sfEnrolShown && $('aiDlg')) {
+    setTimeout(() => {
+      if (!session.ok() || window.__sfEnrolShown) return;
+      if (!$('aiDlg').open || $('paneAccess').hidden) void openAiDlg('access');
+      if ($('aiDlg').open && !$('paneAccess').hidden) {
+        window.__sfEnrolShown = true;
+        toast(data.error, 8000);
+      }
+    }, 0);
+  }
+  // …and they did not arrive by a link, so they cannot add one here: say
+  // plainly what to do instead (the settings page would only refuse them).
+  if (status === 403 && data.secondFactor === 'enrol-link' && !path.startsWith('/v1/second-factor/')) sfShowBlock(data.error);
+  // Only the sign-in hook's own 401 means the session is gone. A route that
+  // answers 401 with its own reason — a wrong current password, a recovery
+  // code that doesn't match — is an answer, not a reason to sign out: showing
+  // the sign-in screen then hid the message behind "auth required".
+  if (status === 401 && path !== '/v1/login' && (!data.error || data.error === 'auth required')) {
+    showLogin();
+    // The status: the server turned it away, so whatever it carried did not arrive (the web chat reads it, HB-0446).
+    throw Object.assign(new Error('auth required'), { status: 401 });
+  }
+
+  async function confirmAndRetry() {
+    retrySignal?.throwIfAborted();
+    requireRequestSession(session);
+    await askSecondFactor(data.secondFactor, session.ownerId);
+    requireRequestSession(session);
+    retrySignal?.throwIfAborted();
+    checkCancelled();
+    return pageHold(retry); // keep the page until a request that may return one-time codes answers
+  }
+}
+
+function askSecondFactor(kind, ownerId = pagePersonAway ? '' : (pagePerson || '')) {
   // Still waiting for an answer: the same prompt, shown again if something took it off the screen.
-  if (sfPending) { if (!$('sfDlg').open) $('sfDlg').showModal(); return sfPending.promise; }
+  if (sfPending) {
+    if (ownerId && sfPending.for && ownerId !== sfPending.for) throw Object.assign(new Error('The second factor was not given.'), { status: 401 });
+    if (ownerId) sfPending.for = ownerId;
+    if (!$('sfDlg').open) $('sfDlg').showModal();
+    return sfPending.promise;
+  }
   let resolve, reject;
   const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  sfPending = { promise, resolve, reject, kind, for: pagePersonAway ? '' : (pagePerson || '') };
-  promise.then(() => { if (sfPending?.promise === promise) sfPending = null; }, () => { if (sfPending?.promise === promise) sfPending = null; });
+  const lifetime = new AbortController();
+  const opening = { lifetime, get active() { return sfPending === prompt; } };
+  const prompt = Object.assign(openingRequest(opening), { promise, resolve, reject, kind, for: ownerId });
+  if (ownerId) prompt.bind(ownerId, () => pagePersonAway || !pagePerson || pagePerson === ownerId);
+  sfPending = prompt;
+  $('sfCodeBtn').disabled = $('sfPasskeyBtn').disabled = false;
+  $('sfCodeLabel').textContent = 'Code';
+  const settled = () => {
+    lifetime.abort();
+    if (sfPending === prompt) sfPending = null;
+  };
+  promise.then(settled, settled);
   $('sfDlgTitle').textContent = kind === 'step-up' ? 'Confirm it is you' : 'One more step';
   $('sfDlgLede').textContent = kind === 'step-up'
     ? 'This changes something sensitive, and you are at the public address: give your second factor again.'
@@ -42,7 +118,8 @@ function askSecondFactor(kind) {
   if (!$('sfDlg').open) $('sfDlg').showModal();
   $('sfCode').focus();
   // Which factors this person has decides what is offered.
-  api('/v1/second-factor', { _afterSecondFactor: true }).then((st) => {
+  api('/v1/second-factor', { noRetry: true, requestSession: prompt }).then((st) => {
+    if (!prompt.ok()) return;
     const kinds = st.methods || [];
     $('sfPasskeyRow').hidden = !(kinds.includes('passkey') && st.passkeyHere && window.PublicKeyCredential);
     const codes = [kinds.includes('totp') && 'Code from your authenticator app', kinds.includes('backup') && 'a backup code'].filter(Boolean);
@@ -58,18 +135,17 @@ function sfDrop() {
   if ($('sfDlg').open) $('sfDlg').close();
   was.reject(Object.assign(new Error('The second factor was not given.'), { status: 401 }));
 }
-async function sfDone() {
-  const was = sfPending;
-  if (!was) { if ($('sfDlg').open) $('sfDlg').close(); return; }
+async function sfDone(was = sfPending) {
+  if (!was?.ok()) return;
   // Raised for someone this page knew: the request goes again only under their session. Another tab or window may
   // have signed in as someone else meanwhile, and the factor just given was theirs. Read who the session is first;
   // anyone else, or no answer, and the request is answered "not given", not sent (review of HB-0491).
   if (was.for) {
     let who = '';
     await withBusy($('sfCodeBtn'), async () => {
-      try { who = (await api('/v1/account', { _afterSecondFactor: true }))?.ownerId || ''; } catch { /* not known: not sent */ }
-    });
-    if (sfPending !== was) return; // answered meanwhile (the session ended)
+      try { who = (await api('/v1/account', { noRetry: true, requestSession: was }))?.ownerId || ''; } catch { /* not known: not sent */ }
+    }, { current: was.ok });
+    if (!was.ok()) return; // answered meanwhile (the session ended)
     if (who !== was.for) {
       sfDrop();
       if (who) pagePersonIs(who);
@@ -91,19 +167,32 @@ async function sfDone() {
  * prompt throws, as api() does. The body must be one that can be sent twice
  * (a File, a Blob or a string).
  */
-async function sfFetch(url, init) {
+async function sfFetch(url, init, session = pageRequest()) {
+  requireRequestSession(session);
+  if (!session.ownerId && init?.method && !['GET', 'HEAD'].includes(init.method)) {
+    const pending = bindAccountWrite(url, session);
+    if (pending) {
+      await pending;
+      requireRequestSession(session);
+      init.signal?.throwIfAborted();
+    }
+  }
   const res = await fetch(url, init);
   if (res.status !== 401) return res;
   const data = await res.clone().json().catch(() => ({}));
+  init?.signal?.throwIfAborted();
   if (data.secondFactor !== 'required' && data.secondFactor !== 'step-up') return res;
-  await askSecondFactor(data.secondFactor);
+  requireRequestSession(session);
+  await askSecondFactor(data.secondFactor, session.ownerId);
+  requireRequestSession(session);
+  init?.signal?.throwIfAborted();
   return pageHold(() => fetch(url, init));
 }
 /** A step-up download link (a folder's .tar.gz): at the public address it is fetched through sfFetch, so the second factor is asked instead of a page of raw JSON; elsewhere the link streams as before. */
 function sfLink(ev, el, fallbackName) {
   if (!appConfig.publicAddress) return true;
   ev.preventDefault();
-  void saveFromServer(el.getAttribute('href'), fallbackName);
+  void saveFromServer(el.getAttribute('href'), fallbackName, undefined, sheetSession?.lifetime.signal);
   return false;
 }
 /**
@@ -116,49 +205,56 @@ function sfLink(ev, el, fallbackName) {
 function sfOpen(ev, el, probe) {
   if (!appConfig.publicAddress) return true;
   ev.preventDefault();
+  const signal = sheetSession?.lifetime.signal;
   void (async () => {
-    try { await api(probe); } catch (e) { toast(e.message, 8000); return; }
+    try { await api(probe, { signal }); } catch (e) { if (!signal?.aborted) toast(e.message, 8000); return; }
+    if (signal?.aborted) return;
     const w = window.open(el.getAttribute('href'), '_blank');
     if (w) w.opener = null; else toast('The browser kept the new tab from opening — click the name again.', 8000);
   })();
   return false;
 }
 async function sfCancel() {
-  const kind = sfPending?.kind;
+  const session = pageRequest(), kind = sfPending?.kind;
   if ($('sfDlg').open) $('sfDlg').close();
   sfPending?.reject(Object.assign(new Error('The second factor was not given.'), { status: 401 })); // refused, as a 401 is: the request never went on
   pageReloadWhenQuiet();
   // At sign-in there is nothing to use without it: back to the sign-in screen, signed out.
   if (kind === 'required') {
     try { await fetch('/v1/logout', { method: 'POST' }); } catch { /* the screen is shown either way */ }
-    showLogin();
+    if (session.ok() && !sfPending) showLogin();
   }
 }
 async function sfSubmitCode() {
   const code = $('sfCode').value.trim();
-  if (!code) return;
+  const prompt = sfPending;
+  if (!code || !prompt?.ok()) return;
   $('sfErr').textContent = '';
   await withBusy($('sfCodeBtn'), async () => {
-    try { await api('/v1/second-factor/verify', { method: 'POST', body: { code } }); await sfDone(); }
-    catch (e) { $('sfErr').textContent = e.message; $('sfCode').select(); }
-  });
+    try { await api('/v1/second-factor/verify', { method: 'POST', body: { code }, requestSession: prompt }); await sfDone(prompt); }
+    catch (e) { if (prompt.ok()) { $('sfErr').textContent = e.message; $('sfCode').select(); } }
+  }, { current: prompt.ok });
 }
 async function sfUsePasskey() {
+  const prompt = sfPending;
+  if (!prompt?.ok()) return;
   $('sfErr').textContent = '';
   await withBusy($('sfPasskeyBtn'), async () => {
     try {
-      const o = await api('/v1/second-factor/challenge', { method: 'POST', body: {} });
-      const cred = await navigator.credentials.get({ publicKey: {
+      const o = await api('/v1/second-factor/challenge', { method: 'POST', body: {}, requestSession: prompt });
+      if (!prompt.ok()) return;
+      const cred = await navigator.credentials.get({ signal: prompt.signal, publicKey: {
         challenge: b64uToBuf(o.challenge), rpId: o.rpId, timeout: o.timeout, userVerification: o.userVerification,
         allowCredentials: o.allowCredentials.map((c) => ({ type: 'public-key', id: b64uToBuf(c.id) })),
       } });
-      await api('/v1/second-factor/verify', { method: 'POST', body: { passkey: {
+      if (!prompt.ok()) return;
+      await api('/v1/second-factor/verify', { method: 'POST', requestSession: prompt, body: { passkey: {
         id: bufToB64u(cred.rawId), clientDataJSON: bufToB64u(cred.response.clientDataJSON),
         authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature),
       } } });
-      await sfDone();
-    } catch (e) { $('sfErr').textContent = e.name === 'NotAllowedError' ? 'The passkey was not used. Try again, or type a code.' : e.message; }
-  });
+      await sfDone(prompt);
+    } catch (e) { if (prompt.ok()) $('sfErr').textContent = e.name === 'NotAllowedError' ? 'The passkey was not used. Try again, or type a code.' : e.message; }
+  }, { current: prompt.ok });
 }
 
 /**
@@ -193,12 +289,13 @@ function downloadBackupCodes() {
 
 /** Settings → You → Second factor. */
 let sfState = null;
-async function loadSecondFactor() {
+async function loadSecondFactor(request = openingRequest($('aiDlg'))) {
   const box = $('sfBox');
   if (!box) return;
   if ((appConfig.authMode ?? 'password') === 'password') { box.hidden = true; return; }
   let st;
-  try { st = await api('/v1/second-factor'); } catch { box.hidden = true; return; }
+  try { st = await api('/v1/second-factor', { requestSession: request }); } catch { if (request.ok()) box.hidden = true; return; }
+  if (!request.ok()) return;
   sfState = st;
   box.hidden = false;
   // At the public address with no second factor, a password change is refused (HB-0453): say so instead of offering the form.
@@ -230,26 +327,35 @@ async function loadSecondFactor() {
 }
 const sfProof = () => ($('sfPwRow').hidden ? {} : { current: $('sfCurPw').value });
 function sfFail(e) { $('sfBoxErr').textContent = e.message === 'The second factor was not given.' ? '' : e.message; if (/password/i.test(e.message)) $('sfCurPw').focus(); }
-async function sfAfterChange(r) {
+async function sfAfterChange(r, request) {
   $('sfCurPw').value = ''; $('sfBoxErr').textContent = '';
   if (r && r.backupCodes) {
     await showBackupCodes(r.backupCodes, r.ownerId);
   }
-  await loadSecondFactor();
+  if (request && !request.ok()) return;
+  await loadSecondFactor(request);
+  if (request && !request.ok()) return;
   if (!$('reachBox').hidden) void loadReach();
 }
 async function sfStartTotp(btn) {
+  const box = $('sfTotpBox');
+  const request = openingRequest($('aiDlg'), undefined, latest('output', box));
+  if (box.dataset.id) sfCloseTotp();
   $('sfBoxErr').textContent = '';
-  await withBusy(btn, async () => {
+  await request.busy(btn, async () => {
     try {
-      const r = await pageHold(() => api('/v1/second-factor/totp', { method: 'POST', body: sfProof() }));
+      const r = await pageHold(() => api('/v1/second-factor/totp', { requestSession: request, method: 'POST', body: sfProof() }));
+      if (!request.ok()) return;
+      request.secret($('sfTotpBox'), sfCloseTotp);
       $('sfTotpBox').hidden = false;
-      $('sfTotpBox').dataset.id = r.id;
+      box.dataset.id = r.id;
+      latest('requestPress', $('sfTotpConfirmBtn'));
+      $('sfTotpConfirmBtn').disabled = false;
       // The server's own SVG (the qrcode library's output): an image, never markup from a person.
       $('sfTotpQr').innerHTML = html`<img alt="QR code for your authenticator app" width="138" height="138" src="data:image/svg+xml;base64,${btoa(r.qr)}">`;
       $('sfTotpSecret').textContent = r.secret.match(/.{1,4}/g).join(' ');
       $('sfTotpCode').value = ''; $('sfTotpCode').focus();
-    } catch (e) { sfFail(e); }
+    } catch (e) { if (request.ok()) sfFail(e); }
   });
 }
 /** The "Add an authenticator app" box, shut, with its secret gone from the page. */
@@ -258,14 +364,25 @@ function sfCloseTotp() {
   $('sfTotpQr').innerHTML = ''; $('sfTotpSecret').textContent = ''; $('sfTotpCode').value = '';
   pageReloadWhenQuiet(); // one waiting for this setup (HB-0491)
 }
+// The server can commit enrolment before the browser learns that the session ended.
+function sfKeepIssuedCodes(result, request, signIn) {
+  if (signIn.ok() || !result?.backupCodes || !result.ownerId || result.ownerId !== request.ownerId) return;
+  if (pageSignedOut || result.ownerId === pagePerson) return showBackupCodes(result.backupCodes, result.ownerId);
+}
 async function sfConfirmTotp() {
-  await withBusy($('sfTotpConfirmBtn'), async () => {
+  const box = $('sfTotpBox'), id = box.dataset.id;
+  if (!id) return;
+  const signIn = latest.now('sessionEnd');
+  const request = openingRequest($('aiDlg'), box, latest.now('output', box));
+  await request.busy($('sfTotpConfirmBtn'), async () => {
     try {
-      const r = await pageHold(() => api('/v1/second-factor/totp/confirm', { method: 'POST', body: { id: $('sfTotpBox').dataset.id, code: $('sfTotpCode').value.trim() } }));
+      const r = await pageHold(() => api('/v1/second-factor/totp/confirm', { requestSession: request, method: 'POST', body: { id, code: $('sfTotpCode').value.trim() } }));
+      if (!request.ok()) return sfKeepIssuedCodes(r, request, signIn);
       sfCloseTotp();
       toast('Authenticator app added');
-      await sfAfterChange(r);
+      await sfAfterChange(r, request);
     } catch (e) {
+      if (!request.ok()) return;
       // 409: this setup is gone on the server (a factor removed or reset, or
       // another app started, in another tab). No code can finish it now (HB-0375).
       if (e.status === 409) sfCloseTotp();
@@ -274,27 +391,32 @@ async function sfConfirmTotp() {
   });
 }
 async function sfAddPasskey(btn) {
+  const signIn = latest.now('sessionEnd');
+  const request = openingRequest($('aiDlg'));
   btn.disabled = true; $('sfBoxErr').textContent = '';
   try {
     // Held while the passkey is being made, not while its codes are read: the open codes hold it then (HB-0491).
     const r = await pageHold(async () => {
-      const o = await api('/v1/second-factor/passkey/options', { method: 'POST', body: sfProof() });
-      const cred = await navigator.credentials.create({ publicKey: {
+      const o = await api('/v1/second-factor/passkey/options', { requestSession: request, method: 'POST', body: sfProof() });
+      if (!request.ok()) return;
+      const cred = await navigator.credentials.create({ signal: request.signal, publicKey: {
         challenge: b64uToBuf(o.challenge), rp: o.rp,
         user: { id: b64uToBuf(o.user.id), name: o.user.name, displayName: o.user.displayName },
         pubKeyCredParams: o.pubKeyCredParams, timeout: o.timeout, attestation: o.attestation,
         authenticatorSelection: o.authenticatorSelection,
         excludeCredentials: o.excludeCredentials.map((c) => ({ type: 'public-key', id: b64uToBuf(c.id) })),
       } });
+      if (!request.ok()) return;
       const label = (navigator.userAgentData?.platform || navigator.platform || 'Passkey').slice(0, 40);
-      return api('/v1/second-factor/passkey', { method: 'POST', body: {
+      return api('/v1/second-factor/passkey', { requestSession: request, method: 'POST', body: {
         label, clientDataJSON: bufToB64u(cred.response.clientDataJSON), attestationObject: bufToB64u(cred.response.attestationObject),
       } });
     });
+    if (!request.ok()) return sfKeepIssuedCodes(r, request, signIn);
     toast('Passkey added');
-    await sfAfterChange(r);
-  } catch (e) { sfFail(e.name === 'NotAllowedError' ? new Error('The passkey was not made (cancelled, or it timed out).') : e.name === 'InvalidStateError' ? new Error('This device already has a passkey for this Hatchabot.') : e); }
-  finally { btn.disabled = !sfState?.passkeyHere; }
+    await sfAfterChange(r, request);
+  } catch (e) { if (request.ok()) sfFail(e.name === 'NotAllowedError' ? new Error('The passkey was not made (cancelled, or it timed out).') : e.name === 'InvalidStateError' ? new Error('This device already has a passkey for this Hatchabot.') : e); }
+  finally { if (request.ok()) btn.disabled = !sfState?.passkeyHere; }
 }
 async function sfNewBackupCodes(btn) {
   if (!await askConfirm('Make new backup codes? The old ones stop working.', { yes: 'Make new codes', danger: true })) return;
@@ -457,16 +579,25 @@ async function reachSignOut(btn) {
 async function loadSecurityNotices() {
   const el = $('secNotice');
   if (!el || (appConfig.authMode ?? 'password') === 'password') return;
+  const read = latest('security-notices');
   let r;
-  try { r = await api('/v1/security/notices', { _afterSecondFactor: true }); } catch { return; }
-  const n = (r.notices || [])[0];
-  el.hidden = !n;
-  if (!n) return;
-  const aboutMe = !n.aboutOwner || !r.canSignOutOthers || !/sign .* out everywhere/.test(n.text);
-  el.innerHTML = html`<div>🔐 ${n.text}</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-    ${aboutMe ? html`<button ${onAction('click', 'signOutEverywhere')}>Sign out on every device</button>`
-      : html`<button data-owner="${n.aboutOwner}" data-who="" ${onAction('click', 'reachSignOut', [{ $: 'el' }])}>Sign them out everywhere</button>`}
-    <button data-id="${n.id}" ${onAction('click', 'dismissSecurityNotice', [{ $: 'el' }])}>It was expected</button></div>`;
+  try { r = await api('/v1/security/notices', { noRetry: true }); } catch { return; }
+  if (!read.ok()) return;
+  const notices = r.notices || [];
+  const report = notices.find(n => n.kind === 'owner-adoption');
+  const alert = notices.find(n => n.kind !== 'owner-adoption');
+  el.hidden = !report && !alert;
+  const aboutMe = alert && (!alert.aboutOwner || !r.canSignOutOthers || !/sign .* out everywhere/.test(alert.text));
+  el.innerHTML = html`${report && html`<div>${report.text}</div><button data-id="${report.id}" ${onAction('click', 'dismissSecurityNotice', [{ $: 'el' }])}>Dismiss</button>`}
+    ${alert && html`<div>🔐 ${alert.text}</div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+      ${aboutMe ? html`<button ${onAction('click', 'signOutEverywhere')}>Sign out on every device</button>`
+        : html`<button data-owner="${alert.aboutOwner}" data-who="" ${onAction('click', 'reachSignOut', [{ $: 'el' }])}>Sign them out everywhere</button>`}
+      <button data-id="${alert.id}" ${onAction('click', 'dismissSecurityNotice', [{ $: 'el' }])}>It was expected</button></div>`}`;
+}
+function clearSecurityNotice() {
+  latest('security-notices');
+  $('secNotice').hidden = true;
+  $('secNotice').replaceChildren();
 }
 async function dismissSecurityNotice(btn) {
   try { await api(`/v1/security/notices/${encodeURIComponent(btn.dataset.id)}/seen`, { method: 'POST', body: {} }); } catch { /* shown again next time */ }
@@ -477,6 +608,7 @@ async function dismissSecurityNotice(btn) {
 
 /** /v1/config. `publicAddress`: this page came in through the public listener (the server's isPublic,
  *  the same test its second factor goes by), not that a public address is set up. */
+function rememberAppUrl(appUrl) { appConfig = { ...appConfig, appUrl }; }
 let appConfig = { authMode: 'password' };
 
 async function loadConfig() {
@@ -519,6 +651,13 @@ async function loadConfig() {
   if (claim) { $('loginDlg').querySelector('h3').textContent = 'Set your password'; void loadClaim(claim); }
   applyClaudePlanPolicy();
   if (identity) loadGoogleButton();
+}
+
+async function startPageSession() {
+  const startup = pageRequest();
+  await loadConfig();
+  if (startup.ok() && appConfig.signInRequired) showLogin(true);
+  else if (!pageSignedOut) await refresh(true);
 }
 
 /**
@@ -698,14 +837,14 @@ function plainHttpFromAfar(loc = location) {
  * sign-in put the screen back over the page (HB-0951).
  */
 let loginOpening = null;
-function showLogin() {
+function showLogin(configLoaded = false) {
   pageSessionEnded();
   if ($('sfBlock')) $('sfBlock').hidden = true; // the next sign-in is judged afresh
   if (!$('loginDlg').open && !loginOpening) {
     $('loginErr').textContent = '';
     $('idVerify').hidden = true;
     $('loginPlainHttp').hidden = !plainHttpFromAfar();
-    loginOpening = loadConfig().then(() => {
+    loginOpening = (configLoaded ? Promise.resolve() : loadConfig()).then(() => {
       // Signed in meanwhile (another tab, or a read that found a session): no sign-in screen.
       if ($('loginDlg').open || !pageSignedOut) return;
       $('loginDlg').showModal();
@@ -762,6 +901,7 @@ async function loadClaim(code) {
 }
 
 async function acctClaimSubmit() {
+  const signIn = latest.now('sessionEnd');
   const code = new URLSearchParams(location.search).get('claim');
   // Signing in through to the end of pageSignedIn: a reload for another account waits (HB-0491).
   await pageSigningIn(() => withBusy($('claimBtn'), async () => {
@@ -772,7 +912,7 @@ async function acctClaimSubmit() {
       await rememberPassword(r.username, password);
       history.replaceState(null, '', location.pathname);   // the code is spent
       $('loginDlg').close(); $('claimPw').value = '';
-      await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: true }) : undefined); // the owner, arriving from a command-line setup
+      await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: signIn.ok() }) : undefined); // the owner, arriving from a command-line setup
     } catch (e) { $('loginErr').textContent = e.message; }
   }));
 }
@@ -806,6 +946,7 @@ async function acctSignIn() {
 /** First run: create account #1, which adopts anything a password-mode
  *  installation already owned. */
 async function acctBootstrap() {
+  const signIn = latest.now('sessionEnd');
   // Signing in through to the end of pageSignedIn: a reload for another account waits (HB-0491).
   await pageSigningIn(() => withBusy($('setupBtn'), async () => {
     const username = $('setupUser').value.trim(), password = $('setupPw').value; // as sent, also saved (HB-1133)
@@ -814,13 +955,13 @@ async function acctBootstrap() {
       await rememberPassword(username, password);
       $('loginDlg').close(); $('setupPw').value = '';
       if (r.adopted) toast(`Account created — it adopted ${r.adopted} existing record${r.adopted === 1 ? '' : 's'}.`);
-      await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, '', r.id, { here: true }) : undefined);
+      await loadConfig(); await pageSignedIn(r.recoveryCode ? () => showRecoveryCode(r.recoveryCode, [RECOVERY_LEDE, r.adoptionNotice].filter(Boolean).join(' '), r.id, { here: signIn.ok() }) : undefined);
     } catch (e) { $('loginErr').textContent = e.message; }
   }));
 }
 
 /** Accounts mode only: the roster (host owner) and your own password. */
-async function loadAccounts() {
+async function loadAccounts(request = openingRequest($('aiDlg'))) {
   // One shared password: offer the way out of it, and nothing else here.
   if ($('familyOn')) $('familyOn').hidden = (appConfig.authMode ?? 'password') !== 'password';
   // Google sign-in with local accounts beside it: the Google owner has no
@@ -830,8 +971,9 @@ async function loadAccounts() {
   const withGoogle = appConfig.authMode === 'identity' && appConfig.localAccounts;
   if (appConfig.authMode !== 'accounts' && !withGoogle) return;
   let me, meErr;
-  const readMe = async () => { try { me = await api('/v1/local-accounts/me'); } catch (e) { meErr = e; } };
+  const readMe = async () => { try { me = await api('/v1/local-accounts/me', { requestSession: request, identifyOwner: true }); } catch (e) { meErr = e; } };
   if (withGoogle) await readMe();
+  if (!request.ok()) return;
   // Only "no such account" (404) is the Google owner: a read that failed (the network, a 5xx) took a password
   // member for them, who then saw neither section (HB-1281).
   const googleOwner = withGoogle && !me && meErr?.status === 404;
@@ -840,6 +982,7 @@ async function loadAccounts() {
   else {
     $('acctSelf').hidden = false;
     if (!me && !withGoogle) await readMe();
+    if (!request.ok()) return;
     // Not read: their own section says so, and nobody else's accounts are listed for them.
     if (!me) { $('recoveryStatus').textContent = `Your account could not be read just now: ${meErr?.message ?? 'no answer'}. Open this again in a moment.`; $('acctAdmin').hidden = true; return; }
     renderRecoveryStatus(me.recoveryCodeCreatedAt);
@@ -847,7 +990,9 @@ async function loadAccounts() {
     $('acctAdmin').hidden = false;
   }
   try {
-    const rows = await api('/v1/local-accounts');
+    const rows = await api('/v1/local-accounts', { requestSession: request, identifyOwner: true });
+    if (!request.ok()) return;
+    request.secret($('acctList'), () => { $('acctList').textContent = ''; });
     $('acctAdmin').hidden = false;
     $('acctList').innerHTML = html`${rows.map(a => html`<div class="pair" style="gap:8px;align-items:center">
       <b>${a.username}</b>${a.hostOwner ? html` <span class="chip">host owner</span>` : ''}
@@ -859,7 +1004,7 @@ async function loadAccounts() {
           : a.hostOwner ? '' : html`<button ${onAction('click', 'sendResetLink', [`${a.id ?? ''}`, `${a.username ?? ''}`])} title="They choose a new password themselves; you never see it">Send a reset link</button>`}
         ${a.hostOwner ? '' : html`<button class="danger" ${onAction('click', 'removeAccount', [`${a.id ?? ''}`, `${a.username ?? ''}`])}>Remove</button>`}
       </span></div>`)}`;
-  } catch (e) { if (googleOwner) $('acctAdmin').hidden = true; else $('acctList').textContent = e.message; }
+  } catch (e) { if (!request.ok()) return; if (googleOwner) $('acctAdmin').hidden = true; else $('acctList').textContent = e.message; }
 }
 
 /**
@@ -867,48 +1012,56 @@ async function loadAccounts() {
  * restarts itself; this waits for it to come back and sends you to sign in.
  */
 async function turnOnFamilyAccounts(btn) {
+  const request = openingRequest($('aiDlg'));
   const username = $('famUser').value.trim(), password = $('famPw').value;
   $('famErr').textContent = '';
-  if (!await askConfirm(`Turn on family accounts, with you as "${username}"?\n\nEverything on this machine becomes yours. Hatchabot restarts once and you sign in with this username.\n\nThis can't be undone — a shared password again would put everyone's agents behind one person.`, { yes: 'Turn on', danger: true })) return;
+  if (!await askConfirm(`Turn on family accounts, with you as "${username}"?\n\nYour account takes over the fleet. Shared-owner CLI tokens end, and you can make a new one in Settings → Security. Open pairing windows for the shared owner close. Your chats keep working. Confirm any carried-over Telegram or Discord in Settings before it can receive reset links. Hatchabot restarts once and you sign in with this username.\n\nThis can't be undone — a shared password again would put everyone's agents behind one person.`, { yes: 'Turn on', danger: true, signal: request.signal }) || !request.ok()) return;
   try {
     await withBusy(btn, async () => {
-      const r = await api('/v1/auth/family-accounts', { method: 'POST', body: { username, password } });
+      const r = await api('/v1/auth/family-accounts', { requestSession: request, method: 'POST', body: { username, password } });
+      if (!request.ok()) return;
       // The recovery code first, shown once — the restart below reloads the page.
       if (r.recoveryCode) {
-        await showRecoveryCode(r.recoveryCode, 'Your recovery code. You own this machine, so nobody can send you a reset link: this code is how you get back in if you forget your password. Save it somewhere safe — it is shown only now.', r.ownerId, { here: true });
+        await showRecoveryCode(r.recoveryCode, ['Your recovery code lets you get back in if you forget your password. Save it somewhere safe — it is shown only now.', r.adoptionNotice].filter(Boolean).join(' '), r.ownerId, { here: true, conversion: request });
       }
+      if (!request.ok()) return;
       if (!r.restarting) {
-        $('famErr').innerHTML = html`Done — now restart Hatchabot (<code>./scripts/restart.sh</code>) and sign in as <b>${username}</b>.`;
+        $('famErr').innerHTML = html`Done — now restart Hatchabot (<code>./scripts/restart.sh</code>) and sign in as <b>${username}</b>. ${r.adoptionNotice || ''}`;
         return;
       }
       toast('Switching to family accounts — back in a few seconds.', 10000);
       // Wait for the restart, then land on the sign-in screen.
       for (let i = 0; i < 40; i++) {
         await sleep(1000);
-        try { const c = await fetch('/v1/config').then(x => x.json()); if (c.authMode === 'accounts') { location.reload(); return; } } catch {}
+        if (!request.ok()) return;
+        try { const c = await fetch('/v1/config').then(x => x.json()); if (request.ok() && c.authMode === 'accounts') { location.reload(); return; } } catch {}
       }
-      location.reload();
+      if (request.ok()) location.reload();
     }, { busy: 'Switching…', done: 'Turn on family accounts', on: 'failed' });
-  } catch (e) { $('famErr').textContent = e.message; }
+  } catch (e) { if (request.ok()) $('famErr').textContent = e.message; }
 }
 
 async function addAccount(btn) {
-  await withBusy(btn, async () => {
+  const request = openingRequest($('aiDlg'), undefined, latest('output', $('acctInviteOut')));
+  await request.busy(btn, async () => {
     try {
-      const r = await api('/v1/local-accounts', { method: 'POST', body: { username: $('acctNewUser').value.trim() } });
+      const r = await api('/v1/local-accounts', { requestSession: request, method: 'POST', body: { username: $('acctNewUser').value.trim() } });
+      if (!request.ok()) return;
       // The step everyone forgets: an account with no source can't do anything.
-      const sourceNote = $('acctShareSource').checked ? await shareSourceForInvite() : '';
+      const sourceNote = $('acctShareSource').checked ? await shareSourceForInvite(request) : '';
+      if (!request.ok()) return;
       $('acctNewUser').value = '';
       const url = (appConfig?.linkUrl || appConfig?.appUrl || location.origin).replace(/\/$/, '') + r.claimPath;
+      request.secret($('acctInviteOut'));
       $('acctInviteOut').style.display = '';
       $('acctInviteOut').textContent = url;
       $('acctInviteNote').textContent = sourceNote; // stays: the toast is gone in seconds
-      let said;
-      try { await navigator.clipboard.writeText(url); said = 'Invitation copied — send it to them. It expires in 48 hours.'; }
-      catch { said = 'Invitation ready — copy the link below.'; }
+      const copied = await request.copy(url);
+      if (!request.ok()) return;
+      const said = copied ? 'Invitation copied — send it to them. It expires in 48 hours.' : 'Invitation ready — copy the link below.';
       toast(sourceNote ? `${said} ${sourceNote}` : said, sourceNote ? 12000 : 7000);
-      await loadAccounts();
-    } catch (e) { toast(e.message); }
+      await loadAccounts(request);
+    } catch (e) { if (request.ok()) toast(e.message); }
   });
 }
 
@@ -917,26 +1070,34 @@ async function addAccount(btn) {
  * source. One already shared does that, so no second private source is opened
  * up (HB-0408). Says, in words, what was done or why nothing was.
  */
-async function shareSourceForInvite() {
-  try { profiles = await api('/v1/ai-profiles'); } catch { /* the list we have */ }
+async function shareSourceForInvite(request) {
+  const read = () => readProfiles(verifyListIdentity(request), request);
+  const rows = await read().catch(() => undefined);
+  if (!rows || !request.ok()) return 'No new source was shared because the source list could not be verified.';
   // Not a machine login shared before the server began refusing that: it never runs another account's agent.
-  const shared = (profiles || []).find(p => p.shared && p.credential !== 'machine-login');
+  const shared = rows.find(p => p.shared && p.credential !== 'machine-login');
   if (shared) return `They can use ${shared.name}, which is already shared; nothing more was shared.`;
-  const p = (profiles || []).find(x => x.mine !== false && x.credential !== 'machine-login');
+  const p = rows.find(x => x.mine !== false && x.credential !== 'machine-login');
   if (!p) return 'No AI source was shared: you have none that can be (a machine login is never shared this way), so they will need their own.';
   try {
-    await api(`/v1/ai-profiles/${p.id}`, { method: 'PATCH', body: { shared: true } });
+    await api(`/v1/ai-profiles/${p.id}`, { requestSession: request, method: 'PATCH', body: { shared: true } });
   } catch (e) { return `${p.name} could not be shared (${e.message}), so they have no AI source yet.`; }
-  try { profiles = await api('/v1/ai-profiles'); } catch { p.shared = true; }
-  if ($('aiList')?.childElementCount) renderAiList();
+  if (request.ok() && await read().catch(() => undefined) && request.ok() && $('aiList')?.childElementCount) renderAiList();
   return `${p.name} is now shared with everyone on this server, and they spend on it.`;
 }
 
 async function copyAccountInvite(path, expires) {
+  const request = openingRequest($('aiDlg'), $('acctList'), latest('output', $('acctInviteOut')));
   const url = (appConfig?.linkUrl || appConfig?.appUrl || location.origin).replace(/\/$/, '') + path;
   // Its real end: a one-time sign-in link replaces the 48-hour code with one good 15 minutes.
-  try { await navigator.clipboard.writeText(url); toast(`Invitation copied${expires ? ` — it expires ${new Date(expires).toLocaleString()}` : ''}.`, 7000); }
-  catch { toast(url, 12000); }
+  const copied = await request.copy(url);
+  if (!request.ok()) return;
+  if (copied) toast(`Invitation copied${expires ? ` — it expires ${new Date(expires).toLocaleString()}` : ''}.`, 7000);
+  else {
+    const out = $('acctInviteOut');
+    request.secret(out); out.textContent = url; out.style.display = '';
+    toast('Invitation ready below — select it and copy it.' + (expires ? ' It expires ' + new Date(expires).toLocaleString() + '.' : ''), 12000);
+  }
 }
 
 /**
@@ -946,20 +1107,24 @@ async function copyAccountInvite(path, expires) {
  * link renews an invitation that expired, for someone with no password yet.
  */
 async function sendResetLink(id, username, invitation = false) {
+  const request = openingRequest($('aiDlg'), undefined, latest('output', $('acctInviteOut')));
   const what = invitation ? 'New invitation' : 'Reset link';
   try {
-    const r = await api(`/v1/local-accounts/${id}/reset-link`, { method: 'POST', body: {} });
+    const r = await api(`/v1/local-accounts/${id}/reset-link`, { requestSession: request, method: 'POST', body: {} });
+    if (!request.ok()) return;
     const url = (appConfig?.linkUrl || appConfig?.appUrl || location.origin).replace(/\/$/, '') + r.claimPath;
+    request.secret($('acctInviteOut'));
     $('acctInviteOut').style.display = '';
     $('acctInviteOut').textContent = url;
     $('acctInviteNote').textContent = '';
     // The row first, not behind the clipboard: a copy the browser never answers (a tab without
     // focus, a question it put to the person) left the row saying "invitation expired" (HB-1694).
-    const listed = invitation ? loadAccounts().catch((e) => toast(e.message)) : undefined;
-    const copied = await copyText(url);
+    const listed = invitation ? loadAccounts(request) : undefined;
+    const copied = await request.copy(url);
+    if (!request.ok()) return;
     toast(`${what} ${copied ? 'copied' : 'ready below'} — send it to ${username}. It works once and expires in 48 hours.`, 9000);
     await listed;
-  } catch (e) { toast(e.message); }
+  } catch (e) { if (request.ok()) toast(e.message); }
 }
 
 async function removeAccount(id, username) {
@@ -1010,9 +1175,9 @@ function recoveryCodeClosed() {
 let recoveryResolve = null;
 /** The recovery dialog's own words (web/index.html, #recoveryLede): plain text, put back for a code shown with none of its own. */
 const RECOVERY_LEDE = $('recoveryLede').textContent;
-function showRecoveryCode(code, lede, ownerId, { here = false } = {}) {
-  if (!here && pageSignedOut) return pageSecretLater(ownerId, () => showRecoveryCode(code, lede, ownerId));
-  if (!here && pageSecretNotHere(ownerId)) return Promise.resolve();
+function showRecoveryCode(code, lede, ownerId, { here = false, conversion } = {}) {
+  if ($('loginDlg').open || (pageSignedOut && !here)) return pageSecretLater(ownerId, () => showRecoveryCode(code, lede, ownerId));
+  if (!conversion?.ok() && pageSecretNotHere(ownerId)) return Promise.resolve();
   $('recoveryCode').textContent = code;
   $('recoveryLede').innerHTML = html`${lede || RECOVERY_LEDE}`;
   $('recoverySaved').checked = false;
@@ -1032,13 +1197,18 @@ function downloadRecoveryCode() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 async function newRecoveryCode(btn) {
-  await withBusy(btn, async () => {
+  const request = openingRequest($('aiDlg'));
+  await request.busy(btn, async () => {
     try {
-      const r = await pageHold(() => api('/v1/local-accounts/me/recovery-code', { method: 'POST', body: { current: $('recCurPw').value } }));
+      const r = await pageHold(() => api('/v1/local-accounts/me/recovery-code', { requestSession: request, method: 'POST', body: { current: $('recCurPw').value } }));
+      if (!request.ok()) {
+        if (pageSignedOut && r.ownerId && r.ownerId === request.ownerId) await pageSecretLater(r.ownerId, () => showRecoveryCode(r.recoveryCode, '', r.ownerId));
+        return;
+      }
       $('recCurPw').value = '';
       showRecoveryCode(r.recoveryCode, '', r.ownerId);
       renderRecoveryStatus(new Date().toISOString());
-    } catch (e) { toast(e.message); }
+    } catch (e) { if (request.ok()) toast(e.message); }
   });
 }
 function renderRecoveryStatus(createdAt) {
@@ -1061,6 +1231,7 @@ function hideRecoverForm() {
   $('loginErr').textContent = '';
 }
 async function acctRecoverSubmit() {
+  const signIn = latest.now('sessionEnd');
   // Signing in through to the end of pageSignedIn: a reload for another account waits (HB-0491).
   await pageSigningIn(() => withBusy($('recBtn'), async () => {
     const password = $('recPw').value; // as sent, also saved (HB-1133)
@@ -1069,7 +1240,7 @@ async function acctRecoverSubmit() {
       await rememberPassword(r.username, password);
       $('loginDlg').close(); $('recPw').value = ''; $('recCode').value = ''; hideRecoverForm();
       await loadConfig();
-      await pageSignedIn(() => showRecoveryCode(r.recoveryCode, html`<b>You are back in.</b> Your old code is used up — this is your new one. Save it somewhere safe, away from this computer.`, r.ownerId, { here: true }));
+      await pageSignedIn(() => showRecoveryCode(r.recoveryCode, html`<b>You are back in.</b> Your old code is used up — this is your new one. Save it somewhere safe, away from this computer.`, r.ownerId, { here: signIn.ok() }));
     } catch (e) { $('loginErr').textContent = e.message; }
   }));
 }
@@ -1125,29 +1296,43 @@ function paintMachineOwnerOnly() {
  */
 let pagePerson = null, pagePersonAway = false, pageCleared = false, pageSignedOut = false;
 function pageSessionEnded() {
+  latest('sessionEnd');
+  clearSecurityNotice();
+  latest('pageSession');
+  setRequestOwner(null);
   sfDrop(); // a request waiting on a prompt for this session is not sent under the next one
-  sharingForget();
-  bpClose(); // pictures and unsent sign-in text must not remain under the sign-in screen
-  v2VoiceForget();
-  v2SkillsForget();
-  if ($('consoleDlg').open) closeConsole(); // voice input and console sessions end with this sign-in
+  runPageHooks('accountLeaving', false);
+  runPageHooks('accountDialogsClosing', false);
   pageSignedOut = true;
   pagePersonAway = true; pageCleared = false;
   window.__sfEnrolShown = false; // whoever comes next is taken to add a factor if they need one
   latest('account'); // a read begun in that session does not say who comes next
   pageSecretsPutAway();
-  webChatPutAway();
+  runPageHooks('sessionEnded');
 }
-function pagePersonIs(ownerId) {
+function pagePersonIs(ownerId, readingFleet = false) {
   if (!ownerId) return;
   const another = pagePerson ? pagePerson !== ownerId : pagePersonAway;
   const changed = !!pagePerson && pagePerson !== ownerId; // this page showed someone else (not: it never knew who)
+  const first = !pagePerson;
+  if (first) latest('firstPageIdentity');
+  if (another || pagePersonAway) latest('pageSession');
   pagePerson = ownerId; pagePersonAway = false; pageSignedOut = false; // a read that works: signed in (here, or in another tab)
-  if (sfPending?.for && sfPending.for !== ownerId) sfDrop(); // raised for someone else
+  setRequestOwner(ownerId);
+  if (first || pageCleared) {
+    for (const [dlg, whose] of pageSecretOwner) {
+      if (dlg.open && whose && whose !== ownerId) {
+        if (dlg === $('backupDlg')) closeBackupCodes(); else closeRecoveryCode();
+      }
+    }
+  }
+  if (sfPending && (!sfPending.ok() || (sfPending.for && sfPending.for !== ownerId))) sfDrop(); // raised for someone else
   const cleared = pageCleared; pageCleared = false;
   if (another) {
-    webChatForget();
+    if (changed && !cleared) { window.__sfEnrolShown = false; $('sfBlock').hidden = true; }
     if (!cleared) pageClearLast(ownerId);
+    else clearSecurityNotice();
+    runPageHooks('accountChanged', changed && !readingFleet);
   }
   pageSecretsBack(ownerId);
   if (changed) { pageReloadWanted = true; pageReloadWhenQuiet(); }
@@ -1211,7 +1396,15 @@ function pageSecretLater(whose, show) {
   if (!$('loginDlg').open && !pageSignIns) loadMyAccount().catch(() => {});
   return waiting;
 }
+async function copyPageCode(dialogId, codeId, fallback) {
+  const dialog = $(dialogId);
+  if (!dialog.open) return;
+  const request = openingRequest(dialog);
+  const copied = await request.copy($(codeId).textContent);
+  if (request.ok()) toast(copied ? 'Copied' : fallback);
+}
 function pageSecretShown(dlg, ownerId) {
+  renewDialogOpening(dlg);
   pageSecretOwner.set(dlg, ownerId || '');
 }
 function pageSecretsPutAway() {
@@ -1236,35 +1429,22 @@ function pageSecretsBack(ownerId) {
 }
 /** `next`: who has just been read, whose own one-time secret on the screen stays. */
 function pageClearLast(next = '') {
-  sharingForget();
-  v2VoiceForget();
-  v2SkillsForget();
-  v2Close();
-  bpClose();
-  if ($('consoleDlg').open) closeConsole();
-  consoleTabs = [];
-  pairingsDrop(); // who knocked on the last person's agents, with their names and the buttons to let them in
+  clearSecurityNotice();
+  runPageHooks('accountLeaving', true);
+  runPageHooks('accountDialogsClosing', true);
   const theirs = (dlg) => !!next && dlg.open && pageSecretOwner.get(dlg) === next;
   if ($('backupDlg').open && !theirs($('backupDlg'))) closeBackupCodes(); // off the page too, and what waits on them goes on
   sfCloseTotp(); $('sfCurPw').value = ''; // Access is drawn again for whoever comes next: not a setup or a password of the last person's
   const keep = [$('backupDlg'), $('recoveryDlg')].filter(theirs).map((d) => `:not(#${d.id})`).join('');
   document.querySelectorAll(`dialog[open]:not(#loginDlg):not(#sfDlg)${keep}`).forEach((d) => d.close());
   recoveryCodeClosed(); // its code off the page, and what waits on it goes on, now (unless it is theirs, and open)
-  aiRowsDrawn = {}; moveSourceState = null; applyModelState = null; migrateState = null;
-  reportCur = null; latest('report'); reportLoading = null; // a draft still loading does not paint
-  $('reportDrafts').replaceChildren();
-  for (const id of ['reportTitle', 'reportWhat', 'reportRTitle', 'reportBody']) $(id).value = '';
   // What the last person typed and did not save: every password box (keys, tokens, client secrets, current passwords),
   // every free-text box and form, back to what the page drew. Not the sign-in or the prompt, which are this person's (HB-0498, HB-0491).
   for (const el of document.querySelectorAll('input, textarea')) {
     if (el.closest('#loginDlg, #sfDlg') || /^(checkbox|radio|hidden|button|submit|reset|file|range|color)$/i.test(el.type)) continue;
     el.value = el.type === 'password' ? '' : el.defaultValue;
   }
-  // The setup guide's menus too, back to what it drew, and what it said to the last person (its error lines), which a
-  // redraw with the same steps kept until the reload (HB-1305): drawn fresh at its next paint, with nothing of theirs carried.
-  for (const el of $('setup').querySelectorAll('select')) el.value = ([...el.options].find((o) => o.defaultSelected) ?? el.options[0])?.value ?? '';
-  for (const el of $('setup').querySelectorAll('.err')) el.textContent = '';
-  setupDrawn = null;
+  runPageHooks('accountFormsCleared');
 }
 /**
  * A sign-in landed. Who it is comes first, so nothing of another account's is drawn for them, and what the path shows next is not closed.
@@ -1272,12 +1452,13 @@ function pageClearLast(next = '') {
  */
 async function pageSignedIn(show) {
   try {
-    await loadMyAccount();
+    await loadMyAccount(undefined, true);
     // Not told who: no second factor yet (Access is open for them to add one), or the read failed. What was open for the last person goes now,
     // because the read that later succeeds must not close what this one has opened by then: their backup codes, a recovery code. Drafts wait for that read.
     if (pagePersonAway && !pageCleared) {
       pageClearLast();
       pageCleared = true;
+      runPageHooks('fleetDrawing', false); // The old tiles leave even if the next fleet read also fails.
       if (window.__sfEnrolShown && !$('aiDlg').open) void openAiDlg('access'); // drawn for them, not what the last person left
     }
     await refresh(true);
@@ -1285,14 +1466,19 @@ async function pageSignedIn(show) {
     show?.(); // before the sign-in ends (pageSignInEnded): a reload waits for it
   }
 }
-async function loadMyAccount() {
-  const read = latest('account');
+async function loadMyAccount(current = () => true, readingFleet = false, listSession) {
+  const read = latest('account'), session = pageRequest(() => read.ok() && current());
   try {
-    const account = await api('/v1/account');
-    if (!read.ok()) return;
+    const account = await api('/v1/account', { requestSession: session });
+    if (!session.ok()) {
+      // A later cheap poll can own the account display without reading either metadata list.
+      // Its predecessor's answer still verifies its lists if this is the same session.
+      if (listSession?.ok() && account.ownerId === pagePerson && !pagePersonAway) return account;
+      return;
+    }
     myAccount = account;
-    pagePersonIs(myAccount.ownerId);
-  } catch { if (!read.ok()) return; myAccount = {}; }
+    pagePersonIs(myAccount.ownerId, readingFleet);
+  } catch { if (!session.ok()) return; myAccount = {}; }
   paintMachineOwnerOnly();
   loadRebuildPolicy(); // the cards' wording depends on it
   const el = $('tgLinkStatus');
@@ -1307,6 +1493,26 @@ async function loadMyAccount() {
        <button class="hbtn" ${onAction('click', 'unlinkDiscord')}>Unlink</button>`
     : `Not linked — send one of your agents a direct message on Discord and choose <b>That's me</b> on the request card.
        Linked, every Discord bot you attach admits you without pairing again.`;
+  if (el && !myAccount.telegramUserId && myAccount.telegramRecoveryId) {
+    el.innerHTML = html`Your linked seat uses Telegram ID <code class="pii">${myAccount.telegramRecoveryId}</code> for password resets.
+      <button class="hbtn" ${onAction('click', 'unlinkTelegram')}>Unlink</button>`;
+  }
+  for (const d of myAccount.pendingRecovery || []) {
+    const label = d.kind === 'telegram' ? 'Telegram' : 'Discord';
+    const status = d.kind === 'telegram' ? el : dc;
+    if (status) status.innerHTML = html`Your chats still work. Confirm ${label} ID <code class="pii">${d.id}</code> to receive password reset links here.
+      <button class="hbtn" ${onAction('click', 'confirmRecoveryDestination', [myAccount.ownerId, d.kind, d.id])}>This is my ${label}</button>
+      <button class="hbtn" ${d.kind === 'telegram' ? onAction('click', 'unlinkTelegram') : onAction('click', 'unlinkDiscord')}>Unlink</button>`;
+  }
+  return myAccount;
+}
+
+async function confirmRecoveryDestination(owner, kind, id) {
+  try {
+    await api('/v1/account/recovery-destination', { method: 'PATCH', body: { owner, kind, id } });
+    toast('Recovery destination confirmed.');
+  } catch (e) { toast(e.message); }
+  await loadMyAccount();
 }
 
 async function unlinkDiscord() {
@@ -1326,3 +1532,20 @@ async function unlinkTelegram() {
     loadMyAccount();
   } catch (e) { toast(e.message); }
 }
+
+registerPageHooks('signin', {
+  beforeWrite: bindAccountWrite, apiFailure: signInFailure,
+  fleetMetaRefresh() { void loadSecurityNotices(); },
+});
+
+registerActions({
+  copyPageCode,
+  acctBootstrap, acctClaimSubmit, acctRecoverSubmit, acctSignIn, addAccount, changeMyPassword,
+  closeBackupCodes, closeRecoveryCode, confirmRecoveryDestination, copyAccountInvite,
+  dismissSecurityNotice, doLogin, downloadBackupCodes, downloadRecoveryCode, forgotPassword,
+  hideRecoverForm, idResendVerification, idSignIn, idSignUp, loadReach, newRecoveryCode, reachSetGuests,
+  reachSetInvitedOnly, reachSignOut, reachToggleLog, reachTurnOff, reachTurnOn, removeAccount,
+  sendResetLink, sfAddPasskey, sfCancel, sfConfirmTotp, sfLink, sfNewBackupCodes, sfOpen, sfRemove,
+  sfStartTotp, sfSubmitCode, sfUsePasskey, showRecoverForm, signOut, signOutEverywhere,
+  turnOnFamilyAccounts, unlinkDiscord, unlinkTelegram,
+});

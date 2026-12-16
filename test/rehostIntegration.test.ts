@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { registerInstallSignIn } from '../src/api/routes.js';
 import { testWorld } from './helpers/testWorld.js';
@@ -24,7 +24,7 @@ const openServers: FastifyInstance[] = [];
 afterAll(async () => { for (const f of openServers) await f.close(); });
 
 /** A destination server with real routes + real bearer auth, listening on 127.0.0.1. */
-async function destination() {
+async function destination(listen = true) {
   const { store, secrets, provider, f, register } = testWorld();
   store.insertHost({ id: 'hB', ownerId: 'owner-b', kind: 'local', provider: 'mock', name: 'dest', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'pB', ownerId: 'owner-b', name: 'B-AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/pB', createdAt: 'now' });
@@ -33,14 +33,16 @@ async function destination() {
   const signIn = await registerInstallSignIn(f, {
     password: 'dest-password',
     secret: Buffer.alloc(32, 7), // session-cookie HMAC key; any 32 bytes for tests
-    cliTokenOwner: (token) => store.ownerForCliToken(token),
+    cliToken: (token) => store.resolveCliToken(token),
   });
+  const requests: string[] = [];
+  f.addHook('onRequest', async req => { requests.push(req.url); });
   await register({ ...signIn, channel: channelStub as never });
-  await f.listen({ port: 0, host: '127.0.0.1' });
+  if (listen) await f.listen({ port: 0, host: '127.0.0.1' });
   openServers.push(f);
-  const addr = f.server.address() as { port: number };
+  const addr = f.server.address() as { port: number } | null;
   const { token } = store.createCliToken('owner-b', 'peer');
-  return { store, provider, url: `http://127.0.0.1:${addr.port}`, token };
+  return { store, provider, f, requests, url: `http://127.0.0.1:${addr?.port ?? 0}`, token };
 }
 
 /** A source world with one RUNNING agent, wired to trust the destination. */
@@ -63,7 +65,7 @@ async function source(dest: { url: string; token: string }) {
   store.setAgentState('a1', 'RUNNING');
   provider.stateStore.set(runtimeRef, Buffer.from('the-volume'));
   const peer = { id: 'p1', ownerId: 'o', name: 'Desktop', url: dest.url, secretRef: 'peer/tok', createdAt: 'now' };
-  const deps = { store, operations: quietOperations(store), secrets, provider, channel: channelStub as never, sleep: async () => {} };
+  const deps = { afterStart: () => {}, store, operations: quietOperations(store), secrets, provider, channel: channelStub as never, sleep: async () => {} };
   return { store, provider, deps, peer };
 }
 
@@ -161,18 +163,28 @@ describe('rehost over real HTTP', () => {
     expect(dest.store.getDerivedImage('media')?.status).toBe('READY');
   });
 
-  it("won't build for a token that isn't the destination owner's: refused, source back RUNNING", async () => {
-    const dest = await destination();
+  it.each(['HTTP', 'injection'])("won't build for a token that isn't the destination owner's (%s): refuses before stopping or restoring", async transport => {
+    const dest = await destination(transport === 'HTTP');
     dest.provider.publishedBases.add('hatchabot-runtime:2026.7.1-2');
     dest.store.insertAIProfile({ id: 'pC', ownerId: 'guest', name: 'C-AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/pB', createdAt: 'now', shared: true } as never);
     const { token } = dest.store.createCliToken('guest', 'peer');
     const src = await source({ url: dest.url, token });
     pinDerived(src);
 
-    await expect(migrateAgent(src.deps as never, 'a1', src.peer as never))
-      .rejects.toThrow(/won't build it for this move .*--drop-pin/s);
+    const stop = vi.spyOn(src.provider, 'stop');
+    const deps = { ...src.deps, ...(transport === 'injection' && {
+      peerFetch: async (url: string, init: RequestInit) => {
+        const r = await dest.f.inject({ method: 'POST', url: new URL(url).pathname,
+          headers: Object.fromEntries(new Headers(init.headers)), payload: init.body as string });
+        return new Response(r.body, { status: r.statusCode });
+      },
+    }) };
+    await expect(migrateAgent(deps as never, 'a1', src.peer as never))
+      .rejects.toThrow(/Desktop.*won't build it for this move .*--drop-pin.*import it there as its owner/s);
+    expect(stop).not.toHaveBeenCalled();
+    expect(dest.requests).toEqual(['/v1/agents/preflight']);
     expect(dest.provider.built).toEqual([]);
-    expect(src.store.getAgent('a1')!.state).toBe('RUNNING'); // undone
+    expect(src.store.getAgent('a1')!.state).toBe('RUNNING');
     expect(src.store.getAgent('a1')!.migratedTo).toBeUndefined();
   });
 
@@ -198,7 +210,11 @@ describe('rehost over real HTTP', () => {
 
 describe('versionBehind (image-skew guard)', () => {
   it('compares dotted versions numerically, not lexicographically', () => {
+    expect(versionBehind('2026.9.8', 'v2026.7.1')).toBe(false);
+    expect(versionBehind('2026.7.1', 'v2026.7.1')).toBe(false);
+    expect(versionBehind('v2026.7.1', '2026.9.8')).toBe(true);
     expect(versionBehind('2026.7.1-2', '2026.10.0')).toBe(true);  // the string-compare trap
+    expect(versionBehind('2026.8.0-9007199254740992', '2026.8.0-9007199254740993')).toBe(true);
     expect(versionBehind('2026.10.0', '2026.7.1-2')).toBe(false);
     expect(versionBehind('2026.7.1-2', '2026.7.1-2')).toBe(false); // equal is fine
     expect(versionBehind('2026.7.1', '2026.7.1-2')).toBe(true);    // build suffix counts

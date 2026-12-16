@@ -1,3 +1,4 @@
+import { retireChatSecrets } from '../../store/chatSecrets.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Store } from '../../store/store.js';
 import type { Agent } from '../../domain/types.js';
@@ -8,7 +9,7 @@ import { whileBusy } from '../coordination/busy.js';
 import { canTransition } from '../../domain/stateMachine.js';
 import { beginOperation, handleFor, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { dropAppPending } from '../apps/appPending.js';
-import { botMayAnswerElsewhere } from '../coordination/dockerHold.js';
+import { botMayAnswerElsewhere, copyElsewhere, type OthersElsewhere } from '../coordination/dockerHold.js';
 
 /**
  * Archive: a STOPPED agent that has handed its Telegram bot back.
@@ -39,12 +40,20 @@ export interface ArchiveDeps {
   /** Who asked, for the operation's record. */
   requestedBy?: string;
   /**
-   * Its Discord and Slack bots: parked and their people told (the channels
-   * service's parkArchivedChannels, botChanges.ts). Part of the archive's finish, so a restart that
-   * cut it off parks them too — done by the route alone, they stayed on the
-   * agent for good (audit #093). Safe to run twice.
+   * Its Discord and Slack bots: parked for its restore and their people told;
+   * kept for its restore alone, nobody told, while a downloaded copy or its
+   * other Docker may answer on them (`elsewhere`, recorded with the stop;
+   * HB-1766) (the channels service's parkArchivedChannels, botChanges.ts).
+   * Part of the archive's finish, so a restart that cut it off parks them
+   * too — done by the route alone, they stayed on the agent for good (audit
+   * #093). Safe to run twice.
    */
-  parkOtherChannels?: (agent: Agent) => Promise<void>;
+  parkOtherChannels?: (agent: Agent, elsewhere?: OthersElsewhere) => Promise<void>;
+  /**
+   * What follows a start (the after-start's startHooksFor), for an agent an
+   * archive a restart cut off started again as it undid it (HB-1756). Never throws.
+   */
+  afterStart?: (agentId: string) => void;
 }
 
 export class ArchiveError extends Error {
@@ -63,17 +72,20 @@ export class ArchiveError extends Error {
  * both freed a pool bot, and archive parked a pasted one, so the next agent
  * here polled the same bot as the copy (audit #099).
  */
-export async function leaveBotToCopy(channel: ArchiveDeps['channel'], accountId: string, agentId: string, log: (event: string, detail: Record<string, unknown>) => void): Promise<void> {
-  if (!channel.pool.owns(accountId)) { await channel.release(accountId, { reason: 'moved', agentId }); return; }
+export async function leaveBotToCopy(channel: ArchiveDeps['channel'], accountId: string, agentId: string, log: (event: string, detail: Record<string, unknown>) => void, rowSecretRef?: string): Promise<void> {
+  if (!channel.pool.owns(accountId)) { await channel.release(accountId, { reason: 'moved', agentId, rowSecretRef }); return; }
+  const said = (err: unknown) => String(err instanceof Error ? err.message : err).slice(0, 200);
+  // An unnamed lease can be marked immediately. While the channel still names
+  // this bot, finishArchive or Delete marks a failed retirement in the same
+  // transaction that detaches the channel.
+  let unmarked: string | undefined;
+  try { channel.pool.markLeftToCopy(accountId, agentId); } catch (err) { unmarked = said(err); }
   // Taken out while still this agent's, in one statement (a release first freed
   // it for a lease to take before the remove, HB-0065); left leased (a slot
   // used up) rather than freed when it cannot be.
   try { await channel.pool.removeFromPool(accountId, { leasedTo: agentId }); }
-  catch (err) { log('bot.retire_failed', { agentId, accountId, error: String(err instanceof Error ? err.message : err).slice(0, 200) }); }
+  catch (err) { log('bot.retire_failed', { agentId, accountId, error: said(err), ...(unmarked ? { unmarked } : {}) }); }
 }
-
-/** A copy was downloaded while it stood stopped: its bot may be answering there. */
-export const copyElsewhere = (agent: { exportedAt?: string; state: string }): boolean => !!agent.exportedAt && agent.state !== 'RUNNING';
 
 /**
  * Where the agent's Telegram bot went, so the page says what happened rather
@@ -123,13 +135,16 @@ export async function archiveAgent(deps: ArchiveDeps, agentId: string): Promise<
       // Held while this machine's Docker had none of its agents (HB-1733):
       // its container on the Docker that has its volume may still poll the
       // bot, so it is left as to a copy (review 1 #5).
-      const heldElsewhere = !!row && !agent.migratedTo && botMayAnswerElsewhere(store, agentId);
+      const held = botMayAnswerElsewhere(store, agentId);
+      const heldElsewhere = !!row && !agent.migratedTo && held;
       const toCopy = !!row && !agent.migratedTo && (copyElsewhere(agent) || heldElsewhere);
-      op.step('stopped', toCopy ? { leaveToCopy: true } : undefined);
+      // Its Discord and Slack bots' way too, with or without a Telegram bot.
+      const othersElsewhere: OthersElsewhere = copyElsewhere(agent) ? 'a copy was downloaded' : held ? 'held' : false;
+      op.step('stopped', { ...(toCopy ? { leaveToCopy: true } : {}), othersElsewhere });
 
       if (row && toCopy) {
         log('bot.not_parked', heldElsewhere ? { agentId, why: 'held' } : { agentId, why: 'a copy was downloaded', exportedAt: agent.exportedAt });
-        await leaveBotToCopy(channel, row.accountId, agentId, log);
+        await leaveBotToCopy(channel, row.accountId, agentId, log, row.secretRef);
         bot = { username: row.accountId, outcome: heldElsewhere ? 'left-to-other-docker' : 'left-to-copy' };
       } else if (row && !agent.migratedTo) {
         bot = { username: row.accountId, outcome: 'pool' };
@@ -139,7 +154,7 @@ export async function archiveAgent(deps: ArchiveDeps, agentId: string): Promise<
         // next lease.
         if (!channel.pool.owns(row.accountId)) {
           try {
-            await channel.pool.addToPool(row.accountId, await secrets.get(row.secretRef), agent.ownerId);
+            await channel.pool.addToPool(row.accountId, await secrets.get(row.secretRef), agent.ownerId, { handoff: { agentId: agent.id, secretRef: row.secretRef } });
           } catch (err) {
             rethrowIfCrash(err);
             // Recycling is the bonus, not the job. An agent that can't be parked
@@ -150,7 +165,7 @@ export async function archiveAgent(deps: ArchiveDeps, agentId: string): Promise<
         }
         // agentId explicitly: a token parked a line ago has no lease to read, and
         // its members would otherwise get no goodbye at all.
-        await channel.release(row.accountId, { reason: 'archived', agentId });
+        await channel.release(row.accountId, { reason: 'archived', agentId, rowSecretRef: row.secretRef });
       }
       op.step('bot-released');
       await finishArchive(deps, op, agentId);
@@ -177,13 +192,14 @@ async function finishArchive(deps: ArchiveDeps, op: OpHandle, agentId: string): 
   if (!agent) return;
   const row = store.getChannelForAgent(agentId);
   if (row && !agent.migratedTo) {
-    // An imported agent's token lives outside the username-keyed space that
-    // release() scrubs.
-    if (row.secretRef.startsWith('channel/')) await secrets.delete(row.secretRef).catch(() => {});
-    store.deleteChannelForAgent(agentId);
+    retireChatSecrets(store.rawDb(), secrets, () => {
+      store.deleteChannelForAgent(agentId);
+      if (op.get().params.leaveToCopy && channel.pool.owns(row.accountId)) channel.pool.markLeftToCopy(row.accountId, agentId);
+      return [row.secretRef];
+    });
   }
 
-  if (!agent.migratedTo) await deps.parkOtherChannels?.(agent);
+  if (!agent.migratedTo) await deps.parkOtherChannels?.(agent, (op.get().params as { othersElsewhere?: OthersElsewhere }).othersElsewhere);
 
   // Any outstanding invite points at a bot this agent no longer has. Let them
   // go rather than mint a membership with nowhere to talk.
@@ -221,7 +237,7 @@ async function finishArchive(deps: ArchiveDeps, op: OpHandle, agentId: string): 
  * left stopped. Otherwise nothing was given up: undone, and started again if
  * it ran.
  */
-export async function resumeArchive(deps: ArchiveDeps, opId: string): Promise<void> {
+export async function resumeArchive(deps: ArchiveDeps & Required<Pick<ArchiveDeps, 'afterStart'>>, opId: string): Promise<void> {
   const op = handleFor(deps.operations, opId);
   const row = op.get();
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
@@ -255,14 +271,17 @@ export async function resumeArchive(deps: ArchiveDeps, opId: string): Promise<vo
         return;
       }
     }
-    if (toCopy && p.accountId && deps.store.getChannelForAgent(agent.id)) await leaveBotToCopy(deps.channel, p.accountId, agent.id, deps.log);
+    const row = deps.store.getChannelForAgent(agent.id);
+    if (toCopy && p.accountId && row?.accountId === p.accountId) await leaveBotToCopy(deps.channel, p.accountId, agent.id, deps.log, row.secretRef);
     await finishArchive(deps, op, agent.id);
     return;
   }
-  if (p.wasRunning && agent.runtimeRef) {
-    await deps.provider.start(agent.runtimeRef);
+  const started = !!(p.wasRunning && agent.runtimeRef);
+  if (started) {
+    await deps.provider.start(agent.runtimeRef!);
     if (deps.store.getAgent(agent.id)?.state !== 'RUNNING') deps.store.setAgentState(agent.id, 'RUNNING');
   }
   deps.log('archive.undone', { agentId: agent.id });
   op.rolledBack('The archive was interrupted by a restart before its bot was given back — it was left as it was.');
+  if (started) deps.afterStart(agent.id);
 }

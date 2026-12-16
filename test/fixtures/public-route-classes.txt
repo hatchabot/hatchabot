@@ -1,6 +1,7 @@
 # The class of every route at the public address (src/api/publicRoutes.ts), a line each: class, method, route.
 # test/publicRoutes.test.ts holds the app to it. A new route fails there until its line is here: choose its class
 # (docs/public-access.md), and where a group's pattern gave it one, check that it is the one meant (HB-1689).
+never DELETE /v1/moves/:id
 never DELETE /v1/peers/:id
 never GET /app-qr.svg
 never GET /v1/connections/google/callback
@@ -320,6 +321,7 @@ step-up GET /v1/public-access/qr.svg
 step-up GET /v1/runner-setup
 step-up GET /v1/search-key/reveal
 step-up GET /v1/security/log
+step-up PATCH /v1/account/recovery-destination
 step-up PATCH /v1/agents/:id/channels/:kind
 step-up PATCH /v1/agents/:id/data-sources/:dsId
 step-up PATCH /v1/ai-profiles/:id

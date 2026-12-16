@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { runnerImageDocker } from '../../providers/imageCopy.js';
 import { APT_PACKAGE_NAME, recipeDockerfile } from './imageRecipe.js';
 import { BUILD_INPUTS_LABEL, inputsDiffer, parseBuildInputs } from './buildInputs.js';
-import { coalescer } from '../../util/queues.js';
+import { coalescer, keyedLock } from '../../util/queues.js';
 
 const execFileP = promisify(execFile);
 
@@ -283,11 +283,9 @@ export async function ensureSshConfigBlock(endpoint: string, p: RunnerPaths = {}
   const parsed = parseSshEndpoint(endpoint);
   if (!parsed) return; // tcp:// endpoints have no ssh side
   // One rewrite at a time: two runners added at once each wrote the file from the same read.
-  const run = configWrites.then(() => writeSshConfigBlock(parsed.host, sshDir(p)));
-  configWrites = run.catch(() => {});
-  return run;
+  return configWrites.run('config', () => writeSshConfigBlock(parsed.host, sshDir(p)));
 }
-let configWrites: Promise<void> = Promise.resolve();
+const configWrites = keyedLock();
 
 async function writeSshConfigBlock(host: string, dir: string): Promise<void> {
   const cfg = join(dir, 'config');

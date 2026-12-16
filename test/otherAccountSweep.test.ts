@@ -99,6 +99,10 @@ async function world({ withPanel = false, withOtherResources = false } = {}) {
   store.setAgentState(AGENT, 'RUNNING');
   // One of each thing an id can name, the owner's: a route by that id then answers its owner, and is seen to refuse anyone else.
   const at = new Date().toISOString();
+  const move = 'move-account-sweep';
+  const lease = store.moveReceipts.insertMoveReceipt({ id: move, ownerId: OWNER, bootId: 'fixture-boot' });
+  if (lease === 'closed') throw new Error('Expected a fresh move');
+  store.moveReceipts.finishMoveLease(lease, null, false, 'failed');
   store.upsertAgentClass({ id: 'class-1', ownerId: OWNER, name: `Class-${MARK}` });
   const todo = store.addAgentTodo(OWNER, `Todo-${MARK}`).id;
   const cli = store.createCliToken(OWNER, `cli-${MARK}`).id;
@@ -128,7 +132,7 @@ async function world({ withPanel = false, withOtherResources = false } = {}) {
   store.insertChannel({ id: 'channel-1', agentId: AGENT, kind: 'telegram', accountId: `kitchen_${MARK}_bot`, secretRef: 'tg/1', deepLink: `https://t.me/kitchen_${MARK}_bot`, createdAt: at });
   await secrets.put('tg/1', 'a-made-up-bot-token');
   store.rawDb().prepare(`UPDATE agents SET gateway_port = ?, gateway_token = ? WHERE id = ?`).run(gatewayPort(), 'a-made-up-gateway-token', AGENT);
-  store.putMgmtProposal({ id: 'proposal-1', ownerId: OWNER, status: 'pending', createdAtMs: Date.now(), expiresAtMs: Date.now() + 3_600_000 });
+  store.mgmtCards.putMgmtProposal({ id: 'proposal-1', ownerId: OWNER, status: 'pending', createdAtMs: Date.now(), expiresAtMs: Date.now() + 3_600_000 });
   for (const kind of ['discord', 'slack'] as const) {
     store.upsertDiscordBot({ applicationId: `${kind}-1`, botName: `${kind}-${MARK}`, secretRef: `${kind}/1`, ownerId: OWNER, servers: [], warnings: [], addedAt: at, kind });
     await secrets.put(`${kind}/1`, 'a-made-up-bot-token');
@@ -187,7 +191,7 @@ async function world({ withPanel = false, withOtherResources = false } = {}) {
     ['/v1/connections/ending/:id', `/v1/connections/ending/${ending[0]!.id}`],
     ['/v1/recommendations/:id', `/v1/recommendations/${encodeURIComponent(RECOMMENDATION_ID)}`],
     ['/v1/connections/:id', '/v1/connections/conn-1'], ['/v1/peers/:id', '/v1/peers/peer-1'], ['/v1/problem-reports/:id', '/v1/problem-reports/report-1'],
-    ['/v1/operations/:id', '/v1/operations/op-1'], ['/v1/inbox/:id', '/v1/inbox/share-1'],
+    ['/v1/moves/:id', '/v1/moves/' + move], ['/v1/operations/:id', '/v1/operations/op-1'], ['/v1/inbox/:id', '/v1/inbox/share-1'],
   ];
   if (panelId) ids.unshift(['/v1/agents/:id/browser/panel/:panel', `/v1/agents/${AGENT}/browser/panel/${panelId}`]);
   const recommendationState = (ownerId: string) => ({
@@ -202,7 +206,7 @@ async function world({ withPanel = false, withOtherResources = false } = {}) {
   });
   /** What the owner has, by its ids: unchanged by anything another account or a member asks. */
   const things = () => JSON.stringify({
-    classes: store.listAgentClasses(OWNER).map((c) => c.id), todos: store.listAgentTodos(OWNER).map((t) => t.id), tokens: store.listCliTokens(OWNER).map((t) => t.id),
+    move: store.moveReceipts.getMoveReceipt(move), classes: store.listAgentClasses(OWNER).map((c) => c.id), todos: store.listAgentTodos(OWNER).map((t) => t.id), tokens: store.listCliTokens(OWNER).map((t) => t.id),
     connections: store.listConnections(OWNER).map((c) => c.id), peers: store.listPeers(OWNER).map((x) => x.id), reports: store.listProblemReports(OWNER).map((r) => [r.id, r.title, r.sentAt]),
     operation: store.getOperation('op-1'), share: !!store.getShareFor('share-1', OWNER), snapshots: store.listSnapshots(AGENT).map((x) => x.id),
     invite: store.getInviteByCode('CODE1'), channel: store.getChannelForAgent(AGENT)?.accountId, proposal: store.getMgmtProposal('proposal-1')?.status,
@@ -217,7 +221,7 @@ async function world({ withPanel = false, withOtherResources = false } = {}) {
       .replace(':userId', MEMBER).replace(/:([A-Za-z]+)/g, 'x').replace(/\*$/, 'x');
     const sends = method !== 'GET' && method !== 'DELETE';
     const payload = line === PANEL_INPUT ? JSON.stringify({ ops: [{ k: 'text', text: PANEL_TEXT }] }) : '{}';
-    const res = await f.inject({ method, url, headers: { 'x-hatchabot-owner': as, ...(sends ? { 'content-type': 'application/json' } : {}) }, ...(sends ? { payload } : {}), payloadAsStream: true });
+    const res = await f.inject({ method, url, headers: { 'x-hatchabot-owner': as, ...(route === '/v1/moves/:id' ? { 'x-hatchabot-move-owner': as } : {}), ...(sends ? { 'content-type': 'application/json' } : {}) }, ...(sends ? { payload } : {}), payloadAsStream: true });
     const stream = res.stream();
     const contentType = String(res.headers['content-type'] ?? '');
     const isEventStream = contentType.startsWith('text/event-stream');
@@ -312,6 +316,10 @@ describe('who may call each route (HB-1686)', () => {
         expect(other.status, `${line} must refuse another account`).toBe(404);
         expect(callersWorld.routeState(), `${line} changed state for another account`).toEqual(state);
       }
+      if (line.endsWith(' /v1/moves/:id')) {
+        expect(JSON.parse(other.body).state).toBe('unknown');
+        expect(callersWorld.store.moveReceipts.getMoveReceipt('move-account-sweep')).toMatchObject({ closed: 0, ownerId: OWNER });
+      }
       const member = ofAgent || targetWorld ? await callersWorld.ask(line, MEMBER) : other;
       if (state) {
         expect(member.status, `${line} must refuse a member`).toBe(404);
@@ -331,6 +339,9 @@ describe('who may call each route (HB-1686)', () => {
       let owner: Answer;
       try {
         owner = await ownerWorld.ask(line, OWNER);
+        if (line.endsWith(' /v1/moves/:id')) {
+          expect(JSON.parse(owner.body)).toMatchObject({ state: 'failed', closedForMs: expect.any(Number) });
+        }
         if (success !== undefined) expect(owner.status, `${line}: ${owner.body}`).toBe(success);
         if (state && line === ENDING) {
           expect(ownerWorld.routeState()).toEqual({ ...state, ending: { ...state.ending, owner: [] } });

@@ -72,7 +72,7 @@ async function registerWorld(
   const reopenDatabase = closeDatabase ? closeDatabaseOnStop(shutdown, world.db) : undefined;
   const oauthFetch = transports.oauthFetch ?? offline;
   const auth = accountSecret && await registerInstallSignIn(world.f, {
-    mode: 'accounts', secret: accountSecret, store: world.store, cliTokenOwner: t => world.store.ownerForCliToken(t),
+    mode: 'accounts', secret: accountSecret, store: world.store, cliToken: t => world.store.resolveCliToken(t),
   });
   const sessions = auth?.sessions ?? {};
   const routes = await register({ ...auth, sessions, authMode: auth ? 'accounts' : undefined, ...transports, oauthFetch, shutdown });

@@ -1,11 +1,12 @@
-// web/app/core.js: shared state and helpers: the running version, $, escaping markup (esc, html`…`, raw), an image's tag, the visual viewport, the lists of agents, sources and hosts, the classic map choice, api() and the server clock, toast(), the newest answer (latest), waits and polls (sleep, poll), copying, sizes and times (fmtBytes, ago, clock), the phone width, arrow keys between tabs, a question with several answers (askChoice), the page's own confirm() and prompt() (askConfirm, askText), and a button kept busy (withBusy).
+// web/app/core.js: shared state and helpers: the running version, $, escaping markup (esc, html`…`, raw), an image's tag, the visual viewport, the lists of sources and hosts, the classic map choice, api() and the server clock, toast(), the newest answer (latest), waits and polls (sleep, poll), copying, sizes and times (fmtBytes, ago, clock), the phone width, arrow keys between tabs, a question with several answers (askChoice), the page's own confirm() and prompt() (askConfirm, askText), and a button kept busy (withBusy).
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: $, agents, agentsLoaded, ago, api, archivedAgents, askChoice, askConfirm, askText, availableModels,
-   availableSource, CLASSIC_WAS_ON, clock, copyText, DEMO, DEV, editData, fmtBytes, hosts, html, imageTagOf, isPhone,
-   latest, liveAgents, members, pairings, poll, poolAvail, profiles, raw, serverAheadMs, setTextAsParsed, sleep,
-   staleModels, toast, untrustedTexts, withBusy */
+/* offers: $, actionFor, ago, api, askChoice, askConfirm, askText, availableModels, availableSource,
+   CLASSIC_WAS_ON, clock, copyText, DEMO, DEV, fmtBytes, hosts, html, imageTagOf, isPhone, latest, onAction,
+   openingRequest, pageRequest, pendingQuestions, renewDialogOpening, setRequestOwner, poll, profiles, raw, readFleetMeta, readHosts, readProfiles, registerActions,
+   registerPageHooks, requireRequestSession, runPageHooks, serverAheadMs, setTextAsParsed, sleep, staleModels, toast, untrustedTexts,
+   V2_BACK_SVG, verifyListIdentity, withBusy */
 
 // The running version, which the server writes into the page as a meta tag
 // (versionMarkup in src/api/machine/pageRoutes.ts; an inline script until HB-0812).
@@ -19,6 +20,30 @@
 }
 
 const $ = (id) => document.getElementById(id);
+
+/** Features subscribe at script load. A refresh starts background reads synchronously
+ * at its phase, and each read keeps its own completion and stale-answer handling. */
+const pageEvents = {
+  beforeWrite: new Map(), apiFailure: new Map(), sessionEnded: new Map(), accountChanged: new Map(), accountLeaving: new Map(),
+  accountDialogsClosing: new Map(), accountFormsCleared: new Map(), refreshStarted: new Map(),
+  poolChanged: new Map(), fleetReadStarting: new Map(), fleetReceived: new Map(), fleetMetaRefresh: new Map(), fleetDrawing: new Map(), sheetDrawn: new Map(),
+};
+function registerPageHooks(feature, handlers) {
+  for (const [event, handler] of Object.entries(handlers)) {
+    if (!Object.hasOwn(pageEvents, event) || typeof handler !== 'function') throw new Error('Invalid page hook: ' + feature + '/' + event);
+    if (pageEvents[event].has(feature)) throw new Error('Duplicate page hook: ' + feature + '/' + event);
+  }
+  for (const [event, handler] of Object.entries(handlers)) pageEvents[event].set(feature, handler);
+}
+function runPageHooks(event, ...args) {
+  for (const [feature, handler] of pageEvents[event]) {
+    const failed = error => console.error('Page hook failed: ' + feature + '/' + event, error);
+    try {
+      const work = handler(...args);
+      if (work?.then) Promise.resolve(work).catch(failed);
+    } catch (error) { failed(error); }
+  }
+}
 
 /**
  * Markup the page draws, escaped by construction (HB-1623). html`…` escapes every value put in,
@@ -51,6 +76,23 @@ function html(strings, ...values) {
   let out = strings[0];
   for (let i = 0; i < values.length; i++) out += htmlPart(values[i]) + strings[i + 1];
   return new Html(out);
+}
+const V2_BACK_SVG = html`<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>`;
+
+// Only functions registered by the feature that defines them may be named in markup.
+const pageActions = Object.create(null);
+function registerActions(actions) {
+  for (const [name, handler] of Object.entries(actions)) {
+    if (typeof handler !== 'function') throw new Error('Page action must be a function: ' + name);
+    if (Object.hasOwn(pageActions, name)) throw new Error('Duplicate page action: ' + name);
+  }
+  Object.assign(pageActions, actions);
+}
+function actionFor(name) { return pageActions[name]; }
+
+/** The event attributes for a control in html markup. actions.js dispatches the named action. */
+function onAction(type, name, args = [], mods = '') {
+  return html`data-on-${type}="${name}"${args.length ? html` data-on-${type}-args="${JSON.stringify(args)}"` : ''}${mods ? html` data-on-${type}-mods="${mods}"` : ''}`;
 }
 /**
  * Text someone else wrote (an agent, a member, a guest) as the whole content of an element marked
@@ -128,15 +170,56 @@ if (window.visualViewport) {
   visualViewport.addEventListener('scroll', () => fitVisualViewport(visualViewport));
   fitVisualViewport();
 }
-// Stamped into the page by the server. Shown in the header so a stale tab is
-// obvious at a glance rather than something to argue about.
-let profiles = [], hosts = [], agents = [], pairings = {}, members = {}, editData = [];
-/** False until the first agent list arrives — the screen must not guess before then. */
-let agentsLoaded = false;
+let profiles = [], hosts = [];
+// Standalone readers and fleet refreshes compete for the same per-list turns.
+registerPageHooks('fleet lists', {
+  accountLeaving(changingAccount) { if (changingAccount) { profiles = []; hosts = []; } },
+});
+function fleetListRequest(key) {
+  return pageRequest(latest(key).ok);
+}
+// Readers started together can use the same identity GET. Later batches verify
+// again, even when an earlier identity request is still outstanding.
+let listVerification = null;
+function verifyListIdentity(ownerRequest) {
+  const expected = ownerRequest?.ownerId ?? displayedOwner;
+  if (!ownerRequest && listVerification?.expected === expected && listVerification.request.ok()) return listVerification.answer;
+  const request = ownerRequest ?? pageRequest();
+  const answer = api('/v1/account', { requestSession: request }).then(
+    who => expected && who?.ownerId === expected && request.ok() ? request : undefined,
+    () => undefined,
+  );
+  if (ownerRequest) return answer;
+  const batch = { expected, request, answer };
+  listVerification = batch;
+  queueMicrotask(() => { if (listVerification === batch) listVerification = null; });
+  return answer;
+}
+async function acceptedListRows(read, identity, request) {
+  const [answer, verified] = await Promise.allSettled([read, identity]);
+  if (!request.ok() || verified.status !== 'fulfilled' || !verified.value?.ok()) return;
+  if (answer.status === 'rejected') throw answer.reason;
+  return answer.value;
+}
+async function readProfiles(identity = verifyListIdentity(), ownerRequest) {
+  const request = fleetListRequest('profiles');
+  if (ownerRequest?.ownerId) request.bind(ownerRequest.ownerId, ownerRequest.ok);
+  const rows = await acceptedListRows(api('/v1/ai-profiles', { requestSession: request }), identity, request);
+  if (rows && request.ok()) {
+    // An invitation can use its bound owner before the page has an identity to display.
+    if (displayedOwner) profiles = rows;
+    return rows;
+  }
+}
+async function readHosts(identity = verifyListIdentity()) {
+  const request = fleetListRequest('hosts');
+  const rows = await acceptedListRows(api('/v1/hosts', { requestSession: request }), identity, request);
+  if (rows && request.ok()) { hosts = rows; return rows; }
+}
+async function readFleetMeta(identity = verifyListIdentity()) {
+  await Promise.all([readProfiles(identity), readHosts(identity)]);
+}
 
-/** The fleet you're actually running, and the ones parked. */
-function liveAgents() { return agents.filter(a => a.state !== 'ARCHIVED'); }
-function archivedAgents() { return agents.filter(a => a.state === 'ARCHIVED'); }
 /** ?demo in the URL: screenshot mode — personal details (your email, family members'
  *  Telegram names, bot handles, connected accounts, Telegram ids) are blanked or
  *  blurred. Nothing is changed on the server; drop ?demo to see everything again. */
@@ -151,7 +234,6 @@ if (DEMO) document.documentElement.classList.add('demo');
  */
 const DEV = new URLSearchParams(location.search).has('dev');
 const previewing = () => DEV;
-let poolAvail = 0; // instant bots ready — drives the create dialog's pool checkbox
 let availableModels = {}; // profile id -> string[] the source's runtime actually serves (refetched on every open)
 let staleModels = {};     // profile id -> string[] it still lists but the runtime won't serve
 let availableSource = {}; // profile id -> 'runtime' | 'curated' — was the list PROBED live, or the offline fallback
@@ -192,8 +274,119 @@ function v2DismissClassicMap() {
 let serverAheadMs = null;
 /** An answer slower than this (a chat turn, a slow link) says too little of when the server said its time: not taken. */
 const SERVER_CLOCK_TRIP_MS = 1000;
+/** The session at the press, optionally narrowed to one prompt or opening. A write from
+ * an unidentified page also keeps the identity its preflight read established. */
+function pageRequest(current = () => true, bound) {
+  const epoch = latest.now('pageSession');
+  // Until bound to an owner, an answer from before the first identity read is ambiguous.
+  let owns = latest.now('firstPageIdentity').ok;
+  return {
+    ok: () => epoch.ok() && owns() && current(),
+    bind(ownerId, check) { this.ownerId = ownerId; owns = check; bound?.(ownerId); },
+  };
+}
+// Each owner has a lifetime, including one learned by a preflight before the first
+// account is displayed. A matching first identity keeps its actions and secrets.
+let displayedOwner = null;
+const ownerLifetimes = new Map();
+function setRequestOwner(ownerId) {
+  displayedOwner = ownerId;
+  for (const [id, lifetime] of ownerLifetimes) {
+    if (ownerId && id === ownerId) continue;
+    ownerLifetimes.delete(id);
+    lifetime.abort();
+  }
+}
+function ownerSignal(id) {
+  if (!ownerLifetimes.has(id)) ownerLifetimes.set(id, new AbortController());
+  return ownerLifetimes.get(id).signal;
+}
+function renewDialogOpening(dialog) {
+  latest.now('dialogOpening', dialog).lifetime?.abort();
+  latest('dialogOpening', dialog);
+}
+function dialogOpening(dialog) {
+  const turn = latest.now('dialogOpening', dialog), shown = dialog.open;
+  return { lifetime: turn.lifetime ??= new AbortController(), get active() { return turn.ok() && dialog.open === shown; } };
+}
+
+/** Carry the account and the originating dialog, sheet or signal through reads,
+ * writes, questions and clipboard fallback. A displayed secret retains its
+ * owner's lifetime after the handler returns. */
+function openingRequest(opening, secret, outputTurn) {
+  const previousSecret = secret && displayedSecrets.get(secret)?.request;
+  if (typeof opening?.open === 'boolean') opening = dialogOpening(opening);
+  const openingSignal = opening?.lifetime?.signal ?? opening;
+  const current = () => !openingSignal?.aborted && opening?.active !== false && (!outputTurn || outputTurn.ok());
+  let onRebind;
+  function signalFor(id) {
+    const account = ownerSignal(id);
+    return openingSignal ? AbortSignal.any([account, openingSignal]) : account;
+  }
+  const request = pageRequest(current, id => {
+    request.signal = signalFor(id);
+    onRebind?.();
+  });
+  request.signal = signalFor(displayedOwner);
+  if (previousSecret) {
+    const owner = previousSecret.ownerId;
+    request.bind(owner, () => !previousSecret.signal.aborted && (!displayedOwner || displayedOwner === owner));
+  } else if (displayedOwner) request.bind(displayedOwner, () => displayedOwner === request.ownerId);
+  // A sheet poll also tracks questions against the pane's own signal so it
+  // leaves the originating controls mounted while a question waits its turn.
+  request.confirm = text => request.ok() && trackQuestion(openingSignal, askConfirm(text, { signal: request.signal }));
+  request.text = text => request.ok() ? trackQuestion(openingSignal, askText(text, { signal: request.signal })) : null;
+  request.copy = value => copyText(value, request.ok);
+  request.busy = async (button, work) => {
+    const press = latest('requestPress', button);
+    const release = () => {
+      if (!press.ok()) return;
+      latest('requestPress', button);
+      button.disabled = false;
+    };
+    let signal = request.signal;
+    signal.addEventListener('abort', release, { once: true });
+    onRebind = () => {
+      signal.removeEventListener('abort', release);
+      signal = request.signal;
+      signal.addEventListener('abort', release, { once: true });
+    };
+    try { return await withBusy(button, work, { current: press.ok }); }
+    finally { signal.removeEventListener('abort', release); onRebind = null; }
+  };
+  request.secret = (el, clear = () => { el.textContent = ''; el.style.display = 'none'; }) => {
+    const previous = displayedSecrets.get(el);
+    previous?.forget();
+    const signal = request.signal;
+    const forget = () => { signal.removeEventListener('abort', erase); displayedSecrets.delete(el); };
+    const erase = () => { forget(); clear(); };
+    displayedSecrets.set(el, { request, forget });
+    signal.addEventListener('abort', erase, { once: true });
+  };
+  return request;
+}
+const displayedSecrets = new WeakMap();
+function requireRequestSession(session) {
+  if (!session.ok()) throw Object.assign(new Error('The second factor was not given.'), { status: 401 });
+}
 const api = async (path, opts = {}) => {
-  const { _afterSecondFactor, ...fetchOpts } = opts;
+  const { noRetry, retrySignal, requestSession, identifyOwner, ...fetchOpts } = opts;
+  const session = requestSession ?? pageRequest();
+  requireRequestSession(session);
+  const checkCancelled = () => {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new DOMException('The request was aborted.', 'AbortError');
+  };
+  if (!session.ownerId && (identifyOwner || (opts.method && !['GET', 'HEAD'].includes(opts.method)))) {
+    for (const bind of pageEvents.beforeWrite.values()) {
+      const pending = bind(path, session);
+      if (pending) {
+        await pending;
+        requireRequestSession(session);
+        checkCancelled();
+        retrySignal?.throwIfAborted();
+      }
+    }
+  }
   const asked = Date.now();
   const res = await fetch(path, {
     ...fetchOpts,
@@ -207,34 +400,15 @@ const api = async (path, opts = {}) => {
   const heard = Date.now(), served = Date.parse(res.headers?.get?.('date') || '');
   if (served && heard - asked <= SERVER_CLOCK_TRIP_MS) serverAheadMs = served - heard;
   const data = await res.json().catch(() => ({}));
-  // At the public address: signed in, and the second factor is wanted (at
-  // sign-in, or again before a sensitive action). Ask for it, then make the
-  // same request once more. The second-factor calls themselves never loop.
-  if (res.status === 401 && (data.secondFactor === 'required' || data.secondFactor === 'step-up')
-      && !_afterSecondFactor && !path.startsWith('/v1/second-factor/verify') && !path.startsWith('/v1/second-factor/challenge')) {
-    await askSecondFactor(data.secondFactor);
-    // What it was asked for is under way until it answers: new codes, a new recovery code (HB-0491).
-    return pageHold(() => api(path, { ...opts, _afterSecondFactor: true }));
-  }
-  // Everyone is asked for a second factor here and this person has none yet:
-  // take them to where one is added (once; the calls behind it just fail).
-  if (res.status === 403 && data.secondFactor === 'enrol' && !window.__sfEnrolShown && $('aiDlg')) {
-    window.__sfEnrolShown = true;
-    setTimeout(() => { toast(data.error, 8000); if (!$('aiDlg').open) void openAiDlg('access'); }, 0);
-  }
-  // …and they did not arrive by a link, so they cannot add one here: say
-  // plainly what to do instead (the settings page would only refuse them).
-  if (res.status === 403 && data.secondFactor === 'enrol-link' && !path.startsWith('/v1/second-factor/')) sfShowBlock(data.error);
-  // Only the sign-in hook's own 401 means the session is gone. A route that
-  // answers 401 with its own reason — a wrong current password, a recovery
-  // code that doesn't match — is an answer, not a reason to sign out: showing
-  // the sign-in screen then hid the message behind "auth required".
-  if (res.status === 401 && path !== '/v1/login' && (!data.error || data.error === 'auth required')) {
-    showLogin();
-    // The status: the server turned it away, so whatever it carried did not arrive (the web chat reads it, HB-0446).
-    throw Object.assign(new Error('auth required'), { status: 401 });
-  }
+  checkCancelled();
   if (!res.ok) {
+    for (const handler of pageEvents.apiFailure.values()) {
+      const handled = handler({
+        path, status: res.status, data, session, retrySignal, checkCancelled,
+        retry: noRetry ? undefined : () => api(path, { ...opts, requestSession: session, noRetry: true }),
+      });
+      if (handled) return handled;
+    }
     // App errors send {error: "friendly text"}; framework errors send a
     // generic error ("Bad Request") plus a specific message — prefer the
     // specific one.
@@ -309,8 +483,13 @@ function latest(key, owner) {
 }
 latest.now = (key, owner) => (owner === undefined ? latestTurns : latestOwned.get(owner))?.get(key)?.now ?? latest(key, owner);
 /** A wait of `ms`, to await. */
-function sleep(ms) {
-  return new Promise((res) => setTimeout(res, ms));
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, ms);
+    function abort() { clearTimeout(timer); reject(signal.reason); }
+    signal?.addEventListener('abort', abort, { once: true });
+  });
 }
 /**
  * fn run now, and again `every` ms after each run has ended, until a run returns true, `until()` is
@@ -350,11 +529,12 @@ function poll(fn, { every, until = () => false, max = Infinity, now = true }) {
 // (https or localhost); over plain http — e.g. http://<tailscale-host>:8080 —
 // it's undefined, so we fall back to a hidden-textarea execCommand copy that
 // works there too. Returns whether the copy succeeded.
-async function copyText(text) {
-  if (!text) return false;
+async function copyText(text, current = () => true) {
+  if (!text || !current()) return false;
   if (navigator.clipboard && window.isSecureContext) {
     try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
   }
+  if (!current()) return false; // the clipboard refused after the account changed
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -419,12 +599,28 @@ function v2TabKeys(e, list) {
  * mean "the other choice", so Esc on Share still exported and on Recover
  * context still started the job (review, 2026-10-09).
  */
+// A poll may replace a pane only after the questions queued by its signal have settled.
+const pendingQuestions = new WeakMap();
+function trackQuestion(signal, answer) {
+  if (!signal) return answer;
+  pendingQuestions.set(signal, (pendingQuestions.get(signal) || 0) + 1);
+  return answer.finally(() => {
+    const left = pendingQuestions.get(signal) - 1;
+    if (left) pendingQuestions.set(signal, left); else pendingQuestions.delete(signal);
+  });
+}
 let choiceResolve = null;
-function askChoice(title, text, choices) {
+function askChoice(title, text, choices, signal) {
+  if (signal?.aborted) return Promise.resolve(null);
   choicePick(null); // a question still open is answered "no"
   $('choiceTitle').textContent = title; $('choiceText').textContent = text;
   $('choiceBtns').innerHTML = html`<button ${onAction('click', 'choicePick', [null])}>Cancel</button>${choices.map(([k, label], i) => html`<button${i === choices.length - 1 ? html` class="primary"` : ''} ${onAction('click', 'choicePick', [`${k ?? ''}`])}>${label}</button>`)}`;
-  return new Promise((res) => { choiceResolve = res; $('choiceDlg').showModal(); });
+  return trackQuestion(signal, new Promise((resolve) => {
+    const cancel = () => choicePick(null);
+    signal?.addEventListener('abort', cancel, { once: true });
+    choiceResolve = answer => { signal?.removeEventListener('abort', cancel); resolve(answer); };
+    $('choiceDlg').showModal();
+  }));
 }
 function choicePick(k) {
   const r = choiceResolve; choiceResolve = null;
@@ -443,8 +639,8 @@ $('choiceDlg').addEventListener('close', () => { if (!$('choiceDlg').open) choic
  * danger style (HB-1637): the button says what a press does, and test/destructiveQuestions.test.ts holds them to it.
  */
 let confirmTurn = Promise.resolve(), confirmAnswer = null;
-function askConfirm(text, { yes = 'OK', no = 'Cancel', danger = false } = {}) {
-  return askInConfirmDlg(text, yes, no, null, danger);
+function askConfirm(text, { yes = 'OK', no = 'Cancel', danger = false, signal } = {}) {
+  return askInConfirmDlg(text, yes, no, null, danger, signal);
 }
 /**
  * The page's own prompt() (HB-1626): `text` asked in the same dialog as askConfirm, with a field under it holding
@@ -452,12 +648,14 @@ function askConfirm(text, { yes = 'OK', no = 'Cancel', danger = false } = {}) {
  * is; null on No, Esc, or the dialog closed any other way. The field has the focus, and Enter in it says yes. It
  * waits its turn with askConfirm's questions, and gives the focus back the same way.
  */
-function askText(text, { value = '', placeholder = '', yes = 'OK', no = 'Cancel' } = {}) {
-  return askInConfirmDlg(text, yes, no, { value: String(value ?? ''), placeholder: String(placeholder ?? '') });
+function askText(text, { value = '', placeholder = '', yes = 'OK', no = 'Cancel', signal } = {}) {
+  return askInConfirmDlg(text, yes, no, { value: String(value ?? ''), placeholder: String(placeholder ?? '') }, false, signal);
 }
 /** One question in #confirmDlg once the one before is answered: a yes or no, or with `field`, a text (askConfirm, askText). */
-function askInConfirmDlg(text, yes, no, field, danger = false) {
+function askInConfirmDlg(text, yes, no, field, danger = false, signal) {
+  let dismiss;
   const asked = confirmTurn.then(() => new Promise((resolve) => {
+    if (signal?.aborted) { resolve(field ? null : false); return; }
     const dlg = $('confirmDlg'), input = $('confirmField'), back = document.activeElement;
     $('confirmText').textContent = text;
     $('confirmYes').textContent = yes; $('confirmNo').textContent = no;
@@ -465,18 +663,27 @@ function askInConfirmDlg(text, yes, no, field, danger = false) {
     input.hidden = !field;
     input.value = field?.value ?? ''; input.placeholder = field?.placeholder ?? '';
     confirmAnswer = (said) => {
-      confirmAnswer = null;
+      confirmAnswer = null; dismiss = null;
       const typed = input.value;
       if (dlg.open) dlg.close();
       input.hidden = true; input.value = '';
       if (back?.isConnected && back !== document.body) back.focus();
       resolve(!field ? said : said ? typed : null);
     };
+    dismiss = () => confirmPick(false);
     dlg.showModal();
     if (field) { input.focus(); input.select(); } else $('confirmYes').focus();
   }));
   confirmTurn = asked.catch(() => {}); // a question that could not be shown leaves the next one its turn
-  return asked;
+  if (!signal) return asked;
+  // A queued caller can finish as soon as its opening ends, even behind an unrelated question.
+  let abort;
+  const cancelled = new Promise(resolve => {
+    abort = () => { dismiss?.(); resolve(field ? null : false); };
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+  return trackQuestion(signal, Promise.race([asked, cancelled]).finally(() => signal.removeEventListener('abort', abort)));
 }
 /** The open question answered: true for Yes, false for No. */
 function confirmPick(yes) { confirmAnswer?.(yes === true); }
@@ -511,3 +718,7 @@ async function withBusy(button, fn, { busy, done, on, current } = {}) {
     }
   }
 }
+
+registerActions({
+  choicePick, confirmPick, v2DismissClassicMap, v2TabKeys,
+});

@@ -1,8 +1,9 @@
+import { readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { spawn, spawnSync } from 'node:child_process';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { until } from './helpers/until.js';
 
@@ -22,7 +23,7 @@ afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, f
  */
 
 const driver = resolve('node_modules/better-sqlite3');
-const REAL_RM = spawnSync('sh', ['-c', 'command -v rm'], { encoding: 'utf8' }).stdout.trim();
+const REAL_RM = systemTool('rm');
 
 /** A fake bundle tree for `tag`: its restart.sh exits with `restartRc` (or is `restart`, given). */
 function bundleTree(root: string, tag: string, restartRc = 0, docs = false, restart?: string): string {
@@ -44,11 +45,13 @@ function bundleTree(root: string, tag: string, restartRc = 0, docs = false, rest
 
 /** The release assets for `tag` under base/tag/: the tarball and its .sha256. */
 function publish(base: string, tag: string, opts: { restartRc?: number; badHash?: boolean; docs?: boolean; restart?: string } = {}): void {
-  const work = mkdtempSync(join(tmpdir(), 'hb-bundle-src-')); dirs.push(work);
+  const work = mkdtempSync(join(dirname(base), 'bundle-src-'));
   bundleTree(work, tag, opts.restartRc ?? 0, opts.docs, opts.restart);
   const name = `hatchabot-${tag}-linux-arm64.tar.gz`;
   mkdirSync(join(base, tag), { recursive: true });
-  const r = spawnSync('tar', ['-czf', join(base, tag, name), '-C', work, 'hatchabot']);
+  const r = childProcess.spawnSync('tar', ['-czf', join(base, tag, name), 'hatchabot'], {
+    cwd: work, env: scriptEnv(work, '/usr/bin:/bin', { TMPDIR: work }),
+  });
   expect(r.status, String(r.stderr)).toBe(0);
   const sum = opts.badHash ? '0'.repeat(64) : createHash('sha256').update(readFileSync(join(base, tag, name))).digest('hex');
   writeFileSync(join(base, tag, `${name}.sha256`), `${sum}  ${name}\n`);
@@ -64,15 +67,15 @@ function publish(base: string, tag: string, opts: { restartRc?: number; badHash?
   }
 }
 
-function world() {
-  const root = mkdtempSync(join(tmpdir(), 'hb-bundle-up-')); dirs.push(root);
+function world(prefix = 'hb-bundle-up-') {
+  const root = readerHome(prefix); dirs.push(root);
   const home = join(root, 'home'), base = join(root, 'releases');
   mkdirSync(join(home, 'tmp'), { recursive: true });
   const install = bundleTree(join(root, 'srv'), 'v2.0.0');
   writeFileSync(join(install, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
   mkdirSync(join(install, 'data'));
   writeFileSync(join(install, 'data', 'hatchabot.sqlite'), 'not really a database');
-  return { root, home, base, install };
+  return { root, home, base, baseURL: pathToFileURL(base).href, install };
 }
 /**
  * The time a test that runs upgrade.sh `runs` times is given: 12 s a run. One
@@ -83,7 +86,7 @@ const upgradesAllowance = (runs: number) => Math.max(30_000, runs * 12_000);
 function upgrade(w: ReturnType<typeof world>, arg: string, shims = '', extra: Record<string, string> = {}) {
   return spawnSync('bash', [join(w.install, 'scripts', 'upgrade.sh'), arg], {
     encoding: 'utf8', timeout: 60_000,
-    env: { PATH: `${shims ? `${shims}:` : ''}${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0', ...extra },
+    env: { PATH: `${shims ? `${shims}:` : ''}${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0', ...extra },
   });
 }
 const read = (p: string) => readFileSync(p, 'utf8');
@@ -91,7 +94,15 @@ const read = (p: string) => readFileSync(p, 'utf8');
 describe('scripts/upgrade.sh on a bundle install', () => {
   it('swaps in the next bundle and keeps .env and data/', () => {
     const w = world();
-    publish(w.base, 'v2.0.1');
+    vi.stubEnv('TAR_OPTIONS', '--exclude=hatchabot');
+    using start = vi.spyOn(childProcess, 'spawnSync');
+    try {
+      publish(w.base, 'v2.0.1');
+      const options = start.mock.lastCall?.[2];
+      const work = String(options?.cwd);
+      expect(dirname(work)).toBe(w.root);
+      expect(options?.env).toStrictEqual(scriptEnv(work, '/usr/bin:/bin', { TMPDIR: work }));
+    } finally { vi.unstubAllEnvs(); }
     const r = upgrade(w, 'v2.0.1');
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('Now on v2.0.1.');
@@ -119,7 +130,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     const w = world();
     const mark = join(w.install, 'data', 'hatchabot.sqlite.rolled-back');
     // The old release's restart: it says whether the note was there when it ran.
-    writeFileSync(join(w.install, 'scripts', 'restart.sh'), `#!/usr/bin/env bash\n[ -e ${JSON.stringify(mark)} ] && echo marked > ${JSON.stringify(join(w.root, 'old-restart'))}\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(join(w.install, 'scripts', 'restart.sh'), `#!/usr/bin/env bash\n[ -e ${shellWord(mark)} ] && echo marked > ${shellWord(join(w.root, 'old-restart'))}\nexit 0\n`, { mode: 0o755 });
     // The new release's restart.sh: the service manager restarted it (the record
     // told, as restart.sh tells it), and it did not answer.
     publish(w.base, 'v2.0.1', { restart: '#!/usr/bin/env bash\n[ -z "${HATCHABOT_RESTART_RECORD:-}" ] || echo started >> "$HATCHABOT_RESTART_RECORD"\nexit 1\n' });
@@ -171,7 +182,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
    */
   const comesUpWhen = (w: ReturnType<typeof world>) => {
     const up = join(w.root, 'up'), calls = join(w.root, 'old-restarts');
-    writeFileSync(join(w.install, 'scripts', 'restart.sh'), `#!/usr/bin/env bash\nif [ -n "\${HATCHABOT_RESTART_PROBE:-}" ]; then echo probe >> ${JSON.stringify(calls)}; [ -e ${JSON.stringify(up)} ]; exit; fi\necho "back=\${HATCHABOT_RESTART_BACK:-}" >> ${JSON.stringify(calls)}\n[ -z "\${HATCHABOT_RESTART_RECORD:-}" ] || echo back >> "$HATCHABOT_RESTART_RECORD"\n[ -e ${JSON.stringify(up)} ]\n`, { mode: 0o755 });
+    writeFileSync(join(w.install, 'scripts', 'restart.sh'), `#!/usr/bin/env bash\nif [ -n "\${HATCHABOT_RESTART_PROBE:-}" ]; then echo probe >> ${shellWord(calls)}; [ -e ${shellWord(up)} ]; exit; fi\necho "back=\${HATCHABOT_RESTART_BACK:-}" >> ${shellWord(calls)}\n[ -z "\${HATCHABOT_RESTART_RECORD:-}" ] || echo back >> "$HATCHABOT_RESTART_RECORD"\n[ -e ${shellWord(up)} ]\n`, { mode: 0o755 });
     return { up: () => writeFileSync(up, ''), calls: () => read(calls).split('\n').filter(Boolean) };
   };
   const PUT_BACK = 'from v2.0.0\npins-recorded\nsays-started\nrestarted\nput-back\nback\n';
@@ -241,7 +252,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     symlinkSync('/dev/full', `${sw}.tmp`);
     const bin = join(w.root, 'full-at-record'); mkdirSync(bin);
     const seen = join(w.root, 'record-at-df');
-    writeFileSync(join(bin, 'df'), `#!/bin/sh\ncat ${JSON.stringify(sw)} > ${JSON.stringify(seen)} 2>/dev/null || : > ${JSON.stringify(seen)}\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 989760 10240 99% /"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'df'), `#!/bin/sh\ncat ${shellWord(sw)} > ${shellWord(seen)} 2>/dev/null || : > ${shellWord(seen)}\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 989760 10240 99% /"\n`, { mode: 0o755 });
     const r = upgrade(w, 'v2.0.2', bin);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain('(2 of 3)');
@@ -255,11 +266,11 @@ describe('scripts/upgrade.sh on a bundle install', () => {
   /** The channel timer's tick, its channel naming `stable` (raw.githubusercontent answered for it; the API never). */
   const channelTick = (w: ReturnType<typeof world>, stable: string) => {
     const bin = join(w.root, 'channels-curl'); mkdirSync(bin, { recursive: true });
-    const curl = spawnSync('sh', ['-c', 'command -v curl'], { encoding: 'utf8' }).stdout.trim();
-    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo '{"stable":"${stable}"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${JSON.stringify(curl)} "$@"\n`, { mode: 0o755 });
+    const curl = systemTool('curl');
+    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo '{"stable":"${stable}"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(curl)} "$@"\n`, { mode: 0o755 });
     return () => spawnSync('bash', [join(w.install, 'scripts', 'follow-channel.sh'), 'stable'], {
       encoding: 'utf8', timeout: 60_000,
-      env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0' },
+      env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
     });
   };
 
@@ -308,7 +319,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     publish(w.base, 'v2.0.1', { restart: STARTS_DOWN });
     expect(upgrade(w, 'v2.0.1').status).toBe(1);
     const state = join(w.home, '.local', 'state', 'hatchabot');
-    const key = spawnSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).stdout.trim();
+    const key = spawnSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: scriptEnv(w.home, '/usr/bin:/bin') }).stdout.trim();
     writeFileSync(join(state, `follow-channel-failed-${key}`), 'v2.0.1\n');
     const tick = channelTick(w, 'v2.0.1');
     for (const n of [2, 3, 3]) {
@@ -354,7 +365,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     expect(upgrade(w, 'v2.0.1').signal).toBe('SIGKILL');
     // The repair, killed as it lets go of the dependencies' lock with the files back.
     const bin = join(w.root, 'killer-rm'); mkdirSync(bin);
-    writeFileSync(join(bin, 'rm'), `#!/usr/bin/env bash\ncase "$*" in *deps-*.lock.d*) grep -qx put-back ${JSON.stringify(sw)} 2>/dev/null && kill -9 "$PPID" ;; esac\nexec ${JSON.stringify(REAL_RM)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'rm'), `#!/usr/bin/env bash\ncase "$*" in *deps-*.lock.d*) grep -qx put-back ${shellWord(sw)} 2>/dev/null && kill -9 "$PPID" ;; esac\nexec ${shellWord(REAL_RM)} "$@"\n`, { mode: 0o755 });
     const cut = upgrade(w, 'stable', bin, { HATCHABOT_UPGRADE_REPAIR_ONLY: '1', HATCHABOT_UPGRADE_BY_TIMER: '1' });
     expect(cut.signal, cut.stdout + cut.stderr).toBe('SIGKILL');
     expect(read(join(w.install, 'VERSION'))).toBe('v2.0.0');
@@ -374,16 +385,16 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     // The npm holding it: this test's own process stands for it, alive throughout.
     const start = spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', TZ: 'UTC0' } }).stdout.trim().replace(/\s+/g, ' ');
     expect(start).not.toBe('');
-    const sum = spawnSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).stdout.trim();
+    const sum = spawnSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: scriptEnv(w.home, '/usr/bin:/bin') }).stdout.trim();
     const lock = join(w.home, '.local', 'state', 'hatchabot', `deps-${sum}.lock.d`);
     mkdirSync(lock, { recursive: true }); writeFileSync(join(lock, 'owner'), `${process.pid} ${start}\n`);
     // Each one-second wait for the lock, written down: a look that found it held.
     const shims = join(w.root, 'looks-bin'), looks = join(w.root, 'lock-looks');
     mkdirSync(shims);
-    writeFileSync(join(shims, 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> '${looks}'\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(shims, 'sleep'), `#!/usr/bin/env bash\n[ "$*" != 1 ] || echo look >> ${shellWord(looks)}\nexec /bin/sleep "$@"\n`, { mode: 0o755 });
     const lookedAt = () => (existsSync(looks) ? readFileSync(looks, 'utf8').split('\n').filter(Boolean).length : 0);
     const p = spawn('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v2.0.1'], {
-      env: { PATH: `${shims}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0' },
+      env: { PATH: `${shims}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
     });
     let out = '', ended = false;
     p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; });
@@ -410,17 +421,17 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     const w = world();
     const start = spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', TZ: 'UTC0' } }).stdout.trim().replace(/\s+/g, ' ');
     expect(start).not.toBe('');
-    const sum = spawnSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).stdout.trim();
+    const sum = spawnSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: scriptEnv(w.home, '/usr/bin:/bin') }).stdout.trim();
     const lock = join(w.home, '.local', 'state', 'hatchabot', `deps-${sum}.lock.d`);
     // The new release's restart fails, with another npm holding the lock meanwhile (this test's process stands for it).
-    publish(w.base, 'v2.0.1', { restart: `#!/usr/bin/env bash\nmkdir -p ${JSON.stringify(lock)}\nprintf '%s\\n' '${process.pid} ${start}' > ${JSON.stringify(join(lock, 'owner'))}\nexit 1\n` });
+    publish(w.base, 'v2.0.1', { restart: `#!/usr/bin/env bash\nmkdir -p ${shellWord(lock)}\nprintf '%s\\n' '${process.pid} ${start}' > ${shellWord(join(lock, 'owner'))}\nexit 1\n` });
     // Half an hour of one-second waits, made instant: only `sleep 1`, the lock's.
     const fast = join(w.root, 'fast'); mkdirSync(fast);
     writeFileSync(join(fast, 'sleep'), '#!/bin/bash\n[ "$1" = 1 ] && exit 0\nexec /bin/sleep "$@"\n', { mode: 0o755 });
     // Its own timeout: the half-hour of waits, instant, still takes some 50 s.
     const r = spawnSync('bash', [join(w.install, 'scripts', 'upgrade.sh'), 'v2.0.1'], {
       encoding: 'utf8', timeout: 180_000,
-      env: { PATH: `${fast}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_DEPS_WAIT_SECS: '3' },
+      env: { PATH: `${fast}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0', HATCHABOT_DEPS_WAIT_SECS: '3' },
     });
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stdout).toContain("for half an hour, so v2.0.0's files were left in");
@@ -490,7 +501,7 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     it('a busy upgrade lock writes no pin', () => {
       const w = world();
       publish(w.base, 'v2.0.1');
-      const key = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).stdout.trim();
+      const key = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: scriptEnv(w.home, '/usr/bin:/bin') }).stdout.trim();
       const lock = join(w.home, '.local', 'state', 'hatchabot', `upgrade-${key}.lock.d`);
       mkdirSync(lock, { recursive: true });
       writeFileSync(join(lock, 'owner'), String(process.pid)); // a holder that is alive
@@ -564,8 +575,8 @@ describe('scripts/upgrade.sh on a bundle install', () => {
     it('a mktemp that fails in a folder this user can write: room or permission, with the space free, never "full"', () => {
       const w = world();
       // Only the folder beside the install: its first mktemp, for its own copy, goes on.
-      const mktemp = spawnSync('sh', ['-c', 'command -v mktemp'], { encoding: 'utf8' }).stdout.trim();
-      const r = upgrade(w, 'stable', shimmed(w, 'mktemp', `case "$*" in *.hatchabot-next-*) echo "mktemp: failed" >&2; exit 1 ;; esac\nexec ${JSON.stringify(mktemp)} "$@"`), { HATCHABOT_UPGRADE_BY_TIMER: '1', HATCHABOT_UPGRADE_TARGET: 'v2.0.1' });
+      const mktemp = systemTool('mktemp');
+      const r = upgrade(w, 'stable', shimmed(w, 'mktemp', `case "$*" in *.hatchabot-next-*) echo "mktemp: failed" >&2; exit 1 ;; esac\nexec ${shellWord(mktemp)} "$@"`), { HATCHABOT_UPGRADE_BY_TIMER: '1', HATCHABOT_UPGRADE_TARGET: 'v2.0.1' });
       expect(r.status, r.stdout + r.stderr).toBe(5);
       expect(r.stdout).toMatch(/no room or no permission there \(\d+ MB free\): nothing was changed/);
       expect(r.stdout).not.toMatch(/is full/);
@@ -592,21 +603,21 @@ describe('scripts/upgrade.sh on a bundle install', () => {
   });
 });
 
-const REAL_MV = spawnSync('sh', ['-c', 'command -v mv'], { encoding: 'utf8' }).stdout.trim();
+const REAL_MV = systemTool('mv');
 
 describe('the channel timer and the upgrade\'s state folder (ninth review)', () => {
   it.skipIf(process.getuid?.() === 0)('a state folder this user cannot write in: the upgrade says 5, the machine\'s, and the timer never counts it against the release', () => {
     const w = world();
     publish(w.base, 'v2.0.1');
     const bin = join(w.root, 'channels-curl'); mkdirSync(bin);
-    const curl = spawnSync('sh', ['-c', 'command -v curl'], { encoding: 'utf8' }).stdout.trim();
-    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo '{"stable":"v2.0.1"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${JSON.stringify(curl)} "$@"\n`, { mode: 0o755 });
+    const curl = systemTool('curl');
+    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo '{"stable":"v2.0.1"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(curl)} "$@"\n`, { mode: 0o755 });
     const state = join(w.home, '.local', 'state', 'hatchabot'); mkdirSync(state, { recursive: true });
     chmodSync(state, 0o555);
     try {
       const r = spawnSync('bash', [join(w.install, 'scripts', 'follow-channel.sh'), 'stable'], {
         encoding: 'utf8', timeout: 60_000,
-        env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0' },
+        env: { PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
       });
       expect(r.stdout).toContain('Could not take the upgrade lock');
       expect(r.stdout).toContain('does not count against v2.0.1');
@@ -620,31 +631,31 @@ describe('the channel timer and the upgrade\'s state folder (ninth review)', () 
 describe('a pin left by a kill, on a bundle install (HB-0428)', () => {
   const PIN = 'v2.170.0', file = (w: ReturnType<typeof world>) => join(w.install, 'data', 'channel');
   const userFile = (w: ReturnType<typeof world>) => join(w.home, '.config', 'hatchabot', 'channel');
-  const keyOf = (w: ReturnType<typeof world>) => spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).stdout.trim();
+  const keyOf = (w: ReturnType<typeof world>) => spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: scriptEnv(w.home, '/usr/bin:/bin') }).stdout.trim();
   const stateOf = (w: ReturnType<typeof world>) => join(w.home, '.local', 'state', 'hatchabot');
   const record = (w: ReturnType<typeof world>) => join(stateOf(w), `upgrade-${keyOf(w)}.pin`);
   /** A curl that answers for the channels file (never the network) and goes on for the file:// releases. */
   const offlineCurl = (w: ReturnType<typeof world>) => {
     const bin = join(w.root, 'curl-bin'); mkdirSync(bin, { recursive: true });
-    const curl = spawnSync('sh', ['-c', 'command -v curl'], { encoding: 'utf8' }).stdout.trim();
-    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo asked >> '${w.root}/asked.log'; echo '{"stable":"v2.0.0"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${JSON.stringify(curl)} "$@"\n`, { mode: 0o755 });
+    const curl = systemTool('curl');
+    writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\ncase "$*" in *raw.githubusercontent*) echo asked >> ${shellWord(join(w.root, 'asked.log'))}; echo '{"stable":"v2.0.0"}'; exit 0 ;; *api.github*) exit 7 ;; esac\nexec ${shellWord(curl)} "$@"\n`, { mode: 0o755 });
     return bin;
   };
   const asked = (w: ReturnType<typeof world>) => (existsSync(join(w.root, 'asked.log')) ? read(join(w.root, 'asked.log')).trim().split('\n').length : 0);
   const tick = (w: ReturnType<typeof world>) => spawnSync('bash', [join(w.install, 'scripts', 'follow-channel.sh'), 'stable'], {
     encoding: 'utf8', timeout: 60_000,
-    env: { PATH: `${offlineCurl(w)}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0' },
+    env: { PATH: `${offlineCurl(w)}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
   });
   /** `hatchabot upgrade <pin>` SIGKILLed: in the swap, or (`at: 'pin'`) with the pin written and nothing moved yet. */
   const cut = (w: ReturnType<typeof world>, pin = PIN, at: 'swap' | 'pin' = 'swap') => {
     publish(w.base, pin);
     const bin = join(w.root, `killer-${at}`); mkdirSync(bin, { recursive: true });
     if (at === 'swap') {
-      const mv = spawnSync('sh', ['-c', 'command -v mv'], { encoding: 'utf8' }).stdout.trim();
-      writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\n${JSON.stringify(mv)} "$@" || exit $?\ncase "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac\n`, { mode: 0o755 });
+      const mv = systemTool('mv');
+      writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\n${shellWord(mv)} "$@" || exit $?\ncase "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac\n`, { mode: 0o755 });
     } else {
-      const mkdir = spawnSync('sh', ['-c', 'command -v mkdir'], { encoding: 'utf8' }).stdout.trim();
-      writeFileSync(join(bin, 'mkdir'), `#!/usr/bin/env bash\ncase "$*" in *.prev-release*) kill -9 "$PPID"; exit 1 ;; esac\nexec ${JSON.stringify(mkdir)} "$@"\n`, { mode: 0o755 });
+      const mkdir = systemTool('mkdir');
+      writeFileSync(join(bin, 'mkdir'), `#!/usr/bin/env bash\ncase "$*" in *.prev-release*) kill -9 "$PPID"; exit 1 ;; esac\nexec ${shellWord(mkdir)} "$@"\n`, { mode: 0o755 });
     }
     const r = upgrade(w, pin, bin);
     expect(r.signal, r.stdout + r.stderr).toBe('SIGKILL');
@@ -782,8 +793,8 @@ describe('a pin left by a kill, on a bundle install (HB-0428)', () => {
     expect(read(record(w))).toContain(`channel ${PIN}`);
     // Every try of the repair fails: the old release's files will not move back.
     const bin = join(w.root, 'no-mv'); mkdirSync(bin);
-    const mv = spawnSync('sh', ['-c', 'command -v mv'], { encoding: 'utf8' }).stdout.trim();
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.prev-release/BUNDLE.json) exit 1 ;; esac\nexec ${JSON.stringify(mv)} "$@"\n`, { mode: 0o755 });
+    const mv = systemTool('mv');
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.prev-release/BUNDLE.json) exit 1 ;; esac\nexec ${shellWord(mv)} "$@"\n`, { mode: 0o755 });
     for (let i = 0; i < 3; i++) {
       const r = upgrade(w, 'stable', bin, { HATCHABOT_UPGRADE_BY_TIMER: '1', HATCHABOT_UPGRADE_TARGET: PIN });
       expect(r.status, r.stdout + r.stderr).toBe(3);
@@ -866,7 +877,7 @@ describe('a bundle swap that was cut off part-way (HB-0049)', () => {
   const killer = (w: ReturnType<typeof world>) => {
     const bin = join(w.root, 'killer'); mkdirSync(bin);
     writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash
-${JSON.stringify(REAL_MV)} "$@" || exit $?
+${shellWord(REAL_MV)} "$@" || exit $?
 case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
 `, { mode: 0o755 });
     return bin;
@@ -904,8 +915,8 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
   /** A shim mv that kills the upgrade when it moves `from` (before the move, or after it). */
   const cutAt = (w: ReturnType<typeof world>, from: string, when: 'before' | 'after') => {
     const bin = join(w.root, `cut-${when}`); mkdirSync(bin);
-    const kill = `case "$1" in ${from}) kill -9 "$PPID"; exit 1 ;; esac`;
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\n${when === 'before' ? kill + '\n' : ''}${JSON.stringify(REAL_MV)} "$@" || exit $?\n${when === 'after' ? kill + '\n' : ''}`, { mode: 0o755 });
+    const kill = `case "$1" in ${shellWord(from)}) kill -9 "$PPID"; exit 1 ;; esac`;
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\n${when === 'before' ? kill + '\n' : ''}${shellWord(REAL_MV)} "$@" || exit $?\n${when === 'after' ? kill + '\n' : ''}`, { mode: 0o755 });
     return bin;
   };
   /** The next run, for a release that is not there: it must put v2.0.0 back whole before anything else. */
@@ -922,7 +933,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     const w = world();
     publish(w.base, 'v2.0.1', { restartRc: 1 });
     // The new release does not come up; its rollback is killed once the old BUNDLE.json is back.
-    const cut = upgrade(w, 'v2.0.1', cutAt(w, '*/.prev-release/BUNDLE.json', 'after'));
+    const cut = upgrade(w, 'v2.0.1', cutAt(w, join(w.install, '.prev-release', 'BUNDLE.json'), 'after'));
     expect(cut.signal, cut.stdout + cut.stderr).toBe('SIGKILL');
     expect(JSON.parse(read(join(w.install, 'BUNDLE.json'))).tag).toBe('v2.0.0');
     expect(existsSync(join(w.install, '.prev-release', 'VERSION'))).toBe(true);
@@ -933,7 +944,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     const w = world();
     publish(w.base, 'v2.0.1', { restartRc: 1 });
     const bin = join(w.root, 'mv-fails'); mkdirSync(bin);
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.prev-release/scripts) exit 1 ;; esac\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.prev-release/scripts) exit 1 ;; esac\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
     const r = upgrade(w, 'v2.0.1', bin);
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stdout).toContain('Rolling back to v2.0.0');
@@ -948,7 +959,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     /** An mv that kills the rollback once it has done the move `when` names (a test of the shell, after the real mv). */
     const killAfter = (w: ReturnType<typeof world>, name: string, when: string) => {
       const bin = join(w.root, name); mkdirSync(bin);
-      writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\n${JSON.stringify(REAL_MV)} "$@" || exit $?\nINSTALL=${JSON.stringify(w.install)}\nif ${when}; then kill -9 "$PPID"; fi\nexit 0\n`, { mode: 0o755 });
+      writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\n${shellWord(REAL_MV)} "$@" || exit $?\nINSTALL=${shellWord(w.install)}\nif ${when}; then kill -9 "$PPID"; fi\nexit 0\n`, { mode: 0o755 });
       return bin;
     };
     const cutRollback = (w: ReturnType<typeof world>, bin: string) => {
@@ -984,7 +995,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
       expect(existsSync(join(w.install, '.rollback-scripts', 'upgrade.sh'))).toBe(true);
       const r = spawnSync('bash', [join(w.install, '.rollback-aside', 'upgrade.sh'), 'v2.0.9'], {
         encoding: 'utf8', timeout: 60_000,
-        env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0' },
+        env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
       });
       expect(r.stdout).toContain('was cut off part-way — putting v2.0.0 back first');
       expect(r.status, r.stdout + r.stderr).toBe(2);
@@ -999,16 +1010,16 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     // a file this user cannot write says a permission, the machine's too, with room left (tenth review).
     for (const how of ['full', 'denied'] as const) {
       if (how === 'full' && !existsSync('/dev/full')) continue;
-      const w = world();
+      const w = world('hb-bundle record-');
       publish(w.base, 'v2.0.1');
       const sw = join(w.install, '.swapping');
       const bin = join(w.root, `swap-record-${how}`); mkdirSync(bin);
       const spoil = how === 'full'
-        ? `[ -L ${JSON.stringify(sw)} ] || { ${JSON.stringify(REAL_MV)} ${JSON.stringify(sw)} ${JSON.stringify(sw + '.real')} && ln -s /dev/full ${JSON.stringify(sw)}; }`
-        : `chmod 444 ${JSON.stringify(sw)} 2>/dev/null`;
-      writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\nif [ "$1" = ${JSON.stringify(join(w.install, 'scripts'))} ]; then ${spoil}; fi\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+        ? `[ -L ${shellWord(sw)} ] || { ${shellWord(REAL_MV)} ${shellWord(sw)} ${shellWord(sw + '.real')} && ln -s /dev/full ${shellWord(sw)}; }`
+        : `chmod 444 ${shellWord(sw)} 2>/dev/null`;
+      writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\nif [ "$1" = ${shellWord(join(w.install, 'scripts'))} ]; then ${spoil}; fi\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
       // df, asked for the message before the rollback: the record is given back whole (/dev/full reads for ever).
-      writeFileSync(join(bin, 'df'), `#!/bin/sh\nif [ -L ${JSON.stringify(sw)} ]; then rm -f ${JSON.stringify(sw)}; ${JSON.stringify(REAL_MV)} ${JSON.stringify(sw + '.real')} ${JSON.stringify(sw)}; fi\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho ${how === 'full' ? '"/dev/made-up 1000000 989760 10240 99% /"' : '"/dev/made-up 100000000 1000000 99000000 1% /"'}\n`, { mode: 0o755 });
+      writeFileSync(join(bin, 'df'), `#!/bin/sh\nif [ -L ${shellWord(sw)} ]; then rm -f ${shellWord(sw)}; ${shellWord(REAL_MV)} ${shellWord(sw + '.real')} ${shellWord(sw)}; fi\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho ${how === 'full' ? '"/dev/made-up 1000000 989760 10240 99% /"' : '"/dev/made-up 100000000 1000000 99000000 1% /"'}\n`, { mode: 0o755 });
       const r = upgrade(w, 'v2.0.1', bin);
       expect(r.status, `${how}: ${r.stdout}${r.stderr}`).toBe(5);
       expect(r.stdout).toContain(`Could not write ${sw}`);
@@ -1025,17 +1036,17 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     const w = world();
     publish(w.base, 'v2.0.1', { restartRc: 1 });
     const bin = join(w.root, 'cut-gap'); mkdirSync(bin);
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\n${JSON.stringify(REAL_MV)} "$@" || exit $?\nif [ "$1" = ${JSON.stringify(join(w.install, 'scripts'))} ] && [ "$2" = ${JSON.stringify(join(w.install, '.rollback-aside'))} ]; then kill -9 "$PPID"; fi\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\n${shellWord(REAL_MV)} "$@" || exit $?\nif [ "$1" = ${shellWord(join(w.install, 'scripts'))} ] && [ "$2" = ${shellWord(join(w.install, '.rollback-aside'))} ]; then kill -9 "$PPID"; fi\n`, { mode: 0o755 });
     expect(upgrade(w, 'v2.0.1', bin).signal).toBe('SIGKILL');
     expect(existsSync(join(w.install, 'scripts'))).toBe(false);
-    const key = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).stdout.trim();
+    const key = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: scriptEnv(w.home, '/usr/bin:/bin') }).stdout.trim();
     const lock = join(w.home, '.local', 'state', 'hatchabot', `upgrade-${key}.lock.d`);
     rmSync(lock, { recursive: true, force: true });
     mkdirSync(lock, { recursive: true });
     writeFileSync(join(lock, 'owner'), String(process.pid)); // a holder that is alive
     const byHand = () => spawnSync('bash', [join(w.install, '.rollback-aside', 'upgrade.sh'), 'v2.0.9'], {
       encoding: 'utf8', timeout: 60_000,
-      env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: `file://${w.base}`, HATCHABOT_UPGRADE_IMAGE: '0' },
+      env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: w.home, TMPDIR: join(w.home, 'tmp'), HATCHABOT_BUNDLE_BASE: w.baseURL, HATCHABOT_UPGRADE_IMAGE: '0' },
     });
     const held = byHand();
     expect(held.status, held.stdout + held.stderr).toBe(4);
@@ -1052,7 +1063,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     const w = world();
     publish(w.base, 'v2.0.1');
     const state = join(w.home, '.local', 'state', 'hatchabot'); mkdirSync(state, { recursive: true });
-    const key = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8' }).stdout.trim();
+    const key = spawnSync('sh', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.install], { encoding: 'utf8', env: scriptEnv(w.home, '/usr/bin:/bin') }).stdout.trim();
     writeFileSync(join(state, `upgrade-${key}.step.AbC123`), 'a killed run\'s\n');
     writeFileSync(join(state, 'upgrade-1.step.XyZ789'), 'another install\'s\n');
     const r = upgrade(w, 'v2.0.1');
@@ -1066,7 +1077,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     mkdirSync(join(w.install, '.rollback-scripts')); writeFileSync(join(w.install, '.rollback-scripts', 'upgrade.sh'), '# a leftover\n');
     const bin = join(w.root, 'swap-fails'); mkdirSync(bin);
     // The new VERSION cannot be moved in, for a reason of its own.
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: cannot move: Operation not permitted" >&2; exit 1 ;; esac\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: cannot move: Operation not permitted" >&2; exit 1 ;; esac\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
     const r = upgrade(w, 'v2.0.1', bin);
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(r.stdout).toContain('Could not move the new VERSION');
@@ -1082,7 +1093,7 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     publish(w.base, 'v2.0.1');
     const bin = join(w.root, 'swap-full'); mkdirSync(bin);
     // The new VERSION cannot be moved in; the disk holding the install has 10 MB left.
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: No space left on device" >&2; exit 1 ;; esac\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: No space left on device" >&2; exit 1 ;; esac\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
     writeFileSync(join(bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 989760 10240 99% /"\n', { mode: 0o755 });
     const r = upgrade(w, 'v2.0.1', bin);
     expect(r.status, r.stdout + r.stderr).toBe(5);
@@ -1101,13 +1112,13 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     expect(read(join(w.install, 'VERSION'))).toBe('v2.0.0');
     for (const gone of ['.swapping', '.prev-release']) expect(existsSync(join(w.install, gone)), gone).toBe(false);
     // Another failure, with room: not the machine's.
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: cannot move: Device or resource busy" >&2; exit 1 ;; esac\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: cannot move: Device or resource busy" >&2; exit 1 ;; esac\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
     const other = upgrade(w, 'v2.0.1', bin);
     expect(other.status, other.stdout + other.stderr).toBe(3);
     expect(other.stdout).not.toContain('is full');
     expect(read(join(w.install, 'VERSION'))).toBe('v2.0.0');
     // A read-only disk, as mv says it: the machine's, 5, the place named (tenth review).
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: cannot move '$1' to '\${2}VERSION': Read-only file system" >&2; exit 1 ;; esac\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: cannot move '$1' to '\${2}VERSION': Read-only file system" >&2; exit 1 ;; esac\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
     const erofs = upgrade(w, 'v2.0.1', bin);
     expect(erofs.status, erofs.stdout + erofs.stderr).toBe(5);
     expect(erofs.stdout).toContain(`This user could not write ${join(w.install, 'VERSION')} (above: no permission there, or a read-only disk), so v2.0.1 could not be swapped in.`);
@@ -1122,10 +1133,10 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     const w = world();
     publish(w.base, 'v2.0.1', { restartRc: 1 });
     const bin = join(w.root, 'rm-fails'); mkdirSync(bin);
-    const realRm = spawnSync('sh', ['-c', 'command -v rm'], { encoding: 'utf8' }).stdout.trim();
+    const realRm = systemTool('rm');
     // The rollback's own `rm -rf .rollback-aside` fails and leaves it there (a file it may not remove); and the old scripts/ cannot move back.
-    writeFileSync(join(bin, 'rm'), `#!/usr/bin/env bash\nif [ "$1" = -rf ] && [ $# = 2 ]; then case "$2" in */.rollback-aside) mkdir -p "$2" && : > "$2/stuck"; exit 1 ;; esac; fi\nexec ${JSON.stringify(realRm)} "$@"\n`, { mode: 0o755 });
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.prev-release/scripts) exit 1 ;; esac\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'rm'), `#!/usr/bin/env bash\nif [ "$1" = -rf ] && [ $# = 2 ]; then case "$2" in */.rollback-aside) mkdir -p "$2" && : > "$2/stuck"; exit 1 ;; esac; fi\nexec ${shellWord(realRm)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.prev-release/scripts) exit 1 ;; esac\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
     const r = upgrade(w, 'v2.0.1', bin);
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(existsSync(join(w.install, 'scripts', 'scripts')), 'scripts/scripts').toBe(false);
@@ -1194,10 +1205,10 @@ case "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac
     writeFileSync(join(w.install, 'scripts', 'upgrade.sh'), oldScript, { mode: 0o755 });
     publish(w.base, 'v2.0.1');
     const killer = join(w.root, 'killer'); mkdirSync(killer);
-    writeFileSync(join(killer, 'mv'), `#!/usr/bin/env bash\n${JSON.stringify(REAL_MV)} "$@" || exit $?\ncase "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac\n`, { mode: 0o755 });
+    writeFileSync(join(killer, 'mv'), `#!/usr/bin/env bash\n${shellWord(REAL_MV)} "$@" || exit $?\ncase "$1" in */.hatchabot-next-*/hatchabot/BUNDLE.json) kill -9 "$PPID" ;; esac\n`, { mode: 0o755 });
     expect(upgrade(w, 'v2.0.1', killer).signal).toBe('SIGKILL');
     expect(read(join(w.install, 'scripts', 'upgrade.sh'))).not.toBe(oldScript);
-    const second = upgrade(w, 'v2.0.9', cutAt(w, '*/.prev-release/BUNDLE.json', 'after'));
+    const second = upgrade(w, 'v2.0.9', cutAt(w, join(w.install, '.prev-release', 'BUNDLE.json'), 'after'));
     expect(second.signal, second.stdout + second.stderr).toBe('SIGKILL');
     expect(read(join(w.install, 'scripts', 'upgrade.sh'))).toBe(oldScript);
     repaired(w);
@@ -1233,13 +1244,13 @@ describe('the twelfth review: a rollback on the disk that filled', () => {
     const w = world();
     publish(w.base, 'v2.0.1');
     const bin = join(w.root, 'swap-full-record'); mkdirSync(bin);
-    const realGrep = spawnSync('sh', ['-c', 'command -v grep'], { encoding: 'utf8' }).stdout.trim();
+    const realGrep = systemTool('grep');
     const stagedThen = join(w.root, 'stage-still-there');
     // The new VERSION cannot be moved in for want of room; the disk holding the install has 10 MB left.
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: No space left on device" >&2; exit 1 ;; esac\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: No space left on device" >&2; exit 1 ;; esac\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
     writeFileSync(join(bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 989760 10240 99% /"\n', { mode: 0o755 });
     // Striking a line from .swapping writes a new copy: the disk is still full. Noted: was the unpacked bundle still there?
-    writeFileSync(join(bin, 'grep'), `#!/usr/bin/env bash\nif [ "$1" = -vxF ]; then\n  for d in ${JSON.stringify(dirname(w.install))}/.hatchabot-next-*; do [ -e "$d" ] && : > ${JSON.stringify(stagedThen)}; done\n  echo "grep: write error: No space left on device" >&2; exit 2\nfi\nexec ${JSON.stringify(realGrep)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'grep'), `#!/usr/bin/env bash\nif [ "$1" = -vxF ]; then\n  for d in ${shellWord(dirname(w.install))}/.hatchabot-next-*; do [ -e "$d" ] && : > ${shellWord(stagedThen)}; done\n  echo "grep: write error: No space left on device" >&2; exit 2\nfi\nexec ${shellWord(realGrep)} "$@"\n`, { mode: 0o755 });
     const r = upgrade(w, 'v2.0.1', bin);
     expect(r.status, r.stdout + r.stderr).toBe(5);
     expect(r.stdout).toContain('Could not move the new VERSION');
@@ -1265,15 +1276,15 @@ describe('the fourteenth review: a rollback cut off after lines it could not str
     const w = world();
     publish(w.base, 'v2.0.1');
     const bin = join(w.root, 'cut-unstruck'); mkdirSync(bin);
-    const realGrep = spawnSync('sh', ['-c', 'command -v grep'], { encoding: 'utf8' }).stdout.trim();
-    const realRm = spawnSync('sh', ['-c', 'command -v rm'], { encoding: 'utf8' }).stdout.trim();
+    const realGrep = systemTool('grep');
+    const realRm = systemTool('rm');
     const sw = join(w.install, '.swapping');
     // The new VERSION cannot be moved in for want of room, no strike can be written, and the run is
     // killed as its rollback removes .prev-release, after every file went back and before .swapping goes.
-    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: No space left on device" >&2; exit 1 ;; esac\nexec ${JSON.stringify(REAL_MV)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'mv'), `#!/usr/bin/env bash\ncase "$1" in */.hatchabot-next-*/hatchabot/VERSION) echo "mv: No space left on device" >&2; exit 1 ;; esac\nexec ${shellWord(REAL_MV)} "$@"\n`, { mode: 0o755 });
     writeFileSync(join(bin, 'df'), '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/made-up 1000000 989760 10240 99% /"\n', { mode: 0o755 });
-    writeFileSync(join(bin, 'grep'), `#!/usr/bin/env bash\nif [ "$1" = -vxF ]; then echo "grep: write error: No space left on device" >&2; exit 2; fi\nexec ${JSON.stringify(realGrep)} "$@"\n`, { mode: 0o755 });
-    writeFileSync(join(bin, 'rm'), `#!/usr/bin/env bash\nif [ "$1" = -rf ] && [ $# = 2 ] && [ -f ${JSON.stringify(sw)} ]; then case "$2" in */.prev-release) kill -9 "$PPID"; exit 1 ;; esac; fi\nexec ${JSON.stringify(realRm)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'grep'), `#!/usr/bin/env bash\nif [ "$1" = -vxF ]; then echo "grep: write error: No space left on device" >&2; exit 2; fi\nexec ${shellWord(realGrep)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'rm'), `#!/usr/bin/env bash\nif [ "$1" = -rf ] && [ $# = 2 ] && [ -f ${shellWord(sw)} ]; then case "$2" in */.prev-release) kill -9 "$PPID"; exit 1 ;; esac; fi\nexec ${shellWord(realRm)} "$@"\n`, { mode: 0o755 });
     expect(upgrade(w, 'v2.0.1', bin).signal).toBe('SIGKILL');
     // Cut off with every old file back, their lines still in the record, and the unpacked bundle gone.
     expect(read(join(w.install, 'VERSION'))).toBe('v2.0.0');

@@ -12,10 +12,9 @@ import { validIcon, validIconColor } from '../homeScreen/agentIcons.js';
 import type { ChatBots } from '../channels/chatBots.js';
 import { announceToMembers } from '../members/members.js';
 import type { CronTriggers } from '../schedules/triggers.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { CHEAPER_ASK } from '../../domain/budgetRules.js';
 import { ownCheaperSwitches, ownModelOverClass } from '../usage/budgets.js';
-import { operationRefusal } from '../coordination/operations.js';
 import { OPS_NO_LOCAL } from '../ops/hatchabotAgent.js';
 import { sharePathProblem } from '../../domain/sharePaths.js';
 import type { ClassChanges, Detach } from './classChanges.js';
@@ -23,6 +22,8 @@ import { keptSaid, memoryCapProblem, swapAllowanceProblem, type Kept, type Memor
 import type { RebuildQueue } from './rebuildQueue.js';
 import type { SourceHolds } from './sourceHolds.js';
 import type { ModelRuntime } from './modelRuntime.js';
+import { modelLandsOn, type RuntimeRead } from '../../domain/modelOptions.js';
+import { containerRemade, MACHINE_GONE, MODEL_DESTINATION_CHANGED, modelDestinationKey, IMAGE_UNANSWERED, imageMovedOn, keepJudgedImage, keepModelJudgedImage } from '../coordination/judgedImage.js';
 import { MACHINE_LOGIN_NO_RUNNER, machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
 
 /**
@@ -47,6 +48,7 @@ export const AgentEditBody = z
     /** Clear the moved-away tombstone: "this really does run here now". */
     runsHere: z.literal(true).optional(),
     /** Host folders this agent may READ. Applied on the next rebuild. */
+    removeSharedPath: z.string().min(1).max(512).optional(),
     sharedPaths: z.array(z.string().min(1).max(512)).max(8).optional(),
     /** Organize into a group; empty string or null clears it. Cosmetic —
      *  takes effect immediately, no rebuild. */
@@ -155,7 +157,31 @@ export interface AgentEdit {
   sameImage?: boolean;
   /** A source switch strands its pin there (finalModelCheck). */
   dropRuntimePin: boolean;
+  /**
+   * What a source switch's runtime check read (finalModelCheck): an image,
+   * read again just before the write and kept on the agent for its rebuild
+   * (coordination/judgedImage.ts, HB-1772), or none.
+   */
+  switchRead?: RuntimeRead;
+  /**
+   * A model alone, set while a rebuild waits (modelLandsOn): what its check
+   * read of the image that rebuild lands on, kept with the write for it
+   * (keepModelJudgedImage, HB-1787).
+   */
+  modelRead?: RuntimeRead;
+  modelDestination?: string;
+  imageUnanswered?: boolean;
 }
+
+/** A source switch whose image moved between its check and its write (judgedImage.ts imageMovedOn): nothing was written. */
+export const SWITCH_IMAGE_MOVED = 'The runtime image it would be rebuilt on changed during the check. Nothing was changed; try again.';
+
+/**
+ * A source switch whose agent was moved to another machine, or had its image
+ * pinned or unpinned, while the check read the image it would be rebuilt on:
+ * the verdict was about another image. Nothing was written (HB-1772 review 1).
+ */
+export const SWITCH_RUNTIME_MOVED = 'It was moved to another machine, or its image was changed, during the check. Nothing was changed; try again.';
 
 /**
  * An agent's own settings changed (PATCH /v1/agents/:id; HB-0825): who may
@@ -233,10 +259,9 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
   const { oweRebuild, rebuildOrOwe, applyCronTriggers, applyFilesCap, forgetBotName, connectorFor, renameChannelBot, view } = deps;
 
   /** 409 while a long operation on disk (operations.ts) is not over: its line, and its id beside it (the routes' operationRefuses). */
-  const refusedOnDisk = (agent: Agent): EditRefusal | undefined => {
-    const onDisk = operationRefusal(store, agent.id);
-    if (!onDisk) return undefined;
-    return { ok: false, status: 409, error: onDisk, extra: { operation: store.activeOperationFor(agent.id)?.id } };
+  const refusedOnDisk = (agent: Agent, requesterId: string): EditRefusal | undefined => {
+    const block = agentWorkRefusal(agent.id, { store, requesterId, operationOnly: true, ownerRequired: true });
+    return block && { ok: false, status: 409, error: block.message, ...(block.operation && { extra: { operation: block.operation } }) };
   };
 
   const check: AgentEdits['check'] = async (agent, data, caller, then) => {
@@ -259,7 +284,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       aiProfileId === undefined &&
       model === undefined &&
       !runsHere &&
-      data.sharedPaths === undefined &&
+      data.sharedPaths === undefined && data.removeSharedPath === undefined &&
       group === undefined &&
       data.image === undefined &&
       data.parameters === undefined &&
@@ -288,7 +313,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     if ((data.browser !== undefined && data.browser !== !!agent.browser)
       || data.cronTriggers !== undefined
       || (data.image !== undefined && data.image !== (agent.image ?? null))) {
-      const onDisk = refusedOnDisk(agent);
+      const onDisk = refusedOnDisk(agent, caller.ownerId);
       if (onDisk) return onDisk;
     }
     if (agent.ops && data.browser && !agent.browser) return refuse(400, 'The manager has no browser: its tools are Hatchabot\'s only.');
@@ -333,6 +358,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     }
 
     const sharedPathList = data.sharedPaths?.map((p) => p.trim()).filter(Boolean);
+    if (sharedPathList && data.removeSharedPath !== undefined) return refuse(400, 'Choose one folder to remove or a replacement list.');
     if (sharedPathList) {
       const paths = sharedPathList;
       // Giving an agent a folder of this machine is machine-level: at the
@@ -403,6 +429,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       // present) rides to a runner; only the machine-login flavour is
       // desktop-only. Without the secretRef check a runner agent couldn't be
       // switched to a setup-token source it could have been created with.
+      if (!host) return refuse(409, MACHINE_GONE);
       if (machineLoginOnly(next) && host?.kind !== 'local') return refuse(400, MACHINE_LOGIN_NO_RUNNER);
       if (agent.ops && next.vendor === 'local') return refuse(400, OPS_NO_LOCAL);
       target = next;
@@ -417,23 +444,36 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     // a source switch, or an image alone, which went unchecked (HB-0555, HB-0459).
     const landsOn = data.image !== undefined ? data.image : agent.image ?? null;
     let dropRuntimePin = false;
+    let switchRead: RuntimeRead | undefined;
+    let modelRead: RuntimeRead | undefined;
+    // A model alone while a rebuild waits (a source switch's, or the next
+    // start's): judged on the image that rebuild lands on, as the model route
+    // judges it, not the container it runs now (HB-1787).
+    const waits = !switchingProfile && model !== undefined ? modelLandsOn({ ...agent, image: landsOn ?? undefined }) : undefined;
+    const modelDestination = (model !== undefined || switchingProfile || data.image !== undefined) && target ? modelDestinationKey(agent, target) : undefined;
+    let imageUnanswered = false;
     if (target && (model !== undefined || switchingProfile || data.image !== undefined)) {
       const runtime = await finalModelCheck(agent, target, {
         ...(model !== undefined ? { pin: model } : {}), switching: switchingProfile,
-        rebuildOn: switchingProfile || data.image !== undefined ? landsOn : undefined,
+        rebuildOn: switchingProfile || data.image !== undefined ? landsOn : waits?.rebuildOn,
+        ...(waits ? { runs: waits.runs } : {}),
       });
-      if (runtime.problem) return refuse(400, runtime.problem);
+      if (runtime.problem) return refuse(waits || runtime.problem === MACHINE_GONE ? 409 : 400, runtime.problem);
+      imageUnanswered = !!runtime.unanswered && runtime.read?.kind === 'image';
       dropRuntimePin = !!runtime.dropPin;
+      // The image a switch lands on with its rebuild (HB-1772).
+      if (switchingProfile) switchRead = runtime.read;
+      if (!switchingProfile) modelRead = runtime.read;
     }
     // An operation on disk (held, interrupted) resumes on the source it began
     // with: refused as the bulk switch refuses it, after the checks above (HB-0573).
     if (switchingProfile) {
-      const onDisk = refusedOnDisk(agent);
+      const onDisk = refusedOnDisk(agent, caller.ownerId);
       if (onDisk) return onDisk;
     }
     // A rebuild or a move holding the agent reads its source as it goes: a
     // switch meanwhile could finish it on a mix of the two (HB-0063).
-    if (switchingProfile && isBusy(agent.id)) return refuse(409, SOURCE_SWITCH_BUSY);
+    if (switchingProfile && agentWorkRefusal(agent.id)) return refuse(409, SOURCE_SWITCH_BUSY);
 
     // Memory is always shared now (2026-09-29): an agent's memory is one,
     // reachable from every conversation, so "private" could not be kept.
@@ -447,12 +487,12 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     if (switchingProfile && !store.getAIProfile(aiProfileId!)) return refuse(409, new SourceGoneError().userMessage);
     // Held from this look until the change is stored or refused (`then`
     // takes the hold before it waits for anything).
-    return then({ agent, data, sharedPathList, switchingProfile, target, sameImage, dropRuntimePin });
+    return then({ agent, data, modelDestination, imageUnanswered, sharedPathList, switchingProfile, target, sameImage, dropRuntimePin, ...(switchRead ? { switchRead } : {}), ...(modelRead ? { modelRead } : {}) });
   };
 
   /** The change `check` passed: made, in the order the route made it. */
   const apply = async (change: AgentEdit, caller: EditCaller): Promise<EditDone | EditRefusal> => {
-    const { agent, data, sharedPathList, switchingProfile, target, sameImage, dropRuntimePin } = change;
+    const { agent, data, sharedPathList, switchingProfile, target, sameImage, dropRuntimePin, switchRead, modelRead } = change;
     const { name, persona, aiProfileId, model, runsHere, group } = data;
     /** The browser switch was stored but no rebuild started to apply it: what the caller is told. */
     let browserPending: string | undefined;
@@ -499,7 +539,8 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       // first: refused there (the agent or the source deleted meanwhile, or
       // a rebuild or a move begun during the waits above), nothing is stored
       // and nothing that follows is done (HB-0570).
-      let refused: 'no-agent' | 'no-source' | 'busy' | 'triggers-busy' | 'runner' | 'moving' | 'folder-runner' | undefined;
+      let folderRefusal: EditRefusal | undefined;
+      let refused: 'no-agent' | 'no-source' | 'busy' | 'triggers-busy' | 'runner' | 'moving' | 'folder-runner' | 'runtime-moved' | 'model-moved' | 'host-gone' | undefined;
       try {
         if (data.swapAllowance !== undefined) {
           // As it is after the cap's docker call, not as read at the start.
@@ -509,25 +550,59 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
           if (swapSet.error) { await putBack(); return refuse(swapSet.status ?? 400, swapSet.error); }
           if (swapSet.live) limitsMoved = true;
         }
+        // The image a source switch's check read, read again with no wait
+        // between it and the write, on the machine the check read it on (the
+        // snapshot's, so a move meanwhile gets the guard's own words below): a tag
+        // that names another image now is refused, nothing written, as the AI
+        // sources switch refuses it (HB-1772). Before, the switch was written
+        // on a verdict about an image its rebuild would not land on.
+        // A machine gone from the list tells nothing (imageMovedOn).
+        if (await imageMovedOn(providerFor, agent.hostId, switchRead ?? modelRead)) {
+          await putBack();
+          return refuse(409, SWITCH_IMAGE_MOVED);
+        }
         store.transact(() => {
           // Deleted meanwhile: none of the change is written, a source switch or not.
           if (agentGone(agent.id)) { refused = 'no-agent'; return; }
           // A host move depends on its checked image and mounts. A PATCH
           // may have waited for a cap/image check while that move began or
           // finished, so judge these settings again at the write (HB-0709).
-          if ((data.image !== undefined || sharedPathList !== undefined) && store.activeOperationFor(agent.id)?.kind === 'move-host') { refused = 'moving'; return; }
+          if ((data.image !== undefined || sharedPathList !== undefined || data.removeSharedPath !== undefined) && store.activeOperationFor(agent.id)?.kind === 'move-host') { refused = 'moving'; return; }
           const current = store.getAgent(agent.id)!;
-          if (sharedPathList?.some((p) => !(current.sharedPaths ?? []).includes(p)) && store.getHost(current.hostId)?.kind !== 'local') { refused = 'folder-runner'; return; }
+          if ((switchingProfile || model !== undefined) && !store.getHost(current.hostId)) { refused = 'host-gone'; return; }
+          const additions = sharedPathList?.filter(p => !current.sharedPaths?.includes(p));
+          if (additions?.length) {
+            // A folder kept by the submitted list but removed meanwhile was never checked as a grant.
+            if (additions.some(p => agent.sharedPaths?.includes(p))) {
+              folderRefusal = refuse(409, 'Its shared folders changed. Read them again before adding a folder.');
+              return;
+            }
+            folderRefusal = caller.stepUp();
+            if (folderRefusal) return;
+            if (store.getHost(current.hostId)?.kind !== 'local') { refused = 'folder-runner'; return; }
+          }
           // A rebuild may have rendered its permission while this request
           // waited for a cap/image check. It would clear an obligation made
           // here without applying this flag. Refuse before any store write.
-          if (data.cronTriggers !== undefined && (isBusy(agent.id) || operationRefusal(store, agent.id))) { refused = 'triggers-busy'; return; }
+          if (data.cronTriggers !== undefined && agentWorkRefusal(agent.id, { busyStore: store })) { refused = 'triggers-busy'; return; }
           if (switchingProfile) {
-            if (isBusy(agent.id)) { refused = 'busy'; return; }
+            if (agentWorkRefusal(agent.id)) { refused = 'busy'; return; }
             // Where it is now: moved to a runner during the waits above, this machine's login cannot reach it.
             if (target && machineLoginOnly(target) && store.getHost(store.getAgent(agent.id)!.hostId)?.kind !== 'local') { refused = 'runner'; return; }
+            // The image it judged is the one its rebuild lands on only on the machine and pin it read it for.
+            if (switchRead?.kind === 'image' && (current.hostId !== agent.hostId || (current.image ?? null) !== (agent.image ?? null))) { refused = 'runtime-moved'; return; }
+          }
+          if (change.modelDestination && target) {
+            const source = store.getAIProfile(target.id);
+            // A deleted switch target gets setAgentAIProfile's own refusal below.
+            if ((source ? modelDestinationKey(current, source) !== change.modelDestination : !switchingProfile) || containerRemade(store, agent.id, modelRead)) { refused = 'model-moved'; return; }
+          }
+          if (switchingProfile) {
             const set = store.setAgentAIProfile(agent.id, aiProfileId!);
             if (set !== 'ok') { refused = set; return; }
+            // Kept for its rebuild, however it comes: the page's Rebuild after
+            // this, a start that owes it, after a restart too (HB-1772).
+            keepJudgedImage(store, agent.id, switchRead);
           }
           if (model !== undefined) {
             // Set by hand after a class ended its budget's switch: it wins for the rest of the month (HB-1477 review).
@@ -538,6 +613,8 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
             // Its refusal after a restart must leave this choice in place.
             const takesApply = current.model === model && store.agentHold(agent.id, 'model-apply')?.startsWith(CHEAPER_ASK);
             store.setAgentModel(agent.id, model, { apply: takesApply });
+            // Judged on the image the rebuild it waits for lands on: kept for that rebuild (HB-1787).
+            keepModelJudgedImage(store, agent.id, modelRead);
           } else if (switchingProfile && agent.model && target && (dropRuntimePin || modelOverrideProblem(target, agent.model))) {
             // The switch strands the old pin (new source lacks it, is local, or its
             // runtime cannot use it there). Drop it so the agent falls back to the
@@ -591,6 +668,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
             // (HB-0441). Running, the caller rebuilds it or tells the owner to.
             if (sameImage !== true && (agent.image ?? null) !== data.image && agent.runtimeRef && store.getAgent(agent.id)?.state === 'STOPPED') oweRebuild(agent.id, traceLater);
           }
+          if (data.removeSharedPath !== undefined) store.setAgentSharedPaths(agent.id, (current.sharedPaths ?? []).filter(path => path !== data.removeSharedPath));
           if (sharedPathList) store.setAgentSharedPaths(agent.id, sharedPathList);
           if (name !== undefined && name !== agent.name) store.setAgentName(agent.id, name);
           // Either step may detach it: the image's, or this one for the
@@ -604,10 +682,14 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
         await putBack();
         throw err;
       }
-      if (refused) await putBack();
+      if (refused || folderRefusal) await putBack();
+      if (folderRefusal) return folderRefusal;
       if (refused === 'no-agent') return refuse(404, AGENT_GONE);
       if (refused === 'no-source') return refuse(409, new SourceGoneError().userMessage);
       if (refused === 'busy') return refuse(409, SOURCE_SWITCH_BUSY);
+      if (refused === 'host-gone') return refuse(409, MACHINE_GONE);
+      if (refused === 'model-moved') return refuse(409, MODEL_DESTINATION_CHANGED);
+      if (refused === 'runtime-moved') return refuse(409, SWITCH_RUNTIME_MOVED);
       if (refused === 'triggers-busy') return refuse(409, 'The agent is busy. Change its event-trigger permission once its current operation finishes.');
       if (refused === 'runner') return refuse(400, MACHINE_LOGIN_NO_RUNNER);
       if (refused === 'moving') return refuse(409, 'Its move to another machine is not over. Change its image or folders once that finishes.');
@@ -705,6 +787,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     return { ok: true, answer: {
       ...view(store.getAgent(agent.id)!, caller.ownerId), classDetached, ...(sameImage !== undefined ? { sameImage } : {}),
       ...keptSaid(agent.name, kept),
+      ...(change.imageUnanswered ? { imageCheck: IMAGE_UNANSWERED } : {}),
       ...(filesCapGone ? { filesCapPending: `The limit is saved, but it could not be written to the agent. ${VOLUME_GONE}` } : {}),
       ...(browserPending ? { browserPending } : {}),
       ...(cronTriggersPending ? { cronTriggersPending } : {}),

@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeAll } from 'vitest';
+import { describe, expect, it, beforeAll, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
@@ -168,7 +168,7 @@ describe('reusing the bot a workspace already owns', () => {
       ],
       channels: { telegram: { accounts: {
         OtherBot: { botToken: 'nope' },
-        GardenAdvisorBot: { botToken: '123:secret', allowFrom: ['1000000001', 'bogus'] },
+        GardenAdvisorBot: { botToken: '123:secret', allowFrom: ['10001', 'bogus'] },
       } } },
     }));
     return p;
@@ -183,7 +183,7 @@ describe('reusing the bot a workspace already owns', () => {
 
   it('carries only well-formed Telegram ids, so the owner skips pairing', () => {
     // The whole point: adopting used to make you approve yourself.
-    expect(findExistingBot(ws, cfgFor(ws))?.allowFrom).toEqual(['1000000001']);
+    expect(findExistingBot(ws, cfgFor(ws))?.allowFrom).toEqual(['10001']);
   });
 
   it('returns nothing for a workspace with no bot, rather than throwing', () => {
@@ -260,7 +260,8 @@ describe('applyWorkspace', () => {
     } else {
       await provider.start(runtimeRef);
     }
-    const deps = { store, operations: quietOperations(store), provider, secrets: {} as any, channel: {} as any };
+    // What follows a start: handed the agent it brings back up (HB-1756).
+    const deps = { store, operations: quietOperations(store), provider, secrets: {} as any, channel: {} as any, afterStart: vi.fn() };
     return { store, provider, runtimeRef, deps };
   }
 
@@ -271,6 +272,7 @@ describe('applyWorkspace', () => {
     expect(res.files).toBeGreaterThan(0);
     expect(w.provider.workspaceStore.has(`${w.runtimeRef}:kitchen`)).toBe(true);
     expect(w.store.getAgent('a1')!.state).toBe('RUNNING');
+    expect(w.deps.afterStart).toHaveBeenCalledWith('a1');
   });
 
   for (const phase of ['running', 'unknown', 'refused'] as const) {

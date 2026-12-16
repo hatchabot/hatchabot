@@ -1,3 +1,4 @@
+import { buildRelease } from '../../openclaw/compatibility.js';
 import { readFileSync } from 'node:fs';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -238,7 +239,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
    * review). Its answer says `built: true`: a service from before it reads no
    * `built` and answers the check above, which the CLI then does not take.
    */
-  app.get<{ Querystring: { tag?: string; version?: string; candidate?: string; built?: string } }>('/v1/runtime/build/check', async (req, reply) => {
+  app.get<{ Querystring: { tag?: string; version?: string; candidate?: string; engine?: string; built?: string } }>('/v1/runtime/build/check', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const tag = String(req.query.tag ?? '').trim();
     if (!IMAGE_TAG_RE.test(tag)) return reply.code(400).send({ error: 'That image tag is not valid.' });
@@ -248,7 +249,10 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       if (req.query.candidate === '1') return reply.code(400).send({ error: 'A candidate moves no default: there is nothing to ask once it is built.' });
       const localHost = store.listHosts(ownerIdOf(req)).find((h) => h.kind === 'local');
       if (!localHost) return { refused: null, built: true };
-      return { refused: (await defaultRefusal({ hostId: localHost.id, tag, latest: `${imageRepository(tag)}:latest`, version: version ?? '' })) ?? null, built: true };
+      const selected = req.query.engine;
+      if (selected !== undefined && selected !== 'none' && selected !== 'baked') return reply.code(400).send({ error: "engine must be 'baked' or 'none'" });
+      const engine = needsSharedEmbedder(version) ? 'none' : selected;
+      return { refused: (await defaultRefusal({ hostId: localHost.id, tag, latest: `${imageRepository(tag)}:latest`, version: version ?? '', engine })) ?? null, built: true };
     }
     return { refused: await buildRefusal(imageRepository(tag), tag, version, req.query.candidate === '1', ownerIdOf(req)) };
   });
@@ -260,24 +264,25 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const parsed = BuildBase.safeParse(req.body ?? {});
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
     const b = parsed.data;
-    const version = b.version?.trim() || undefined;
-    if (version && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(version)) return reply.code(400).send({ error: 'That version is not valid.' });
+    const requested = b.version?.trim();
     // Said plainly: ":latest is set by Promote" was untrue under a pinned HATCHABOT_IMAGE, where a default build
     // moves :latest and Promote is off, and of any build that is not a candidate (HB-1454).
-    if (version && (version === 'latest' || version.startsWith('derived-'))) return reply.code(400).send({ error: 'Name the OpenClaw version to build, such as 2026.9.8: "latest" and "derived-" names are image tags, not versions.' });
+    if (requested === 'latest' || requested?.startsWith('derived-')) return reply.code(400).send({ error: 'Name the OpenClaw version to build, such as 2026.9.8: "latest" and "derived-" names are image tags, not versions.' });
     // Engine-free: the image carries no memory search engine, its agents use
     // the shared service (docs/embedder-and-openclaw-port-design.md, step 4).
     // Only with that service on: an image nobody can run is no candidate.
     if (b.engine !== undefined && b.engine !== 'baked' && b.engine !== 'none') return reply.code(400).send({ error: "engine must be 'baked' or 'none'" });
     // No version given builds the Dockerfile's, and is judged by it: it was
     // judged as one that bakes, so a 2026.8+ build with the service off was
-    // started (HB-1185). Neither known, the build itself is the judge.
+    // started (HB-1185). The builder reads the same default.
     const dockerfileVersion = (() => { try { return /^ARG OPENCLAW_VERSION=(\S+)/m.exec(readFileSync('docker/Dockerfile.runtime', 'utf8'))?.[1]; } catch { return undefined; } })();
-    const outVersion = version ?? dockerfileVersion;
+    const outVersion = buildRelease(requested, dockerfileVersion);
+    if (requested && !outVersion) return reply.code(400).send({ error: 'Name a complete OpenClaw release to build, such as 2026.9.8.' });
+    if (!outVersion) return reply.code(500).send({ error: 'Could not read a complete default OpenClaw release from docker/Dockerfile.runtime.' });
     const lacksEngine = needsSharedEmbedder(outVersion) === true;
-    const engine = b.engine === 'none' || lacksEngine ? 'none' as const : undefined;
+    const engine = b.engine === 'none' || lacksEngine ? 'none' : 'baked';
     const embedder = memorySearch.local;
-    if (engine && !embedder.enabled && !embedder.external) {
+    if (engine === 'none' && !embedder.enabled && !embedder.external) {
       return reply.code(400).send({ error: (lacksEngine ? `OpenClaw ${outVersion} has no memory search engine of its own to bake, so its agents need` : 'An image without its own memory search engine needs') + ' the shared memory search service: start it first (Settings → Hosts).' });
     }
     const candidate = b.candidate !== false;
@@ -298,7 +303,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     // repo, HB-1352), not one HATCHABOT_IMAGE_REPO names where the service
     // runs, as the script does, never a HATCHABOT_IMAGE pinned to another
     // tag: asked now (buildRefusal), and again as it ends (makeDefault, HB-1187).
-    const outTag = baseBuildTag(baseBuildEnv({ version, packages: packages.value, engine, candidate }), dockerfileVersion);
+    const outTag = baseBuildTag(baseBuildEnv({ version: outVersion, packages: packages.value, engine, candidate }), dockerfileVersion);
     const refused = await buildRefusal(RUNTIME_REPO, outTag ? `${RUNTIME_REPO}:${outTag}` : undefined, outVersion, candidate, ownerIdOf(req));
     if (refused) return reply.code(409).send({ error: refused });
     let makeDefault: MakeDefault | undefined;
@@ -308,12 +313,10 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const localHost = store.listHosts(ownerIdOf(req)).find((h) => h.kind === 'local');
       // Asked while that was read: one build at a time still.
       if (baseBuildNow().running) return reply.code(409).send({ error: 'A base image build is already running.' });
-      // Its tag and OpenClaw unknown, there is nothing to judge it by
-      // (strandedFollowers): the script makes it the default itself.
-      if (localHost && outTag && outVersion) makeDefault = { hostId: localHost.id, tag: `${repo}:${outTag}`, latest, version: outVersion };
+      if (localHost && outTag) makeDefault = { hostId: localHost.id, tag: `${repo}:${outTag}`, latest, version: outVersion, engine };
     }
-    startBaseBuild({ version, candidate, packages: packages.value, engine, forOwner: ownerIdOf(req), makeDefault });
-    return reply.code(202).send({ building: true, version, candidate, packages: packages.value, engine: engine ?? 'baked' });
+    startBaseBuild({ version: outVersion, candidate, packages: packages.value, engine, forOwner: ownerIdOf(req), makeDefault });
+    return reply.code(202).send({ building: true, version: outVersion, candidate, packages: packages.value, engine });
   });
 
   app.get('/v1/runtime/build', async (req, reply) => {
@@ -481,7 +484,8 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
   app.get('/v1/runtime/capabilities', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     try {
-      return await probeImageCapabilities(process.env.HATCHABOT_IMAGE ?? 'hatchabot-runtime:latest');
+      // The fleet default the image list names, as the service started with it (HB-1731).
+      return await probeImageCapabilities(DEFAULT_BASE);
     } catch (err) {
       return reply.code(502).send({
         error: `Couldn't probe the runtime image: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,

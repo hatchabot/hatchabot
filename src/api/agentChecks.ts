@@ -1,10 +1,11 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Agent } from '../domain/types.js';
-import { isBusy } from '../orchestrator/coordination/busy.js';
-import { holdDeleteEnds, operationRefusal } from '../orchestrator/coordination/operations.js';
+import { agentWorkRefusal, type WorkRefusal } from '../orchestrator/coordination/agentWork.js';
 import { dockerHoldRefusal, wakeRefusal } from '../orchestrator/coordination/dockerHold.js';
 import type { Store } from '../store/store.js';
 import { ownerIdOf } from './principal.js';
+
+interface WorkOptions { ownerRequired?: boolean; deleting?: boolean; audience?: 'invitee' }
 
 /**
  * The checks a by-id route makes before it acts on an agent (HB-1619): who
@@ -69,7 +70,7 @@ export interface AgentChecks {
    * a mid-migration Start ends with two runtimes polling one bot token.
    * operationRefuses first; `deleting`: a Delete goes through a hold it ends.
    */
-  busyNow(agent: Agent, reply: FastifyReply, opts?: { deleting?: boolean }): boolean;
+  refuseAgentWork(agent: Agent, reply: FastifyReply, opts?: WorkOptions): boolean;
   /**
    * Held while this machine's Docker has none of its agents (HB-1733,
    * coordination/dockerHold.ts): a Retry, Start, Rebuild, Restore or wake
@@ -88,7 +89,7 @@ export interface AgentChecks {
 
 export interface AgentChecksDeps {
   store: Store;
-  /** Being archived right now (the agent lifecycle service's marker): busyNow's last check. */
+  /** Being archived right now (the agent lifecycle service's marker): refuseAgentWork's last check. */
   isArchiving: (agentId: string) => boolean;
 }
 
@@ -118,28 +119,16 @@ export function createAgentChecks(deps: AgentChecksDeps): AgentChecks {
     });
     return true;
   };
-  const operationRefuses = (agent: Agent, reply: FastifyReply): boolean => {
-    const onDisk = operationRefusal(store, agent.id);
-    if (!onDisk) return false;
-    // The machine owner can restore another account's agent. Its held outcome is private to the agent owner.
-    const operation = store.activeOperationFor(agent.id);
-    reply.code(409).send(agent.ownerId === ownerIdOf(reply.request)
-      ? { error: onDisk, operation: operation?.id }
-      : { error: operation?.status === 'held'
-        ? 'An operation is held. The agent’s owner must choose how to recover it in Alerts.'
-        : 'Another operation is already running on this agent.' });
+  const sendRefusal = (reply: FastifyReply, block: WorkRefusal | undefined, ownerRequired = false): boolean => {
+    if (!block) return false;
+    reply.code(ownerRequired && block.message === 'Not found' ? 404 : 409).send({ error: block.message, ...(block.operation && { operation: block.operation }) });
     return true;
   };
-  const busyNow = (agent: Agent, reply: FastifyReply, opts: { deleting?: boolean } = {}): boolean => {
-    // A Delete goes through an adopt held on a torn copy: it removes the files
-    // the hold waits to put right, and records.remove ends the hold (HB-0980).
-    if (!(opts.deleting && holdDeleteEnds(store, agent.id)) && operationRefuses(agent, reply)) return true;
-    // An archive's checkpoint turn runs before the busy flag is taken: a
-    // Rebuild or a move started under it would be cut off by the stop.
-    if (!isBusy(agent.id) && !isArchiving(agent.id)) return false;
-    reply.code(409).send({ error: 'Another operation is already running on this agent.' });
-    return true;
-  };
+  const operationRefuses = (agent: Agent, reply: FastifyReply): boolean =>
+    sendRefusal(reply, agentWorkRefusal(agent.id, { store, requesterId: ownerIdOf(reply.request), operationOnly: true }));
+  const refuseAgentWork = (agent: Agent, reply: FastifyReply, opts?: WorkOptions): boolean =>
+    sendRefusal(reply, agentWorkRefusal(agent.id, { store, isArchiving, deleting: opts?.deleting, ownerRequired: opts?.ownerRequired,
+      requesterId: opts?.audience === 'invitee' ? undefined : ownerIdOf(reply.request) }), opts?.ownerRequired);
   const heldOnDocker = (agent: Agent, reply: FastifyReply, asked?: 'wake'): boolean => {
     const held = asked === 'wake' ? wakeRefusal(store, agent.id) : dockerHoldRefusal(store, agent.id);
     if (!held) return false;
@@ -161,5 +150,5 @@ export function createAgentChecks(deps: AgentChecksDeps): AgentChecks {
     }
     return agent;
   };
-  return { ownedAgent, visibleAgent, agentGone, ownsLocalHost, movedAway, operationRefuses, busyNow, heldOnDocker, runningAgent };
+  return { ownedAgent, visibleAgent, agentGone, ownsLocalHost, movedAway, operationRefuses, refuseAgentWork, heldOnDocker, runningAgent };
 }

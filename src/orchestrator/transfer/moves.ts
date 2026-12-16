@@ -1,3 +1,6 @@
+import type { MoveStatus } from '../../store/moveReceiptStore.js';
+import { DETACH_BUSY, pendingClassDetach } from '../coordination/classDetach.js';
+import { retireChatSecrets, writeChatSecret } from '../../store/chatSecrets.js';
 import { randomUUID } from 'node:crypto';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import type { Agent, Host } from '../../domain/types.js';
@@ -8,10 +11,11 @@ import type { Store } from '../../store/store.js';
 import { allowedPeerAddress, pinnedPeerFetch, type PeerFetch } from '../../util/peerAddress.js';
 import { markBusy } from '../coordination/busy.js';
 import type { OperationRecorder } from '../coordination/operations.js';
+import { imageVersionForMove, runningVersionForMove } from '../machines/buildInputs.js';
 import { derivedByTag, ensureImageOn } from '../machines/imageRecipe.js';
-import { migrateAgent, moveState, preflight, type MigrateOptions, type MigrateResult, type MoveState, type Peer, type PreflightAnswer } from './migrate.js';
+import { moveImageRefusal, migrateAgent, preflight, type MigrateOptions, type MigrateResult, type Peer, type PreflightAnswer } from './migrate.js';
 import { moveAgentToHost } from './moveHost.js';
-import { TransferError } from './transfer.js';
+import { ImageDecisionNeeded, importImageVersion, settleImage, TransferError } from './transfer.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
@@ -25,7 +29,7 @@ export type PreflightAsk = Parameters<typeof preflight>[2];
  * another Hatchabot (rehost: the agent is shipped and the copy here
  * tombstoned), with the other servers this account knows (`peers`), the
  * questions they ask before a move here (`answerPreflight`) and after one
- * (`moveState`).
+ * (`moveStatus`).
  *
  * Its state: none. A move is a long operation on disk (operations.ts),
  * finished, undone or held at the start (`resumeOperations`), and holds the
@@ -59,10 +63,10 @@ export interface Moves {
   moveToHost(agent: Agent, host: Host, o: { dropPin: boolean; requestedBy: string; preflightRefusal: () => string | undefined; onOperation: (id: string) => void }): Promise<Agent>;
   /** Run the move to another Hatchabot (migrateAgent). */
   rehost(agent: Agent, peer: Peer, o: MigrateOptions): Promise<MigrateResult>;
-  /** Another server's question before it sends an agent here. Changes nothing. */
+  /** Preview acceptance and issue a move id when the sender requests one. */
   answerPreflight(ownerId: string, ask: PreflightAsk): Promise<PreflightAnswer>;
   /** What became of a move another Hatchabot sent here (move_receipts), for that account only. */
-  moveState(moveId: string, ownerId: string): MoveState;
+  moveStatus(moveId: string, ownerId: string, cancelMissing?: boolean): MoveStatus;
   /** The other Hatchabot servers this account can move agents to. */
   peers: {
     /** Without their tokens. */
@@ -97,6 +101,12 @@ export interface MovesDeps {
   peerFetch?: PeerFetch;
   /** Deleted or being deleted. */
   agentGone: (id: string) => boolean;
+  /**
+   * What a Start runs once it is up (the after-start's startHooksFor), for an
+   * agent a move leaves running: on the other machine, or here again when it
+   * is undone. Its waiting app install among it (HB-1756).
+   */
+  afterStart: (agentId: string) => void;
 }
 
 export function createMoves(deps: MovesDeps): Moves {
@@ -131,14 +141,16 @@ export function createMoves(deps: MovesDeps): Moves {
 
     crossesDown: async (agent, host, dropPin) => {
       if (!agent.runtimeRef) return undefined;
-      const running = await providerFor(agent.hostId).info(agent.runtimeRef).catch(() => ({} as { openclawVersion?: string }));
+      const running = await runningVersionForMove(providerFor(agent.hostId), agent.runtimeRef);
       const there = await Promise.resolve().then(() => providerFor(host.id).currentImageInfo(dropPin ? undefined : (agent.image ?? undefined))).catch(() => ({} as { openclawVersion?: string }));
-      return moveCrossesDown(running.openclawVersion, there.openclawVersion) ? { running: running.openclawVersion, there: there.openclawVersion } : undefined;
+      const destination = imageVersionForMove(there);
+      return moveCrossesDown(running, destination) ? { running, there: destination } : undefined;
     },
 
     preflightRefusal: (agent, host, current) => (): string | undefined => {
       const fresh = current();
       if (!fresh || agentGone(agent.id)) return 'It was deleted or its ownership changed while the move was checked.';
+      if (pendingClassDetach(store, fresh)) return DETACH_BUSY;
       if (fresh.hostId !== agent.hostId || fresh.runtimeRef !== agent.runtimeRef || fresh.aiProfileId !== agent.aiProfileId
         || fresh.image !== agent.image || fresh.ops || fresh.migratedTo) {
         return 'Its machine, AI source or image changed while the move was checked. Look again, then move it.';
@@ -153,32 +165,39 @@ export function createMoves(deps: MovesDeps): Moves {
       { store, operations, opsDoor: NO_OPS_DOOR, dbPath: deps.dbPath, secrets, channel: deps.channel, log: trace(agent.id), embedder: deps.embedder(),
         source: providerFor(agent.hostId), sourceHostId: agent.hostId, target: providerFor(host.id),
         requestedBy: o.requestedBy, onOperation: o.onOperation, dropPin: o.dropPin,
-        rebuildWaiting: () => deps.isInFlight(agent.id), preflightRefusal: o.preflightRefusal },
+        rebuildWaiting: () => deps.isInFlight(agent.id), preflightRefusal: o.preflightRefusal, afterStart: deps.afterStart },
       agent.id,
       host.id,
     ),
 
     rehost: (agent, peer, o) => migrateAgent(
       { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(agent.hostId), channel: deps.channel,
-        log: trace(agent.id), peerFetch: deps.peerFetch },
+        log: trace(agent.id), peerFetch: deps.peerFetch, afterStart: deps.afterStart },
       agent.id,
       peer,
       o,
     ),
 
     answerPreflight: async (ownerId, ask) => {
-      // Our own image version, best-effort — unknown must not block a move.
-      const localHost = store.listHosts(ownerId).find((h) => h.kind === 'local');
-      const localVersion = localHost
-        ? await providerFor(localHost.id)
-            .currentImageInfo()
-            .then((i) => i.openclawVersion)
-            .catch(() => undefined)
-        : undefined;
-      return preflight(store, ownerId, ask, { openclawVersion: localVersion });
+      const hosts = store.listHosts(ownerId);
+      const host = hosts.find(h => h.kind === 'local') ?? hosts[0];
+      if (!host) return preflight(store, ownerId, ask);
+      const deps = { store, provider: providerFor(host.id) };
+      try {
+        const image = ask.image ? await settleImage(deps, ask.image, {
+          image: ask.imageChoice, mayBuild: store.ownsHost(host, ownerId),
+        }, host.kind === 'local' ? 'this machine' : host.name) : {};
+        const { version, selectedImage } = await importImageVersion(deps, image);
+        return preflight(store, ownerId, ask, { openclawVersion: version, selectedImage });
+      } catch (err) {
+        if (!(err instanceof TransferError)) throw err;
+        const answer = preflight(store, ownerId, { ...ask, offerMove: false });
+        const reason = err instanceof ImageDecisionNeeded ? moveImageRefusal(host.name, err.image, err) : err.message;
+        return { ...answer, ok: false, reasons: [...answer.reasons, reason] };
+      }
     },
 
-    moveState: (moveId, ownerId) => moveState(store, moveId, ownerId),
+    moveStatus: (moveId, ownerId, cancelMissing) => store.moveReceipts.moveStatus(moveId, ownerId, cancelMissing),
 
     peers: {
       list: (ownerId) => store.listPeers(ownerId).map(({ secretRef: _s, ...safe }) => safe),
@@ -214,30 +233,23 @@ export function createMoves(deps: MovesDeps): Moves {
       add: async (ownerId, { name, url, token }) => {
         const id = randomUUID();
         const secretRef = `peer/${id}/token`;
-        await secrets.put(secretRef, token);
-        store.insertPeer({
-          id,
-          ownerId,
-          name,
-          url,
-          secretRef,
-          createdAt: new Date().toISOString(),
-        });
+        writeChatSecret(store.rawDb(), secrets, secretRef, token, commit => commit(ref => {
+          store.insertPeer({ id, ownerId, name, url, secretRef: ref, createdAt: new Date().toISOString() });
+        }));
         return { id, name, url };
       },
       remove: async (ownerId, id) => {
         const peer = store.getPeer(ownerId, id);
         if (!peer) return false;
-        // Its token goes first, and a delete that fails keeps the server: the
-        // failure was swallowed and the row deleted, so the token outlived
-        // what the owner was told was gone, with nothing left to try again
-        // from (HB-1024).
+        const db = store.rawDb();
         try {
-          await secrets.delete(peer.secretRef);
-        } catch (err) {
-          throw new TransferError(`Couldn't remove ${peer.name}'s token here (${String((err as Error).message ?? err).slice(0, 200)}). It is still listed: forget it again.`);
+          retireChatSecrets(db, secrets, () => {
+            const current = store.getPeer(ownerId, id);
+            return current && store.deletePeer(ownerId, id) ? [current.secretRef] : [];
+          });
+        } catch {
+          throw new TransferError(`Couldn't remove ${peer.name}'s token here. It is still listed: forget it again.`);
         }
-        store.deletePeer(ownerId, peer.id);
         return true;
       },
     },

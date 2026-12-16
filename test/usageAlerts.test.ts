@@ -149,3 +149,28 @@ describe('usage spikes', () => {
     expect(told).toHaveLength(1);
   });
 });
+
+it('the service usage sampler holds ownership while notification and its alert write are pending', async () => {
+  const { createUsageSampler } = await import('../src/orchestrator/usage/usageSampler.js');
+  const { AppShutdown } = await import('../src/util/appShutdown.js');
+  const { testWorld } = await import('./helpers/testWorld.js');
+  const { gate } = await import('./support/patchWorld.js');
+  const { vi } = await import('vitest');
+  const store = world([{ id: 'sched', name: 'Garden', perDay: [200e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6, 20e6] }]);
+  const w = testWorld({ store }), hold = gate(), shutdown = new AppShutdown(() => {});
+  shutdown.adoption = store.adoption;
+  vi.spyOn(Date, 'now').mockReturnValue(NOW);
+  const sampler = createUsageSampler({ store, secrets: w.secrets, providerFor: () => w.provider,
+    shutdown, sampleEveryMs: 0, trace: () => () => {}, push() {}, budgetPass: async () => {},
+    cappedModelOf: () => undefined, syncContextCap: async () => 'skipped', log: { info() {}, warn() {} },
+    tell: async owner => { expect(owner).toBe(OWNER); hold.reach(); await hold.held; return true; } });
+  const sample = sampler.sample();
+  try {
+    await Promise.race([hold.reached, sample.then(() => { throw Error('sample missed the spike'); })]);
+    const move = store.adoption.exclusive(() => store.adoptLocalOwnerData('new-owner', OWNER));
+    expect(store.localHostOwnerId()).toBe(OWNER);
+    hold.open(); await sample; await move;
+    expect(store.usageAlertsSince('', { ownerId: OWNER })).toEqual([]);
+    expect(store.usageAlertsSince('', { ownerId: 'new-owner' })).toMatchObject([{ agentId: 'sched', told: true }]);
+  } finally { hold.open(); await sample; await shutdown.stop(); store.rawDb().close(); vi.restoreAllMocks(); }
+});

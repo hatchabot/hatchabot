@@ -6,6 +6,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockProvider } from '../src/providers/mockProvider.js';
+import { findShellOperation } from '../src/providers/mockShellOperations.js';
+import { busyDone } from '../src/orchestrator/coordination/busy.js';
 import { testWorld } from './helpers/testWorld.js';
 import { cronStoreReadShell, readCronStore, type Cron } from '../src/orchestrator/schedules/crons.js';
 import { TASK_NOTES_PER_HOUR, dueTaskNotes, taskNoteText } from '../src/orchestrator/schedules/taskNotes.js';
@@ -20,8 +22,8 @@ import { TASK_NOTES_PER_HOUR, dueTaskNotes, taskNoteText } from '../src/orchestr
 
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
-/** A made-up Telegram id, built at run time so no id-shaped literal sits in the file. */
-const TG_ID = ['55', '50', '0', '01'].join('');
+/** A short synthetic Telegram ID. */
+const TG_ID = '501';
 const BOT = ['fake', 'bot', 'token'].join('-');
 
 const job = (over: Partial<Cron> = {}): Cron => ({ id: 'j1', name: 'Market report', enabled: true, ...over });
@@ -275,78 +277,92 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
 
   it('turned on for a task, each new run is told once on the owner\'s Telegram, with a link and not the result', async () => {
     const { store, provider, f, sent, quick } = await world();
-    provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [stored(undefined)] }) });
-    const before = await f.inject({ method: 'GET', url: '/v1/agents/a1/crons', headers: as });
-    expect(before.json()).toMatchObject({ notes: [], noteReach: true });
+    try {
+      provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [stored(undefined)] }) });
+      const before = await f.inject({ method: 'GET', url: '/v1/agents/a1/crons', headers: as });
+      expect(before.json()).toMatchObject({ notes: [], noteReach: true });
 
-    const on = await f.inject({ method: 'PATCH', url: '/v1/agents/a1/crons/j1', headers: as, payload: { notify: true } });
-    expect(on.json()).toEqual({ ok: true, notify: true });
-    // Hatchabot's own setting: the task itself is not touched, no CLI starts.
-    expect(provider.execLog.filter((a) => a[0] === 'cron' && a[1] !== 'list')).toEqual([]);
-    expect((await f.inject({ method: 'GET', url: '/v1/agents/a1/crons', headers: as })).json().notes).toEqual(['j1']);
+      const on = await f.inject({ method: 'PATCH', url: '/v1/agents/a1/crons/j1', headers: as, payload: { notify: true } });
+      expect(on.json()).toEqual({ ok: true, notify: true });
+      // Hatchabot's own setting: the task itself is not touched, no CLI starts.
+      expect(provider.execLog.filter((a) => a[0] === 'cron' && a[1] !== 'list')).toEqual([]);
+      expect((await f.inject({ method: 'GET', url: '/v1/agents/a1/crons', headers: as })).json().notes).toEqual(['j1']);
 
-    // A run from before it was turned on: not told.
-    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: Date.now() - 3_600_000, lastRunStatus: 'ok' })]));
-    await quick();
-    expect(sent).toEqual([]);
+      // A run from before it was turned on: not told.
+      provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: Date.now() - 3_600_000, lastRunStatus: 'ok' })]));
+      await quick();
+      expect(sent).toEqual([]);
 
-    // A run since: one note.
-    const t1 = Date.now() + 1_000;
-    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1, lastRunStatus: 'ok' })]));
-    await quick();
-    expect(sent).toHaveLength(1);
-    expect(sent[0]!.url).toBe(`https://api.telegram.org/bot${BOT}/sendMessage`);
-    expect(sent[0]!.body).toMatchObject({ chat_id: TG_ID, disable_web_page_preview: true });
-    expect(sent[0]!.body.text).toBe('"Market report" from Kitchen has run.\n\nRead it in Hatchabot: https://box.example.org/#console=kitchen');
-    expect(String(sent[0]!.body.text)).not.toContain('Write the market report');
-    expect(store.listEvents(['a1']).some((e) => e.event === 'cron.noted')).toBe(true);
+      // A run since: one note.
+      const t1 = Date.now() + 1_000;
+      provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1, lastRunStatus: 'ok' })]));
+      await quick();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.url).toBe(`https://api.telegram.org/bot${BOT}/sendMessage`);
+      expect(sent[0]!.body).toMatchObject({ chat_id: TG_ID, disable_web_page_preview: true });
+      expect(sent[0]!.body.text).toBe('"Market report" from Kitchen has run.\n\nRead it in Hatchabot: https://box.example.org/#console=kitchen');
+      expect(String(sent[0]!.body.text)).not.toContain('Write the market report');
+      expect(store.listEvents(['a1']).some((e) => e.event === 'cron.noted')).toBe(true);
 
-    // The same run on the next pass: nothing more.
-    await quick();
-    expect(sent).toHaveLength(1);
-    // A failed run: told as failed. A skipped one: not told.
-    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 1_000, lastRunStatus: 'error' })]));
-    await quick();
-    expect(sent[1]!.body.text).toMatch(/^"Market report" from Kitchen ran, but failed\.\n\nSee what went wrong in Hatchabot: /);
-    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 2_000, lastRunStatus: 'skipped' })]));
-    await quick();
-    expect(sent).toHaveLength(2);
-    // No CLI was started for any of it.
-    expect(provider.execLog.filter((a) => a[0] === 'cron' && a[1] !== 'list')).toEqual([]);
+      // The same run on the next pass: nothing more.
+      await quick();
+      expect(sent).toHaveLength(1);
+      // A failed run: told as failed. A skipped one: not told.
+      provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 1_000, lastRunStatus: 'error' })]));
+      await quick();
+      expect(sent[1]!.body.text).toMatch(/^"Market report" from Kitchen ran, but failed\.\n\nSee what went wrong in Hatchabot: /);
+      provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 2_000, lastRunStatus: 'skipped' })]));
+      await quick();
+      expect(sent).toHaveLength(2);
+      // No CLI was started for any of it.
+      expect(provider.execLog.filter((a) => a[0] === 'cron' && a[1] !== 'list')).toEqual([]);
 
-    // Turned off: no more.
-    await f.inject({ method: 'PATCH', url: '/v1/agents/a1/crons/j1', headers: as, payload: { notify: false } });
-    provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 3_000, lastRunStatus: 'ok' })]));
-    await quick();
-    expect(sent).toHaveLength(2);
-    expect(store.cronNotes('a1')).toEqual([]);
+      // Turned off: no more.
+      await f.inject({ method: 'PATCH', url: '/v1/agents/a1/crons/j1', headers: as, payload: { notify: false } });
+      provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: t1 + 3_000, lastRunStatus: 'ok' })]));
+      await quick();
+      expect(sent).toHaveLength(2);
+      expect(store.cronNotes('a1')).toEqual([]);
+    } finally { await f.close(); }
   });
 
   it('a new task can be asked for with it on; deleting a task, or the agent removing it, forgets the setting', async () => {
     const { store, provider, f, routes } = await world();
-    provider.execResponses.set('cron add', { code: 0, stdout: '{"id":"menu-1"}', stderr: '' });
-    const made = await f.inject({ method: 'POST', url: '/v1/agents/a1/crons', headers: as, payload: { name: 'Market report', cron: '0 8 * * 1-5', message: 'Write it.', notify: true } });
-    expect(made.statusCode).toBe(201);
-    expect(made.json()).toMatchObject({ created: true, id: 'menu-1', notify: true });
-    expect(store.cronNotes('a1').map((n) => n.jobId)).toEqual(['menu-1']);
+    try {
+      provider.execResponses.set('cron add', { code: 0, stdout: '{"id":"menu-1"}', stderr: '' });
+      const made = await f.inject({ method: 'POST', url: '/v1/agents/a1/crons', headers: as, payload: { name: 'Market report', cron: '0 8 * * 1-5', message: 'Write it.', notify: true } });
+      expect(made.statusCode).toBe(201);
+      expect(made.json()).toMatchObject({ created: true, id: 'menu-1', notify: true });
+      expect(store.cronNotes('a1').map((n) => n.jobId)).toEqual(['menu-1']);
 
-    provider.execResponses.set('cron rm', { code: 0, stdout: '', stderr: '' });
-    expect((await f.inject({ method: 'DELETE', url: '/v1/agents/a1/crons/menu-1', headers: as })).statusCode).toBe(200);
-    expect(store.cronNotes('a1')).toEqual([]);
+      provider.execResponses.set('cron rm', { code: 0, stdout: '', stderr: '' });
+      expect((await f.inject({ method: 'DELETE', url: '/v1/agents/a1/crons/menu-1', headers: as })).statusCode).toBe(200);
+      expect(store.cronNotes('a1')).toEqual([]);
 
-    // Removed by the agent itself: the next pass forgets it — but an empty list forgets nothing.
-    store.setCronNote('a1', 'j1', true, Date.now());
-    provider.shellAnswers.set('readCronStore', storeRead([]));
-    const { quick } = { quick: () => routes.services.schedules.sweeps.quickCronRetarget() };
-    await quick();
-    expect(store.cronNotes('a1').map((n) => n.jobId)).toEqual(['j1']);
-    provider.shellAnswers.set('readCronStore', storeRead([stored(undefined, { id: 'j2' })]));
-    await quick();
-    expect(store.cronNotes('a1')).toEqual([]);
-    // A deleted agent leaves no setting behind.
-    store.setCronNote('a1', 'j2', true, Date.now());
-    store.scrubAgentResidue('a1');
-    expect(store.cronNotes('a1')).toEqual([]);
+      // Removed by the agent itself: the next pass forgets it — but an empty list forgets nothing.
+      // Turned on a second before the passes: a pass forgets only a note older than its read
+      // (forgetCronNote), and one whose read began in the note's own millisecond kept it (HB-1764).
+      // Each pass waits for 'a1' to be free (a pass skips a reserved agent) and is held to have
+      // read its task store, so a pass that skipped it cannot pass for one that kept the note.
+      store.setCronNote('a1', 'j1', true, Date.now() - 1_000);
+      const storeReads = () => provider.execLog.filter((e) => e[0] === 'sh' && findShellOperation(e[1]!, 'container')?.name === 'readCronStore').length;
+      const pass = async () => {
+        await busyDone('a1');
+        const before = storeReads();
+        await routes.services.schedules.sweeps.quickCronRetarget();
+        expect(storeReads()).toBeGreaterThan(before);
+      };
+      provider.shellAnswers.set('readCronStore', storeRead([]));
+      await pass();
+      expect(store.cronNotes('a1').map((n) => n.jobId)).toEqual(['j1']);
+      provider.shellAnswers.set('readCronStore', storeRead([stored(undefined, { id: 'j2' })]));
+      await pass();
+      expect(store.cronNotes('a1')).toEqual([]);
+      // A deleted agent leaves no setting behind.
+      store.setCronNote('a1', 'j2', true, Date.now());
+      store.scrubAgentResidue('a1');
+      expect(store.cronNotes('a1')).toEqual([]);
+    } finally { await f.close(); }
   });
 
   it('with no bot to reach the owner, the list says so and nothing is sent', async () => {

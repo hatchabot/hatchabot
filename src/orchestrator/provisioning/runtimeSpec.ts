@@ -3,6 +3,7 @@
  * the registry at each build, and what is recorded once a provider has
  * accepted it (recordApplied). (HB-1620: this was in lifecycle/provision.ts.)
  */
+import { ChatCredentialError, SecretNotFoundError } from '../../secrets/secretStore.js';
 import { envSettings } from '../../config/envCatalog.js';
 import { serviceEnvironment } from '../../config/liveSettings.js';
 import { hasLineBreak, keptFromClient, reservedEnvProblem } from '../../domain/envPolicy.js';
@@ -13,7 +14,7 @@ import { hostname as osHostname } from 'node:os';
 import { basename } from 'node:path';
 import type { Store } from '../../store/store.js';
 import { renderSeedScript } from '../../openclaw/seedScript.js';
-import { type ChannelRooms, type OpenClawConfigPatch, type RuntimeSpec, type ProvisionSpec, ProviderError } from '../../providers/provider.js';
+import { type ChannelRooms, type OpenClawConfigPatch, type RuntimeSpec, type RuntimeInfo, type ProvisionSpec, ProviderError } from '../../providers/provider.js';
 import { DOORMAN_EMBED_PORT } from '../../providers/doorman.js';
 import { agentTimeZone } from '../schedules/timezone.js';
 import { GOG_HOME } from '../google/googleConnections.js';
@@ -22,7 +23,7 @@ import { buildWorkspaceSeed } from '../../openclaw/workspace.js';
 import { memoryCapFor } from '../../domain/memoryCap.js';
 import { agentMemoryLimits } from '../../domain/swap.js';
 import { folderMountNameProblem } from '../apps/dataSourceLimits.js';
-import type { Channel, Host } from '../../domain/types.js';
+import type { Agent, AIProfile, Channel, Host } from '../../domain/types.js';
 import { ownSearchKeys, readWebSearch, searchProviderFor } from '../settings/webSearch.js';
 import { opsToolsFingerprint } from '../../ops/opsTools.js';
 import { consoleAllowUsers, consoleIdentityEnabled } from '../console/consoleAccess.js';
@@ -46,24 +47,30 @@ export async function buildRuntimeSpec(
   // mid-move can't strand the record on a host that has no data yet) — this
   // overrides which host the spec resolves against, without a store mutation.
   hostOverride?: Host,
+  rebuild?: { agent: Agent; profile: AIProfile; info: RuntimeInfo; imageId?: string },
 ): Promise<ProvisionSpec> {
   const { store, secrets } = deps;
-  const agent = store.getAgent(agentId);
+  const agent = rebuild?.agent ?? store.getAgent(agentId);
   if (!agent) throw new Error(`No such agent: ${agentId}`);
-  const profile = store.getAIProfile(agent.aiProfileId);
+  const profile = rebuild?.profile ?? store.getAIProfile(agent.aiProfileId);
   if (!profile) throw new Error('Its AI source is gone — pick another under the agent\'s settings, then rebuild.');
   // The rule at selection, again at build time: a source another account
   // stopped sharing after this agent chose it must not land its credential
   // in this container at a later rebuild (30th audit). An agent already
   // running on it keeps it until it moves; a build is the moment it moves.
-  if (profile.ownerId !== agent.ownerId && !profile.shared) {
+  if (profile.ownerId !== agent.ownerId && !(rebuild ? store.getAIProfile(profile.id)?.shared : profile.shared)) {
     throw new Error('Its AI source is no longer shared with you — pick another under the agent\'s settings, then rebuild.');
   }
   const host = hostOverride ?? store.getHost(agent.hostId)!;
   const channelRow = store.getChannelForAgent(agentId);
   if (!channelRow && !agent.webOnly) throw new Error(`Agent ${agentId} has no channel yet`);
 
-  const botToken = channelRow ? await secrets.get(channelRow.secretRef) : undefined;
+  // A missing credential's error names only its ref, which the playbook's Check looks for.
+  const readCredential = (ref: string) => secrets.get(ref).catch((error: unknown) => {
+    if (error instanceof SecretNotFoundError) throw error;
+    throw new ChatCredentialError('CHAT_READ_FAILED', 'Could not read a stored credential.');
+  });
+  const botToken = channelRow ? await readCredential(channelRow.secretRef) : undefined;
   // A local model server needs no credential of any kind: no key to inject,
   // no ~/.claude to mount, nothing that can leak. It is the only vendor where
   // "your data never leaves the machine" is literally true.
@@ -99,7 +106,7 @@ export async function buildRuntimeSpec(
   const containerHostname = `${agent.slug.slice(0, 63)}.${hostSlug}`.slice(0, 63).replace(/[.-]+$/, '') || agent.slug.slice(0, 63);
 
   const modelKey =
-    subscription || local ? undefined : await secrets.get(requireRef(profile.secretRef));
+    subscription || local ? undefined : await readCredential(requireRef(profile.secretRef));
 
   // Voice & media understanding: OpenClaw transcribes inbound voice notes by
   // sending audio to an audio-capable model (Gemini). One server-level key —
@@ -107,13 +114,13 @@ export async function buildRuntimeSpec(
   // for every agent. Injected HERE (not the Environment tab: GEMINI_* is
   // reserved there on purpose) and only when the profile doesn't already
   // provide it (a google-vendor profile's own key wins via spread order).
-  const mediaKey = await secrets.get(MEDIA_KEY_REF).catch(() => undefined);
-  const searchKey = await secrets.get(SEARCH_KEY_REF).catch(() => undefined);
+  const mediaKey = await readCredential(MEDIA_KEY_REF).catch(() => undefined);
+  const searchKey = await readCredential(SEARCH_KEY_REF).catch(() => undefined);
   // Subscription with a stored secret = a `claude setup-token` token (macOS
   // hosts, where the login lives in the Keychain and can't be file-mounted).
   // Claude Code reads it from CLAUDE_CODE_OAUTH_TOKEN; no ~/.claude mount.
   const oauthToken =
-    subscription && profile.secretRef ? await secrets.get(profile.secretRef) : undefined;
+    subscription && profile.secretRef ? await readCredential(profile.secretRef) : undefined;
   if (local && !profile.baseUrl) {
     throw new Error('Local AI profile has no model server URL');
   }
@@ -135,7 +142,7 @@ export async function buildRuntimeSpec(
   let openclawVersion: string | undefined;
   let engineless = false;
   try {
-    const info = await deps.provider.currentImageInfo(agent.image ?? undefined);
+    const info = rebuild?.info ?? await deps.provider.currentImageInfo(agent.image ?? undefined);
     channelPlugins = info.channels ?? [];
     bakedPlugins = info.plugins ?? [];
     pluginInstall = info.pluginInstall;
@@ -200,7 +207,12 @@ export async function buildRuntimeSpec(
   const doorFor = (allowFrom: string[], kind: string): 'pairing' | 'allowlist' => !allowFrom.length || agent.allowKnocks || windowOpen(kind) ? 'pairing' : 'allowlist';
   let slack: OpenClawConfigPatch['slack'];
   if (slackRow && channelPlugins.includes('slack')) {
-    const t = JSON.parse(await secrets.get(slackRow.secretRef)) as { botToken: string; appToken: string };
+    const raw = await readCredential(slackRow.secretRef);
+    let t;
+    try {
+      t = JSON.parse(raw);
+      if (typeof t?.botToken !== 'string' || typeof t.appToken !== 'string') throw new Error();
+    } catch { throw new ChatCredentialError('CHAT_DECODE_FAILED', 'Could not decode the stored Slack credential.'); }
     const allowFrom = store.listAllowedChannelUserIds(agentId, 'slack');
     slack = { botToken: t.botToken, appToken: t.appToken, dmPolicy: doorFor(allowFrom, 'slack'), allowFrom, rooms: roomsOf(slackRow), servers: serversOf(slackRow) };
   }
@@ -208,7 +220,7 @@ export async function buildRuntimeSpec(
   if (discordRow && channelPlugins.includes('discord')) {
     const allowFrom = store.listAllowedChannelUserIds(agentId, 'discord');
     discord = {
-      token: await secrets.get(discordRow.secretRef), applicationId: discordRow.accountId,
+      token: await readCredential(discordRow.secretRef), applicationId: discordRow.accountId,
       dmPolicy: doorFor(allowFrom, 'discord'), allowFrom, rooms: roomsOf(discordRow), servers: serversOf(discordRow),
     };
   }
@@ -230,17 +242,17 @@ export async function buildRuntimeSpec(
   // values are secrets; fetch them here. The managed AI credentials are spread
   // AFTER these below, so a same-named var can never shadow the agent's own AI
   // auth (the API also refuses those names up front).
-  // A value with a line break goes to the docker client as a bare `-e NAME`,
-  // filled from the client's own environment (#withEnvFile): one under a name
-  // the agent may not have, one the client reads, or one the client has
-  // already (HOME, LD_PRELOAD: rows an older release could store) is left out
-  // and said, so it never becomes the client's own setting (HB-1727). One-line
-  // values go in the env file only the container reads, as before.
+  // A value with a line break under a name the agent may not have, one the
+  // docker client reads, or one the client has already (HOME, LD_PRELOAD:
+  // rows an older release could store) is left out and said (HB-1727): as a
+  // bare `-e NAME` it was the client's own setting. Every value now reaches
+  // the container through the env file only the container reads, one with a
+  // line break encoded (#withEnvFile, envLines.ts, HB-1729).
   const perAgentEnv: Record<string, string> = {};
   const clientEnv = serviceEnvironment();
   const leftOut: string[] = [];
   for (const e of store.listAgentEnv(agentId)) {
-    const value = await secrets.get(e.secretRef);
+    const value = await readCredential(e.secretRef);
     if (hasLineBreak(value) && (keptFromClient(e.name, clientEnv) || reservedEnvProblem(e.name))) { leftOut.push(e.name); continue; }
     perAgentEnv[e.name] = value;
   }
@@ -248,7 +260,7 @@ export async function buildRuntimeSpec(
   // Agent-to-agent: an agent granted peers gets its call token + the address it
   // reaches the control plane on, so its `call-agent` tool can consult them.
   const peerIds = store.listAgentPeers(agentId);
-  const callToken = peerIds.length ? await secrets.get(`agent-call-token/${agentId}`).catch(() => undefined) : undefined;
+  const callToken = peerIds.length ? await readCredential(`agent-call-token/${agentId}`).catch(() => undefined) : undefined;
   if (callToken) {
     perAgentEnv.HATCHABOT_AGENT_TOKEN = callToken;
     // Where the agent reaches this Hatchabot: the address containers see this
@@ -339,7 +351,7 @@ export async function buildRuntimeSpec(
     isolated: agent.ops || undefined,
     // Pinned image, when the agent has one — a candidate under test, or a
     // derived image with extra system packages. Absent = provider default.
-    image: agent.image,
+    image: rebuild?.imageId ?? agent.image,
     // Its own cap, else its class's, else the fleet default (memoryCap.ts),
     // and the swap it may use on top where the host compresses swap (swap.ts).
     memory: limits.memory,
@@ -493,12 +505,12 @@ export async function buildRuntimeSpec(
   // An own key equal to the fleet's is the fleet's, as the search watch reads it (webSearch.ts).
   const brave = spec.env.BRAVE_API_KEY;
   const searchKeyFrom = !brave ? 'none' : perAgentEnv.BRAVE_API_KEY === brave && brave !== searchKey ? 'own' : 'fleet';
-  renderedFrom.set(spec, { profileId: profile.id, model: effectiveModel(agent, profile), searchKey: searchKeyFrom });
+  renderedFrom.set(spec, { peerIds: callToken && !agent.ops ? peerIds : [], profileId: profile.id, model: effectiveModel(agent, profile), rebuildOnStart: agent.rebuildOnStart, searchKey: searchKeyFrom });
   return spec;
 }
 
 /** The source and model each spec was rendered with: what recordApplied stamps (audit #094). And whose Brave key it holds (HB-0578 review). */
-const renderedFrom = new WeakMap<RuntimeSpec, { profileId: string; model: string; searchKey: 'own' | 'fleet' | 'none' }>();
+const renderedFrom = new WeakMap<RuntimeSpec, { peerIds: string[]; profileId: string; model: string; rebuildOnStart?: string; searchKey: 'own' | 'fleet' | 'none' }>();
 
 /**
  * Record what the runtime is actually running. Called only after a provider
@@ -508,9 +520,10 @@ const renderedFrom = new WeakMap<RuntimeSpec, { profileId: string; model: string
  * record as it is by then — a source edited during a slow build was stamped
  * as applied to a container seeded with the old one (audit #094).
  */
-export function recordApplied(store: Store, agentId: string, spec?: RuntimeSpec): void {
+export function recordApplied(store: Store, agentId: string, spec?: RuntimeSpec, rebuilt = false): void {
   const agent = store.getAgent(agentId);
   const rendered = spec && renderedFrom.get(spec);
+  if (rebuilt && rendered) store.recordAppliedPeers(agentId, rendered.peerIds);
   const profile = agent && store.getAIProfile(agent.aiProfileId);
   // A container made from a spec starts its restart and memory counts again and
   // has the manager's lockdown put back: a later one is new, not what a Clear covered (HB-0409).
@@ -525,7 +538,15 @@ export function recordApplied(store: Store, agentId: string, spec?: RuntimeSpec)
   // its next start. Only with a spec: a model written onto a stopped agent's
   // volume (applyModelNow) makes no container, and the old one still lacks the
   // change, a bot it gave back among them (HB-0411).
-  if (spec && agent?.rebuildOnStart) store.setRebuildOnStart(agentId, null);
+  if (spec && agent?.ops) {
+    store.clearAgentHold(agentId, 'ops-tools-restart');
+    // A previous container's tools/list cannot speak for this one, even if the runtime reuses its name.
+    if (store.agentHold(agentId, 'ops-tools-listed') !== undefined) store.setAgentHold(agentId, 'ops-tools-listed', '');
+  }
+  // A newer change can arrive while the provider is making this spec's container.
+  if (rendered?.rebuildOnStart) store.transact(() => {
+    if (store.getAgent(agentId)?.rebuildOnStart === rendered.rebuildOnStart) store.setRebuildOnStart(agentId, null);
+  }, 'immediate');
   // Rebuilt: a bot handover a restart cut off is behind it (chatBots.ts handoversCutOff, HB-1481).
   if (spec) store.clearAgentHold(agentId, 'bot-handover');
   // Nor does its class's model wait for the image that can run it any more

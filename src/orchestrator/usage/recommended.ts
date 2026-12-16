@@ -1,5 +1,5 @@
 import type { Store } from '../../store/store.js';
-import { agentRecommendations, buildRecommendations, type Recommendation, type RecommendationList } from './recommendations.js';
+import { agentRecommendations, buildRecommendations, type Recommendation, type RecommendationList, type RecommendationsStore } from './recommendations.js';
 
 /**
  * Recommended (HB-0808; recommendations.ts, docs/recommendations-design.md):
@@ -23,9 +23,16 @@ export interface Recommended {
   dismiss(ownerId: string, machineOwner: boolean, id: string): Recommendation | undefined;
 }
 
+/**
+ * What Recommended reads and writes of the store: what its list is built
+ * from (RecommendationsStore), and a Not now with the spike's warning it
+ * clears; nothing else.
+ */
+export type RecommendedStore = RecommendationsStore & Pick<Store, 'dismissRecommendation' | 'dismissUsageAlerts'>;
+
 /** What Recommended needs from the process it runs in. */
 export interface RecommendedDeps {
-  store: Store;
+  store: RecommendedStore;
   /** A line to the log AND to the agent's timeline. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
 }

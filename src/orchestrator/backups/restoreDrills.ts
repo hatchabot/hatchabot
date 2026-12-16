@@ -1,5 +1,5 @@
+import { envFilePath } from '../../config/envFile.js';
 import { setLiveSetting } from '../../config/liveSettings.js';
-import { join } from 'node:path';
 import { writeEnvVar } from '../../ops/tailnet.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -60,7 +60,8 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
   const { store, providerFor, trace } = deps;
 
   const readiness: RestoreDrills['readiness'] = async ({ admin, ownerId: me, agentId: one }) => {
-    const agents = store.listAllActiveAgents().filter((a) => (admin || a.ownerId === me) && (!one || a.id === one));
+    const agentsForViewer = () => store.listAllActiveAgents().filter(a => (admin || a.ownerId === me) && (!one || a.id === one));
+    const agents = agentsForViewer();
     const hostView = new Map<string, HostView>();
     await Promise.all([...new Set(agents.map((a) => a.hostId))].map(async (id) => {
       const h = store.getHost(id);
@@ -71,7 +72,7 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
       hostView.set(id, { name: h.name, local, ...(reachable !== undefined ? { reachable } : {}) });
     }));
     const drills = listDrills();
-    const r = computeReadiness({ sets: listBackups(backupsDir(), { others: true }), drills, agents, host: (id) => hostView.get(id), now: Date.now() });
+    const r = computeReadiness({ sets: listBackups(backupsDir(), { others: true }), drills, agents: agentsForViewer(), host: (id) => hostView.get(id), now: Date.now() });
     const last = drills[0];
     return {
       ...r,
@@ -124,7 +125,7 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
 
   /** Automatic drills: off (the default), weekly or daily. Lives in .env, like the rebuild policy. */
   const setDrillEvery = async (every: DrillEvery): Promise<{ ok: boolean; error?: string }> => {
-    const envFile = process.env.HATCHABOT_ENV_FILE ?? join(process.cwd(), '.env'); // (tests point it elsewhere)
+    const envFile = envFilePath();
     const wrote = await writeEnvVar(envFile, 'HATCHABOT_DRILL_EVERY', every, () => true,
       'Written by Hatchabot: automatic restore drills (Settings → Backups).')
       .catch((err: unknown) => ({ ok: false, error: String(err) }));

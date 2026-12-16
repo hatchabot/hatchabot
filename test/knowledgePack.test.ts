@@ -103,6 +103,65 @@ describe('docs/troubleshooting.md', () => {
     for (const f of files) expect(existsSync(f), `${f} is named by the index and missing`).toBe(true);
   });
 
+  it('points interrupted public-switch recovery to both the admission guard and the switch', () => {
+    const entry = entries.find(text => text.startsWith('Public access briefly opens during recovery')) ?? '';
+    const code = refs(entry.split('**Code:**')[1] ?? '');
+    expect(code).toContainEqual({ path: 'src/api/bootListeners.ts', symbols: ['listenerPhase'] });
+    expect(code).toContainEqual({ path: 'src/api/machine/reachRoutes.ts', symbols: ['createPublicSwitch'] });
+  });
+
+  it('explains the observed candidate engine and locates the Practice release pin', () => {
+    const entry = entries.find(text => text.includes('HB-1799')) ?? '';
+    expect(entry).toMatch(/reports.*baked/i);
+    expect(entry).toMatch(/image inspect.*embed-engine/);
+    expect(entry).toMatch(/upgrade Hatchabot/i);
+    expect(entry).not.toMatch(/prefixed|leading v|v\d{4}\.|search off/i);
+    const guide = read('docs/releasing.md');
+    expect(guide).toMatch(/`PRACTICE_OPENCLAW` in `src\/openclaw\/releaseLabel\.mjs`/);
+  });
+
+  it('gives inspection and recovery steps for move and promotion refusals', () => {
+    const move = entries.find(e => e.includes('HB-1800'))!;
+    expect(move).toMatch(/upgrade both/i);
+    expect(move).toMatch(/selected image/i);
+    expect(move).not.toMatch(/unknown passes|lets? .*through/i);
+    const promotion = entries.find(e => e.startsWith('`hatchabot upgrade-image` refuses to build'))!;
+    expect(promotion).toMatch(/Settings → Hosts/);
+    expect(promotion).toMatch(/Promote/);
+    expect(promotion).not.toMatch(/skips every check|built anyway|built for, as before/i);
+  });
+
+  it('runner recovery points from a generic server error to the log and recoverable backups', () => {
+    const entry = entries.find(text => text.includes('HB-1792')) ?? '';
+    expect(entry).toContain('Settings → Hosts');
+    expect(entries.find(text => text.includes('pending release (HB-1787)'))).toContain('Settings → Advanced → Runtime images');
+    expect(entry).toMatch(/generic server error/i);
+    expect(entry).toMatch(/No such host.*server log/i);
+    expect(entry).toMatch(/recover the original runner record/i);
+    expect(entry).toMatch(/restore an agent backup/i);
+  });
+
+  it('the bulk detach tour and playbook disclose invite expiry, recycling failures and rebuild timing', () => {
+    const tour = read('docs/features.md').split('Choose **Detach chat app**')[1]?.split('\n## ')[0];
+    const entry = entries.find(e => e.startsWith('Bulk detach removed one chat app'));
+    for (const doc of [tour, entry]) {
+      const words = doc?.replace(/\s+/g, ' ');
+      expect(words).toMatch(/every outstanding invite for that agent, including web-chat invites/i);
+      expect(words).toMatch(/own pool.*shared pool/i);
+      expect(words).toMatch(/pasted.*forgotten/i);
+      expect(words).toMatch(/could not be saved as a spare/i);
+      expect(words).toMatch(/goodbyes are best effort/i);
+      expect(words).toMatch(/stopped and sleeping agents.*next start/i);
+    }
+  });
+
+  it('moved-copy detach recovery distinguishes the apps carried to the destination', () => {
+    const fix = entries.find(e => e.startsWith('Detach says the agent was moved'))?.split('**Fix:**')[1]?.split('\n')[0];
+    expect(fix).toMatch(/Telegram.*detach.*destination/i);
+    expect(fix).toMatch(/Discord and Slack.*only if.*connected.*separately/i);
+    expect(fix).toMatch(/Runs here again.*move was undone/i);
+  });
+
   it('invite troubleshooting attributes concurrent seat changes to an independent SQLite writer', () => {
     const joins = entries.filter(e => e.includes('`redeemInvite`'));
     const spent = joins.find(e => e.startsWith('A web chat invite was used'));

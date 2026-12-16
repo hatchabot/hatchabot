@@ -1,6 +1,7 @@
   // Agent classes, and changes made to many agents at once (made-up data).
   Object.assign(T, {
     auditBulkClassReadOnce: async () => {
+      for (const id of ['a1', 'a2']) scenarioReply('POST /v1/agents/' + id + '/class', ({ classId }) => ({ classId, rebuild: false }));
       // #049: the class menu changed while Apply works through the agents; every one gets the class applied.
       const h = auditHold();
       window.__override['/v1/agent-classes'] = { classes: [{ id: 'class-school', name: 'School' }, { id: 'class-sport', name: 'Sport' }] };
@@ -11,7 +12,7 @@
         $('faAction').value = 'class'; faRenderAction();
         $('faClass').value = 'class-school';
         const mark = calls('POST', /\/class$/).length;
-        h.once(/\/class$/, 'POST');
+        h.once('/v1/agents/a1/class', 'POST');
         const applying = faApply();
         await until(() => h.held.length === 1);
         $('faClass').value = 'class-sport';
@@ -19,6 +20,27 @@
         eq('every agent gets the class applied', calls('POST', /\/class$/).slice(mark).map((x) => x.body.classId), ['class-school', 'class-school']);
       } finally {
         await h.free(); delete window.__override['/v1/agent-classes'];
+        if (fleetActionsDlg.open) fleetActionsDlg.close();
+      }
+    },
+    bulkClassPendingDetach: async () => {
+      const busy = 'This class is busy while Hatchabot recovers a pending detach. Try again in a moment.';
+      window.__override['/v1/agent-classes'] = { classes: [{ id: 'class-school', name: 'School' }] };
+      try {
+        await openFleetActions();
+        await until(() => document.querySelectorAll('.faCb').length);
+        document.querySelectorAll('.faCb').forEach(cb => { cb.checked = cb.dataset.id === 'a1'; });
+        $('faAction').value = 'class'; faRenderAction();
+        $('faClass').value = 'class-school';
+        window.__answer = { 'POST /v1/agents/a1/class': [{ status: 409, body: { error: busy } }] };
+        const mark = calls('POST', /\/class$/).length;
+        await faApply();
+        eq('bulk Set class requested the selected class', calls('POST', /\/class$/).slice(mark).map(x => x.body.classId), ['class-school']);
+        ok('the refused member is counted as failed', /0 done.*1 failed/.test($('faResults').textContent));
+        ok('the owner sees when to try again', $('faErr').textContent.includes(busy.slice(0, -1)));
+      } finally {
+        window.__answer = {};
+        delete window.__override['/v1/agent-classes'];
         if (fleetActionsDlg.open) fleetActionsDlg.close();
       }
     },
@@ -38,7 +60,8 @@
           'POST /v1/agents/a4/model': [{ body: { model: 'claude-sonnet-5', rebuild: true } }],
         };
         await faApply();
-        await until(() => !$('faApplyBtn').disabled);
+        // The batch has finished once the action control is unlocked (its refresh replaced the agents set up above).
+        await until(() => !$('faAction').disabled);
         const said = $('faResults').textContent;
         ok('one done, one at its next rebuild, one not applied: ' + said, said.includes('1 done') && said.includes('1 saved, applied at its next rebuild') && said.includes('1 saved, but not applied: Homework Helper'));
         ok('and why, by name, with it: ' + said, said.includes('1 saved, but not applied: Homework Helper: saved, but its runtime refused it'));
@@ -47,7 +70,7 @@
         const note = 'Soccer Schedule is asleep. A sleeping agent wakes for a message as it was; it takes this change at its next Start or Rebuild, and its card says its peers changed.';
         window.__answer = { 'POST /v1/agent-peers/mesh': [{ body: { connected: true, agents: 3, changed: 3, grants: 6, needRebuild: [], skipped: [], note } }] };
         await faApply();
-        await until(() => !$('faApplyBtn').disabled);
+        await until(() => !$('faAction').disabled);
         ok('Connect says which sleep: ' + $('faResults').textContent, $('faResults').textContent.endsWith(note));
       } finally {
         window.__answer = {};
@@ -76,7 +99,7 @@
         const said = $('faResults').textContent;
         ok('the bulk switch says one may leave a class: ' + said, said.includes('1 may leave a class once the class change under way is done') && !said.includes('detached from a class'));
         fleetActionsDlg.close();
-        editAgentId = tax.id;
+        openV2Agent(tax.id, 'ai');
         const pick = document.createElement('option'); pick.value = 'claude-haiku-4-5'; $('editModel').replaceChildren(pick); $('editModel').value = 'claude-haiku-4-5';
         window.__answer = { ['POST /v1/agents/' + tax.id + '/model']: [{ body: { model: 'claude-haiku-4-5', live: true, classDetached: 'pending' } }] };
         await switchModel();
@@ -127,7 +150,7 @@
         const said = $('faResults').textContent;
         ok('the bulk switch names the agent whose container kept its limits: ' + said, said.includes(tax.name + ' left its class, but its container kept its old memory limits (a made-up refusal)'));
         fleetActionsDlg.close();
-        editAgentId = tax.id;
+        openV2Agent(tax.id, 'ai');
         const pick = document.createElement('option'); pick.value = 'claude-haiku-4-5'; $('editModel').replaceChildren(pick); $('editModel').value = 'claude-haiku-4-5';
         window.__answer = { ['POST /v1/agents/' + tax.id + '/model']: [{ body: { model: 'claude-haiku-4-5', live: true, classDetached: true, memoryPending: kept, limitsKept: { name: tax.name, why: 'a made-up refusal' } } }] };
         await switchModel();

@@ -176,6 +176,102 @@ describe('POST /v1/ai-profiles/:id/apply-default-model', () => {
     expect(store.getAgent('a3')!.model).toBe('claude-sonnet-5');
   });
 
+  // HB-1713 (finding 8): the dialog sends the list it opened on; a model
+  // another window added since is on the record the route reads, and stays.
+  it('keeps a model another window added after the dialog opened, from the list the dialog sends it opened on (HB-1713)', async () => {
+    const { store, f } = await world();
+    const opened = store.getAIProfile('p1')!.models!;
+    store.setAIProfileModels('p1', [...opened, 'claude-extra-05']);
+    const res = await apply(f, 'p1', { model: 'claude-opus-5', models: ['claude-opus-5', ...opened], modelsWas: opened, apply: ['a1', 'a2'] });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(store.getAIProfile('p1')!.models).toEqual(expect.arrayContaining(['claude-opus-5', ...opened, 'claude-extra-05']));
+    const bad = await apply(f, 'p1', { model: 'claude-opus-5', modelsWas: 'claude-sonnet-5', apply: [] });
+    expect(bad.statusCode).toBe(400);
+  });
+
+  // HB-1763 (3): a plain Save (a new list, no Apply) sends the list its edit
+  // was made on too, and the server merges from it under the write lock, as
+  // Apply does: this page's addition and removal are made, and another
+  // window's since the row was drawn stay. Before, `models` replaced the list
+  // whole, putting back what the other window took off and dropping what it
+  // added.
+  it('a plain Save keeps what another window added to the list, or took off it, since the row was drawn (HB-1763)', async () => {
+    const { store, f } = await world();
+    const opened = store.getAIProfile('p1')!.models!;
+    expect(opened).toEqual(['claude-sonnet-5', 'claude-haiku-4-5']);
+    // Another window, after this page drew the row: one model added, one taken off.
+    store.setAIProfileModels('p1', ['claude-sonnet-5', 'claude-extra-05']);
+    // This page's edit: one model added, one taken off.
+    const res = await f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as, payload: { model: 'claude-opus-4-8', models: ['claude-opus-4-8', 'claude-haiku-4-5', 'claude-own-07'], modelsWas: opened } });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(store.getAIProfile('p1')!.models).toEqual(['claude-opus-4-8', 'claude-own-07', 'claude-extra-05']);
+    expect(res.json().models).toEqual(['claude-opus-4-8', 'claude-own-07', 'claude-extra-05']);
+    // Merged past what a source holds: nothing is written, and the page is told why.
+    const crowd = Array.from({ length: 14 }, (_, i) => `claude-crowd-${String(i).padStart(2, '0')}`);
+    const before = [...store.getAIProfile('p1')!.models!, ...crowd];
+    store.setAIProfileModels('p1', before);
+    const full = await f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as, payload: { model: 'claude-sonnet-5', models: ['claude-sonnet-5', 'claude-opus-4-8', 'claude-own-07', 'claude-extra-05', 'claude-mine-08'], modelsWas: ['claude-opus-4-8', 'claude-own-07', 'claude-extra-05'] } });
+    expect(full.statusCode).toBe(409);
+    expect(full.json().error).toMatch(/another window .* more than the 16 a source holds: nothing was saved/);
+    expect(store.getAIProfile('p1')).toMatchObject({ model: 'claude-opus-4-8', models: before });
+    // Sent with none, the list replaces it, as before.
+    expect((await f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as, payload: { models: ['claude-opus-4-8'] } })).statusCode).toBe(200);
+    expect(store.getAIProfile('p1')!.models).toEqual(['claude-opus-4-8']);
+  });
+
+  // HB-1763 review 1 (#4): the default this Save sends stays in the list,
+  // though another window took it off since the row was drawn: the merge
+  // alone would leave the source's default out of its own list.
+  it('a plain Save keeps the default it sends in the list, though another window took that model off meanwhile', async () => {
+    const { store, f } = await world();
+    const [a, b, c] = ['claude-opus-4-8', 'claude-sonnet-5', 'claude-haiku-4-5'];
+    store.setAIProfileModels('p1', [a, b, c]); // as the page drew it
+    store.setAIProfileModels('p1', [a, c]); // another window takes off b
+    const res = await f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as, payload: { model: b, models: [b, a, c], modelsWas: [a, b, c] } });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(store.getAIProfile('p1')).toMatchObject({ model: b, models: [b, a, c] });
+  });
+
+  // HB-1776: a plain Save sends the default as its row was drawn (`modelWas`)
+  // with the one it wants. Another window applied a new default since: the
+  // Save did not change it, so the stored one stays, and the agents that
+  // follow it stay on it. Before, the Save put the drawn default back and
+  // moved its followers back with it.
+  it.each(['keeps', 'takes off'] as const)('a plain Save of only the list leaves a default another window applied since, which it %s on its list (HB-1776)', async (list) => {
+    const { store, f } = await world();
+    const [x, y, z] = ['claude-opus-4-8', 'claude-sonnet-5', 'claude-haiku-4-5'];
+    const opened = store.getAIProfile('p1')!.models!;
+    expect(opened).toEqual([y, z]);
+    // Another window: Y applied as the default, a1 and a2 following it.
+    expect((await apply(f, 'p1', { model: y, models: [y, z], modelsWas: opened, apply: ['a1', 'a2'] })).statusCode).toBe(200);
+    expect(effectiveModel(store.getAgent('a1')!, store.getAIProfile('p1')!)).toBe(y);
+    // This page, its row still drawn with X: one model added to the list, and Save.
+    const extras = list === 'keeps' ? [y, z] : [z];
+    const res = await f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as, payload: { model: x, modelWas: x, models: [x, ...extras, 'claude-own-07'], modelsWas: opened } });
+    expect(res.statusCode, res.body).toBe(200);
+    // Was: default X again, a1 and a2 moved back to it.
+    expect(store.getAIProfile('p1')!.model).toBe(y);
+    for (const id of ['a1', 'a2']) expect(effectiveModel(store.getAgent(id)!, store.getAIProfile('p1')!)).toBe(y);
+    // The page's addition is made, and the default kept is on the list whatever this edit took off.
+    expect(store.getAIProfile('p1')!.models).toEqual(expect.arrayContaining([y, z, 'claude-own-07']));
+    if (list === 'takes off') expect(store.getAIProfile('p1')!.models![0]).toBe(y);
+  });
+
+  it('a Save that changes the default from the one drawn writes it, and one with no drawn default writes the default it sends, as before (HB-1776)', async () => {
+    const { store, f } = await world();
+    const [x, y, z] = ['claude-opus-4-8', 'claude-sonnet-5', 'claude-haiku-4-5'];
+    store.aiSources.setAIProfileModel('p1', y); // another window's default since this row was drawn with X
+    const changed = await f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as, payload: { model: z, modelWas: x, models: [z, y] } });
+    expect(changed.statusCode, changed.body).toBe(200);
+    expect(store.getAIProfile('p1')!.model).toBe(z);
+    // Nothing moved since it was drawn: the same default sent writes it (no change).
+    expect((await f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as, payload: { model: z, modelWas: z } })).statusCode).toBe(200);
+    expect(store.getAIProfile('p1')!.model).toBe(z);
+    // An older client, with no drawn default: written as sent.
+    expect((await f.inject({ method: 'PATCH', url: '/v1/ai-profiles/p1', headers: as, payload: { model: x } })).statusCode).toBe(200);
+    expect(store.getAIProfile('p1')!.model).toBe(x);
+  });
+
   it('rejects a local source (one model per GPU — cannot hold individuals)', async () => {
     const { f } = await world();
     const res = await apply(f, 'p-local', { model: 'llama3', apply: [], rebuild: false });

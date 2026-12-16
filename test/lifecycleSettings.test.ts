@@ -183,7 +183,7 @@ describe('the sleep and wake sweeps', () => {
  */
 function reconcileEvery(env?: NodeJS.ProcessEnv): unknown[] {
   const boot = registerBootSchedules(new AppShutdown(() => {}), new EventEmitter(), () => {}, env);
-  return intervalsOf(() => { boot.startReconcile({} as Store, new Map(), () => {}, Promise.resolve()); });
+  return intervalsOf(() => { boot.startReconcile({} as Store, new Map(), () => {}, Promise.resolve(), { markedRunning: () => {} }); });
 }
 
 describe('the reconcile loop', () => {

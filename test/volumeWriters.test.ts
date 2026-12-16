@@ -553,7 +553,7 @@ describe("what this process keeps about a volume's writers goes with it (seventh
     const archive = join(dir, 'snapshot.tar.gz');
     writeFileSync(archive, gzipSync(Buffer.from('not really a tarball')));
     const restore = p.importStateFromFile(OTHER.ref, archive);
-    for (let i = 0; i < 200 && volumeEntriesForTests(OTHER.vol) < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    await until('the restore to take the volume', () => volumeEntriesForTests(OTHER.vol) >= 2);
     expect(volumeEntriesForTests(OTHER.vol)).toBe(2); // looked, and locked
     // Deleted with its volume: nothing is kept for it.
     for (const c of left()) if (readFileSync(join(C, c), 'utf8').includes(`|${AGENT.vol}|`)) rmSync(join(C, c));
@@ -564,7 +564,63 @@ describe("what this process keeps about a volume's writers goes with it (seventh
     expect(volumeEntriesForTests(OTHER.vol)).toBe(1);
     await restore;
     expect(volumeEntriesForTests()).toBe(0);
-    for (let i = 0; i < 300 && !/^rm -f hatchabot-io-/m.test(argv()); i++) await new Promise((r) => setTimeout(r, 10));
+    await until("the restore's one-shot to be removed", () => /^rm -f hatchabot-io-/m.test(argv()));
+  });
+
+  // A look that began before the forget answered after it, and its LOOKED
+  // stayed for good: under a full run's load the restore's look outlasted the
+  // archive above (HB-1745).
+  const archived = (who: typeof AGENT) => (p: LocalDockerProvider) => { p.forgetVolumeWriters(who.ref); };
+  const removed = (who: typeof AGENT) => (p: LocalDockerProvider) => p.destroy(who.ref, { purge: true });
+  it.each([
+    // The listing finds nothing: the look's first LOOKED.
+    ['its agent is archived while a restore looks', OTHER, archived(OTHER), '', undefined],
+    ['its volume is removed while a write looks', AGENT, removed(AGENT), '', undefined],
+    // The listing fails once let: the write goes ahead, and UNLISTED would wait out its retry for a volume forgotten (review 1).
+    ['its agent is archived while a write looks and its listing then fails', AGENT, archived(AGENT), 'echo "error during connect" >&2; exit 1', undefined],
+    // A backup's export running, read-only: the look's last LOOKED, after it asks how each mounts the volume (review 1).
+    ['its volume is removed while a write looks past a running backup export', AGENT, removed(AGENT), '', ['hatchabot-bk-0f0f0f0f0f0f', false]],
+    // One whose name says nothing, whose mounts Docker then cannot tell: UNLISTED, as a listing that failed (review 2).
+    ['its agent is archived while a write looks past one it cannot tell the mounts of', AGENT, archived(AGENT), '', ['garden-sync', true], 'case "$fmt" in *.Mounts*) exit 1 ;; esac'],
+  ] as const)('a look for writers under way when %s keeps nothing for the volume after (HB-1745)', async (_, { ref, vol }, forget, then, running?: readonly [string, boolean], inspect?: string) => {
+    const p = provider();
+    const gate = join(dir, 'look-may-answer');
+    if (running) seed(running[0], 'running', vol, running[1]);
+    // The look's listing (not a destroy's `ps -aq`) answers only once let: a loaded machine, or a runner far away.
+    stub({ ps: `[ "$2" = -a ] && [ "$vf" = ${vol} ] && { while [ ! -e ${JSON.stringify(gate)} ]; do sleep 0.01; done; ${then || ':'}; }`, inspect });
+    const archive = join(dir, 'snapshot.tar.gz');
+    writeFileSync(archive, gzipSync(Buffer.from('not really a tarball')));
+    const work = ref === OTHER.ref ? p.importStateFromFile(ref, archive) : p.execShellOnVolume(ref, 'echo note > /home/node/notes.md');
+    await until('the look for writers to list the volume', () => lists(vol) === 1);
+    await forget(p);
+    writeFileSync(gate, '');
+    await work;
+    // Where it went: the listing failed, or it asked how the one running mounts the volume.
+    if (then) expect(argv()).not.toMatch(/^container inspect /m);
+    if (running) expect(argv()).toMatch(new RegExp(`^container inspect --format \\{\\{\\.Name\\}\\}\\|.* ${running[0]}$`, 'm'));
+    expect(volumeEntriesForTests()).toBe(0);
+    if (ref === OTHER.ref) await until("the restore's one-shot to be removed", () => /^rm -f hatchabot-io-/m.test(argv()));
+  });
+
+  it('a restore that waited for the volume while its agent was archived keeps nothing of its look after (HB-1745)', async () => {
+    const p = provider();
+    const { ref, vol } = OTHER;
+    const gate = join(dir, 'write-may-end');
+    // A write whose one-shot runs until let; a restore asked meanwhile waits for it.
+    stub({ run: `case "$*" in *"echo note"*) while [ ! -e ${JSON.stringify(gate)} ]; do sleep 0.01; done ;; esac` });
+    const write = p.execShellOnVolume(ref, 'echo note > /home/node/notes.md');
+    await until('the write to run', () => argv().includes('echo note'));
+    const archive = join(dir, 'snapshot.tar.gz');
+    writeFileSync(archive, gzipSync(Buffer.from('not really a tarball')));
+    const restore = p.importStateFromFile(ref, archive);
+    await until('the restore to wait for the volume', () => restoreWaitsForTests(vol));
+    p.forgetVolumeWriters(ref);
+    writeFileSync(gate, '');
+    expect((await write).code).toBe(0);
+    await restore;
+    expect(lists(vol)).toBe(2);
+    expect(volumeEntriesForTests()).toBe(0);
+    await until("the restore's one-shot to be removed", () => /^rm -f hatchabot-io-/m.test(argv()));
   });
 });
 
@@ -574,7 +630,6 @@ describe('a seed that timed out and could not be removed is a stale writer, not 
 
   it('the next write does not write beside it', async () => {
     const { LocalDockerProvider: Fresh } = await import('../src/providers/localDockerProvider.js');
-    vi.spyOn(process, 'getuid').mockReturnValue(1000); // the seed bind-mounted, not streamed
     const { ref, vol } = AGENT;
     // The seed hangs past its deadline; removing a one-shot fails (a runner gone quiet).
     stub({ run: 'case "$*" in *seed.sh*) exec sleep 5 ;; esac', rm: 'echo "error during connect" >&2; exit 1' });
@@ -583,7 +638,7 @@ describe('a seed that timed out and could not be removed is a stale writer, not 
       renderSeedScript,
       agentId: 'df918a55-88cd-4d00-a17c-b8415a26ceb6', slug: 'kitchen-helper', previousRef: ref,
       workspace: { files: { 'SOUL.md': '# soul' }, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key' } }, env: {},
-    } as any)).rejects.toThrow();
+    } as any)).rejects.toMatchObject({ userMessage: 'Docker did not respond in time.' });
     const seedShot = left().find((c) => readFileSync(join(C, c), 'utf8').startsWith(`running|${vol}|true`));
     expect(seedShot, argv()).toBeDefined();
     const res = await p.execShellOnVolume(ref, 'echo note > /home/node/notes.md');
@@ -596,7 +651,6 @@ describe('a seed that timed out and could not be removed is a stale writer, not 
   // config last (HB-1071).
   it('nor does a retry or a rebuild: refused, and nothing run on the volume beside it', async () => {
     const { LocalDockerProvider: Fresh } = await import('../src/providers/localDockerProvider.js');
-    vi.spyOn(process, 'getuid').mockReturnValue(1000);
     const { ref } = AGENT;
     stub({ run: 'case "$*" in *seed.sh*) exec sleep 5 ;; esac', rm: 'echo "error during connect" >&2; exit 1' });
     const p = new Fresh({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', reapRetryMs: 10 });
@@ -612,6 +666,37 @@ describe('a seed that timed out and could not be removed is a stale writer, not 
     expect(runs()).toBe(before);
     expect(argv()).not.toMatch(/^create --name/m);
   }, 20_000);
+});
+
+it('a lost runner reply after a noisy seed leaves the surviving writer fenced off', async () => {
+  const { ref } = AGENT;
+  stub({ run: 'case "$*" in *seed.sh*) head -c 9000000 /dev/zero >&2; exit 255 ;; esac',
+    rm: 'echo "error during connect" >&2; exit 1' });
+  const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: bin, image: 'test-image:latest', reapRetryMs: 10,
+    host: 'ssh://garden.invalid', reachProbe: async () => true });
+  const spec = { renderSeedScript, agentId: 'garden', slug: 'garden', previousRef: ref,
+    workspace: { files: {}, configPatch: { agentId: 'garden', authMode: 'api-key' as const } }, env: {} };
+  await expect(p.provision(spec)).rejects.toThrow('seed failed');
+  const runs = () => argv().split('\n').filter(line => line.startsWith('run '));
+  const before = runs();
+  await expect(p.provision(spec)).rejects.toMatchObject({ userMessage: expect.stringContaining('still writing') });
+  expect(runs()).toEqual(before);
+  // A fresh Docker run would succeed now, but neither failed inspection proves the writer stopped.
+  for (const failure of [{ ps: 'exit 1' }, { inspect: 'case "$fmt" in *.Mounts*) exit 1 ;; esac' }]) {
+    stub(failure);
+    await expect(p.provision(spec)).rejects.toMatchObject({ userMessage: expect.stringContaining('could not be checked') });
+    expect(runs()).toEqual(before);
+  }
+  // Docker may still be processing the original start while the container is only created.
+  const [writer] = left();
+  seed(writer!, 'created', AGENT.vol, true);
+  stub({ rm: 'exit 1' });
+  await expect(p.provision(spec)).rejects.toMatchObject({ userMessage: expect.stringContaining('still writing') });
+  expect(runs()).toEqual(before);
+  stub();
+  await p.provision(spec);
+  expect(runs().length).toBeGreaterThan(before.length);
+  expect(left()).toEqual([]);
 });
 
 describe('a seed a restart left running is removed before a retry seeds (HB-1071)', () => {

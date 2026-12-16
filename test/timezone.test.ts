@@ -54,7 +54,7 @@ describe('agent time zone', () => {
   it('is written into the agent\'s OpenClaw config', () => {
     const cmds = buildConfigCommands({ agentId: 'a1', authMode: 'api-key', userTimezone: 'America/Toronto' } as never);
     const set = cmds.flatMap((c) => c.argv.join(' ').includes('userTimezone') ? [c.argv] : []);
-    expect(set).toEqual([['config', 'set', 'agents.defaults.userTimezone', 'America/Toronto']]);
+    expect(set).toEqual([['config', 'set', 'agents.defaults.userTimezone', JSON.stringify('America/Toronto')]]);
     const none = buildConfigCommands({ agentId: 'a1', authMode: 'api-key' } as never);
     expect(none.some((c) => c.argv.join(' ').includes('userTimezone'))).toBe(false);
   });

@@ -89,6 +89,7 @@ function telegramChannel(log: string[]) {
     list: () => entries.map((e) => ({ username: e.username, secretRef: `telegram/bot/${e.username}`, leasedTo: e.leasedTo, ownerId: e.ownerId ?? undefined })),
     addToPool: async () => {},
     removeFromPool: async () => {},
+    markLeftToCopy: (u: string, agentId: string) => entries.some((e) => e.username === u && e.leasedTo === agentId),
     /** A rename Telegram refused, queued (a test sets it). */
     pendingName: (u: string) => (pending.has(u) ? 'queued' : undefined),
     pending,

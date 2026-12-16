@@ -18,13 +18,20 @@ export type Proposal = MemoryProposal;
  * What the proposals service reads and writes: the proposals' own operations
  * (MemoryProposalStore, on the Store's connection), and of the shared Store
  * the agents as they are now, the master's template layer a merge appends
- * to, and what the snapshot a merge takes first reads and writes
- * (files/snapshots.ts). Nothing else of the Store is within its reach.
+ * to, what the snapshot a merge takes first reads and writes
+ * (files/snapshots.ts), and the transaction a distillation's last look and
+ * its insert run in, under the writer lock (HB-1719). Nothing else of the
+ * Store is within its reach.
  */
 export type ProposalsStore = {
   memoryProposals: Pick<MemoryProposalStore,
     'insertProposal' | 'listProposals' | 'resolveProposal' | 'finishProposalMerge' | 'reopenProposal' | 'reopenInterruptedMerges'>;
-} & Pick<Store, 'getAgent' | 'setAgentParamFile'> & SnapshotStore;
+} & Pick<Store, 'getAgent' | 'setAgentParamFile' | 'transact'> & SnapshotStore;
+
+/** How many of a child's proposals may wait on its master at once. */
+const MAX_WAITING = 3;
+const TOO_MANY_WAITING = `This agent already has ${MAX_WAITING} proposals waiting on its master — they need review (or dismissal) first.`;
+const MASTER_GONE = 'Its master was deleted, or it was taken off it, while it wrote this: nothing was proposed.';
 
 /**
  * Child → master distillation and the owner's review (HB-0808 step 13): a
@@ -47,7 +54,11 @@ export interface Proposals {
   cannotDistill(child: Agent): Refusal | undefined;
   /** Run the distillation turn in a running child and park its text on the master. */
   distill(child: Agent, topic: string): Promise<Answer<{ id: string; text: string }>>;
-  /** Merge a pending proposal into a running master's playbook (the route checked it is not busy). */
+  /**
+   * Merge a pending proposal into a running master's playbook (the route
+   * checked it is not busy). A conflict (409) when its text went in but the
+   * proposal was changed meanwhile, so the merge could not mark it merged.
+   */
   merge(master: Agent, proposal: Proposal): Promise<Answer<{ merged: true }>>;
   /** At shutdown: a merge still under way, which the process will not finish, is waiting again (HB-1171). */
   stop(): void;
@@ -102,13 +113,10 @@ export function createProposals(deps: ProposalsDeps): Proposals {
     // record lineage too), and its owner is the one who has to review
     // these. Cap pending per child so a looped endpoint can't flood the
     // master's queue with 20KB blobs (10th audit).
-    const alreadyPending = waiting.listProposals(child.parentAgentId)
-      .filter((p) => p.childAgentId === child.id).length;
-    if (alreadyPending >= 3) {
-      return refused(409, 'This agent already has 3 proposals waiting on its master — they need review (or dismissal) first.');
-    }
+    if (waitingFrom(child.parentAgentId, child.id) >= MAX_WAITING) return refused(409, TOO_MANY_WAITING);
     return undefined;
   };
+  const waitingFrom = (masterId: string, childId: string) => waiting.listProposals(masterId).filter((p) => p.childAgentId === childId).length;
 
   const distill: Proposals['distill'] = async (child, topicSent) => {
     const topic = topicSent.trim().slice(0, 400);
@@ -136,16 +144,24 @@ export function createProposals(deps: ProposalsDeps): Proposals {
     }
     // The master and the lineage as they are now, after the model's turn:
     // one deleted meanwhile got a proposal nobody could review, which
-    // outlived its delete's clean-up (HB-1015).
-    const master = store.getAgent(child.parentAgentId!);
-    if (store.getAgent(child.id)?.parentAgentId !== child.parentAgentId || !master || master.state === 'DELETING' || master.state === 'DELETED') {
-      return refused(409, 'Its master was deleted, or it was taken off it, while it wrote this: nothing was proposed.');
-    }
+    // outlived its delete's clean-up (HB-1015). And the cap counted again:
+    // a merge that failed during the turn put its proposal back to waiting,
+    // and the insert made a fourth (HB-1719). Both looks and the insert run
+    // under the writer lock, so another process can neither add one nor
+    // delete the master between them.
     const id = randomUUID();
-    waiting.insertProposal({
-      id, masterAgentId: child.parentAgentId!, childAgentId: child.id, childName: child.name,
-      text: text.slice(0, 20_000),
-    });
+    const parked = store.transact(() => {
+      const master = store.getAgent(child.parentAgentId!);
+      if (store.getAgent(child.id)?.parentAgentId !== child.parentAgentId || !master || master.state === 'DELETING' || master.state === 'DELETED') return 'master-gone';
+      if (waitingFrom(child.parentAgentId!, child.id) >= MAX_WAITING) return 'too-many';
+      waiting.insertProposal({
+        id, masterAgentId: child.parentAgentId!, childAgentId: child.id, childName: child.name,
+        text: text.slice(0, 20_000),
+      });
+      return 'parked';
+    }, 'immediate');
+    if (parked === 'master-gone') return refused(409, MASTER_GONE);
+    if (parked === 'too-many') return refused(409, TOO_MANY_WAITING);
     trace(child.id)('proposal.created', { masterAgentId: child.parentAgentId, proposalId: id });
     return said({ id, text: text.slice(0, 20_000) });
   };
@@ -222,7 +238,14 @@ export function createProposals(deps: ProposalsDeps): Proposals {
       if (err instanceof SnapshotError) return refused(502, `Couldn't read the master's playbook: ${err.userMessage} Nothing was merged; the proposal is still waiting.`);
       throw err;
     }
-    waiting.finishProposalMerge(master.id, proposal.id);
+    // Answered from what the finish found (HB-1719): another process's start
+    // put the claim back to waiting during the files turn, so it is not
+    // merged here, though its text is in (the mark keeps a retry from
+    // appending it again).
+    if (!waiting.finishProposalMerge(master.id, proposal.id)) {
+      trace(master.id)('proposal.merge_unsettled', { proposalId: proposal.id, from: proposal.childName });
+      return refused(409, "Its text is in the master's playbook, but the proposal was put back to waiting while it merged (another Hatchabot started on this data): merge it again to settle it (its text is not added twice), or dismiss it.");
+    }
     trace(master.id)('proposal.merged', { proposalId: proposal.id, from: proposal.childName });
     return said({ merged: true });
   };

@@ -1,3 +1,7 @@
+import { sourceDatabase } from './helpers/sourceDatabase.js';
+import { box } from './helpers/routesBox.js';
+import { MACHINE_OWNER_ONLY } from '../src/api/routeContext.js';
+import { onCommand } from './helpers/modelCommands.js';
 /**
  * Changes to an agent's source, model, image or class. First written for the
  * 2026-11-07 deep audit of v2.177.0, its model, source, image and class
@@ -8,14 +12,14 @@
  * behaviour; the data is made up.
  */
 import { dayKey, machineTz } from '../src/orchestrator/usage/budgets.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { makeWorld, seedRunningAgent, as, type World } from './support/world.js';
 import { Broker } from '../src/mgmt/broker.js';
 import { HttpApiClient } from '../src/mgmt/apiClient.js';
 import { PendingStore } from '../src/mgmt/pendingStore.js';
 import { markBusy, clearBusy, isBusy, busyWaiters } from '../src/orchestrator/coordination/busy.js';
 import { syncDataSourceDocs, syncMemoryBudget } from '../src/orchestrator/files/agentsMd.js';
-import { memoryBudgetSection } from '../src/domain/memoryCap.js';
+import { defaultMemoryCap, memoryBudgetSection } from '../src/domain/memoryCap.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
@@ -195,7 +199,7 @@ describe('a class says what did not take (HB-0557, HB-0558, HB-0564)', () => {
     w.store.upsertAgentClass({ id: 'c-p1', ownerId: w.owner, name: 'Back to Claude', aiProfileId: 'p1' });
     const card2 = await broker.handleTool('set_class', { agent: id, class: 'Back to Claude' }, WHO) as { ok: boolean; pending: { confirmId: string } };
     const done2 = await broker.confirm(card2.pending.confirmId, 'confirm', WHO);
-    expect(done2.ok && done2.text).toMatch(/waits for its next rebuild \(rebuild_agent applies it now\)/);
+    expect(done2.ok && done2.text).toMatch(/class changed the source or image.*rebuild_agent/i);
   });
 
   it('HB-0558: the card shows the swap allowance, and a swap changed after review is refused', async () => {
@@ -825,6 +829,54 @@ describe('the class fixes, reviewed', () => {
     expect(w.provider.memoryUpdates.filter((u) => u.runtimeRef === ref2).at(-1)?.cap).not.toBe('1g');
   });
 
+  it('reconciles a split-owner class on deletion without naming a foreign container', async () => {
+    const { w, id, ref } = await setup();
+    w.store.upsertAgentClass({ id: 'c-mem', ownerId: w.owner, name: 'Memory', memoryCap: '2g' });
+    w.store.setAgentClassIf(id, null, 'c-mem');
+    await w.provider.updateMemory(ref, '2g', undefined);
+    const next = 'next';
+    w.store.pinFirstAccount(next, w.owner);
+    w.store.insertAgent({ ...w.store.getAgent(id)!, id: 'collision', ownerId: next });
+    w.store.adoptLocalOwnerData(next, w.owner, { pinned: true });
+    expect(w.store.getAgent(id)?.ownerId).toBe(w.owner);
+    expect(w.store.getAgentClass('c-mem')?.ownerId).toBe(next);
+    const remove = () => w.f.inject({ method: 'DELETE', url: '/v1/agent-classes/c-mem', headers: as(next) });
+    const removed = await remove();
+    expect([removed.statusCode, removed.json()]).toEqual([200, { removed: true, skipped: [] }]);
+    expect(w.store.getAgent(id)?.classId).toBeUndefined();
+    expect(w.provider.memoryUpdates.filter(u => u.runtimeRef === ref).at(-1)?.cap).toBe(defaultMemoryCap());
+    // This class and its member belong to the requester until the container update is pending.
+    w.store.upsertAgentClass({ id: 'c-mem', ownerId: w.owner, name: 'Memory', memoryCap: '2g' });
+    w.store.setAgentClassIf(id, null, 'c-mem');
+    const pending = deferred(), resume = deferred();
+    w.provider.updateMemory = vi.fn(async () => {
+      pending.resolve(); await resume.promise;
+      throw new ProviderError('fixture', 'Private runner diagnostic');
+    });
+    const removal = Promise.resolve(send(w, 'DELETE', '/v1/agent-classes/c-mem'));
+    await Promise.race([pending.promise, removal.then(r => { throw Error(r.body); })]);
+    try { w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('another', id); } finally { resume.resolve(); }
+    const result = await removal;
+    expect([result.statusCode, result.json()]).toEqual([200, { removed: true, skipped: [] }]);
+    expect(w.provider.updateMemory).toHaveBeenCalled();
+  });
+
+  it('returns the stranger response when a class moves during the container update', async () => {
+    const { w, id } = await setup();
+    w.store.upsertAgentClass({ id: 'c-mem', ownerId: w.owner, name: 'Memory', memoryCap: '2g' });
+    w.store.setAgentClassIf(id, null, 'c-mem');
+    const update = w.provider.updateMemory.bind(w.provider);
+    w.provider.updateMemory = async (...args) => {
+      w.store.transact(() => {
+        w.store.rawDb().prepare('UPDATE agent_classes SET owner_id = ? WHERE id = ?').run('next', 'c-mem');
+        w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run('next', id);
+      });
+      return update(...args);
+    };
+    const result = await send(w, 'PUT', '/v1/agent-classes/c-mem', { memoryCap: '3g' });
+    expect([result.statusCode, result.json()]).toEqual([404, { error: 'Not found' }]);
+  });
+
   it('a class taken off tells the agent nothing when no limits went on', async () => {
     const { w, id } = await setup();
     w.store.upsertAgentClass({ id: 'c-tier', ownerId: w.owner, name: 'Tier', model: SONNET, memoryCap: '2g' });
@@ -1081,6 +1133,98 @@ describe('the class fixes, reviewed', () => {
     const own = await send(w, 'PATCH', `/v1/agents/${id}`, { memoryCap: '4g' });
     expect(own.json().memoryPending).toMatch(/kept its old memory limits/);
     expect(calls).toBe(1);
+  });
+
+  it.each(['adopt-agents', 'apply-default-model'])('counts and names only current agents after a sibling limit update (%s)', async path => {
+    const { w, id, ref } = await setup();
+    const sibling = await seedRunningAgent(w, { id: 'garden', slug: 'garden', name: 'Garden', accountId: 'gardenbot' });
+    w.store.setAgentAIProfile(sibling, 'key');
+    w.store.upsertAgentClass({ id: 'c-key', ownerId: w.owner, name: 'Class', aiProfileId: 'key', model: SONNET, memoryCap: '2g' });
+    for (const a of [id, sibling]) {
+      w.store.setAgentClassIf(a, null, 'c-key');
+      w.store.setAgentModel(a, SONNET);
+    }
+    const busy = await seedRunningAgent(w, { id: 'busy', slug: 'busy', name: 'Busy', accountId: 'busybot' });
+    w.store.setAgentAIProfile(busy, 'key');
+    // The default-model route holds an unticked row. The adopt route records a busy skip.
+    const adopt = path === 'adopt-agents';
+    const unchecked: string[] = [];
+    if (adopt) {
+      for (const a of [id, sibling]) w.store.setAgentModel(a, OPUS55);
+      vi.spyOn(w.provider, 'currentImageInfo').mockRejectedValue(Error('runner offline'));
+    } else {
+      for (const name of ['Moved', 'Retained']) {
+        const a = await seedRunningAgent(w, { id: name, slug: name.toLowerCase(), name, accountId: name + 'bot' });
+        w.store.setAgentAIProfile(a, 'key');
+        w.store.setAgentHost(a, 'missing-runner');
+        unchecked.push(a);
+      }
+    }
+    const release = markBusy(busy);
+    const wait = deferred(), reached = deferred(), first = deferred();
+    w.provider.updateMemory = async r => {
+      if (r === ref) first.resolve();
+      else { reached.resolve(); await wait.promise; }
+      throw new ProviderError('fixture', r === ref ? 'Private diagnostic' : 'Garden diagnostic');
+    };
+    const request = Promise.resolve(send(w, 'POST', `/v1/ai-profiles/${adopt ? 'plan' : 'key'}/${path}`,
+      adopt ? { apply: [id, busy, sibling] } : { apply: [id, sibling, ...unchecked], model: HAIKU, models: [SONNET] }));
+    try {
+      await Promise.race([Promise.all([first.promise, reached.promise]), request.then(r => { throw Error(r.body); })]);
+      w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id IN (?, ?, ?)').run('next', id, busy, 'Moved');
+    } finally { wait.resolve(); release(); }
+    const r = await request;
+    expect(r.statusCode, r.body).toBe(200);
+    const { profile, memoryPending, ...body } = r.json();
+    if (!adopt) expect(profile).toMatchObject({ id: 'key', model: HAIKU });
+    expect(memoryPending).toEqual([expect.stringContaining('Garden:')]);
+    expect(body).toEqual({
+      ...(adopt ? { switched: 1, skipped: [], rebuilding: 0, atNextStart: 0, notRecovered: 0,
+        imageChecks: [{ name: 'Garden', reason: 'Its machine did not report the image version. The rebuild will check again.' }] }
+        : { applied: 1, live: 1, staged: 0, held: 1, notSwitched: [{ id: 'Retained', name: 'Retained', why: 'recheck', reason: 'its machine is no longer known' }] }),
+      classDetached: 1, limitsKept: [{ name: 'Garden', why: 'Garden diagnostic' }],
+    });
+  });
+
+  it.each([
+    ['adopt-agents', 'source'], ['apply-default-model', 'source'], ['migrate-agents', 'source'], ['migrate-agents', 'machine'], ['migrate-agents', 'both'],
+  ])('rechecks source or machine access at delivery (%s, %s)', async (path, moved) => {
+    const { w, id } = await setup();
+    w.store.upsertAgentClass({ id: 'c-key', ownerId: w.owner, name: 'Class', aiProfileId: 'key', model: SONNET, memoryCap: '2g' });
+    w.store.setAgentClassIf(id, null, 'c-key');
+    w.store.setAgentModel(id, SONNET);
+    const from = path === 'adopt-agents' ? 'p1' : 'key';
+    w.provider.updateMemory = async () => {
+      if (moved !== 'source') w.store.rawDb().prepare('UPDATE hosts SET owner_id = ? WHERE id = ?').run('next', 'h1');
+      if (moved !== 'machine') w.store.rawDb().prepare('UPDATE ai_profiles SET owner_id = ? WHERE id = ?').run('next', from);
+      throw new ProviderError('fixture', 'Private runner diagnostic');
+    };
+    const sendChange = () => send(w, 'POST', `/v1/ai-profiles/${from}/${path}`,
+      path === 'migrate-agents' ? { toProfileId: 'p1' } : path === 'adopt-agents' ? { apply: [id] } : { apply: [id], model: HAIKU });
+    const pending = await sendChange();
+    const fresh = await sendChange();
+    expect(fresh.statusCode).toBe(moved === 'source' ? 404 : 403);
+    expect([pending.statusCode, pending.json()]).toEqual([fresh.statusCode, fresh.json()]);
+  });
+
+  it('reads machine and source authority in the migration report snapshot', async () => {
+    const db = sourceDatabase({ sharedServingLock: true }), writer = db.open(), b = await box(db.store);
+    onTestFinished(() => b.f.close());
+    b.store.insertAIProfile({ ...b.store.getAIProfile('p1')!, id: 'target' });
+    const owns = b.store.isMachineOwner.bind(b.store);
+    vi.spyOn(b.store, 'isMachineOwner').mockImplementationOnce(owns).mockImplementationOnce(viewer => {
+      const allowed = owns(viewer);
+      // Upgrade this request’s reader and commit on the sibling connection during the report read.
+      expect(writer.adoption.exclusive(() => writer.adoptLocalOwnerData('next', 'o').adopted)).toBeGreaterThan(0);
+      return allowed;
+    });
+    const migrate = () => b.f.inject({ method: 'POST', url: '/v1/ai-profiles/p1/migrate-agents',
+      headers: as('o'), payload: { toProfileId: 'target' } });
+    const before = await migrate();
+    expect([before.statusCode, before.json()]).toEqual([200, { switched: 0, rebuilding: 0, atNextStart: 0,
+      notRecovered: 0, classDetached: 0, skipped: [], notRecoveredOthers: 0, agents: 0, otherAccounts: 0 }]);
+    const after = await migrate();
+    expect([after.statusCode, after.json()]).toEqual([403, { error: MACHINE_OWNER_ONLY }]);
   });
 
   it('thirty agents leaving their class in one bulk switch, on a runner asleep, are not waited for one after another', async () => {
@@ -1962,8 +2106,7 @@ describe('the class fixes, reviewed', () => {
     // The rebuild waits, then fails; the runtime refuses the model after it.
     const gate = deferred(), reached = deferred();
     w.provider.provision = async () => { reached.resolve(); await gate.promise; throw new Error('made-up provision failure'); };
-    const exec = w.provider.exec.bind(w.provider);
-    w.provider.exec = async (ref, args, opts) => (args[0] === 'models' && args[1] === 'set' ? { code: 1, stdout: '', stderr: 'made-up refusal' } : exec(ref, args, opts));
+    onCommand(w.provider, argv => argv[0] === 'models' && argv[1] === 'set' ? { code: 1, stdout: '', stderr: 'made-up refusal' } : undefined);
     expect((await send(w, 'POST', `/v1/agents/${id}/rebuild`, {})).statusCode).toBe(202);
     await reached.promise;
     const out = (await send(w, 'PUT', '/v1/agent-classes/c-tier', { model: SONNET })).json();

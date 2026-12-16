@@ -45,12 +45,16 @@ export class CompositeTelegramProvisioner implements ChannelProvisioner {
     }
   }
 
-  async submitToken(agentId: string, botToken: string, checked?: string): Promise<{ username: string }> {
+  async submitToken(agentId: string, botToken: string, checked?: string): Promise<{ username: string; submission?: string }> {
     return this.manual.submitToken(agentId, botToken, checked);
   }
 
   discardPending(agentId: string): Promise<void> {
     return this.manual.discardPending(agentId);
+  }
+
+  consumeSubmission(agentId: string, submission: string): Promise<void> {
+    return this.manual.consumeSubmission(agentId, submission);
   }
 
   waitingFor(agentId: string): Promise<boolean> {

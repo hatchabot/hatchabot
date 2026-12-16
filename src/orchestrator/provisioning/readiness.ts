@@ -4,8 +4,13 @@
  * (HB-1620: this was in lifecycle/provision.ts.)
  */
 import { createHash } from 'node:crypto';
-import { type RuntimeProvider, ProviderError } from '../../providers/provider.js';
+import { readRuntimeHookKeys } from './runtimeHookKeys.js';
+import { HOOK_CAPTURE_BYTES, redactHookDetail } from './hookDiagnostics.js';
+import { type RuntimeProvider, CommandNotStartedError, ProviderError } from '../../providers/provider.js';
 import { type ProvisionDeps, defaultSleep } from './provisionDeps.js';
+import { underWay } from '../../util/queues.js';
+
+const HOOK_SECONDS = 300;
 
 /**
  * Run the agent's own `~/.openclaw/on-rebuild.sh`, if it wrote one.
@@ -20,49 +25,76 @@ import { type ProvisionDeps, defaultSleep } from './provisionDeps.js';
  * hold the agent hostage, so failures are logged and the run is capped.
  */
 export async function runRebuildHook(
-  deps: Pick<ProvisionDeps, 'store' | 'provider'>,
+  deps: Pick<ProvisionDeps, 'store' | 'secrets' | 'provider'>,
   agentId: string,
   runtimeRef: string,
   log: (event: string, detail: Record<string, unknown>) => void,
+  tracked = false,
+  due = deps.store?.getAgent(agentId)?.rebuildHookDue,
 ): Promise<void> {
   const { provider } = deps;
+  const keys = await readRuntimeHookKeys(provider, runtimeRef);
   const hook = '/home/node/.openclaw/on-rebuild.sh';
   try {
     // pipefail: the hook's own exit status (or timeout's 124), not tail's 0 —
     // a failed hook was logged as having run (audit #088).
     const res = await provider.execShell(
       runtimeRef,
-      `[ -x ${JSON.stringify(hook)} ] || exit 0; set -o pipefail; timeout 300 bash ${JSON.stringify(hook)} 2>&1 | tail -c 2000`,
+      `[ -x ${JSON.stringify(hook)} ] || exit 0; set -o pipefail; timeout ${HOOK_SECONDS} bash ${JSON.stringify(hook)} 2>&1 | tail -c ${HOOK_CAPTURE_BYTES + 1}`,
+      { timeoutMs: (HOOK_SECONDS + 30) * 1000 },
     );
+    if (res.unreachable) throw new CommandNotStartedError('The runner was offline before the hook started.', 'The runner is offline.');
+    if (res.timedOut || res.signalled || res.incomplete) throw new Error('The runtime did not report the rebuild hook’s outcome.');
     // It ran in this container: nothing is owed to its next start (runOwedRebuildHook).
-    if (deps.store?.getAgent(agentId)?.rebuildHookDue) deps.store.setRebuildHookDue(agentId, null);
+    if (!tracked && due && deps.store?.getAgent(agentId)?.rebuildHookDue === due) deps.store.setRebuildHookDue(agentId, null);
     if (res.code === 0 && !res.stdout.trim()) return; // absent, or silent success
-    if (res.code === 0) log('rebuild_hook.ran', { agentId, output: res.stdout.slice(-500) });
-    else log('rebuild_hook.failed', { agentId, code: res.code, output: (res.stdout || res.stderr).slice(-500) });
+    const output = await redactHookDetail(deps, agentId, keys, res.stdout || res.stderr);
+    if (res.code === 0) log('rebuild_hook.ran', { agentId, redacted: true, output });
+    else log('rebuild_hook.failed', { agentId, redacted: true, code: res.code, output });
   } catch (e) {
-    log('rebuild_hook.error', { agentId, error: String((e as Error).message ?? e) });
+    const error = await redactHookDetail(deps, agentId, keys, String((e as Error)?.message ?? e));
+    log('rebuild_hook.error', { agentId, redacted: true, error });
+    if (tracked && e instanceof CommandNotStartedError) throw new CommandNotStartedError(error, 'The rebuild hook has not started.');
+    if (tracked) throw new Error(error);
   }
 }
+
+/** The owed rebuild hooks under way, by agent and container: one run of each at a time (HB-1768). */
+const owedHooks = underWay();
 
 /**
  * The rebuild hook a container came up without — moved while stopped, it was
  * not started to run it (audit #087) — run once its gateway answers after a
  * start, as a rebuild runs it. Best-effort: still owed if it never answers.
+ * One run per agent and container at a time: a second hand-off of the same
+ * start (two callers of what follows it) leaves the hook to the run waiting
+ * already, which clears what is owed (HB-1768). It ran twice at once.
  */
 export async function runOwedRebuildHook(
-  deps: Pick<ProvisionDeps, 'store' | 'provider' | 'sleep'>,
+  deps: Pick<ProvisionDeps, 'store' | 'secrets' | 'provider' | 'sleep'>,
   agentId: string,
   runtimeRef: string,
   log: (event: string, detail: Record<string, unknown>) => void,
 ): Promise<void> {
-  if (!deps.store.getAgent(agentId)?.rebuildHookDue) return;
+  const agent = deps.store.getAgent(agentId);
+  const due = agent?.rebuildHookDue;
+  if (!due) return;
+  const release = owedHooks.tryEnter(`${agentId} ${runtimeRef}`);
+  if (!release) return;
   try {
-    await waitForHealthy(deps.provider, runtimeRef, deps.sleep ?? defaultSleep, 120);
-  } catch (err) {
-    log('rebuild_hook.error', { agentId, error: String((err as Error)?.message ?? err).slice(0, 200) });
-    return;
-  }
-  await runRebuildHook(deps, agentId, runtimeRef, log);
+    let healthy;
+    try {
+      healthy = await waitForHealthy(deps.provider, runtimeRef, deps.sleep ?? defaultSleep, 120);
+    } catch (err) {
+      const keys = await readRuntimeHookKeys(deps.provider, runtimeRef);
+      log('rebuild_hook.error', { agentId, redacted: true, error: await redactHookDetail(deps, agentId, keys, String((err as Error)?.message ?? err)) });
+      return;
+    }
+    // A tracked replacement owns its hook from REBUILDING until it consumes this due value.
+    const current = deps.store.getAgent(agentId);
+    if (current?.rebuildHookDue !== due || current.runtimeRef !== runtimeRef || current.state === 'REBUILDING' || !healthy.instanceRef) return;
+    await runRebuildHook(deps, agentId, healthy.instanceRef, log, false, due);
+  } finally { release(); }
 }
 
 /**
@@ -132,15 +164,15 @@ export async function waitForHealthy(
   sleep: (ms: number) => Promise<void>,
   attempts = 30,
   intervalMs = 1000,
-): Promise<void> {
+): Promise<Extract<Awaited<ReturnType<RuntimeProvider['status']>>, { phase: 'running' }>> {
   // Time as well as tries: on a stalled daemon each status() waits out the
   // docker timeout, and 120 tries became two hours holding a rebuild slot and
   // the busy flag (night review, 2026-09-27). Sleeps are the caller's (tests
   // pass a no-op), so the deadline counts only real waiting.
   const deadline = Date.now() + Math.max(attempts * intervalMs, 60_000) * 2;
   for (let i = 0; i < attempts && Date.now() < deadline; i++) {
-    const status = await provider.status(runtimeRef);
-    if (status.phase === 'running' && status.healthy) return;
+    const status = await provider.status(runtimeRef, true);
+    if (status.phase === 'running' && status.healthy) return status;
     if (status.phase === 'error') {
       throw new ProviderError(status.message, 'The agent started but reported an error.');
     }

@@ -60,8 +60,8 @@ DIR="$PWD"
 # (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port).
-HELPERS_BLOB=2fbf23edce86bc87f00067a5bc40c53d65e96816
-SERVICE_ENV_BLOB=9892cb7390d0342a9a8b39dcd15c25fa5a577381
+HELPERS_BLOB=4706e01b200f180a0a4e6ae6b736a81c18b6b1b6
+SERVICE_ENV_BLOB=b29487697d4feed52ad370824b3445f5e08a9f36
 if [ -z "${HATCHABOT_UPGRADE_COPY:-}" ]; then
   # This file by its own folder: "$0" names it from where it was started, and
   # the cd above moved from there (a relative one not from the install, as
@@ -1174,7 +1174,9 @@ if [ "${HATCHABOT_UPGRADE_IMAGE:-1}" = 1 ] && command -v docker >/dev/null 2>&1;
   # upgrade never fetched over such an image while setup replaced it (HB-1211).
   [ "$HAVE" != "<no value>" ] || HAVE=""
   # Only upwards: a promoted candidate newer than the default stays.
-  if [ -n "$WANT" ] && [ "$HAVE" != "$WANT" ] && { [ -z "$HAVE" ] || [ "$(printf '%s\n%s\n' "$HAVE" "$WANT" | sed 's/-/~/' | sort -V | sed -n 1p)" = "$(printf '%s' "$HAVE" | sed 's/-/~/')" ]; }; then
+  if [ -n "$WANT" ] && [ -n "$HAVE" ] && ! command -v node >/dev/null; then
+    echo "Could not compare OpenClaw releases without Node. Keeping the existing runtime image."
+  elif [ -n "$WANT" ] && { [ -z "$HAVE" ] || [ "$(node scripts/runtime-pins.mjs version-behind "$HAVE" "$WANT")" = older ]; }; then
     echo "The runtime image here carries OpenClaw ${HAVE:-nothing}; this release's default is $WANT — fetching it (a few GB; agents move to it on their next rebuild)…"
     ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later, or Settings → Images."
   fi

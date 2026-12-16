@@ -1,3 +1,4 @@
+import type { routeFactoryStartup } from './bootFactories.js';
 import type { CompositeTelegramProvisioner } from '../channels/composite.js';
 import type { ChannelConnector, ConnectorKind } from '../channels/connector.js';
 import type { OpenclawDistTags } from '../openclaw/npmVersion.js';
@@ -23,12 +24,16 @@ export interface SessionAccess {
 
 /** Inputs supplied to registerRoutes and shared with feature handlers through RouteContext. */
 export interface ApiDeps {
+  factoryStartup?: ReturnType<typeof routeFactoryStartup>;
   /** Isolated image cache for a route harness. */
   consoleImageCacheRoot?: string;
   /** The first phase of route registration supplies sessions and security. */
   sessions?: SessionAccess;
   security?: import('../orchestrator/accounts/security.js').Security;
   shutdown?: AppShutdown;
+  /** A budget pass confirmed an interrupted owner Start after boot's status deadline. */
+  markedRunning?: (agentId: string) => void;
+  settledWithoutMark?: (agentId: string) => void;
   hostProviders?: HostProviders;
   /** Stands in for the network when search is checked (tests). */
   searchFetch?: typeof fetch;
@@ -99,7 +104,7 @@ export interface ApiDeps {
   /** Test seam: what actually takes the image off the daemon. */
   removeImage?: typeof removeDerivedImage;
   /** Override the base-image build (tests). Default spawns scripts/build-runtime-image.sh. */
-  buildBase?: (opts: { version?: string; candidate: boolean; logPath: string; packages?: string; engine?: 'none' }) => Promise<{ ok: boolean; error?: string }>;
+  buildBase?: (opts: { version?: string; candidate: boolean; logPath: string; packages?: string; engine?: 'none' | 'baked' }) => Promise<{ ok: boolean; error?: string }>;
   /** Override the mgmt-LLM proxy's Anthropic call (tests). */
   mgmtLlmComplete?: typeof completeWithProfile;
   /** Override the mgmt-LLM CLI path (tests — the real one spawns `claude`). */

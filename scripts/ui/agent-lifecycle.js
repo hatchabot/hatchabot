@@ -11,6 +11,28 @@
         ok('names the credential left out: ' + t, t.includes('MAIL_KEY') && t.includes('Extra credentials'));
       } finally { window.prompt = p; window.__answer = {}; }
     },
+    importSaysVariablesLeftOut: async () => {
+      // HB-1729: a full copy taken in without variables it carried (HB-1727) names them in its answer, as
+      // envNotImported; the page said nothing of them, only the agent's activity did. Its toast names them now.
+      const box = document.getElementById('toastBox');
+      const leftWords = 'Its variables DOCKER_HOST, GODEBUG were left out: each has a line break, under a name the docker client that builds the agent would take as its own setting. Add them again under Advanced → Extra credentials, on one line or under another name.';
+      try {
+        // Waited for (201): the restored line, then the variables.
+        window.__answer = { 'POST /v1/agents/import': [{ status: 201, body: { kind: 'agent', id: 'restored-1', name: 'Test Agent', envNotImported: ['DOCKER_HOST', 'GODEBUG'] } }] };
+        await importAgentFile(new File(['not gzip'], 'test-agent.hatchabot'));
+        eq('the restore names the variables left out and the way on', box.textContent, `Test Agent restored — booting. ${leftWords}`);
+        // In the background (202): the importing line, then the variables.
+        window.__answer = { 'POST /v1/agents/import': [{ status: 202, body: { kind: 'agent', operation: { id: 'op-left-1', kind: 'import', state: 'RUNNING', step: 'unpack' }, agent: { id: 'restored-2', name: 'Test Agent' }, envNotImported: ['DOCKER_HOST', 'GODEBUG'] } }] };
+        await importAgentFile(new File(['not gzip'], 'test-agent.hatchabot'));
+        eq('the background import names them too', box.textContent, `Importing “Test Agent” — its tile shows each step; this page can close. ${leftWords}`);
+        // None left out: the lines as they were.
+        window.__answer = { 'POST /v1/agents/import': [{ status: 201, body: { kind: 'agent', id: 'restored-3', name: 'Test Agent' } }] };
+        await importAgentFile(new File(['not gzip'], 'test-agent.hatchabot'));
+        eq('with none left out, the line as it was', box.textContent, 'Test Agent restored — booting');
+      } finally {
+        window.__answer = {};
+      }
+    },
     cloneNamesModelNotCarried: async () => {
       // HB-1165: its owner's model, which the copy's AI source does not offer, is named, not left to its timeline.
       const p = window.prompt;
@@ -180,6 +202,39 @@
         ok('stopped, its volume not here: no Start or Rebuild: ' + menu.join(', '), !menu.includes('Start') && !menu.includes('Rebuild') && menu.includes('Rebuild here, empty…'));
       } finally { window.__answer = {}; window.__confirmAnswer = true; v2Close(); await agentsCleanup(); }
     },
+    dockerHeldCopyGivesTheCopyWords: async () => {
+      // HB-1759: a held agent whose volume is on Hatchabot's Docker now, while a container that is not Hatchabot's can
+      // still write into it (a copy by hand, HB-1743): its 🐳 notice names that container and the stop for it, as its
+      // reason does, not the hold's own advice (set DOCKER_CONTEXT, copy its volume), and offers no "Rebuild here, empty",
+      // which would set it up on the volume being copied; nor does its menu, nor Start or Retry.
+      const words = 'Held: its volume is on Hatchabot\'s Docker (the docker context "desktop-linux") now, but a container that is not Hatchabot\'s (made-up-copy) can still write into it, so a copy into it may not have finished: it is let go once that container has stopped.';
+      const held = (dockerHold) => withAgents((a) => a.id === 'a1' ? { ...a, state: 'STOPPED', hibernatedAt: undefined, stateReason: words, dockerHold } : undefined);
+      try {
+        await held({ context: 'desktop-linux', alone: true, copying: ['made-up-copy'], copyingContext: 'desktop-linux' });
+        const menu = v2MenuItems(v2Find('a1')).map(([t]) => t);
+        ok('the menu: no Start, Rebuild or Rebuild here, empty: ' + menu.join(', '), !menu.includes('Start') && !menu.includes('Rebuild') && !menu.includes('Rebuild here, empty…'));
+        openV2Agent('a1', 'overview');
+        await until(() => document.getElementById('dockerHold-a1'));
+        const note = document.getElementById('dockerHold-a1').textContent;
+        ok('the notice names the copy\'s container and its stop: ' + note, note.includes("a container that is not Hatchabot's (made-up-copy) can still write into it") && note.includes('Held until that container has stopped') && note.includes('docker --context desktop-linux stop made-up-copy'));
+        ok('and not the hold\'s own advice: ' + note, !note.includes('set DOCKER_CONTEXT') && !note.includes('copy it here') && !note.includes('rebuild it here, empty'));
+        ok('no Rebuild here, empty in it', !byText('#dockerHold-a1 button', 'Rebuild here, empty'));
+        ok('no Start or Retry in its bar', !byText('#v2AgentDlg .v2sbar button', 'Start') && !byText('#v2AgentDlg .v2sbar button', 'Retry'));
+        v2Close();
+        // Two containers, and DOCKER_HOST in place of a context: both named, and where the stop goes.
+        await held({ alone: true, copying: ['made-up-copy', 'made-up-sync'] });
+        openV2Agent('a1', 'overview');
+        await until(() => document.getElementById('dockerHold-a1')?.textContent.includes('made-up-sync'));
+        const two = document.getElementById('dockerHold-a1').textContent;
+        ok('both named, and the stop for both: ' + two, two.includes("containers that are not Hatchabot's (made-up-copy, made-up-sync) can") && two.includes('Held until they have stopped') && two.includes("docker stop made-up-copy made-up-sync, with the DOCKER_HOST Hatchabot's .env sets"));
+        v2Close();
+        // The copy's container gone from the hold, its volume still not there: the hold's own notice again, with its button.
+        await held({ context: 'desktop-linux', alone: true });
+        openV2Agent('a1', 'overview');
+        await until(() => byText('#dockerHold-a1 button', 'Rebuild here, empty'));
+        ok('the hold\'s own notice again', document.getElementById('dockerHold-a1').textContent.includes("Its volume is not on Hatchabot's Docker"));
+      } finally { v2Close(); await agentsCleanup(); }
+    },
     rebuildAllOwesStoppedAgents: async () => {
       // HB-0466: Rebuild all says a stopped agent is rebuilt when it next starts: it asks the server to owe it that.
       // Fourth review: only one a rebuild would change (here: on an older image); one already current is left as it is.
@@ -192,6 +247,7 @@
         window.__override['/v1/agents'] = list.map((a) => a.id === current.id ? { ...a, state: 'STOPPED', updateAvailable: true, rebuild: undefined }
           : a.state === 'STOPPED' ? { ...a, updateAvailable: true, rebuild: { level: 'recommended', reasons: ['a newer runtime image is ready'] } } : a);
         await refresh(false);
+        for (const a of agents.filter(a => a.state === 'RUNNING' && own(a))) rebuildReply(a.id);
         const down = agents.filter((a) => a.state === 'STOPPED' && own(a) && a.rebuild);
         ok('a stopped agent behind in the stub', down.length >= 1);
         window.__confirmAnswer = true;
@@ -205,6 +261,7 @@
         ok('the result says it: ' + $('toastBox').textContent, $('toastBox').textContent.includes(down.length + ' not running: ') && $('toastBox').textContent.includes('rebuilt when it next starts'));
         eq('the one the server says needs none is not asked', sent.filter((c) => c.path === '/v1/agents/' + current.id + '/rebuild').length, 0);
         // A refusal for being busy is skipped; any other failure is counted as failed, with its name and why.
+        for (const a of down) scenarioReply('POST /v1/agents/' + a.id + '/rebuild', { rebuilding: false, atNextStart: true }, 202);
         const running = agents.filter((a) => a.state === 'RUNNING' && own(a));
         window.__answer = {
           ['POST /v1/agents/' + running[0].id + '/rebuild']: [{ status: 409, body: { error: 'Another operation is already running on this agent.' } }],
@@ -223,7 +280,7 @@
       const toastText = () => $('toastBox').textContent;
       try {
         // Stopped after the page's last poll: an image pin.
-        editAgentId = a.id;
+        openV2Agent(a.id, 'advanced');
         const sel = $('editImage');
         const o = document.createElement('option'); o.value = 'hatchabot/runtime:trial'; sel.replaceChildren(o); sel.value = o.value;
         sel.dataset.agent = a.id; delete sel.dataset.loading; // its own list, loaded
@@ -249,12 +306,13 @@
         // Rebuild all: one stopped since the poll is not counted as rebuilding (the stub answers the stopped one as started).
         const n = calls('POST', /\/v1\/agents\/[^/]+\/rebuild$/).length;
         window.__answer = { [reb]: [{ status: 202, body: { rebuilding: false, atNextStart: true } }] };
+        for (const other of list.filter(x => x.state === 'RUNNING' && x.id !== a.id)) rebuildReply(other.id);
         await rebuildAll();
         const bodies = calls('POST', /\/v1\/agents\/[^/]+\/rebuild$/).slice(n).map((c) => c.body);
         ok('Rebuild all asks for it each time', bodies.length > 1 && bodies.every((b) => b.stoppedWaits === true));
         ok('and counts it apart: ' + toastText(), toastText().includes('Rebuilding ' + (bodies.length - 1) + ' agent') && toastText().includes('1 not running: it is rebuilt when it next starts'));
       } finally {
-        window.__answer = {}; window.__confirmAnswer = true; editAgentId = null;
+        window.__answer = {}; window.__confirmAnswer = true; v2Close();
         if (fleetActionsDlg.open) fleetActionsDlg.close();
         await refresh(false);
       }
@@ -306,7 +364,37 @@
         ok('and after: ' + toastSays(), toastSays().includes('was not parked: its container may still answer on it from the other Docker') && !toastSays().includes('parked in the Bot pool'));
       } finally { window.__answer = {}; delete window.__override['/v1/agents']; await refresh(false); }
     },
+    emptyHereBotGoesToPool: async () => {
+      // HB-1741: "Rebuild here, empty" chosen and no rebuild since: the server parks its bot as for one not held, and Archive and Delete say so.
+      const list = await (await fetch('/v1/agents')).json();
+      const bot = list.find((a) => a.botUsername && a.id === 'a1');
+      const toastSays = () => document.getElementById('toastBox').textContent;
+      const chosen = { state: 'STOPPED', dockerHold: { context: 'desktop-linux', emptyHere: true } };
+      try {
+        window.__override['/v1/agents'] = list.map((x) => x.id === bot.id ? { ...x, ...chosen } : x);
+        await refresh(false);
+        window.__answer = { ['POST /v1/agents/' + bot.id + '/archive']: [{ body: { ok: true, botReturn: { username: bot.botUsername, outcome: 'pool' } } }] };
+        archiveAgent(bot.id, bot.name, 'STOPPED');
+        const said = document.getElementById('archiveBotNote').textContent;
+        const stopFirst = 'If its container may still run on the other Docker, stop it there first (docker --context <it> stop <its container>): its bot goes to the pool for another agent.';
+        // S14 review 1 #3: its bot may go to another agent, and its old container may still poll it.
+        ok('Archive says its bot goes back in the pool, and to stop its container on the other Docker first: ' + said, said.includes('goes back in the pool') && said.includes(stopFirst) && !said.includes('NOT put back'));
+        window.__override['/v1/agents'] = list.map((x) => x.id === bot.id ? { ...x, ...chosen, state: 'ARCHIVED' } : x);
+        await confirmArchive();
+        ok('and after: ' + toastSays(), toastSays().includes('its bot is back in the pool') && !toastSays().includes('other Docker'));
+        window.__override['/v1/agents'] = list.map((x) => x.id === bot.id ? { ...x, ...chosen } : x);
+        await refresh(false);
+        const realPrompt = window.prompt;
+        let asked = '';
+        window.prompt = (text) => { asked = text; return bot.name; };
+        window.__answer = { ['DELETE /v1/agents/' + bot.id]: [{ body: { ok: true } }] };
+        try { await del(bot.id, bot.name); } finally { window.prompt = realPrompt; }
+        ok('Delete asks with its bot kept in the Bot pool, and to stop its container on the other Docker first: ' + asked, asked.includes('kept in the Bot pool') && asked.includes(stopFirst) && !asked.includes('NOT parked'));
+        ok('and after: ' + toastSays(), toastSays().includes('is parked in the Bot pool') && !toastSays().includes('other Docker'));
+      } finally { window.__answer = {}; delete window.__override['/v1/agents']; await refresh(false); }
+    },
     plannedNameInUseIsKept: async () => {
+      scenarioReply('DELETE /v1/agent-todos/k3', { removed: true });
       // HB-0447: a plan goes only when your own agent of its name was made after it; a refused name is said.
       const list = await (await fetch('/v1/agents')).json();
       const was = agentTodos;
@@ -336,9 +424,11 @@
       }
     },
     dragArchivedOntoGroup: async () => {
+      moveReply('a1');
       // HB-0448: an archived agent dropped on a group, or the new-group strip, is restored into it.
       const list = await (await fetch('/v1/agents')).json();
       const a = list.find((x) => x.id === 'a1');
+      scenarioReply('POST /v1/agents/a1/restore', { ...a, state: 'PROVISIONING' }, 202);
       const name = a.name;
       const drop = async (zone) => {
         v2Collapsed.archived = false; renderV2(); await sleep(20);

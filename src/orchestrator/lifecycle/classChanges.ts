@@ -1,15 +1,22 @@
+import { detachDriftedMember, driftedFrom } from '../../store/classMembership.js';
+import { DETACH_BUSY } from '../coordination/classDetach.js';
+import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
+import { factoryPhases, type FactoryStartup } from '../../util/startPhases.js';
 import type { AIProfile, Agent, AgentClass } from '../../domain/types.js';
 import { effectiveSwapAllowance } from '../../domain/swap.js';
 import type { Store } from '../../store/store.js';
 import { keyedLock, semaphore, sixAtATime, underWay } from '../../util/queues.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { snapshotModels } from '../usage/modelLedger.js';
 import { CLASS_SOURCE, CLASS_SOURCE_CHEAPEST, machineTz, monthKey } from '../usage/budgets.js';
-import { operationRefusal } from '../coordination/operations.js';
+import { agentWorkState } from '../../store/agentWorkState.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import type { Kept, MemoryLimits } from './memoryLimits.js';
 import type { ModelRuntime } from './modelRuntime.js';
-import { machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
+import { modelLandsOn, type RuntimeRead } from '../../domain/modelOptions.js';
+import type { RuntimeProvider } from '../../providers/provider.js';
+import { containerRemade, MACHINE_GONE, IMAGE_UNANSWERED, MODEL_DESTINATION_CHANGED, modelDestinationKey, IMAGE_MOVED_DURING_CHECK, imageMovedOn, keepJudgedImage, keepModelJudgedImage } from '../coordination/judgedImage.js';
+import { modelRebuildReason, machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules.js';
 
 /**
  * Class changes (HB-0807): an edit of a class, its deletion, an agent joining
@@ -26,7 +33,9 @@ import { machineLoginOnly, modelOverrideProblem } from '../../domain/sourceRules
  *    the end of their turn, and who waits for them: an in-process lock. What
  *    waits is a detach to decide once the edit is done; that is kept in the
  *    store too (`agent_holds`, 'class-detach'), and one a restart cut off is
- *    decided as the next process builds this service (HB-0820).
+ *    taken up by the next start (HB-0820).
+ *  - `refusedDetaches`, the agents whose stored detach a decision could not
+ *    write. Edits of their class wait for the background retry (HB-1819).
  *  - `detachWaits`, how many such decisions each agent still waits for, per
  *    class: an in-process lock, an `underWay` (its stored mark goes with the
  *    last). Each wait lets go of its own hold as its decision is made.
@@ -55,6 +64,10 @@ export type Detach = { detached: boolean | 'pending'; limits?: Promise<Kept> };
  * queue (classStep), so nothing in the queue holds a reply.
  */
 export type ClassStep = { status: number; body: unknown } | { later: () => Promise<unknown> };
+/** A class edit affects active members belonging to the class owner. Deletion clears every reference. */
+export function editableClassMembers(store: Pick<Store, 'listAgentsInClass'>, cls: AgentClass): Agent[] {
+  return store.listAgentsInClass(cls.id).filter(a => a.ownerId === cls.ownerId && a.state !== 'ARCHIVED');
+}
 /**
  * What an agent runs, for a class change to tell whether the agent changed
  * it itself since (changedSince): its source, its image, and its model
@@ -79,9 +92,10 @@ export const classKey = (c: ClassTarget, unpin: boolean): string => JSON.stringi
  * settings checked (classKey). `on`, on a check whose machine's questions
  * were all answered: what those read besides the class settings
  * (checkedOn), so an edit's next try keeps its answers while that is the
- * same (checkEditMembers, HB-0642).
+ * same (checkEditMembers, HB-0642). A refusal's `status`: 409 for one that
+ * asking again may not meet (its image moved during the check), else 400.
  */
-export type ClassCheck = { since: Since; for: string; on?: string; error: string } | {
+export type ClassCheck = { since: Since; for: string; on?: string; error: string; status?: 409 } | {
   since: Since; for: string; on?: string; switching: boolean; target: AIProfile; imageChange: boolean; unpin: boolean;
   dropPin: boolean; modelWaitsForRebuild: boolean; pin?: string | null;
   /**
@@ -93,6 +107,22 @@ export type ClassCheck = { since: Since; for: string; on?: string; error: string
    * down again.
    */
   ownBack?: string;
+  /**
+   * A source switch's: the image its rebuild lands on, as its check read it
+   * (finalModelCheck with `rebuildOn`), read again once the checks are done
+   * (imageReadAgain) and kept on the agent with the write for that rebuild
+   * (coordination/judgedImage.ts, HB-1772).
+   */
+  read?: RuntimeRead;
+  /**
+   * The class's model alone while a rebuild waits for the agent (its source
+   * switch's, or its next start's: modelLandsOn): the image that rebuild
+   * lands on, as its check read it, kept on the agent with the write for that
+   * rebuild (keepModelJudgedImage, HB-1787).
+   */
+  modelRead?: RuntimeRead;
+  destination?: string;
+  imageCheck?: string;
 };
 /** A class's machine-login Max source for an agent on a runner: refused at its check and again at its write. */
 const CLASS_RUNNER = "the class's machine-login Max source can't reach an agent on a runner — use a setup-token source";
@@ -109,7 +139,7 @@ const CLASS_RUNNER = "the class's machine-login Max source can't reach an agent 
  * `finish`, when its model is to go on its runtime now, does that
  * container work; the caller runs it once the class's queue is let go.
  */
-export type ClassWrite = { rebuild: boolean; error?: string; changed?: boolean; moved?: boolean; finish?: () => Promise<{ rebuild: boolean; modelPending?: string }> };
+export type ClassWrite = { rebuild: boolean; error?: string; status?: 409; changed?: boolean; moved?: boolean; finish?: () => Promise<{ rebuild: boolean; rebuildReason?: string; modelPending?: string }> };
 /** A class change whose checks never fitted the class and its members as they were then, three tries running: nothing written. */
 export const classChangedThrice: ClassStep = { status: 409, body: { error: 'The class or its members kept changing while this applied. Nothing was changed; try again.' } };
 /**
@@ -132,6 +162,8 @@ export interface LimitsOwed {
 }
 
 export interface ClassChangesDeps {
+  factoryStartup?: FactoryStartup;
+  shutdown?: AppShutdown;
   store: Store;
   /** A line to the log and to the agent's timeline. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
@@ -141,6 +173,8 @@ export interface ClassChangesDeps {
   agentGone: (id: string) => boolean;
   models: Pick<ModelRuntime, 'applyModelToRuntime' | 'imagePinCheck' | 'finalModelCheck'>;
   limits: Pick<MemoryLimits, 'limitsTold' | 'limitsAfterDetach'>;
+  /** The runtime provider of a host (this machine, or a runner): a switch's image read again (imageReadAgain). Throws on an unknown host. */
+  providerFor: (hostId: string) => RuntimeProvider;
 }
 
 export interface ClassChanges {
@@ -155,8 +189,17 @@ export interface ClassChanges {
   /** An edit of this class is under way, from its first check: a detach waits for classEditEnded. */
   classEditBegun(classId: string): void;
   classEditEnded(classId: string): void;
+  /** A class whose refused detach is still owed answers an edit before it checks any machines. */
+  classEditRefusal(...classes: (AgentClass | undefined)[]): { status: number; body: { error: string } } | undefined;
   /** A class checked against one agent, before anything is written and before its class's queue is taken. */
   checkClassFor(agent: Agent, cls: ClassTarget, unpinAsked?: boolean): Promise<ClassCheck>;
+  /**
+   * A source switch's check with the image it read read again, last before
+   * the class's queue is taken (nothing in it asks a machine): moved to
+   * another image since, the check is a refusal, and nothing is written to
+   * the agent (HB-1772). Any other check as it was.
+   */
+  imageReadAgain(agentId: string, check: ClassCheck): Promise<ClassCheck>;
   /** A class written to one agent, checked by checkClassFor: its record only, in one transaction. */
   applyClassToAgent(agent: Agent, cls: ClassTarget, check: ClassCheck, opts: { from: string | null; ledger?: (before: ModelsBefore) => void }): ClassWrite;
   /**
@@ -179,6 +222,7 @@ export interface ClassChanges {
   modelWaitingForImage(agentId: string): string | undefined;
   /** An agent deleted, or one whose making failed: what was kept for it here goes. */
   forgetAgent(agentId: string): void;
+  stop(): void;
   /**
    * After a restart: the limits of each agent taken out of its class as this
    * service was built (a detach an earlier process had left to be decided),
@@ -192,8 +236,19 @@ export interface ClassChanges {
   limitsAfterRestart(ready?: (agentId: string) => Promise<void>): LimitsOwed;
 }
 
+export const classStartup = factoryPhases<{ decidePendingDetaches(): void }>([
+  { name: 'class-settings', needs: [], run() {} },
+  { name: 'class-detaches-decided', needs: ['class-settings'], run(service) { service.decidePendingDetaches(); } },
+]);
+
 export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
-  const { store, trace, inFlight, agentGone } = deps;
+  const service = createClassChangeService(deps);
+  classStartup.bind(deps.factoryStartup, service);
+  return service.api;
+}
+
+function createClassChangeService(deps: ClassChangesDeps): { api: ClassChanges; decidePendingDetaches(): void } {
+  const { store, trace, inFlight, agentGone, providerFor } = deps;
   const { applyModelToRuntime, imagePinCheck, finalModelCheck } = deps.models;
   const { limitsTold, limitsAfterDetach } = deps.limits;
   /**
@@ -212,6 +267,26 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * them to be done (classEditsDone): a detach decided after them.
    */
   const classEditsUnderWay = new Map<string, { n: number; idle: Array<() => void> }>();
+  // A live edit owns its hold until its decision fails. Startup recovers interrupted edits.
+  const refusedDetaches = new Map<string, string>(); // agent id -> class id
+  function stillOwed(agentId: string, classId: string): Agent | undefined {
+    if (store.agentHold(agentId, 'class-detach') === classId) {
+      const agent = store.getAgent(agentId);
+      if (agent && agent.state !== 'DELETED') return agent;
+    }
+    refusedDetaches.delete(agentId);
+    return undefined;
+  }
+  function classEditRefusal(...classes: (AgentClass | undefined)[]) {
+    for (const [agentId, owedClass] of refusedDetaches) {
+      const cls = classes.find(c => c?.id === owedClass);
+      if (!cls) continue;
+      const member = stillOwed(agentId, cls.id);
+      if (member?.classId === cls.id && member.ownerId === cls.ownerId) {
+        return { status: 409, body: { error: DETACH_BUSY } };
+      }
+    }
+  }
   /**
    * The detach decisions each agent still waits for, per class it may leave
    * (detachClassIfDrifted's 'pending'; keyed by agent and class). Its mark
@@ -283,10 +358,14 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * decision waits for this agent). True: the class set limits, and those
    * that apply without it are to go on its container (limitsAfterDetach).
    */
-  const decideDetach = (agentId: string, classId: string, after: string, last: boolean): boolean => store.transact(() => {
+  const decideDetach = (agentId: string, classId: string, when: 'restart' | 'edit' | 'retry', last: boolean): boolean => store.transact(() => {
+    // The agent may have been deleted or its hold cleared since a failed attempt.
+    if (when !== 'edit' && store.agentHold(agentId, 'class-detach') !== classId) return false;
     if (last) store.clearAgentHold(agentId, 'class-detach', classId);
-    const now = store.getAgent(agentId), cl = store.getAgentClass(classId);
-    if (now?.classId !== classId || (cl && !driftedFrom(now, cl)) || !store.setAgentClassIf(agentId, classId, null)) return false;
+    const cl = store.getAgentClass(classId);
+    if (!detachDriftedMember(store, agentId, classId, cl)) return false;
+    const after = when === 'restart' ? 'when Hatchabot started again: a restart had cut its class change off'
+      : when === 'retry' ? 'when Hatchabot retried the pending detach' : 'once the class change under way was done';
     trace(agentId)('class.detached', { after });
     return setsLimits(cl);
   });
@@ -295,17 +374,24 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     if (!a?.classId) return { detached: false };
     const classId = a.classId;
     const c = store.getAgentClass(classId);
-    if (c && !driftedFrom(a, c)) return { detached: false };
+    if (c && !driftedFrom(store, a, c)) return { detached: false };
     if (c && classEditsUnderWay.has(classId)) {
       store.setAgentHold(agentId, 'class-detach', classId);
       store.afterCommit(() => {
         const waits = detachKey(agentId, classId);
         const waiting = detachWaits.enter(waits);
+        // Account cleanup can settle the hold while this edit still waits on a machine.
+        startRetryTimer();
         void classEditsDone(classId).then(() => inClassQueue([classId], async () => {
           waiting();
           // Still in that class, and still not what it asks for, once its change is written.
-          return decideDetach(agentId, classId, 'once the class change under way was done', !detachWaits.has(waits));
-        })).then((limits) => (limits ? limitsAfterDetach(agentId) : undefined))
+          const last = !detachWaits.has(waits);
+          try { return decideDetach(agentId, classId, 'edit', last); }
+          catch (err) {
+            if (last) enrollRetry(agentId, classId);
+            throw err;
+          }
+        })).then((limits) => limits ? limitsAfterDetach(agentId) : undefined)
           .catch((err) => trace(agentId)('class.detach_failed', { why: String((err as Error)?.message ?? err).slice(0, 200) }));
       });
       return { detached: 'pending' };
@@ -314,17 +400,6 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     if (!setsLimits(c)) return { detached: true };
     const committed = new Promise<void>(resolve => store.afterCommit(resolve));
     return { detached: true, limits: committed.then(() => limitsAfterDetach(agentId)) };
-  };
-  /**
-   * Whether it runs something its class does not (a source, a model, an
-   * image the class sets). On its budget's cheaper model, with the class's
-   * model the one that comes back when that ends (its open switch's
-   * fromModel), it runs what its class sets as far as the class goes.
-   */
-  const driftedFrom = (a: Agent, c: { model?: string; aiProfileId?: string; image?: string }): boolean => {
-    const p = store.getAIProfile(a.aiProfileId);
-    const onBudget = (m: string) => { const cheap = store.openCheaperPause(a.id); return !!cheap && cheap.toModel === a.model && cheap.fromModel === m; };
-    return !!((c.aiProfileId && c.aiProfileId !== a.aiProfileId) || (c.model && p && effectiveModel(a, p) !== c.model && !onBudget(c.model)) || (c.image && a.image !== c.image));
   };
   /**
    * One change to a class at a time: an edit, its deletion, an agent joining
@@ -341,7 +416,7 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * queued for in one order, so two moves the other way round never wait on
    * each other.
    */
-  const classQueues = keyedLock();
+  const classQueues = keyedLock({ name: 'classQueues' });
   const inClassQueue = <T>(classIds: Array<string | null | undefined>, fn: () => Promise<T>): Promise<T> => {
     const ids = [...new Set(classIds.filter((c): c is string => !!c))].sort();
     return ids.reduceRight<() => Promise<T>>((inner, id) => () => classQueues.run(id, inner), fn)();
@@ -369,9 +444,12 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * the settings it began with (HB-0573). Asked by checkClassFor before its
    * runtime checks, and by applyClassToAgent just before the write.
    */
-  const classWriteRefusal = (agentId: string, switching: boolean, imageChange: boolean): string | undefined => {
-    if (switching || imageChange) { const onDisk = operationRefusal(store, agentId); if (onDisk) return onDisk; }
-    if (switching && isBusy(agentId)) return 'busy (a rebuild, a move or a backup) — apply the class again when that is done';
+  const classWriteRefusal = (agent: Agent, switching: boolean, imageChange: boolean): string | undefined => {
+    if (switching || imageChange) {
+      const block = agentWorkRefusal(agent.id, { store, requesterId: agent.ownerId, operationOnly: true, ownerRequired: true });
+      if (block) return block.message;
+    }
+    if (switching && agentWorkRefusal(agent.id)) return 'busy (a rebuild, a move or a backup) — apply the class again when that is done';
     return undefined;
   };
   /**
@@ -383,13 +461,16 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * checked against, as stored. The same in a later check of the same
    * settings, with nothing under way on it then, the machine is asked the
    * same questions of the same container: its answers stand (HB-0642).
-   * Not in it: the image a tag names on the machine. A tag rebuilt between
-   * two tries is not seen, as one rebuilt between the write and the rebuild
-   * that puts the pin on is not either (nothing checks it then); a kept
-   * answer widens that window by the seconds of one try.
+   * Not in it: the image a tag names on the machine. For a source switch
+   * that image is read again once the checks are done, a kept one's too
+   * (imageReadAgain), and the rebuild judges it again (HB-1772). For an image
+   * pin alone, a tag rebuilt between two tries is not seen, as one rebuilt
+   * between the write and the rebuild that puts the pin on is not either
+   * (nothing checks it then); a kept answer widens that window by the
+   * seconds of one try.
    */
   const checkedOn = (a: Agent, since: Since, target: AIProfile): string => JSON.stringify([
-    since, a.model ?? null, a.ownerId, !!a.ops, a.hostId, store.getHost(a.hostId)?.kind ?? null, a.runtimeRef ?? null, a.state, a.updatedAt, target,
+    !!modelLandsOn(a), since, a.model ?? null, a.ownerId, !!a.ops, a.hostId, store.getHost(a.hostId)?.kind ?? null, a.runtimeRef ?? null, a.state, a.updatedAt, target,
   ]);
   /**
    * `before`: an earlier check of this agent (an edit's try before): kept,
@@ -404,10 +485,11 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     const switching = !!cls.aiProfileId && cls.aiProfileId !== agent.aiProfileId;
     const target = store.getAIProfile(switching ? cls.aiProfileId! : agent.aiProfileId);
     if (!target) return { since, for: key, error: switching ? 'class source unavailable' : 'agent has no AI source' };
+    if ((switching || cls.model) && !store.getHost(agent.hostId)) return { since, for: key, status: 409, error: MACHINE_GONE };
     if (switching && agent.ops && target.vendor === 'local') return { since, for: key, error: "the Hatchabot agent can't use a local model" };
     // Not under a rebuild, a move or an operation on disk (classWriteRefusal);
     // asked again just before the write, after the runtime checks below.
-    const refused = classWriteRefusal(agent.id, switching, false);
+    const refused = classWriteRefusal(agent, switching, false);
     if (refused) return { since, for: key, error: refused };
     if (switching) {
       if (target.ownerId !== agent.ownerId && !target.shared) return { since, for: key, error: 'class source unavailable' };
@@ -427,7 +509,8 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     // settings and the agent as it is now, and nothing is under way on it
     // (a rebuild, a move, a backup): those answers stand.
     const on = checkedOn(agent, since, target);
-    if (before?.on === on && before.for === key && !inFlight(agent.id) && !isBusy(agent.id)) return before;
+    const destination = modelDestinationKey(agent, target, cls.model);
+    if (before?.on === on && before.for === key && !inFlight(agent.id) && !agentWorkRefusal(agent.id)) return before;
     // Kept for the next try only when every machine asked below answered:
     // a container or an image that gave no OpenClaw version passes these
     // checks, and is asked again.
@@ -458,19 +541,34 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     let modelWaitsForRebuild = false;
     let dropPin = false;
     let ownBack: string | undefined;
+    // What the first check of the image its rebuild lands on read (HB-1772).
+    let read: RuntimeRead | undefined;
+    // The class's model alone, while a rebuild waits: what its check read of the image that rebuild lands on (HB-1787).
+    let modelRead: RuntimeRead | undefined;
     const rebuildOn = unpin ? null : (cls.image ?? agent.image ?? null);
     if (cls.model) {
       if (switching || imageChange) {
-        const tooOld = heard(await finalModelCheck(agent, target, { pin: cls.model, rebuildOn })).problem;
-        if (tooOld) return { since, for: key, ...kept(), error: tooOld };
+        const onImage = heard(await finalModelCheck(agent, target, { pin: cls.model, rebuildOn }));
+        read = onImage.read;
+        const tooOld = onImage.problem;
+        if (tooOld) return { since, for: key, ...kept(), ...(!switching && modelLandsOn(agent) && { status: 409 as const }), error: tooOld };
       }
       if (!switching) {
-        const tooOld = heard(await finalModelCheck(agent, target, { pin: cls.model })).problem;
-        if (tooOld && !imageChange) return { since, for: key, ...kept(), error: tooOld };
+        // A rebuild it waits for brings the model (its source switch's, or its
+        // next start's): judged on the image that rebuild lands on, not the
+        // container it runs now (HB-1787). With an image of the class's, that
+        // image was judged above, and the container decides only whether the
+        // model waits for it.
+        const waits = imageChange ? undefined : modelLandsOn(agent);
+        const now = heard(await finalModelCheck(agent, target, { pin: cls.model, ...waits }));
+        const tooOld = now.problem;
+        if (tooOld && !imageChange) return { since, for: key, ...kept(), ...(waits && { status: 409 as const }), error: tooOld };
         modelWaitsForRebuild = !!tooOld;
+        modelRead = now.read;
       }
     } else if (switching || imageChange) {
       const runtime = heard(await finalModelCheck(agent, target, { switching, rebuildOn }));
+      read = runtime.read;
       if (runtime.problem) return { since, for: key, ...kept(), error: runtime.problem };
       dropPin = !!runtime.dropPin;
       // On the cheaper model its budget switched it to, which the new source
@@ -478,14 +576,39 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
       // and runs it there, not the source's default (HB-1477 review).
       const cheap = switching && agent.model ? store.openCheaperPause(agent.id) : undefined;
       const own = cheap && cheap.toModel === agent.model ? cheap.fromModel : undefined;
-      if (own && own !== agent.model && (dropPin || modelOverrideProblem(target, agent.model!)) && !modelOverrideProblem(target, own)
-        && !heard(await finalModelCheck(agent, target, { pin: own, rebuildOn })).problem) ownBack = own;
+      if (own && own !== agent.model && (dropPin || modelOverrideProblem(target, agent.model!)) && !modelOverrideProblem(target, own)) {
+        const restored = heard(await finalModelCheck(agent, target, { pin: own, rebuildOn }));
+        if (!restored.problem) {
+          if (read?.kind === 'image' && restored.read?.kind === 'image' && read.imageId !== restored.read.imageId) {
+            return { since, for: key, status: 409, error: IMAGE_MOVED_DURING_CHECK };
+          }
+          ownBack = own;
+          read = restored.read ?? read;
+        }
+      }
     }
     return {
-      since, for: key, ...kept(), switching, target, imageChange, unpin, dropPin, modelWaitsForRebuild, ...(ownBack ? { ownBack } : {}),
+      since, for: key, ...kept(), ...(cls.model || switching || imageChange ? { destination } : {}),
+      ...(!answered && (read ?? modelRead)?.kind === 'image' ? { imageCheck: IMAGE_UNANSWERED } : {}), switching, target, imageChange, unpin, dropPin, modelWaitsForRebuild, ...(ownBack ? { ownBack } : {}),
+      ...(read ? { read } : {}),
+      ...(modelRead ? { modelRead } : {}),
       // Its own model, which the checks above and the write read (a class without one).
       ...(!cls.model && (switching || imageChange) ? { pin: agent.model ?? null } : {}),
     };
+  };
+  /**
+   * A source switch's image read again on the machine the agent is on now
+   * (imageMovedOn): the tag names another image than its check read, so that
+   * check is not about the image its rebuild would land on, and it is a
+   * refusal for this agent, nothing written, as the AI sources switch skips
+   * it. Only a check that read an image ID asks its machine again. A refusal keeps no `on`: an edit's next
+   * try asks again.
+   */
+  const imageReadAgain: ClassChanges['imageReadAgain'] = async (agentId, check) => {
+    if ('error' in check) return check;
+    if (!(await imageMovedOn(providerFor, store.getAgent(agentId)?.hostId, check.read ?? check.modelRead))) return check;
+    // A conflict, as PATCH's own (agentEdits.ts SWITCH_IMAGE_MOVED): asked again, it may pass.
+    return { since: check.since, for: check.for, error: IMAGE_MOVED_DURING_CHECK, status: 409 };
   };
   /**
    * What each agent ran once a class was last written to it
@@ -496,7 +619,7 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    */
   const classWrote = new Map<string, Since>();
   const applyClassToAgent: ClassChanges['applyClassToAgent'] = (agent, cls, check, opts) => {
-    if ('error' in check) return { rebuild: false, error: check.error };
+    if ('error' in check) return { rebuild: false, error: check.error, ...(check.status ? { status: check.status } : {}) };
     const { switching, imageChange, unpin, dropPin, modelWaitsForRebuild, ownBack } = check;
     // The source as it is now, for the checks that read only the store.
     const target = store.getAIProfile(check.target.id) ?? check.target;
@@ -504,7 +627,7 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
       const prob = modelOverrideProblem(target, cls.model);
       if (prob) return { rebuild: false, error: prob };
     }
-    const refused = classWriteRefusal(agent.id, switching, imageChange);
+    const refused = classWriteRefusal(agent, switching, imageChange);
     if (refused) return { rebuild: false, error: refused };
     // Its class, then everything else, in one transaction: written only
     // while it is still in the class the caller read (setAgentClassIf), and
@@ -519,7 +642,9 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     const wrote = store.transact(() => {
       if (agentGone(agent.id)) return 'no-agent' as const;
       if (changedSince(agent.id, check.since)) return 'changed' as const;
-      const pin = store.getAgent(agent.id)?.model ?? null;
+      const current = store.getAgent(agent.id)!;
+      if (check.destination && !store.getHost(current.hostId)) return 'host-gone' as const;
+      const pin = current.model ?? null;
       if (check.pin !== undefined && pin !== check.pin) return 'moved' as const;
       if (switching) {
         if (machineLoginOnly(target) && store.getHost(store.getAgent(agent.id)!.hostId)?.kind !== 'local') return 'runner' as const;
@@ -531,9 +656,14 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
         const ownerId = store.getAgent(agent.id)!.ownerId;
         if (src.ownerId !== ownerId && (!src.shared || (src.kind === 'subscription' && !src.secretRef))) return 'unshared' as const;
       }
+      if (containerRemade(store, agent.id, check.modelRead)) return 'destination' as const;
+      if (check.destination && modelDestinationKey(current, target, cls.model) !== check.destination) return 'destination' as const;
       if (!store.setAgentClassIf(agent.id, opts.from, cls.id)) return 'changed' as const;
       if (switching) {
         store.setAgentAIProfile(agent.id, cls.aiProfileId!);
+        // The image its check judged, kept for the rebuild its owner asks for
+        // next (the class says it needs one), after a restart too (HB-1772).
+        keepJudgedImage(store, agent.id, check.read);
         if (pin && !cls.model && (dropPin || modelOverrideProblem(target, pin))) {
           // Its owner's own model, checked above, while the switch it came from is still the one open (HB-1477 review).
           const cheap = ownBack ? store.openCheaperPause(agent.id) : undefined;
@@ -551,6 +681,8 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
       // what comes back when that switch ends, not the model the switch came
       // from, which would take it off its class's model (HB-1477 review).
       if (cls.model && pin === cls.model) store.setCheaperPauseFrom(agent.id, pin, cls.model);
+      // The class's model judged on the image the rebuild it waits for lands on: kept for that rebuild (HB-1787).
+      if (!switching && cls.model && cls.model === store.getAgent(agent.id)?.model) keepModelJudgedImage(store, agent.id, check.read ?? check.modelRead);
       if (imageChange) store.setAgentImage(agent.id, unpin ? null : cls.image!);
       // Its model waits for the image that can run it: kept with the write, or let go with it.
       if (cls.model && modelWaitsForRebuild) store.setAgentHold(agent.id, 'model-waits-image', cls.model); else store.clearAgentHold(agent.id, 'model-waits-image');
@@ -568,6 +700,7 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
       if (switching) store.retagBudgetPause(agent.id, monthKey(Date.now(), machineTz()), CLASS_SOURCE_CHEAPEST, CLASS_SOURCE);
       return 'wrote' as const;
     });
+    if (wrote === 'host-gone' || wrote === 'destination') return { rebuild: false, status: 409, error: wrote === 'host-gone' ? MACHINE_GONE : MODEL_DESTINATION_CHANGED };
     if (wrote === 'changed') return { rebuild: false, changed: true };
     if (wrote === 'moved') return { rebuild: false, moved: true };
     if (wrote !== 'wrote') return { rebuild: false, error: wrote === 'runner' ? CLASS_RUNNER : wrote === 'no-agent' ? 'it was deleted' : wrote === 'unshared' ? 'class source unavailable' : "the class's source was deleted meanwhile" };
@@ -589,9 +722,10 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * the agent's own turn (applyModelToRuntime), which reads what it runs
    * when it comes, so a later edit's model is the one that lands.
    */
-  const classModelOn = async (agent: Agent, target: AIProfile, model: string, rebuild: boolean): Promise<{ rebuild: boolean; modelPending?: string }> => {
+  const classModelOn = async (agent: Agent, target: AIProfile, model: string, rebuild: boolean): Promise<{ rebuild: boolean; rebuildReason?: string; modelPending?: string }> => {
     const how = await applyModelToRuntime(agent.id).catch(() => 'failed' as const);
-    if (how === 'rebuild') return { rebuild: true };
+    const rebuildReason = modelRebuildReason(how);
+    if (rebuildReason) return { rebuild: true, rebuildReason };
     if (how === 'gone') return { rebuild, modelPending: `its stored files are not on its machine: its volume is gone, so ${model} could not be written to it (a Rebuild would make a fresh, empty volume)` };
     if (how === 'failed' && !rebuild) {
       return { rebuild, modelPending: `its runtime did not take ${model}, so it still answers on its old model — try again, or Rebuild it to apply` };
@@ -633,9 +767,14 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    * machine again, so a slow or sleeping runner held each one (HB-0642).
    */
   const checkEditMembers = async (e: ClassEdit, before?: Map<string, ClassCheck>): Promise<Map<string, ClassCheck>> => {
-    const members = store.listAgentsInClass(e.cls.id).filter((a) => a.state !== 'ARCHIVED');
+    const members = editableClassMembers(store, e.cls);
     const checked = await sixAtATime(members, async (a) => [a.id, await checkClassFor(a, editTarget(e), unpinFor(e, a), before?.get(a.id))] as const);
-    return new Map(checked);
+    // Once every member is checked, last before the queue: a switch's image
+    // read again, a kept check's too (a tag rebuilt between two tries, HB-1772).
+    // Only a member whose source switches, on a check that read an image, has
+    // its machine asked, once on each try (imageReadAgain).
+    const again = await sixAtATime(checked, async ([id, c]) => [id, await imageReadAgain(id, c)] as const);
+    return new Map(again);
   };
   /**
    * An edit's records, in its class's queue: the class row, then each member
@@ -654,8 +793,10 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
    */
   const writeClassEdit: ClassChanges['writeClassEdit'] = (e, checks, last, ledger) => {
     const { cls } = e;
+    const refusal = classEditRefusal(cls);
+    if (refusal) return refusal;
     const target = editTarget(e);
-    const members = store.listAgentsInClass(cls.id).filter((a) => a.state !== 'ARCHIVED');
+    const members = editableClassMembers(store, cls);
     const fits = (a: Agent) => checks.get(a.id)?.for === classKey(target, unpinFor(e, a));
     if (members.some((a) => !fits(a))) return last ? classChangedThrice : { again: true };
     return store.transact(() => writeEditRecords(e, checks, members, ledger));
@@ -670,8 +811,8 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     // Propagate the (possibly changed) model/source/image to every agent in the class.
     // modelPending: members whose runtime refused the class's model — the
     // record has it, the agent still answers on its old one (audit #068).
-    type Done = { applied: number; needRebuild: number; skipped: string[]; modelPending: string[] };
-    const nothing = (): Done => ({ applied: 0, needRebuild: 0, skipped: [], modelPending: [] });
+    type Done = { agentId: string; imageChecks: string[]; applied: number; needRebuild: number; skipped: string[]; modelPending: string[] };
+    const nothing = (agentId: string): Done => ({ agentId, imageChecks: [], applied: 0, needRebuild: 0, skipped: [], modelPending: [] });
     // Each member's container work once the queue is let go, six at a time,
     // each in its agent's own turn; said in member order.
     const later: Array<() => Promise<Done>> = [];
@@ -693,7 +834,7 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
       // nothing is awaited between this read and its write.)
       // Its own model set while it was checked (`moved`, for a class without a
       // model whose source or image moves): the same.
-      if ((r.changed || r.moved) && driftedFrom(store.getAgent(a.id) ?? a, { model, aiProfileId, image })) {
+      if ((r.changed || r.moved) && driftedFrom(store, store.getAgent(a.id) ?? a, { model, aiProfileId, image })) {
         const left = store.setAgentClassIf(a.id, cls.id, null);
         if (left) trace(a.id)('class.detached', { after: 'as its class was edited, after its own change' });
         const limitsToo = left && !!(cls.memoryCap || cls.swapAllowance || memoryCap || swapAllowance);
@@ -701,7 +842,7 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
           const kept = limitsToo ? await limitsAfterDetach(a.id) : {};
           const note = kept.memoryPending ? `; its container kept its old memory limits (${kept.why ?? 'not applied'})` : '';
           const what = r.moved ? 'its own model was set while this was checked, and it keeps it' : 'its own model, source or image was changed while this applied, and keeps that change';
-          return { ...nothing(), skipped: [`${a.name}: ${what}${left ? '; it left the class' : ''}${note}`] };
+          return { ...nothing(a.id), skipped: [`${a.name}: ${what}${left ? '; it left the class' : ''}${note}`] };
         });
         continue;
       }
@@ -717,11 +858,13 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
       const asked = (b.memoryCap !== undefined || b.swapAllowance !== undefined) && (!a.memoryCap || !a.swapAllowance);
       const limits = capMoved || swapMoved || asked || (memoryCap !== cls.memoryCap && !!effectiveSwapAllowance(a, { memoryCap, swapAllowance }));
       later.push(async () => {
-        const done = nothing();
+        const done = nothing(a.id);
         if (r.changed) done.applied++;
         else if (r.error) done.skipped.push(`${a.name}: ${r.error}`);
         else if (r.moved) done.skipped.push(`${a.name}: its own model was set while this was checked — apply the class again`);
         else {
+          const check = checks.get(a.id);
+          if (check && 'imageCheck' in check && check.imageCheck) done.imageChecks.push(`${a.name}: ${check.imageCheck}`);
           const on = r.finish ? await r.finish() : { rebuild: r.rebuild, modelPending: undefined };
           if (on.modelPending) done.modelPending.push(`${a.name}: ${on.modelPending}`);
           else { done.applied++; if (on.rebuild) done.needRebuild++; }
@@ -739,11 +882,15 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     }
     return {
       later: async () => {
-        const all = await sixAtATime(later, (step) => step());
+        const finished = await sixAtATime(later, (step) => step());
+        const all = finished.filter(d => agentWorkState(store, d.agentId)?.ownerId === cls.ownerId);
+        const current = store.getAgentClass(cls.id);
+        if (current && current.ownerId !== cls.ownerId) return undefined;
         return {
-          class: store.getAgentClass(cls.id),
+          class: current,
           applied: all.reduce((n, d) => n + d.applied, 0),
           needRebuild: all.reduce((n, d) => n + d.needRebuild, 0),
+          ...(all.some(d => d.imageChecks.length) && { imageChecks: all.flatMap(d => d.imageChecks) }),
           skipped: all.flatMap((d) => d.skipped),
           modelPending: all.flatMap((d) => d.modelPending),
         };
@@ -754,38 +901,109 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
   /**
    * Detaches an earlier process left to be decided (HB-0820): it ended with
    * an edit of the class under way, and the decision and the edit ended
-   * with it. Decided here, as the service is built and before anything is
-   * asked of it, so no edit of the class in this process finds the agent
-   * still in it and writes the class's settings over its owner's own. On
+   * with it. The startup phase decides them before admission. A refused
+   * write keeps its class busy and is retried with the stored hold. On
    * the agent and the class as they were left: an edit that never wrote
    * leaves the class as it was, and one that wrote did so whole
    * (writeClassEdit). The limits of those that left a class which set any
    * go on their containers once the machines are asked (limitsAfterRestart).
    */
-  const limitsOwed: string[] = [];
-  for (const left of store.agentHolds('class-detach')) {
+  const limitsOwed: Array<{ agentId: string; finished?: () => void }> = [];
+  function recoverDetach(agentId: string, classId: string): boolean {
     try {
-      if (decideDetach(left.agentId, left.value, 'when Hatchabot started again: a restart had cut its class change off', true)) limitsOwed.push(left.agentId);
+      if (refusedDetaches.has(agentId) && !stillOwed(agentId, classId)) return false;
+      const limits = decideDetach(agentId, classId, refusedDetaches.has(agentId) ? 'retry' : 'restart', true);
+      refusedDetaches.delete(agentId);
+      return limits;
     } catch (err) {
-      trace(left.agentId)('class.detach_failed', { why: String((err as Error)?.message ?? err).slice(0, 200) });
+      const first = !refusedDetaches.has(agentId);
+      enrollRetry(agentId, classId);
+      if (first) {
+        trace(agentId)('class.detach_failed', { why: String((err as Error)?.message ?? err).slice(0, 200) });
+      }
+      return false;
+    }
+  }
+  let retryTimer: NodeJS.Timeout | undefined;
+  let applyAfterResume: ((agentId: string) => Promise<void>) | undefined;
+  let stopped = false;
+  function stopRetryTimer() {
+    clearInterval(retryTimer);
+    retryTimer = undefined;
+  }
+  function enrollRetry(agentId: string, classId: string) {
+    refusedDetaches.set(agentId, classId);
+    startRetryTimer();
+  }
+  function startRetryTimer() {
+    if (!stopped && !retryTimer) retryTimer = setInterval(servicePass(deps.shutdown, retryDetaches, store.adoption), 10_000).unref();
+  }
+  function applyRecoveredLimits(agentId: string): Promise<void> {
+    if (applyAfterResume) return applyAfterResume(agentId);
+    // Resume owns the provider call. Keep this pass in the drain until that call settles.
+    return new Promise<void>(finished => limitsOwed.push({ agentId, finished }));
+  }
+  const retryUnderWay = underWay();
+  async function retryDetaches() {
+    if (stopped) return;
+    const release = retryUnderWay.tryEnter();
+    if (!release) return;
+    try {
+      const agents = new Set(store.agentHolds('class-limits').map(hold => hold.agentId));
+      for (const [agentId, classId] of refusedDetaches) {
+        if (recoverDetach(agentId, classId)) agents.add(agentId);
+      }
+      await Promise.all(Array.from(agents, applyRecoveredLimits));
+      if (stopped || refusedDetaches.size) return;
+      if (detachWaits.total && store.agentHolds('class-detach').length) return;
+      if (!store.agentHolds('class-limits').length) stopRetryTimer();
+    } finally { release(); }
+  }
+  function decidePendingDetaches() {
+    if (store.agentHolds('class-limits').length) startRetryTimer();
+    for (const left of store.agentHolds('class-detach')) {
+      if (recoverDetach(left.agentId, left.value)) limitsOwed.push({ agentId: left.agentId });
     }
   }
   const limitsAfterRestart = (ready: (agentId: string) => Promise<void> = async () => undefined): LimitsOwed => {
-    // Was all at once since HB-0839, which made them wait each on its own (HB-0839 review).
-    const one = semaphore(1);
-    // This call's answer, by agent (a memo of the one pass at a start, gone with it).
-    const on = new Map<string, Promise<void>>(limitsOwed.splice(0).map((agentId) => [agentId, ready(agentId).catch(() => undefined)
-      .then(async () => { await one.acquire(); try { await limitsAfterDetach(agentId); } finally { one.release(); } })
-      .then(() => undefined, () => undefined)]));
+    const one = semaphore(1, 'limitsAfterRestart');
+    const applyLimits = (agentId: string) => ready(agentId).catch(() => undefined).then(async () => {
+      let finished: Promise<void> | undefined;
+      while (!stopped) {
+        await one.acquire();
+        let rebuilding: Promise<void> | undefined;
+        try {
+          if (stopped) return;
+          rebuilding = inFlight(agentId);
+          if (!rebuilding || rebuilding === finished) {
+            const owed = store.agentHold(agentId, 'class-limits');
+            await limitsTold(agentId);
+            if (!stopped && owed) store.clearAgentHold(agentId, 'class-limits', owed);
+            return;
+          }
+        } finally { one.release(); }
+        // Keep the pass open through this rebuild, leaving the slot for other ready agents.
+        await rebuilding.catch(() => undefined);
+        finished = rebuilding;
+      }
+    }).then(() => undefined, () => undefined);
+    applyAfterResume = applyLimits;
+    const on = new Map<string, Promise<void>>(limitsOwed.splice(0).map(({ agentId, finished }) =>
+      [agentId, applyLimits(agentId).finally(finished)]));
     return {
       before: (agentId) => on.get(agentId) ?? ready(agentId),
       done: Promise.all(on.values()).then(() => undefined),
     };
   };
 
-  return {
-    detachClassIfDrifted, inClassQueue, classEditBegun, classEditEnded,
-    checkClassFor, applyClassToAgent, checkEditMembers, writeClassEdit,
+  const api: ClassChanges = {
+    detachClassIfDrifted, inClassQueue, classEditBegun, classEditEnded, classEditRefusal,
+    stop: () => {
+      stopped = true;
+      stopRetryTimer();
+      for (const owed of limitsOwed.splice(0)) owed.finished?.();
+    },
+    checkClassFor, imageReadAgain, applyClassToAgent, checkEditMembers, writeClassEdit,
     asItsClassWroteIt: (agentId) => { const byClass = classWrote.get(agentId); return !!byClass && !changedSince(agentId, byClass); },
     createClass: (c) => { store.upsertAgentClass(c); return store.getAgentClass(c.id); },
     deleteClass: (classId) => store.deleteAgentClass(classId), // also clears class_id on its agents
@@ -797,4 +1015,5 @@ export function createClassChanges(deps: ClassChangesDeps): ClassChanges {
     },
     limitsAfterRestart,
   };
+  return { api, decidePendingDetaches };
 }

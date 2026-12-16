@@ -18,7 +18,7 @@ const cookieOf = (res: { cookies: Array<{ name: string; value: string }> }) => {
 async function accounts() {
   const store = new Store(new Database(':memory:'));
   const f = Fastify();
-  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliToken: (t) => store.resolveCliToken(t) });
   f.get('/v1/whoami', async (req) => principalOf(req));
   const boot = await f.inject({ method: 'POST', url: '/v1/local-accounts/bootstrap', payload: { username: 'robin', password: 'correct-horse' } });
   return { f, store, owner: boot.json().id as string, recoveryCode: boot.json().recoveryCode as string, cookie: cookieOf(boot) };
@@ -257,7 +257,7 @@ describe('a name typed at the sign-in is never a shared bucket (HB-1434)', () =>
   async function fresh() {
     const store = new Store(new Database(':memory:'));
     const f = Fastify();
-    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliTokenOwner: (t) => store.ownerForCliToken(t), cliTokenScope: (t) => store.cliTokenScope(t) });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, cliToken: (t) => store.resolveCliToken(t) });
     return f;
   }
   const wrongCode = (f: Awaited<ReturnType<typeof fresh>>, i: number) =>
@@ -324,7 +324,7 @@ describe('Google sign-in with local accounts beside it', () => {
     const store = new Store(new Database(':memory:'));
     const verifier = { verify: async () => ({ sub: 'g-owner', email: 'owner@example.com', emailVerified: true, expMs: Date.now() + 3_600_000 }) };
     const f = Fastify();
-    const { sessions } = await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: (t) => store.ownerForCliToken(t) });
+    const { sessions } = await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliToken: (t) => store.resolveCliToken(t) });
     f.get('/v1/whoami', async (req) => principalOf(req));
     store.insertHost({ id: 'h1', ownerId: 'user-g-owner', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
@@ -357,7 +357,7 @@ describe('Google sign-in sessions (2026-09-28)', () => {
     const store = new Store(new Database(':memory:'));
     const verifier = { verify: async () => ({ sub: 'g-owner', email: 'owner@example.com', emailVerified: true, expMs: Date.now() + 3_600_000 }) };
     const f = Fastify();
-    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliTokenOwner: () => undefined });
+    await registerInstallSignIn(f, { secret: SECRET, mode: 'identity', store, verifier: verifier as never, cliToken: () => undefined });
     f.get('/v1/whoami', async (req) => principalOf(req));
     const s = await f.inject({ method: 'POST', url: '/v1/session', payload: { idToken: 'x' } });
     const setCookie = String(s.headers['set-cookie']);

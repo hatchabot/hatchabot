@@ -2,15 +2,15 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: agentChannelLinks, chanIcon, editGroupName, httpsUrl, pendingTodoName, renderV2, retireMadeTodos,
-   V2_CHAN_LABEL, V2_MARK_SVG, V2_NEW_GROUP, V2_PALETTE, V2_VIEWS, v2CanChat, v2ChannelKinds, v2ColorFor, v2DockerHeld, v2Find,
-   v2IconHTML, v2LoadCosts, v2LoadRecent, v2Mine, v2Money, v2PlaceInGroup, v2Sort, v2Status, v2View, v2ViewKey */
+/* offers: agentChannelLinks, chanIcon, httpsUrl, renderV2, V2_CHAN_LABEL, V2_MARK_SVG, V2_NEW_GROUP,
+   V2_PALETTE, V2_VIEWS, v2CanChat, v2ChannelKinds, v2ColorFor, v2DockerHeld, v2EmptyHereStop, v2Find,
+   v2IconHTML, v2Mine, v2Money, v2PlaceInGroup, v2RenderWho, v2SectionsNow, v2Sort, v2Status, v2View, v2ViewKey */
 
 // ---- the home screen (v2) -----------------------------------------------------
 // The icon home screen: agents as icons in groups, a click opens the agent to
 // talk to (OpenClaw's own console), and every other control lives in one
 // settings sheet. The only home screen since v2.155.0 (the classic cards are
-// gone); the sheet borrows the editDlg / cronDlg / healthDlg sections.
+// gone); each sheet pane mounts its own controls.
 
 /** Same palette and hash as src/orchestrator/homeScreen/agentIcons.ts, so an agent with
  *  no stored colour shows the one the server would give it. */
@@ -26,6 +26,12 @@ const v2Mine = (a) => (a.role ? a.role === 'owner' : true);
 const v2Find = (id) => agents.find(x => x.id === id);
 /** Held while Hatchabot's Docker has none of this machine's agents (HB-1733): Start and Retry are refused, "Rebuild here, empty" offered. */
 const v2DockerHeld = (a) => !!a.dockerHold && !a.dockerHold.emptyHere;
+/**
+ * "Rebuild here, empty" chosen and no rebuild since (HB-1741): its bot goes to the pool, as for one not held, but its
+ * container on the other Docker may still answer on it, so Archive and Delete ask that it be stopped there first
+ * (S14 review 1 #3). Empty for any other agent.
+ */
+const v2EmptyHereStop = (a) => (a?.dockerHold?.emptyHere ? ' If its container may still run on the other Docker, stop it there first (docker --context <it> stop <its container>): its bot goes to the pool for another agent.' : '');
 
 /** One status per agent, for the ring, the badge and the tooltip — never colour alone. */
 function v2Status(a) {
@@ -425,6 +431,22 @@ function v2CostBin(a) {
   return ['$:' + (100 - t), v2CostBandLabel(t)];
 }
 
+function v2RenderWho() {
+  // Guarded: a browser that blocks storage used to throw here, inside renderV2, and the home screen never drew (audit, 2026-10-23).
+  let remembered = ''; try { remembered = localStorage.getItem('hatchabot_email') || ''; } catch {}
+  const email = myAccount.email || remembered;
+  const mode = appConfig.authMode;
+  const name = email || myAccount.username || (mode === 'password' ? 'This machine' : 'Signed in');
+  const initial = (email || myAccount.username || 'H').trim()[0].toUpperCase();
+  $('v2AvatarBtn').textContent = initial;
+  $('v2AvatarBig').textContent = initial;
+  $('v2WhoName').textContent = name;
+  $('v2WhoSub').textContent = (mode === 'identity' ? 'Google account' : mode === 'accounts' ? 'Account on this machine' : 'Machine password')
+    + (myAccount.hostOwner ? ' · runs this machine' : '');
+  $('v2AvatarBtn').title = `${name} — account, appearance, sign out`;
+}
+
+let v2SectionsNow = [];
 function renderV2() {
   if (v2drag.active) return; // never re-render out from under a drag
   // Until the first list arrives the page keeps its "Loading…" line: an
@@ -579,7 +601,7 @@ function v2PlannedHTML() {
     </section>`;
 }
 
-let agentTodos = null, pendingTodoName = null, todosBusy = false;
+let agentTodos = null, todosBusy = false;
 /**
  * A plan is done when one of your own agents with its name was made after it. An
  * older agent, or one shared with you, says nothing about the plan: every plan
@@ -626,8 +648,7 @@ async function removeTodo(id, name) {
 function createFromTodo(id) {
   const t = (agentTodos || []).find(x => x.id === id);
   if (!t) return;
-  pendingTodoName = t.name;
-  $('fabBtn').click(); // opens the create dialog; the name is pre-filled there
+  openCreateDialog(t.name);
 }
 
 // Icons for agents that have none yet: one batch, picked by the management AI.
@@ -872,6 +893,8 @@ function v2UseManual() {
 }
 /** The sheet's Move earlier / later: one place in its group (Shift: to the start or the end). The keyboard's drag. */
 async function v2MoveInGroup(id, delta, ev) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   const a = v2Find(id), place = v2PlaceInGroup(a);
   if (!place) return;
   const { order, i } = place;
@@ -879,12 +902,12 @@ async function v2MoveInGroup(id, delta, ev) {
   if (j === i) { toast(delta < 0 ? 'Already first in its group' : 'Already last in its group', 1800); return; }
   const before = order.filter(x => x !== id)[j] ?? null; // its place in the list without it
   try {
-    await api(`/v1/agents/${id}/move`, { method: 'POST', body: before ? { before } : { before: null, group: a.group || '' } });
+    await session.request(`/v1/agents/${id}/move`, { method: 'POST', body: before ? { before } : { before: null, group: a.group || '' } });
     if (v2UseManual()) toast('The home screen now shows My order — the order you arrange.', 5000);
     await refresh(false);
-  } catch (e) { toast(e.message); return; }
+  } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message); return; }
   // The row, whether or not the sheet was redrawn; the keyboard stays on the button pressed.
-  if (!$('v2AgentDlg').open || v2AgentId !== id || v2Tab !== 'overview') return;
+  if (!$('v2AgentDlg').open || session.lifetime.signal.aborted || session.tab !== 'overview') return;
   const now = v2PlaceInGroup(v2Find(id));
   if (!now || !$('v2Place')) return;
   $('v2Place').textContent = $('v2Place').textContent.replace(/^\d+ of \d+/, `${now.i + 1} of ${now.order.length}`);
@@ -895,16 +918,19 @@ async function v2MoveInGroup(id, delta, ev) {
 }
 
 async function v2SetGroup(id, value) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
   let group = value;
   if (value === V2_NEW_GROUP) {
-    group = (await askText('Name the new group:') || '').trim();
+    group = (await askText('Name the new group:', { signal: session.lifetime.signal }) || '').trim();
+    if (session.lifetime.signal.aborted) return;
     if (!group) { $('v2GroupSel').value = v2Find(id)?.group || ''; return; }
   }
   try {
-    await api(`/v1/agents/${id}`, { method: 'PATCH', body: { group: group || null } });
+    await session.request(`/v1/agents/${id}`, { method: 'PATCH', body: { group: group || null } });
     toast(group ? `Moved to ${group}` : 'Moved out of its group');
     await refresh(false);
-  } catch (e) { toast(e.message); }
+  } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message); }
 }
 
 /**
@@ -994,7 +1020,8 @@ function v2MenuItems(a) {
   if (a.state === 'FAILED' && !v2DockerHeld(a)) items.push(['Retry', () => act(id, 'provision')]);
   if (run) items.push(['Stop', () => act(id, 'stop')]);
   if ((run || a.state === 'STOPPED') && built && !v2DockerHeld(a)) items.push(['Rebuild', () => rebuild(id)]);
-  if (v2DockerHeld(a)) items.push(['Rebuild here, empty…', () => rebuildEmptyHere(id, n)]);
+  // Not while a copy into its volume may still be under way: its volume is here, being written (HB-1759).
+  if (v2DockerHeld(a) && !a.dockerHold.copying?.length) items.push(['Rebuild here, empty…', () => rebuildEmptyHere(id, n)]);
   if (['RUNNING', 'STOPPED', 'FAILED'].includes(a.state) && !a.archiving) items.push(['Archive…', () => archiveAgent(id, n, a.state)]);
   items.push(['Delete…', () => del(id, n), 'v2menudanger']);
   return items;
@@ -1198,3 +1225,18 @@ async function v2SetupOps(btn) {
     }, { busy: 'Setting up…', done: 'Set it up', on: 'failed' });
   } catch (e) { toast(e.message, 9000); }
 }
+
+function editGroupNameOf(el) { return editGroupName(el.closest('.v2ghead').querySelector('h3')); }
+function editGroupNameOnEnter(ev, el) { if (ev.key === 'Enter' && !el.isContentEditable) { ev.preventDefault(); editGroupName(el); } }
+
+registerPageHooks('home', {
+  accountLeaving() { if (v2drag.st) v2DragEnd(); },
+  fleetReceived() { retireMadeTodos(); void v2LoadRecent(); void v2LoadCosts(); },
+  fleetDrawing() { renderV2(); },
+});
+
+registerActions({
+  addTodo, askOpsSuggest, createFromTodo, editGroupName, editGroupNameOf, editGroupNameOnEnter,
+  moveGroup, removeTodo, sortGroup, v2Fold, v2MoveInGroup, v2Open, v2SetCostPeriod, v2SetGroup,
+  v2SetSort, v2SetupOps, v2SetView,
+});

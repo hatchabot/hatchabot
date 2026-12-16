@@ -1,7 +1,8 @@
+import { omitsToolsFromPrompt } from '../../openclaw/compatibility.js';
 import type { Agent, AIProfile } from '../../domain/types.js';
 import type { Store, TokenActionRow, TokenIncidentRow } from '../../store/store.js';
 import type { CacheTally, Mix4, TokenHealthRaw } from './usage.js';
-import { openclawAtLeast, priceMix } from '../../domain/modelOptions.js';
+import { priceMix } from '../../domain/modelOptions.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { channelHandlerTimeoutMs, OPENCLAW_HANDLER_TIMEOUT_MS } from '../channels/channelTimeout.js';
 import { compactingNow } from '../coordination/compactionState.js';
@@ -413,15 +414,7 @@ function priced(byModel: Record<string, Mix4> | undefined): { usd: number; parti
 }
 const hit = (c: CacheTally | undefined) => (c && c[2] > 0 ? r2(c[1] / c[2]) : undefined);
 
-/**
- * OpenClaw from this version on leaves TOOLS.md out of the prompt (its doctor
- * merges it into AGENTS.md, HB-0397). Read in the packages on hand: 2026.7.1
- * still loads it (`loadWorkspaceBootstrapFiles`); 2026.9.6, the documented
- * rollback, and 2026.9.8 do not (`WORKSPACE_BOOTSTRAP_FILENAMES`). No 2026.8
- * or earlier 2026.9 package was there to read, so the change may be older:
- * 2026.9.6 is the earliest seen without it.
- */
-export const TOOLS_MD_LEFT_OUT_FROM = '2026.9.6';
+export { TOOLS_MD_LEFT_OUT_FROM } from '../../openclaw/compatibility.js';
 
 /**
  * The instruction files OpenClaw puts in every turn, of those the reader saw:
@@ -429,8 +422,7 @@ export const TOOLS_MD_LEFT_OUT_FROM = '2026.9.6';
  * the reader did not find keeps it: counted, as before.
  */
 export function promptFiles(files: Record<string, number>, openclawVersion?: string): Record<string, number> {
-  const v = typeof openclawVersion === 'string' && /^\d+\.\d+\.\d+/.test(openclawVersion) ? openclawVersion : undefined;
-  if (!v || !openclawAtLeast(v, TOOLS_MD_LEFT_OUT_FROM) || !('TOOLS.md' in files)) return files;
+  if (!omitsToolsFromPrompt(openclawVersion) || !('TOOLS.md' in files)) return files;
   const { 'TOOLS.md': _left, ...rest } = files;
   return rest;
 }
@@ -457,6 +449,8 @@ export function modelRefOf(agent: Pick<Agent, 'model'>, profile: Pick<AIProfile,
 /** A source as the container runs it: the record, or a deleted one's tombstone (Store.formerAIProfile). */
 export type RunningSource = Pick<AIProfile, 'id' | 'name' | 'vendor' | 'kind' | 'model'> & Partial<Pick<AIProfile, 'models'>>;
 
+/** What runningModelOf reads of the store: a source's record, live or as a deleted one's tombstone keeps it. */
+export type RunningModelStore = Pick<Store, 'getAIProfile' | 'formerAIProfile'>;
 /**
  * The source and model the agent's container runs. While a switch of source
  * waits for its rebuild, that is the source it was built with, not the one
@@ -467,7 +461,7 @@ export type RunningSource = Pick<AIProfile, 'id' | 'name' | 'vendor' | 'kind' | 
  * and the cap's Recommended item read that, so they agree with what the cap
  * route takes (HB-1170).
  */
-export function runningModelOf(store: Pick<Store, 'getAIProfile' | 'formerAIProfile'>, agent: Agent): { profile: RunningSource; provider: string; id: string } | undefined {
+export function runningModelOf(store: RunningModelStore, agent: Agent): { profile: RunningSource; provider: string; id: string } | undefined {
   const pending = !!agent.appliedProfileId && agent.appliedProfileId !== agent.aiProfileId;
   const profile: RunningSource | undefined = pending
     ? store.getAIProfile(agent.appliedProfileId!) ?? store.formerAIProfile(agent.appliedProfileId!)
@@ -583,10 +577,18 @@ export function tokenHealthRow(a: Agent, running: { profile: RunningSource; prov
 }
 
 /**
+ * What the report reads of the store: the owner's agents and their sources
+ * (runningModelOf), each one's stored health, profile, loop marks, consults,
+ * open incidents, token actions, context cap and last compactions; nothing
+ * else.
+ */
+export type TokenHealthStore = RunningModelStore & Pick<Store, 'listAgents' | 'tokenHealths' | 'loopMarks' | 'consultEvents'
+  | 'listTokenIncidents' | 'modelProfiles' | 'listTokenActions' | 'getContextCap' | 'lastMainCompactions'>;
+/**
  * The report for one owner: their own agents (archived ones are not reviewed),
  * costliest first. Stored data only.
  */
-export function buildTokenHealth(store: Store, ownerId: string, opts: { now?: number; limit?: number; agentId?: string } = {}): TokenHealthReport {
+export function buildTokenHealth(store: TokenHealthStore, ownerId: string, opts: { now?: number; limit?: number; agentId?: string } = {}): TokenHealthReport {
   const now = opts.now ?? Date.now();
   const limit = Math.min(Math.max(1, opts.limit ?? 40), 100);
   let agents = store.listAgents(ownerId).filter((a) => a.state !== 'DELETED' && a.state !== 'ARCHIVED');

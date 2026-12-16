@@ -22,6 +22,7 @@
       byText('#v2ClassicMap button', 'Got it').click();
       ok('Got it puts it away', map.hidden);
       ok('the keyboard stays on the home screen: ' + document.activeElement?.outerHTML.slice(0, 80), document.getElementById('v2home').contains(document.activeElement) && !map.contains(document.activeElement));
+      return T.home; // Check after dismissal callbacks drain, before reset redraws the grid.
     },
     home: async () => {
       const tiles = document.querySelectorAll('#v2groups .v2agent');
@@ -47,8 +48,8 @@
         { id: 'h2', name: 'Laptop runner', kind: 'cloud', agentCount: 2, reachable: false },
       ];
       // A newer set made by another install (or under an earlier key) first: this install's own, 5 days old, is what the line judges.
-      window.__override['/v1/backups'] = { backups: [{ date: new Date(now).toISOString().slice(0, 10), hasKey: true, complete: true, foreign: true },
-        { date: new Date(now - 5 * 864e5).toISOString().slice(0, 10), hasKey: true, complete: true }], keepDays: 14, missing: [] };
+      window.__override['/v1/backups'] = { backups: [{ date: new Date(now).toISOString().slice(0, 10), hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [], foreign: true },
+        { date: new Date(now - 5 * 864e5).toISOString().slice(0, 10), hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14, missing: [] };
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
       const owner = myAccount.hostOwner; myAccount.hostOwner = true;
       try {
@@ -141,6 +142,8 @@
       // Report a problem (made-up data): from the account menu, a person's draft, read through,
       // edited, then GitHub opened in a new tab; and the agent's link opens its draft.
       const id = '0f9e8d7c-1111-4222-8333-444455556666', draftId = 'aa11bb22-3333-4444-8555-666677778888';
+      scenarioReply('POST /v1/problem-reports/' + id + '/sent', { ok: true });
+      scenarioReply('DELETE /v1/problem-reports/' + draftId, { ok: true });
       const view = (o) => ({ id, title: 'Rebuild fails', body: '<!-- hatchabot-report v1 version=v9.9.9 install=git -->\n\n### What happened\nIt failed.', createdAt: new Date().toISOString(), by: 'person',
         issueUrl: 'https://github.com/hatchabot/hatchabot/issues/new?labels=field-report&title=Rebuild%20fails&body=x', trimmed: false, fileName: 'hatchabot-report-x.md', reviewPath: '/#report=' + id, ...o });
       window.__override['/v1/problem-reports'] = [{ id: draftId, title: 'Telegram replies stop', createdAt: new Date().toISOString(), by: 'agent' }];
@@ -217,7 +220,7 @@
       const garden = { agentId: 'b1', name: 'Garden Planner', host: 'Laptop runner' };
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', hostname: 'home-box', agentCount: 12 }];
       window.__override['/v1/runtime'] = { imageVersion: '2026.9.6', upgradeAvailable: false };
-      const set = (date, missing) => { window.__override['/v1/backups'] = { backups: [{ date, hasKey: true, complete: true }], keepDays: 14, missing }; };
+      const set = (date, missing) => { window.__override['/v1/backups'] = { backups: [{ date, hasKey: true, hasDb: true, complete: true, sizeBytes: 1024, volumes: [] }], keepDays: 14, missing }; };
       const owner = myAccount.hostOwner; myAccount.hostOwner = true;
       const mgr = agents.find((a) => a.ops);
       try {
@@ -245,6 +248,7 @@
       ok('back to Groups', v2View === 'group');
     },
     dragToGroup: async () => {
+      moveReply('a1');
       const from = tile('Homework Helper'); ok('Homework Helper tile', !!from);
       const money = document.querySelector('.v2grid[data-v2drop="Money"]'); ok('Money grid', !!money);
       const p = centre(from), q = centre(money);
@@ -259,6 +263,8 @@
       eq('the drop asked for the move', move.body, { before: null, group: 'Money' });
     },
     iconMenu: async () => {
+      rebuildReply('a1');
+      scenarioReply('POST /v1/agents/a10/start', { ...v2Find('a10'), state: 'RUNNING' });
       // HB-0683 (the owner, 2026-11-13): Rebuild, Stop, Archive, Delete from the icon, without
       // opening the agent: right-click, the menu key, or on a touch screen a hold let go.
       const menu = document.getElementById('v2Menu');
@@ -351,18 +357,25 @@
       // scenario writes into (pictures drawn on a canvas); every post the panel makes is recorded.
       const a1 = v2Find('a1'), tax = v2Find('a10');
       const was = { a1: a1.browser, tax: tax.browser };
-      const realFetch = window.fetch, enc = new TextEncoder();
+      const realFetch = window.__reply, enc = new TextEncoder();
       const posts = [], deletes = [], inputBytes = [];
       let ctl, opened = 0;
       window.__override['/v1/agents/a1/browser'] = { on: true, running: true, chromium: '156.0.0.0' };
-      window.fetch = async (input, init = {}) => {
-        const url = String(typeof input === 'string' ? input : input.url), method = (init.method || 'GET').toUpperCase();
-        if (/\/browser\/panel\/[^/]+\/stream$/.test(url)) return new Response(new ReadableStream({ start(c) { ctl = c; } }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
-        if (method === 'POST' && /\/browser\/panel$/.test(url)) { opened++; posts.push({ open: JSON.parse(init.body) }); return new Response(JSON.stringify({ panel: 'pn' + opened, idleMinutes: 10 }), { status: 201, headers: { 'content-type': 'application/json' } }); }
-        if (method === 'POST' && /\/input$/.test(url)) { inputBytes.push(enc.encode(init.body).byteLength); posts.push(...JSON.parse(init.body).ops); return new Response(null, { status: 204 }); }
-        if (method === 'DELETE' && /\/browser\/panel\//.test(url)) { deletes.push(url); return new Response(null, { status: 204 }); }
-        return realFetch(input, init);
-      };
+      const panel = '/v1/agents/a1/browser/panel';
+      scenarioReply('POST ' + panel, body => {
+        posts.push({ open: body });
+        const id = 'pn' + ++opened, session = panel + '/' + id;
+        window.__intercept('GET ' + session + '/stream', () => new Response(window.__fixtureStream({
+          start(controller) { ctl = controller; },
+        }, undefined, { held: true }), { headers: { 'content-type': 'text/event-stream' } }));
+        window.__intercept('POST ' + session + '/input', (_input, init) => {
+          inputBytes.push(enc.encode(init.body).byteLength);
+          posts.push(...JSON.parse(init.body).ops);
+          return new Response(null, { status: 204 });
+        });
+        scenarioReply('DELETE ' + session, () => { deletes.push(session); return null; }, 204);
+        return { panel: id, idleMinutes: 10 };
+      }, 201);
       const send = (ev) => ctl.enqueue(enc.encode('data: ' + JSON.stringify(ev) + '\n\n'));
       const frame = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.fillStyle = '#222'; g.font = '26px sans-serif'; g.fillText('Sign in', 40, 70); g.strokeStyle = '#999'; g.strokeRect(40, 110, 320, 42); g.strokeRect(40, 170, 320, 42); g.fillStyle = '#2a6'; g.fillRect(40, 232, 110, 42); return c.toDataURL('image/jpeg', 0.7).split(',')[1]; };
       const ops = (k) => posts.filter((o) => o.k === k);
@@ -481,17 +494,13 @@
         await until(() => deletes.length === 1);
         ok('closing it tells the server: ' + deletes[0], /\/v1\/agents\/a1\/browser\/panel\/pn2$/.test(deletes[0]));
         // Refused (plain http): the server's words, and nothing more is asked.
-        window.fetch = async (input, init = {}) => {
-          const url = String(typeof input === 'string' ? input : input.url);
-          if (/\/browser\/panel$/.test(url)) return new Response(JSON.stringify({ error: 'The sign-in panel opens only over an encrypted connection: made-up words.' }), { status: 403, headers: { 'content-type': 'application/json' } });
-          return realFetch(input, init);
-        };
+        scenarioReply('POST ' + panel, { error: 'The sign-in panel opens only over an encrypted connection: made-up words.' }, 403);
         await bpOpen('a1');
         ok('refused: the reason is shown', document.getElementById('bpState').textContent.includes('encrypted connection') && bpDlg.classList.contains('bp-done'));
         bpClose();
         ok('closed', !bpDlg.open);
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         delete window.__override['/v1/agents/a1/browser'];
         a1.browser = was.a1; tax.browser = was.tax;
         if (bpDlg.open) bpClose();
@@ -499,15 +508,12 @@
       }
     },
     browserPanelClosedWhileOpening: async () => {
-      const realFetch = window.fetch, deletes = [];
+      const realFetch = window.__reply, deletes = [];
       let reply, streams = 0;
-      window.fetch = async (input, init = {}) => {
-        const url = String(input), method = (init.method || 'GET').toUpperCase();
-        if (method === 'POST' && /\/browser\/panel$/.test(url)) return new Promise((done) => { reply = done; });
-        if (/\/browser\/panel\/[^/]+\/stream$/.test(url)) { streams++; return new Response(null, { status: 503 }); }
-        if (method === 'DELETE' && /\/browser\/panel\//.test(url)) { deletes.push(url); return new Response(null, { status: 204 }); }
-        return realFetch(input, init);
-      };
+      const panel = '/v1/agents/a1/browser/panel', session = panel + '/late-panel';
+      window.__intercept('POST ' + panel, () => window.__heldReply(done => { reply = done; }));
+      window.__intercept('GET ' + session + '/stream', () => { streams++; return new Response(null, { status: 503 }); });
+      scenarioReply('DELETE ' + session, () => { deletes.push(session); return null; }, 204);
       try {
         const opening = bpOpen('a1');
         await until(() => reply);
@@ -518,23 +524,19 @@
         eq('a closed panel never starts a hidden stream', streams, 0);
         eq('the late panel is released', deletes, ['/v1/agents/a1/browser/panel/late-panel']);
         ok('nothing reopens', !bpDlg.open && !bp.panel);
-      } finally { bpClose(); window.fetch = realFetch; }
+      } finally { bpClose(); window.__reply = realFetch; }
     },
     browserPanelCleanupStaysSilent: async () => {
-      const realFetch = window.fetch, realShowLogin = showLogin, realAskFactor = askSecondFactor;
+      const realFetch = window.__reply, realShowLogin = showLogin, realAskFactor = askSecondFactor;
       let cleanup, logins = 0, factors = 0, hold = true;
       showLogin = () => { logins++; };
       askSecondFactor = async () => { factors++; throw new Error('cleanup must not ask'); };
-      window.fetch = async (input, init = {}) => {
-        const url = String(input), method = (init.method || 'GET').toUpperCase();
-        if (method === 'POST' && /\/browser\/panel$/.test(url)) return new Response(JSON.stringify({ panel: 'cleanup-panel' }), { status: 201 });
-        if (/\/browser\/panel\/[^/]+\/stream$/.test(url)) return new Response(new ReadableStream({ start(c) { init.signal.addEventListener('abort', () => c.close(), { once: true }); } }));
-        if (method === 'DELETE' && /\/browser\/panel\//.test(url)) {
-          if (!hold) return new Response(null, { status: 204 });
-          return new Promise((reply) => { cleanup = reply; });
-        }
-        return realFetch(input, init);
-      };
+      const panel = '/v1/agents/a1/browser/panel', session = panel + '/cleanup-panel';
+      scenarioReply('POST ' + panel, { panel: 'cleanup-panel' }, 201);
+      window.__intercept('GET ' + session + '/stream', (_input, init) => {
+        return new Response(window.__fixtureStream({ start(c) { init.signal.addEventListener('abort', () => c.close(), { once: true }); } }, undefined, { held: true }));
+      });
+      window.__intercept('DELETE ' + session, () => hold ? window.__heldReply(reply => { cleanup = reply; }) : new Response(null, { status: 204 }));
       try {
         for (const body of [{ error: 'auth required' }, { error: 'second factor required', secondFactor: 'step-up' }]) {
           cleanup = null;
@@ -552,22 +554,19 @@
           ok('the new panel stays open', bpDlg.open && !bp.ended);
           hold = false; bpClose(); hold = true;
         }
-      } finally { hold = false; bpClose(); window.fetch = realFetch; showLogin = realShowLogin; askSecondFactor = realAskFactor; }
+      } finally { hold = false; bpClose(); window.__reply = realFetch; showLogin = realShowLogin; askSecondFactor = realAskFactor; }
     },
     browserPanelEndsWithSession: async () => {
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       const was = { away: pagePersonAway, cleared: pageCleared, out: pageSignedOut, enrol: window.__sfEnrolShown };
       let signal, streams = 0;
-      window.fetch = async (input, init = {}) => {
-        const url = String(input), method = (init.method || 'GET').toUpperCase();
-        if (method === 'POST' && /\/browser\/panel$/.test(url)) return new Response(JSON.stringify({ panel: 'session-panel' }), { status: 201 });
-        if (/\/browser\/panel\/[^/]+\/stream$/.test(url)) {
-          streams++; signal = init.signal;
-          return new Response(new ReadableStream({ start(c) { signal.addEventListener('abort', () => c.close(), { once: true }); } }));
-        }
-        if (method === 'DELETE' && /\/browser\/panel\//.test(url)) return new Response(null, { status: 204 });
-        return realFetch(input, init);
-      };
+      const panel = '/v1/agents/a1/browser/panel', session = panel + '/session-panel';
+      scenarioReply('POST ' + panel, { panel: 'session-panel' }, 201);
+      window.__intercept('GET ' + session + '/stream', (_input, init) => {
+        streams++; signal = init.signal;
+        return new Response(window.__fixtureStream({ start(c) { init.signal.addEventListener('abort', () => c.close(), { once: true }); } }, undefined, { held: true }));
+      });
+      scenarioReply('DELETE ' + session, null, 204);
       try {
         await bpOpen('a1'); await until(() => streams === 1);
         const oldGen = bp.turn;
@@ -583,21 +582,21 @@
         await bpOpen('a1');
         ok('a new panel hides typing again', !$('bpType').classList.contains('shown') && $('bpShow').getAttribute('aria-pressed') === 'false');
       } finally {
-        bpClose(); window.fetch = realFetch;
+        bpClose(); window.__reply = realFetch;
         pagePersonAway = was.away; pageCleared = was.cleared; pageSignedOut = was.out; window.__sfEnrolShown = was.enrol;
       }
     },
     browserMetadataFollowsAgent: async () => {
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       let answer, hold = false;
-      window.fetch = async (input, init = {}) => {
+      window.__intercept(['GET /v1/agents/a1/browser', 'GET /v1/agents/a2/browser'], async (input, init = {}) => {
         const url = String(input);
         if (/\/v1\/agents\/a[12]\/browser$/.test(url)) {
-          if (hold && /\/a1\//.test(url)) return new Promise((done) => { answer = done; });
+          if (hold && /\/a1\//.test(url)) return window.__heldReply((done) => { answer = done; });
           return new Response(JSON.stringify({ on: true, running: true, keepsLogins: true, sites: [] }));
         }
         return realFetch(input, init);
-      };
+      });
       try {
         openV2Agent('a1', 'advanced'); await sleep(0);
         hold = true;
@@ -606,18 +605,24 @@
         answer(new Response(JSON.stringify({ on: true, running: true, keepsLogins: true, sites: [{ site: 'first-agent.example.org', at: '2026-11-13' }] })));
         await old;
         ok('the second agent never shows the first agent\'s sites', $('v2BrowserSites').hidden && !$('v2BrowserSites').textContent.includes('first-agent'));
-      } finally { window.fetch = realFetch; v2Close(); }
+      } finally { window.__reply = realFetch; v2Close(); }
     },
     browserKeepLogins: async () => {
-      // HB-0680 part 2: Keep its logins, on only after a warning that names who can steer the
-      // agent; then Forget logins, the sites its panel signed in to, and how big the profile is.
-      let a1 = v2Find('a1');
-      const was = { browser: a1.browser, keeps: a1.keepsLogins };
+      const list = await (await fetch('/v1/agents')).json();
+      const browser = { on: true, running: true, keepsLogins: false, sites: [] };
+      const saved = keep => {
+        browser.keepsLogins = keep;
+        window.__override['/v1/agents'] = list.map(a => a.id === 'a1' ? { ...a, browser: true, keepsLogins: keep } : a);
+        return { keepsLogins: keep, done: true, message: keep ? 'Keeping new logins.' : 'Forgotten.' };
+      };
+      scenarioReply('PUT /v1/agents/a1/browser/logins', body => saved(body.keep));
+      scenarioReply('DELETE /v1/agents/a1/browser/logins', () => { browser.sites = []; browser.profileMB = 0; return saved(true); });
       const steer = ['Sam (Telegram)', 'everyone in its Telegram group'];
       const change = (sel, v) => { sel.value = v; sel.dispatchEvent(new Event('change', { bubbles: true })); };
-      window.__override['/v1/agents/a1/browser'] = { on: true, running: true, chromium: '156.0.0.0', keepsLogins: false, sites: [], steeredBy: steer };
+      Object.assign(browser, { chromium: '156.0.0.0', steeredBy: steer });
+      window.__override['/v1/agents/a1/browser'] = browser;
       try {
-        a1.browser = true; a1.keepsLogins = undefined;
+        saved(false); await refresh(false);
         openV2Agent('a1', 'advanced');
         const sel = await until(() => document.getElementById('v2BrowserKeep'));
         ok('off to start, and no Forget', sel.value === 'off' && !document.getElementById('v2BrowserForget'));
@@ -631,13 +636,11 @@
         ok('and says what it means', /act as you/.test(warn) && /never your email, bank or password manager/.test(warn) && /not in backups or downloads/.test(warn) && /starts again, empty/.test(warn));
         ok('cancelled: back to off, nothing sent', sel.value === 'off' && calls('PUT', /\/browser\/logins$/).length === 0);
         window.__confirmAnswer = true;
+        browser.profileMB = 31;
+        browser.sites = [{ site: 'accounts.example.org', at: '2026-11-13T10:00:00Z' }, { site: 'shop.example.net', at: '2026-11-12T09:00:00Z' }];
         change(sel, 'on');
         const put = await until(() => calls('PUT', /\/v1\/agents\/a1\/browser\/logins$/)[0]);
         eq('switched on', put.body, { keep: true });
-        // Keeping: the switch on, Forget beside it, the sites and the size.
-        a1 = v2Find('a1'); a1.browser = true; a1.keepsLogins = true;
-        window.__override['/v1/agents/a1/browser'] = { on: true, running: true, keepsLogins: true, profileMB: 31, sites: [{ site: 'accounts.example.org', at: '2026-11-13T10:00:00Z' }, { site: 'shop.example.net', at: '2026-11-12T09:00:00Z' }], steeredBy: steer };
-        openV2Agent('a1', 'advanced');
         const forget = await until(() => document.getElementById('v2BrowserForget'));
         const sites = await until(() => !document.getElementById('v2BrowserSites').hidden && document.getElementById('v2BrowserSites'));
         ok('the sites, newest first: ' + sites.textContent, /accounts\.example\.org.*shop\.example\.net/.test(sites.textContent));
@@ -648,9 +651,9 @@
         forget.click();
         const del = await until(() => calls('DELETE', /\/v1\/agents\/a1\/browser\/logins$/)[0]);
         ok('Forget asks first, then forgets', !!del && /signed in nowhere/.test(window.__confirms[0] || ''));
+        await until(() => $('v2BrowserSites').hidden && !$('v2BrowserState').textContent.includes('31 MB'));
+        eq('the forgotten sites disappear while Keep logins stays on', [$('v2BrowserSites').textContent, $('v2BrowserKeep').value], ['', 'on']);
         // Switched off: asked too.
-        a1 = v2Find('a1'); a1.browser = true; a1.keepsLogins = true;
-        openV2Agent('a1', 'advanced');
         window.__confirms = [];
         change(await until(() => document.getElementById('v2BrowserKeep')), 'off');
         const off = await until(() => calls('PUT', /\/v1\/agents\/a1\/browser\/logins$/).find((c) => c.body?.keep === false));
@@ -658,11 +661,12 @@
       } finally {
         delete window.__override['/v1/agents/a1/browser'];
         window.__confirmAnswer = true;
-        a1 = v2Find('a1'); a1.browser = was.browser; a1.keepsLogins = was.keeps;
-        v2Close();
+        delete window.__override['/v1/agents'];
+        v2Close(); await refresh(false);
       }
     },
     groupArrows: async () => {
+      scenarioReply('POST /v1/groups/move', () => ({ ok: true, moved: window.__movedResult }));
       const family = byText('#v2groups .v2ghead', 'Family');
       ok('Family header', !!family);
       family.querySelector('button[aria-label="Move group down"]').click();
@@ -687,6 +691,8 @@
     wakeAndSleep: async () => {
       const list = await (await fetch('/v1/agents')).json();
       const tax = list.find((a) => a.name === 'Tax Filing');
+      scenarioReply('POST /v1/agents/' + tax.id + '/wake', { ...tax, state: 'RUNNING' });
+      scenarioReply('POST /v1/agents/a1/hibernate', { ...list.find(a => a.id === 'a1'), state: 'STOPPED', hibernatedAt: new Date().toISOString() });
       window.__override['/v1/agents'] = list.map((a) => a.id === tax.id ? { ...a, hibernatedAt: new Date().toISOString() } : a);
       await refresh(false);
       openV2Agent(tax.id);
@@ -752,17 +758,17 @@
       // held open here so the check runs while the server is still "saving".
       const list = await (await fetch('/v1/agents')).json();
       const hw = list.find((a) => a.id === 'a1');
-      let release; const held = new Promise((r) => { release = r; });
-      const realFetch = window.fetch;
-      window.fetch = async (input, init = {}) => {
+      let release; const held = window.__heldReply((r) => { release = r; });
+      const realFetch = window.__reply;
+      window.__intercept('POST /v1/agents/a1/archive', async (input, init = {}) => {
         const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
         if ((init.method || '').toUpperCase() === 'POST' && path === '/v1/agents/a1/archive') {
-          window.__calls.push({ method: 'POST', path, body: JSON.parse(init.body) });
+
           await held;
           return new Response(JSON.stringify({ ...hw, state: 'ARCHIVED' }), { status: 200, headers: { 'content-type': 'application/json' } });
         }
         return realFetch(input, init);
-      };
+      });
       try {
         archiveAgent('a1', hw.name, 'RUNNING');
         await until(() => archiveDlg.open);
@@ -787,7 +793,7 @@
         await until(() => document.getElementById('toastBox').textContent.includes('archived — its bot is back in the pool'));
         await until(() => !tile(hw.name) || !tile(hw.name).classList.contains('v2st-working'));
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         delete window.__override['/v1/agents'];
         await refresh(false);
       }
@@ -832,7 +838,7 @@
       const pending = 'Saved, but the running agent has not applied it. Rebuild it to apply the change.';
       try {
         openV2Agent('a1', 'schedule');
-        await until(() => $('cronTriggers').isConnected && cronAgentId === 'a1');
+        await until(() => $('cronTriggers').isConnected && scheduleSession?.id === 'a1');
         for (const on of [true, false]) {
           window.__answer = { 'PATCH /v1/agents/a1': [{ body: { cronTriggers: on, cronTriggersPending: pending } }] };
           await saveCronTriggers(on);
@@ -845,7 +851,7 @@
       } finally { window.__answer = {}; v2Close(); }
     },
     scheduleTriggerFailureStaysOnItsView: async () => {
-      const fetchWas = window.fetch;
+      const fetchWas = window.__reply;
       let release;
       const original = agents.map((a) => [a.id, a.cronTriggers]);
       try {
@@ -853,10 +859,10 @@
           agents.find((a) => a.id === 'a1').cronTriggers = true;
           openV2Agent('a1', 'schedule');
           await sleep(50);
-          window.fetch = async (input, init = {}) => {
-            if (String(input) === '/v1/agents/a1' && init.method === 'PATCH') return new Promise((r) => { release = () => r(new Response(JSON.stringify({ error: 'Fixture apply refused' }), { status: 409 })); });
+          window.__intercept('PATCH /v1/agents/a1', async (input, init = {}) => {
+            if (String(input) === '/v1/agents/a1' && init.method === 'PATCH') return window.__heldReply((r) => { release = () => r(new Response(JSON.stringify({ error: 'Fixture apply refused' }), { status: 409 })); });
             return fetchWas(input, init);
-          };
+          });
           $('cronTriggers').checked = false;
           const saving = saveCronTriggers(false);
           await until(() => !!release);
@@ -868,18 +874,19 @@
           eq('reopened permission starts off', $('cronTriggers').checked, false);
           release(); await saving;
           eq('the earlier refusal does not change this view', $('cronTriggers').checked, false);
-          window.fetch = fetchWas; release = undefined; v2Close();
+          window.__reply = fetchWas; release = undefined; v2Close();
         }
       } finally {
-        release?.(); window.fetch = fetchWas; v2Close();
+        release?.(); window.__reply = fetchWas; v2Close();
         for (const [id, value] of original) agents.find((a) => a.id === id).cronTriggers = value;
       }
     },
     scheduleEdit: async () => {
+      scenarioReply('PATCH /v1/agents/a1/crons/c1', { ok: true, edited: true });
       // A task that posts to a member's chat, not the owner's: the edit must not move it.
-      window.__crons = [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', scheduleTz: 'America/Toronto', message: 'Good morning', enabled: false, announce: true, sessionTarget: 'isolated', payloadKind: 'message' }];
+      window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', scheduleTz: 'America/Toronto', message: 'Good morning', enabled: false, announce: true, sessionTarget: 'isolated', payloadKind: 'message' }] };
       openV2Agent('a1', 'schedule');
-      await until(() => cronCache.some((c) => c.id === 'c1'));
+      await until(() => scheduleSession?.tasks.some((c) => c.id === 'c1'));
       editCronJob('c1');
       eq('the form carries the task', [document.getElementById('cronName').value, document.getElementById('cronExpr').value, document.getElementById('cronMsg').value], ['Morning brief', '0 8 * * *', 'Good morning']);
       ok('the button says Save changes', document.getElementById('cronAddBtn').textContent === 'Save changes');
@@ -894,15 +901,16 @@
       const after = window.__calls.slice(mark);
       ok('nothing is re-created or deleted (that moved its results to the owner\'s chat)',
         !after.some((c) => (c.method === 'POST' && /\/crons$/.test(c.path)) || c.method === 'DELETE'));
-      v2Close(); window.__crons = [];
+      v2Close(); delete window.__override['/v1/agents/a1/crons'];
     },
     scheduleEditClearZone: async () => {
+      scenarioReply('PATCH /v1/agents/a1/crons/c9', { ok: true, edited: true });
       // Emptying the Timezone box of a zoned task sends a zone: the viewer's
       // ("yours if blank"), or none. It sent nothing and the old zone stayed (HB-0366).
-      window.__crons = [{ id: 'c9', name: 'Morning brief', scheduleExpr: '0 8 * * *', scheduleTz: 'Pacific/Chatham', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' }];
+      window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c9', name: 'Morning brief', scheduleExpr: '0 8 * * *', scheduleTz: 'Pacific/Chatham', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' }] };
       try {
         openV2Agent('a1', 'schedule');
-        await until(() => cronCache.some((c) => c.id === 'c9'));
+        await until(() => scheduleSession?.tasks.some((c) => c.id === 'c9'));
         editCronJob('c9');
         eq('the form carries the zone', document.getElementById('cronTz').value, 'Pacific/Chatham');
         const mark = window.__calls.length;
@@ -913,112 +921,507 @@
         try { mine = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { mine = ''; }
         eq('the cleared zone is sent', patched.body, { tz: mine });
         await until(() => document.getElementById('cronAddBtn').textContent === 'Add task');
-      } finally { cancelCronEdit(); v2Close(); window.__crons = []; }
+      } finally { cancelCronEdit(); v2Close(); delete window.__override['/v1/agents/a1/crons']; }
     },
     scheduleSaveThenSwitch: async () => {
+      scenarioReply('PATCH /v1/agents/a1/crons/c1', { ok: true, edited: true });
       // A save still waiting when another agent's Schedule tab is opened and one of its tasks
       // is being edited: the save goes to the first agent, and the second edit is left alone (#69).
-      const fetchWas = window.fetch;
+      const fetchWas = window.__reply;
       let release;
-      const gate = new Promise((r) => { release = r; });
-      window.fetch = async (input, init = {}) => {
-        if ((init.method || '').toUpperCase() === 'PATCH' && /\/crons\//.test(String(input))) await gate;
+      const gate = window.__heldReply((r) => { release = r; });
+      window.__intercept('PATCH /v1/agents/a1/crons/c1', async (input, init = {}) => {
+        await gate;
         return fetchWas(input, init);
-      };
+      });
       try {
-        window.__crons = [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' }];
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' }] };
         openV2Agent('a1', 'schedule');
-        await until(() => cronAgentId === 'a1' && cronCache.some((c) => c.id === 'c1'));
+        await until(() => scheduleSession?.id === 'a1' && scheduleSession.tasks.some((c) => c.id === 'c1'));
         editCronJob('c1');
         const mark = window.__calls.length;
         document.getElementById('cronName').value = 'Morning brief 2';
-        document.getElementById('cronAddBtn').click();
+        const saving = addCronJob();
         await until(() => document.getElementById('cronAddBtn').disabled); // the save is waiting on its PATCH
         v2Close();
-        window.__crons = [{ id: 'c2', name: 'Practice reminder', scheduleExpr: '0 17 * * 2', message: 'Pack the cleats', enabled: true, payloadKind: 'agentTurn' }];
+        window.__override['/v1/agents/a2/crons'] = { crons: [{ id: 'c2', name: 'Practice reminder', scheduleExpr: '0 17 * * 2', message: 'Pack the cleats', enabled: true, payloadKind: 'agentTurn' }] };
         openV2Agent('a2', 'schedule');
-        await until(() => cronAgentId === 'a2' && cronCache.some((c) => c.id === 'c2'));
+        await until(() => scheduleSession?.id === 'a2' && scheduleSession.tasks.some((c) => c.id === 'c2'));
         editCronJob('c2');
         document.getElementById('cronName').value = 'Practice reminder, Thursdays';
         // B's form is its own: its Save is on while A's waits, and A's answer leaves it so (HB-1484).
         ok("the second agent's Save is on while the first one's save waits", !document.getElementById('cronAddBtn').disabled);
         $('toastBox').textContent = '';
         release();
-        await until(() => window.__calls.slice(mark).some((c) => c.method === 'PATCH') && $('toastBox').textContent === 'Task saved');
-        await sleep(100);
+        await saving;
+        eq('the disposed save stays quiet', $('toastBox').textContent, '');
         ok("and still on once the first one's save ended", !document.getElementById('cronAddBtn').disabled);
         const after = window.__calls.slice(mark);
         eq('the save went to the first agent', after.filter((c) => c.method === 'PATCH').map((c) => c.path), ['/v1/agents/a1/crons/c1']);
         ok('nothing is deleted or added on the second agent', !after.some((c) => c.method === 'DELETE' || c.method === 'POST'));
-        eq('the second agent\'s edit is still open', [cronEditingId, document.getElementById('cronAddBtn').textContent], ['c2', 'Save changes']);
+        eq('the second agent\'s edit is still open', [scheduleSession.editingId, document.getElementById('cronAddBtn').textContent], ['c2', 'Save changes']);
         eq('what was typed for it is kept', document.getElementById('cronName').value, 'Practice reminder, Thursdays');
       } finally {
         release();
-        window.fetch = fetchWas;
-        cancelCronEdit(); v2Close(); window.__crons = [];
+        window.__reply = fetchWas;
+        cancelCronEdit(); v2Close(); delete window.__override['/v1/agents/a1/crons'];
       }
     },
     scheduleSaveKeepsNewTyping: async () => {
-      const fetchWas = window.fetch;
+      scenarioReply('PATCH /v1/agents/a1/crons/c1', { ok: true, edited: true });
+      const fetchWas = window.__reply;
       let release;
-      const gate = new Promise((r) => { release = r; });
+      const gate = window.__heldReply((r) => { release = r; });
       const job = { id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' };
       try {
-        window.__crons = [job];
+        window.__override['/v1/agents/a1/crons'] = { crons: [job] };
         openV2Agent('a1', 'schedule');
-        await until(() => cronCache.some((c) => c.id === 'c1'));
+        await until(() => scheduleSession?.tasks.some((c) => c.id === 'c1'));
         editCronJob('c1');
-        window.fetch = async (input, init = {}) => {
-          if (init.method === 'PATCH' && String(input).endsWith('/crons/c1')) await gate;
+        window.__intercept('PATCH /v1/agents/a1/crons/c1', async (input, init = {}) => {
+          await gate;
           return fetchWas(input, init);
-        };
+        });
         $('cronName').value = 'Morning brief revised';
         const saving = addCronJob();
         await until(() => $('cronAddBtn').disabled);
         $('cronName').value = job.name; // a reversion after Save must differ from the newly saved value
         $('cronMsg').value = 'Also include tomorrow';
-        window.__crons = [{ ...job, name: 'Morning brief revised' }];
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ ...job, name: 'Morning brief revised' }] };
         release(); await saving;
-        eq('typing after Save remains', [cronEditingId, $('cronName').value, $('cronMsg').value], ['c1', job.name, 'Also include tomorrow']);
+        eq('typing after Save remains', [scheduleSession.editingId, $('cronName').value, $('cronMsg').value], ['c1', job.name, 'Also include tomorrow']);
         const mark = window.__calls.length;
         await addCronJob();
         eq('the next save includes the reversion to the old name', window.__calls.slice(mark).find((c) => c.method === 'PATCH').body, { name: job.name, message: 'Also include tomorrow' });
-      } finally { release(); window.fetch = fetchWas; cancelCronEdit(); clearCronForm(); v2Close(); window.__crons = []; }
+      } finally { release(); window.__reply = fetchWas; cancelCronEdit(); v2Close(); delete window.__override['/v1/agents/a1/crons']; }
     },
-    scheduleReadLatestWins: async () => {
-      const fetchWas = window.fetch;
+    sheetSchedulePollKeepsPersonality: async () => {
+      const a = v2Find('a1'), state = a.state;
+      scenarioReply('GET /v1/agents/a1/crons', { crons: [] });
+      scenarioReply('GET /v1/runtime/images', { tags: [], unpinned: [] });
+      scenarioReply('GET /v1/agents/a1/members', []);
+      scenarioReply('GET /v1/agents/a1/web-chat/people', { people: [] });
+      scenarioReply('GET /v1/agents/a1/known-people', []);
+      scenarioReply('GET /v1/agents/a1/snapshots', []);
+      scenarioReply('GET /v1/agents/a1/files/SOUL.md', { content: 'Stored file' });
+      try {
+        a.state = 'RUNNING';
+        openV2Agent(a.id, 'personality');
+        $('editDesc').value = 'Unfinished description';
+        $('editDesc').dispatchEvent(new Event('input', { bubbles: true }));
+        $('v2tab-schedule').click();
+        a.state = 'STOPPED';
+        v2RefreshSheet();
+        ok('Schedule now shows the stopped state', !$('cronBody'));
+        $('v2tab-personality').click();
+        eq('the parked description survived', $('editDesc').value, 'Unfinished description');
+      } finally { a.state = state; v2Close(); }
+    },
+    sheetSchedulePollKeepsEachField: async () => {
+      const a = v2Find('a1'), state = a.state;
+      scenarioReply('GET /v1/agents/a1/crons', { crons: [], noteReach: true });
+      try {
+        for (const [id, value] of [['cronName', 'Evening reminder'], ['cronMsg', 'Pack the bag'],
+          ['cronMode', 'every'], ['cronExpr', '0 8 * * *'], ['cronEvery', '15'], ['cronTz', 'America/Toronto'], ['cronNote', true]]) {
+          a.state = 'RUNNING';
+          openV2Agent(a.id, 'schedule');
+          await until(() => $('cronList').textContent.includes('No scheduled tasks'));
+          const field = $(id), property = id === 'cronNote' ? 'checked' : 'value';
+          if (id === 'cronEvery') { $('cronMode').value = 'every'; cronModeChanged(); }
+          field.focus();
+          field[property] = value;
+          field.dispatchEvent(new Event('change', { bubbles: true }));
+          if (id === 'cronEvery') { $('cronMode').value = 'cron'; cronModeChanged(); }
+          $('v2tab-schedule').focus();
+          a.state = 'STOPPED';
+          v2RefreshSheet();
+          eq(id + ' as the only edit survives the poll', $(id)?.[property], value);
+          v2Close();
+        }
+      } finally { a.state = state; v2Close(); }
+    },
+    sheetScheduleReselectDuringAdd: async () => {
+      const path = '/v1/agents/a1/crons', h = auditHold();
+      scenarioReply('GET ' + path, { crons: [] });
+      scenarioReply('POST ' + path, { created: true, id: 'c1' }, 201);
+      try {
+        openV2Agent('a1', 'schedule');
+        $('cronName').value = 'Morning brief'; $('cronMsg').value = 'Good morning'; $('cronExpr').value = '0 8 * * *';
+        h.once(path, 'POST');
+        $('cronAddBtn').click();
+        await until(() => h.held.length === 1);
+        $('v2tab-schedule').click();
+        ok('Add stays disabled after reselecting Schedule', $('cronAddBtn').disabled);
+        $('cronAddBtn').click();
+        await h.free();
+        await until(() => !$('cronAddBtn').disabled);
+        eq('one task was submitted', calls('POST', path).length, 1);
+      } finally { await h.free(); v2Close(); }
+    },
+    sheetScheduleAbortDuringUnauthorizedBody: async () => {
+      const real = window.__reply;
+      for (const id of ['a1', 'a2']) scenarioReply('GET /v1/agents/' + id + '/crons', { crons: [] });
       let release;
       try {
-        window.__crons = [];
+        for (const leave of ['switch', 'Escape', 'backdrop']) {
+          openV2Agent('a1', 'schedule');
+          await until(() => $('cronList').textContent.includes('No scheduled tasks'));
+          // A pending body read stops Chrome's virtual time. Wait on the read itself, never a timer.
+          let onPull, signal, response;
+          const pulled = new Promise(resolve => { onPull = resolve; });
+          window.__intercept('GET /v1/agents/a1/crons', (input, init) => {
+            signal = init.signal;
+            const body = window.__fixtureStream({
+              start(controller) { release = () => controller.close(); },
+              pull() { onPull(response.bodyUsed); return new Promise(() => {}); },
+            }, { highWaterMark: 0 }, { held: true });
+            response = new Response(body, { status: 401 });
+            return response;
+          });
+          const reading = loadCrons();
+          ok('api started consuming the 401 body before cancellation', await pulled);
+          window.__reply = real;
+          const mark = window.__calls.length;
+          if (leave === 'switch') openV2Agent('a2', 'schedule');
+          if (leave === 'Escape' && v2AgentDlg.dispatchEvent(new Event('cancel', { cancelable: true }))) v2AgentDlg.close();
+          if (leave === 'backdrop') v2AgentDlg.dispatchEvent(new MouseEvent('click', { clientX: -1, clientY: -1 }));
+          // Deliver the unauthorized answer in the dismissal task, before the native close event.
+          release(); release = null;
+          ok(leave + ' aborted the fetch synchronously', signal.aborted);
+          await reading;
+          if (leave === 'switch') await until(() => $('cronList')?.textContent.includes('No scheduled tasks'));
+          eq(leave + ' leaves the expected dialogs open', [...document.querySelectorAll('dialog[open]')].map(d => d.id),
+            leave === 'switch' ? ['v2AgentDlg'] : []);
+          eq(leave + ' sends only the new opening’s read', window.__calls.slice(mark).map(c => [c.method, c.path]),
+            leave === 'switch' ? [['GET', '/v1/agents/a2/crons']] : []);
+          v2Close();
+        }
+      } finally { release?.(); window.__reply = real; v2Close(); }
+    },
+    sheetScheduleTriggerUsesPatchAnswer: async () => {
+      const a = v2Find('a1'), original = a.cronTriggers, h = auditHold();
+      scenarioReply('GET /v1/agents/a1/crons', { crons: [] });
+      scenarioReply('PATCH /v1/agents/a1', { cronTriggers: true });
+      const snapshot = agents.map(row => row.id === a.id ? { ...row, cronTriggers: false } : { ...row });
+      scenarioReply('GET /v1/agents', snapshot);
+      try {
+        a.cronTriggers = false;
+        openV2Agent(a.id, 'schedule');
+        await until(() => $('cronList').textContent.includes('No scheduled tasks'));
+        h.once('/v1/agents');
+        const polling = refresh(false);
+        await until(() => h.held.length);
+        const mark = window.__calls.length;
+        await saveCronTriggers(true);
+        // The server keeps it enabled when the person next asks to turn it off.
+        $('cronTriggers').click();
+        await until(() => calls('PATCH', '/v1/agents/a1').length === 2 && !scheduleSession.pending.has('triggers'));
+        eq('the checkbox takes the PATCH answer', $('cronTriggers').checked, true);
+        ok('the confirmation describes the returned setting', $('toastBox').textContent.includes('tasks allowed'));
+        eq('the two PATCHes sent the choices', calls('PATCH', '/v1/agents/a1').map(c => c.body.cronTriggers), [true, false]);
+        eq('neither save started another poll', window.__calls.slice(mark).filter(c => c.path === '/v1/agents'), []);
+        v2Close();
+        await h.free(); await polling;
+        openV2Agent(a.id, 'schedule');
+        ok('the old poll kept the confirmed setting for a fresh form', $('cronTriggers').checked);
+        v2Close();
+        await refresh(false);
+        openV2Agent(a.id, 'schedule');
+        eq('a later poll can report a subsequent change', $('cronTriggers').checked, false);
+      } finally { await h.free(); v2Find(a.id).cronTriggers = original; v2Close(); }
+    },
+    sheetScheduleNoteDuringRefresh: async () => {
+      const path = '/v1/agents/a1/crons', job = { id: 'c1', name: 'Reminder', enabled: true };
+      const real = window.__reply, h = auditHold(), box = () => document.querySelector('#cronList .cron-note input');
+      let on = true, release;
+      scenarioReply('GET ' + path, () => ({ crons: [job], notes: on ? [job.id] : [], noteReach: true }));
+      scenarioReply('PATCH ' + path + '/c1', body => ({ notify: body.notify }));
+      try {
+        openV2Agent('a1', 'schedule');
+        const old = await until(box);
+        window.__intercept('PATCH ' + path + '/c1', async (input, init) => {
+          const answer = await real(input, init);
+          on = JSON.parse(init.body).notify;
+          return window.__heldReply(resolve => { release = () => resolve(answer); });
+        });
+        old.click();
+        await until(() => release);
+        byText('#cronBody button', 'Refresh').click();
+        await until(() => box() && box() !== old);
+        eq('the redrawn row shows the pending change', [box().checked, box().disabled], [false, true]);
+        box().click();
+        eq('the unavailable control stays off', box().checked, false);
+        // Even a list snapshot taken before the write cannot undo the pending choice.
+        window.__answer['GET ' + path] = [{ body: { crons: [job], notes: [job.id], noteReach: true } }];
+        await loadCrons();
+        eq('an older list snapshot still shows the pending choice', [box().checked, box().disabled], [false, true]);
+        release();
+        await until(() => !box().disabled);
+        eq('the live control agrees with the saved value', box().checked, false);
+        eq('one notification change was sent', calls('PATCH', path + '/c1').map(c => c.body), [{ notify: false }]);
+        window.__reply = real;
+        box().click();
+        await until(() => !box().disabled && box().checked);
+        eq('the replacement checkbox can now save again', calls('PATCH', path + '/c1').map(c => c.body), [{ notify: false }, { notify: true }]);
+
+        // Refresh captured the old checked value. This time the save finishes before it draws.
+        window.__answer['GET ' + path] = [{ body: { crons: [job], notes: [job.id], noteReach: true } }];
+        h.once(path);
+        const refreshing = loadCrons();
+        await until(() => h.held.length);
+        box().click();
+        await until(() => !box().disabled && !box().checked);
+        await h.free(); await refreshing;
+        eq('the old list keeps the confirmed choice', [box().checked, box().disabled], [false, false]);
+        on = true;
+        await loadCrons();
+        eq('a later list can change the choice again', box().checked, true);
+      } finally { release?.(); await h.free(); window.__reply = real; v2Close(); }
+    },
+    sheetScheduleRestoredEditWaitsForList: async () => {
+      const path = '/v1/agents/a1/crons', h = auditHold();
+      const job = { id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning' };
+      scenarioReply('GET ' + path, { crons: [job] });
+      scenarioReply('PATCH ' + path + '/c1', { ok: true, edited: true });
+      scenarioReply('GET /v1/agents/a1/fs', { path: '', entries: [] });
+      try {
+        openV2Agent('a1', 'schedule');
+        await until(() => byText('#cronList button', 'Edit'));
+        byText('#cronList button', 'Edit').click();
+        $('cronMsg').value = 'Revised message';
+        $('v2tab-files').click();
+        h.once(path);
+        window.__answer['GET ' + path] = [{ status: 503, body: { error: 'List unavailable' } }];
+        $('v2tab-schedule').click();
+        await until(() => h.held.length);
+        const mark = window.__calls.length;
+        const press = async () => { $('cronAddBtn').click(); await Promise.resolve(); };
+        await press();
+        ok('no missing-task advice during the read', !/no longer|cancel.*add/i.test($('cronErr').textContent));
+        await h.free();
+        await until(() => $('cronErr').textContent.includes('unavailable'));
+        await press();
+        eq('Save keeps the failed list’s visible explanation', [!!$('cronErr').offsetHeight, $('cronErr').innerText], [true, 'List unavailable']);
+        eq('the edit remains intact', [$('cronMsg').value, $('cronAddBtn').textContent], ['Revised message', 'Save changes']);
+        scenarioReply('GET ' + path, { crons: [] });
+        await loadCrons(); await press();
+        ok('a successful empty list can report the task missing', /no longer/.test($('cronErr').textContent));
+        eq('no write was sent', window.__calls.slice(mark).filter(c => c.method !== 'GET'), []);
+        scenarioReply('GET ' + path, { crons: [job] });
+        await loadCrons(); await press();
+        await until(() => $('cronAddBtn').textContent === 'Add task');
+        eq('the recovered list lets the original edit save', calls('PATCH', path + '/c1').map(c => c.body), [{ message: 'Revised message' }]);
+      } finally { await h.free(); v2Close(); }
+    },
+    sheetScheduleCancelLeavesNoDraft: async () => {
+      const job = { id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning' };
+      scenarioReply('GET /v1/agents/a1/crons', { crons: [job] });
+      scenarioReply('GET /v1/agents/a2/crons', { crons: [] });
+      try {
+        openV2Agent('a1', 'schedule');
+        (await until(() => byText('#cronList button', 'Edit'))).click();
+        byText('#cronEditNote button', 'cancel').click();
+        window.__confirmAnswer = false;
+        await v2SwitchAgent('a2');
+        eq('switching after Cancel needs no discard', [v2AgentId, window.__confirms], ['a2', []]);
+      } finally { window.__confirmAnswer = true; v2Close(); }
+    },
+    sheetScheduleDisposesWork: async () => {
+      const real = window.__reply;
+      const job = { id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning', enabled: true };
+      for (const id of ['a1', 'a2']) scenarioReply('GET /v1/agents/' + id + '/crons', { crons: [job] });
+      scenarioReply('GET /v1/agents/a1/fs', { path: '', entries: [] });
+      scenarioReply('PATCH /v1/agents/a1/crons/c1', { edited: true });
+      let releaseRead, releaseSave, readSignal, saveSignal;
+      try {
+        for (const leave of ['agent', 'panel', 'close', 'native close']) {
+          openV2Agent('a1', 'schedule');
+          await until(() => $('cronList')?.textContent.includes(job.name));
+          const root = $('cronBody'), list = $('cronList');
+          editCronJob(job.id);
+          $('cronMsg').value = 'Submitted';
+          window.__intercept('GET /v1/agents/a1/crons', (input, init) => window.__heldReply(resolve => {
+            readSignal = init.signal;
+            releaseRead = () => resolve(new Response(JSON.stringify({ crons: [{ ...job, name: 'Late answer' }] })));
+          }));
+          window.__intercept('PATCH /v1/agents/a1/crons/c1', (input, init) => window.__heldReply(resolve => {
+            saveSignal = init.signal;
+            releaseSave = () => resolve(real(input, init));
+          }));
+          const reading = loadCrons(), saving = addCronJob();
+          await until(() => releaseRead && releaseSave);
+          window.__reply = real;
+          eq('both requests are live', [readSignal?.aborted, saveSignal?.aborted], [false, false]);
+          if (leave === 'agent') await v2SwitchAgent('a2');
+          if (leave === 'panel') $('v2tab-files').click();
+          if (leave === 'close') $('v2AgentBar').querySelector('.v2sclose').click();
+          if (leave === 'native close') {
+            const closed = new Promise(resolve => v2AgentDlg.addEventListener('close', resolve, { once: true }));
+            v2AgentDlg.close();
+            await closed;
+          }
+          eq(leave + ' immediately aborts both fetches', [readSignal.aborted, saveSignal.aborted], [true, true]);
+          if (leave === 'agent') await until(() => $('cronList')?.textContent.includes(job.name));
+          ok(leave + ' removed the old form', !root.isConnected);
+          const mark = window.__calls.length, toastBefore = $('toastBox').textContent;
+          releaseRead(); releaseSave();
+          await Promise.all([reading, saving]);
+          releaseRead = null; releaseSave = null;
+          ok(leave + ' leaves the old list alone', !list.textContent.includes('Late answer'));
+          eq(leave + ' sends no follow-up', window.__calls.slice(mark), []);
+          eq(leave + ' leaves the toast alone', $('toastBox').textContent, toastBefore);
+          if (leave !== 'agent') openV2Agent('a1', 'schedule');
+          await until(() => $('cronList')?.textContent.includes(job.name));
+          ok(leave + ' has a fresh form', $('cronBody') !== root && !$('cronList').textContent.includes('Late answer'));
+          v2Close();
+        }
+      } finally {
+        releaseRead?.(); releaseSave?.(); window.__reply = real; v2Close();
+      }
+    },
+    sheetScheduleDeleteBeforeUploadReplace: async () => {
+      const h = auditHold(), upload = '/v1/agents/a1/fs/file';
+      scenarioReply('GET /v1/agents/a1/fs', { path: '', entries: [] });
+      scenarioReply('PUT ' + upload, { error: 'Already exists' }, 409);
+      scenarioReply('GET /v1/agents/a2/crons', { crons: [{ id: 'job', name: 'Morning reminder' }] });
+      window.__confirmByHand = true;
+      try {
+        openV2Agent('a1', 'files');
+        await until(() => $('v2UploadNote'));
+        h.once(upload, 'PUT');
+        const uploading = v2UploadFiles('a1', '', [new File(['draft'], 'notes.txt')]);
+        await until(() => h.held.length);
+        openV2Agent('a2', 'schedule');
+        (await until(() => byText('#cronList button', 'Delete'))).click();
+        const questions = () => [...document.querySelectorAll('dialog[role="alertdialog"][open]')];
+        await until(() => questions().some(d => d.textContent.includes('Morning reminder')));
+        const deleteTurn = confirmTurn;
+        await h.free(); await uploading;
+        eq('the disposed upload leaves Delete alone and focused',
+          [confirmTurn === deleteTurn, questions().length, document.activeElement.textContent], [true, 1, 'Delete']);
+        $('confirmNo').click();
+        await deleteTurn;
+        ok('the disposed upload never asks to replace', !questions().length);
+        eq('neither file replacement nor task deletion was sent', window.__calls.filter(c => c.method !== 'GET').map(c => c.url),
+          [upload + '?path=&name=notes.txt']);
+      } finally {
+        await h.free(); v2Close();
+        if ($('confirmDlg').open) $('confirmNo').click();
+        window.__confirmByHand = false;
+      }
+    },
+    sheetScheduleQuestionsEndWithTheirOpening: async () => {
+      const a = v2Find('a1'), state = a.state, path = '/v1/agents/a1/crons/command';
+      const job = { id: 'command', name: 'Weekly check', enabled: true, payloadKind: 'command' };
+      scenarioReply('GET /v1/agents/a1/crons', { crons: [job] });
+      scenarioReply('POST ' + path + '/run', { ok: true });
+      scenarioReply('DELETE ' + path, { ok: true });
+      const question = () => document.querySelector('dialog[role="alertdialog"][open]');
+      const writes = () => window.__calls.filter(c => c.method !== 'GET').map(c => [c.method, c.path]);
+      const openTasks = async () => {
+        a.state = 'RUNNING';
+        openV2Agent(a.id, 'schedule');
+        await until(() => byText('#cronList button', 'Run now'));
+      };
+      window.__confirmByHand = true;
+      try {
+        for (const [action, queued] of [['Delete', 'Run now'], ['Run now', 'Delete']]) {
+          await openTasks();
+          const settled = [], session = scheduleSession, run = session.run.bind(session);
+          session.run = (key, ...args) => run(key, ...args).then(() => { settled.push(key); });
+          const before = writes().length;
+          byText('#cronList button', action).click();
+          const oldQuestion = await until(question);
+          byText('#cronList button', queued).click();
+          await sleep(0);
+          eq('only one question is open', document.querySelectorAll('dialog[role="alertdialog"][open]').length, 1);
+          ok('the second press waits behind the first question', oldQuestion === question() && oldQuestion.textContent.includes(action === 'Delete' ? job.name : 'shell task'));
+          a.state = 'STOPPED';
+          v2RefreshSheet();
+          ok('the stopped panel dismissed its active question', !$('cronBody') && !oldQuestion.open);
+          await until(() => settled.length === 2);
+          eq('both original actions settled on disposal', settled.sort(), ['delete command', 'run']);
+          // Ask again through the real queue: neither the active question nor the queued one can block it.
+          const next = askConfirm('Continue with the next check?');
+          await until(() => question()?.textContent.includes('Continue with the next check?'));
+          $('confirmYes').click();
+          eq('the next question received its own answer', await next, true);
+          eq('the two disposed questions sent nothing', writes().slice(before), []);
+
+          await openTasks();
+          byText('#cronList button', action).click();
+          const dismissed = await until(question);
+          dismissed.dispatchEvent(new MouseEvent('click', { clientX: -1, clientY: -1 }));
+          await until(() => !dismissed.open && !scheduleSession.pending.size);
+          eq('a backdrop tap cancels ' + action, writes().slice(before), []);
+
+          byText('#cronList button', action).click();
+          const active = await until(question);
+          const yes = byText('dialog[role="alertdialog"][open] button', action === 'Delete' ? 'Delete' : 'OK');
+          ok('the active question names the action', active.textContent.includes(action === 'Delete' ? job.name : 'shell task'));
+          yes.click();
+          await until(() => writes().length > before && !scheduleSession.pending.size);
+          eq('Yes sent the current action once', writes().slice(before),
+            action === 'Delete' ? [['DELETE', path]] : [['POST', path + '/run']]);
+          v2Close();
+        }
+      } finally {
+        window.__confirmByHand = false;
+        if ($('confirmDlg').open) $('confirmNo').click();
+        v2Close(); a.state = state;
+      }
+    },
+    sheetScheduleDiscardEndsOnClose: async () => {
+      scenarioReply('GET /v1/agents/a1/crons', { crons: [] });
+      scenarioReply('GET /v1/agents/a1/fs', { path: '', entries: [] });
+      openV2Agent('a1', 'schedule');
+      window.__confirmByHand = true;
+      try {
+        $('cronMsg').value = 'An unfinished task';
+        $('v2tab-files').click();
+        const switching = v2SwitchAgent('a2');
+        await until(() => $('confirmDlg').open);
+        v2Close();
+        openV2Agent('a1', 'files');
+        const mark = window.__calls.length;
+        $('confirmYes').click();
+        await switching;
+        eq('the later Files opening stays on A', [v2AgentDlg.open, v2AgentId, v2Tab], [true, 'a1', 'files']);
+        eq('no read for the other agent', window.__calls.slice(mark), []);
+      } finally {
+        window.__confirmByHand = false;
+        if ($('confirmDlg').open) $('confirmNo').click();
+        v2Close();
+      }
+    },
+    scheduleReadLatestWins: async () => {
+      const fetchWas = window.__reply;
+      let release;
+      try {
+        delete window.__override['/v1/agents/a1/crons'];
         openV2Agent('a1', 'schedule');
         await sleep(100);
-        window.fetch = async (input, init = {}) => {
-          if ((!init.method || init.method === 'GET') && String(input).endsWith('/a1/crons')) {
-            return new Promise((r) => { release = () => r(new Response(JSON.stringify({ crons: [{ id: 'old', name: 'Older result' }] }), { status: 200 })); });
-          }
-          return fetchWas(input, init);
-        };
+        window.__intercept('GET /v1/agents/a1/crons', () => window.__heldReply((r) => { release = () => r(new Response(JSON.stringify({ crons: [{ id: 'old', name: 'Older result' }] }), { status: 200 })); }));
         const stale = loadCrons();
         await until(() => !!release);
-        window.fetch = fetchWas;
-        window.__crons = [{ id: 'new', name: 'Newer result', enabled: true }];
+        window.__reply = fetchWas;
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'new', name: 'Newer result', enabled: true }] };
         await loadCrons();
         release(); await stale;
-        eq('the newest successful read owns the cache', cronCache.map((c) => c.id), ['new']);
+        eq('the newest successful read owns the cache', scheduleSession?.tasks.map((c) => c.id), ['new']);
         ok('the old list never replaces it', $('cronList').textContent.includes('Newer result') && !$('cronList').textContent.includes('Older result'));
         release = undefined;
-        window.fetch = async (input, init = {}) => {
-          if ((!init.method || init.method === 'GET') && String(input).endsWith('/a1/crons')) {
-            return new Promise((r) => { release = () => r(new Response(JSON.stringify({ error: 'Older request failed' }), { status: 502 })); });
-          }
-          return fetchWas(input, init);
-        };
+        window.__intercept('GET /v1/agents/a1/crons', () => window.__heldReply((r) => { release = () => r(new Response(JSON.stringify({ error: 'Older request failed' }), { status: 502 })); }));
         const failed = loadCrons();
         await until(() => !!release);
-        prepareCrons('a1', 'Reopened agent');
+        window.__reply = fetchWas;
+        v2Close();
+        openV2Agent('a1', 'schedule');
+        await until(() => $('cronList').textContent.includes('Newer result'));
+        const reopened = $('cronList').textContent;
         release(); await failed;
-        eq('an earlier failure cannot fill a later opening of the same agent', [$('cronList').textContent, $('cronErr').textContent], ['Loading…', '']);
-      } finally { release?.(); window.fetch = fetchWas; v2Close(); window.__crons = []; }
+        eq('the reopened list survives the earlier failure', [$('cronList').textContent, $('cronErr').textContent], [reopened, '']);
+      } finally { release?.(); window.__reply = fetchWas; v2Close(); delete window.__override['/v1/agents/a1/crons']; }
     },
     intervalLabels: async () => {
       // Intervals to the second: 15 s read "every 0m", 90 s "every 2m" (#95).
@@ -1069,6 +1472,7 @@
       ok('#console=%E0 does not throw: ' + threw, !threw);
     },
     rebuildAsks: async () => {
+      rebuildReply('a1');
       const before = calls('POST', /\/rebuild$/).length;
       window.__confirmAnswer = false;
       await rebuild('a1');
@@ -1081,23 +1485,34 @@
     slackSetup: async () => {
       // The Slack sheet: the Open Slack link carries the manifest, and one paste fills both token boxes.
       window.__override['/v1/channels/connectors'] = [{ kind: 'slack', label: 'Slack', fields: [
-        { key: 'botToken', label: 'Bot token', pattern: '^xoxb-[A-Za-z0-9-]{20,}$', help: 'xoxb' },
-        { key: 'appToken', label: 'App-level token', pattern: '^xapp-[A-Za-z0-9-]{20,}$', help: 'xapp' } ] }];
-      window.__override['/v1/channels/slack/manifest'] = { display_information: { name: 'Homework Helper' }, settings: { socket_mode_enabled: true } };
+        { key: 'botToken', label: 'Bot token', pattern: '^made-up-bot-[A-Za-z0-9-]{20,}$', help: 'made-up-bot-' },
+        { key: 'appToken', label: 'App-level token', pattern: '^made-up-app-[A-Za-z0-9-]{20,}$', help: 'made-up-app-' } ] }];
+      slackManifestReply('Homework Helper');
       chanFields = undefined; // the sheet caches the connectors; make it ask again
       await openChanSetup('a1', 'slack');
       await until(() => chanDlg.open);
       const link = await until(() => { const l = document.getElementById('chanSlackNew'); return l && l.href.includes('manifest_json=') ? l : null; });
-      ok('the manifest rides in the link', decodeURIComponent(link.href).includes('"socket_mode_enabled":true'));
+      const manifest = JSON.parse(new URL(link.href).searchParams.get('manifest_json'));
+      eq('the manifest in the link names this agent', manifest.display_information.name, 'Homework Helper');
+      ok('the manifest enables socket mode', manifest.settings.socket_mode_enabled);
       const paste = document.getElementById('chanPaste'); ok('a paste box', !!paste);
-      // Made-up tokens, assembled here so no token-shaped string sits in this file (the PII hook refuses those).
-      const fakeBot = ['xox', 'b-fake-not-a-real-token-abcdefghij'].join(''), fakeApp = ['xap', 'p-fake-AFAKEAPPID-not-a-real-token-abcdefgh'].join('');
+      const fakeBot = 'made-up-bot-invented-Example-1234', fakeApp = 'made-up-app-invented-Example-5678';
       paste.value = 'Bot User OAuth Token ' + fakeBot + ' copied'; paste.dispatchEvent(new Event('input', { bubbles: true }));
-      ok('the bot token box filled', document.getElementById('chanF-botToken').value.startsWith('xoxb-'));
+      eq('the bot token box filled', document.getElementById('chanF-botToken').value, fakeBot);
       ok('it says what is still missing', document.getElementById('chanErr').textContent.includes('app-level token'));
       paste.value += ' ' + fakeApp; paste.dispatchEvent(new Event('input', { bubbles: true }));
-      ok('the app token box filled', document.getElementById('chanF-appToken').value.startsWith('xapp-'));
+      eq('the app token box filled', document.getElementById('chanF-appToken').value, fakeApp);
       ok('nothing missing now', document.getElementById('chanErr').textContent === '');
+      const botBox = document.getElementById('chanF-botToken'), appBox = document.getElementById('chanF-appToken');
+      botBox.dataset.pattern = '^.+$';
+      appBox.dataset.pattern = '^(a+)+$';
+      paste.value = 'aaa'; paste.dispatchEvent(new Event('input', { bubbles: true }));
+      eq('unsupported patterns preserve both existing values', [botBox.value, appBox.value], [fakeBot, fakeApp]);
+      eq('both unsupported fields are named', document.getElementById('chanErr').textContent, 'Still missing the bot token (xoxb-) and the app-level token (xapp-).');
+      botBox.dataset.pattern = appBox.dataset.pattern = '^p[a-z]+$';
+      paste.value = 'please copy both tokens'; paste.dispatchEvent(new Event('input', { bubbles: true }));
+      eq('pasting prose preserves both existing values', [botBox.value, appBox.value], [fakeBot, fakeApp]);
+      eq('prose leaves both fields missing', document.getElementById('chanErr').textContent, 'Still missing the bot token (xoxb-) and the app-level token (xapp-).');
       chanDlg.close(); v2Close();
     },
     // Two quick opens of the channel sheet (B055): the first agent's fetch comes
@@ -1109,14 +1524,13 @@
         { key: 'botToken', label: 'Bot token', pattern: '^.{20,}$', help: 'token' } ] }];
       window.__override['/v1/discord-bots'] = { bots: [] };
       chanFields = undefined;
-      const realFetch = window.fetch;
-      let release; const held = new Promise((r) => { release = r; });
+      const realFetch = window.__reply;
+      let release; const held = window.__heldReply((r) => { release = r; });
       let holdNext = true;
-      window.fetch = async (input, init) => {
-        const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
-        if (path === '/v1/discord-bots' && holdNext) { holdNext = false; await held; }
+      window.__intercept('GET /v1/discord-bots', async (input, init) => {
+        if (holdNext) { holdNext = false; await held; }
         return realFetch(input, init);
-      };
+      });
       try {
         const slow = openChanSetup(first.id, 'discord');
         await until(() => !holdNext); // the first open is waiting on its parked-bot list
@@ -1127,7 +1541,7 @@
         ok('the title names it: ' + $('chanTitle').textContent, $('chanTitle').textContent.includes(second.name));
         ok('and the steps name it, not the first', $('chanBody').textContent.includes(second.name) && !$('chanBody').textContent.includes(first.name));
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         release?.();
         delete window.__override['/v1/discord-bots'];
         chanFields = undefined;
@@ -1135,14 +1549,17 @@
       }
     },
     machineDefaults: async () => {
+      patchReply('a1');
       window.__override['/v1/machine-defaults'] = { defaults: [
         { key: 'sleepAfter', label: 'Put idle agents to sleep after', help: 'h', applies: 'now', fallback: 'off', value: '36h', set: true },
         { key: 'filesSlack', label: 'Files an agent may send or receive on Slack', help: 'h', applies: 'now', fallback: '100', value: '100', set: false } ] };
       await openAiDlg('hosts');
       const input = await until(() => document.getElementById('md-filesSlack'));
       ok('the defaults box shows', !document.getElementById('machineDefaults').hidden);
+      const saved = { ...window.__override['/v1/machine-defaults'].defaults[1], value: '25', set: true };
+      window.__answer['PUT /v1/machine-defaults'] = [{ body: { default: saved, applied: 1 } }];
       input.value = '25';
-      input.nextElementSibling?.click?.() ?? input.parentElement.querySelector('button').click();
+      input.parentElement.querySelector('button').click();
       const put = await until(() => calls('PUT', /\/v1\/machine-defaults$/)[0]);
       eq('the save', put.body, { key: 'filesSlack', value: '25' });
       aiDlg.close();
@@ -1165,25 +1582,27 @@
         { status: 200, body: { restored: ['SOUL.md', 'AGENTS.md', 'MEMORY.md'] } } ] };
       // On its sheet's Personality tab, where the restore points are: its refusal is said under them (forAgent).
       openV2Agent('a1', 'personality');
-      await until(() => v2AgentId === 'a1' && editAgentId === 'a1' && $('v2Pane').querySelector('#snapList'));
+      await until(() => v2AgentId === 'a1' && sheetSession?.id === 'a1' && $('v2Pane').querySelector('#snapList'));
       await loadSnapshots(); // the list with the restore point above, whatever was open before
       const btn = await until(() => [...$('v2Pane').querySelectorAll('#snapList button')].find((b) => b.textContent === 'Revert'));
       const asked = window.__confirms.length;
       btn.click();
       await until(() => document.getElementById('editErr').textContent.includes('nothing was changed'));
       ok('it asked first, and says MEMORY goes back too', window.__confirms.length === asked + 1 && /MEMORY/.test(window.__confirms.at(-1)));
+      ok('the same restore point can be retried after a definite refusal', btn.isConnected && !$('editSaveBtn').disabled);
       btn.click();
       await until(() => document.getElementById('toastBox').textContent.includes('Reverted SOUL.md'));
       eq('two restore calls', calls('POST', /\/snapshots\/s1\/restore$/).length, 2);
       window.__answer = {}; delete window.__override['/v1/agents/a1/snapshots'];
-      try { v2Close(); v2EditFor = null; v2SheetNotes.clear(); } catch {}
+      v2Close();
     },
     downloadRefused: async () => {
+      openV2Agent('a1', 'advanced');
       window.__answer = { 'GET /v1/agents/a1/backup': [{ status: 409, body: { error: 'Another operation is already running on this agent.' } }] };
       await downloadAgent('a1', 'Homework Helper');
       await until(() => document.getElementById('toastBox').textContent.includes('Another operation'));
       ok('the app is still here', !!document.getElementById('v2groups'));
-      window.__answer = {};
+      v2Close(); window.__answer = {};
     },
     moveToRunner: async () => {
       const before = hosts;
@@ -1306,6 +1725,8 @@
       }
     },
     settingsAdvanced: async () => {
+      scenarioReply('GET /v1/hosts/h9/ping', { reachable: true, serverVersion: '27.0', hasImage: true });
+      scenarioReply('GET /v1/hosts/h9/install-image', { idle: true });
       const el = (id) => document.getElementById(id);
       // A closed <details> hides its content with content-visibility, which offsetParent does not see.
       const seen = (e) => (e.checkVisibility ? e.checkVisibility() : e.offsetParent !== null);
@@ -1380,6 +1801,7 @@
       await foldAll();
     },
     advancedActions: async () => {
+      window.__answer['POST /v1/peers'] = [{ status: 201, body: { id: 'p2', name: 'Test Server', url: 'https://server.example.org' } }];
       const el = (id) => document.getElementById(id);
       // Other servers: an empty field is said under the form (it went to the AI tab's hidden line), then the add.
       await openAiDlg('servers');
@@ -1425,6 +1847,7 @@
         dockerfile: 'RUN apt-get install -y ffmpeg', base: 'hatchabot-runtime:latest', builtAt: '2026-10-01T00:00:00Z', pinnedBy: 0 }] };
       await openAiDlg('derived');
       const del = await until(() => [...document.querySelectorAll('#derivedList button')].find((b) => b.title === 'Delete this derived image'));
+      window.__answer['DELETE /v1/images/media-tools'] = [{ body: { deleted: true } }];
       del.click();
       await until(() => calls('DELETE', /\/v1\/images\/media-tools$/)[0]);
       aiDlg.close();
@@ -1433,6 +1856,7 @@
       window.__override['/v1/rebuild-concurrency'] = { atOnce: 6, max: 12 };
       await openAiDlg('hosts');
       const pol = await until(() => el('rbPolicy').offsetParent !== null && el('rbPolicy'));
+      window.__answer['PUT /v1/rebuild-policy'] = [{ body: { policy: 'manual', maxAgeDays: 30 } }];
       pol.value = 'manual'; pol.dispatchEvent(new Event('change', { bubbles: true }));
       const put = await until(() => calls('PUT', /\/v1\/rebuild-policy$/)[0]);
       eq('the policy', put.body, { policy: 'manual' });
@@ -1653,7 +2077,7 @@
     editorSaveGuard: async () => {
       // A file that will not load leaves nothing to save: an empty editor's Save used to write over MEMORY.md (night review).
       window.__answer = { 'GET /v1/agents/a1/files/MEMORY.md': [{ status: 413, body: { error: 'MEMORY.md is too large to edit here' } }] };
-      editAgentId = 'a1';
+      openV2Agent('a1', 'personality');
       document.getElementById('editFile').value = 'MEMORY.md';
       await loadEditFile();
       ok('Save is off after a failed load', document.getElementById('editSaveBtn').disabled);
@@ -1669,6 +2093,7 @@
       window.__answer = {};
     },
     bulkRebuildSkipsStopped: async () => {
+      rebuildReply('a1');
       // "Stopped agents are skipped": a rebuild ends RUNNING, so the bulk Rebuild must leave a stopped one alone.
       const tax = agents.find((a) => a.name === 'Tax Filing');
       ok('a stopped agent in the stub', tax && tax.state === 'STOPPED');
@@ -1748,6 +2173,7 @@
       }
     },
     stoppedStaysStopped: async () => {
+      patchReply('a10');
       // HB-0411, HB-0420, HB-0441: a change does not start a stopped agent, and every surface says so.
       const toastText = () => document.getElementById('toastBox').textContent;
       const tax = agents.find((a) => a.name === 'Tax Filing');
@@ -1777,11 +2203,13 @@
         await until(() => /1 not running take it at their next start/.test(toastText()));
         // A setting: the server's words, not "rebuilding".
         window.__answer = { ['PATCH /v1/agents/' + tax.id]: [{ status: 200, body: { id: tax.id, browser: true, rebuildOnStart: 'now', browserPending: 'Saved. It stays stopped, and has its browser when it next starts.' } }] };
+        openV2Agent(tax.id, 'advanced');
         await v2SetBrowser(tax.id, true, null);
         await until(() => toastText().includes('when it next starts'));
         ok('not the "rebuilding" line', !toastText().includes('rebuilding'));
         // A bot: neither "rebuilding" nor "restarts now".
         window.__answer = { ['POST /v1/agents/' + tax.id + '/telegram']: [{ status: 202, body: { username: 'tax_bot', atNextStart: true } }] };
+        openV2Agent(tax.id, 'messaging');
         await v2AddTelegram(tax.id, false);
         await until(() => toastText().includes('answers there once it next starts'));
         chanFor = tax.id; chanKind = 'discord';
@@ -1794,7 +2222,7 @@
         ok('Detach asks with what will happen', /It stays stopped; this applies when it next starts/.test(window.__confirms.at(-1)) && !/It rebuilds now/.test(window.__confirms.at(-1)));
         window.__confirmAnswer = true;
         // An image pin: the toast and the hint agree.
-        editAgentId = tax.id;
+        openV2Agent(tax.id, 'advanced');
         const sel = document.getElementById('editImage');
         const o = document.createElement('option'); o.value = 'hatchabot/runtime:trial'; sel.replaceChildren(o); sel.value = o.value;
         sel.dataset.agent = tax.id; delete sel.dataset.loading; // its own list, loaded
@@ -1813,9 +2241,11 @@
         await rebuild(tax.id);
         ok('Rebuild on a stopped agent says it starts it', /ends with "Tax Filing" running/.test(window.__confirms.at(-1)));
         eq('refused: nothing sent', calls('POST', new RegExp('/v1/agents/' + tax.id + '/rebuild$')).length, rebuilds);
-      } finally { window.__confirmAnswer = true; window.__answer = {}; editAgentId = null; if (chanDlg.open) chanDlg.close(); if (fleetActionsDlg.open) fleetActionsDlg.close(); }
+      } finally { window.__confirmAnswer = true; window.__answer = {}; v2Close(); if (chanDlg.open) chanDlg.close(); if (fleetActionsDlg.open) fleetActionsDlg.close(); }
     },
     trialsWaitForStoppedAgents: async () => {
+      patchReply('a1');
+      patchReply('a10');
       // HB-0469: Pin & rebuild and Discard trial rebuild only running agents, as the manager's try and end of a trial do.
       // The server decides (stoppedWaits), not the page's old view: one it shows stopped may have woken since.
       const toastText = () => document.getElementById('toastBox').textContent;
@@ -1922,6 +2352,19 @@
       openV2Agent('a1', 'overview');
       await until(() => document.getElementById('tok-a1'));
       eq('token boxes', document.querySelectorAll('[id="tok-a1"]').length, 1);
+      window.__confirmByHand = true;
+      try {
+        const button = byText('#v2Pane button', 'Continue without Telegram');
+        const pending = skipTelegram('a1', 'Homework Helper', button);
+        await until(() => $('confirmDlg').open);
+        openV2Agent('a2', 'overview');
+        ok('leaving dismisses the pending Telegram question', !$('confirmDlg').open);
+        await pending;
+        eq('the discarded choice sends no channel-token request', calls('POST', '/v1/agents/a1/channel-token').length, 0);
+      } finally {
+        if ($('confirmDlg').open) $('confirmNo').click();
+        window.__confirmByHand = false;
+      }
       v2Close();
       delete window.__override['/v1/agents'];
       await refresh(false);
@@ -1962,6 +2405,22 @@
         watch.disconnect();
         eq('seven posts over the minute, not four', window.__calls.filter((c) => c.method === 'POST' && c.path === '/v1/agents/a1/channel-token').length, 7);
         ok('said while it waits: ' + [...said].join(' | '), said.has("Telegram isn't answering, still trying (again in 15 s)…"));
+        const form = $('v2Pane').querySelector('.token-form'), error = form.querySelector('.err');
+        error.textContent = '';
+        const waiting = watchUi(error, () => error.textContent.includes('still trying'));
+        const path = '/v1/agents/a1/channel-token', before = calls('POST', path).length;
+        window.__answer['POST ' + path] = [
+          { status: 503, body: { error: 'Telegram did not answer.' } },
+          { status: 202, body: { username: 'late_example_bot' } },
+        ];
+        const handover = submitToken('a1', form.querySelector('button'));
+        try {
+          await Promise.race([waiting.promise, handover.then(() => { throw new Error('the token handover ended before its retry delay'); })]);
+          openV2Agent('a2', 'overview');
+          await handover;
+          eq('leaving during the delay ends the original handover', calls('POST', path).length - before, 1);
+          ok('the old handover cannot announce a bot over B', !$('toastBox').textContent.includes('late_example_bot'));
+        } finally { waiting.disconnect(); }
       } finally {
         delete window.__answer['POST /v1/agents/a1/channel-token'];
         delete window.__override['/v1/agents'];
@@ -2094,6 +2553,7 @@
       await sleep(50);
     },
     usageHours: async () => {
+      scenarioReply('POST /v1/usage/alerts/dismiss', { cleared: 1 });
       // Usage (2026-10-05): the warnings, At API prices and the savings — no By agent table, no period pills.
       const now = Date.now(), at = (m) => new Date(Math.floor((now - m * 60000) / 900000) * 900000).toISOString();
       window.__override['/v1/usage/periods'] = { period: 'day', from: at(1440), to: new Date(now).toISOString(), bucketMinutes: 60, buckets: [],
@@ -2125,9 +2585,11 @@
         pricing: { hours: 24, total: 123.4, monthly: 3702, parts: { cacheWrite: 82.1, output: 16.3, cacheRead: 20, input: 5 }, billing: { api: 0, plan: 123.4 },
           models: [{ model: 'claude-sonnet-5', cost: 100 }, { model: 'claude-opus-4-8', cost: 23.4 }], agents: {} } };
       openFleetUsage();
-      await until(() => document.getElementById('fleetUsageBody').textContent.includes('about 5× its usual day'));
       const body2 = document.getElementById('fleetUsageBody');
-      ok("the last day's spike is not in the box (it is under Recommended)", !body2.textContent.includes('Piano Practice') && body2.textContent.includes('Earlier this week'));
+      const warnings = await until(() => [...body2.children].find(section =>
+        section.querySelector('button[aria-label="Clear this warning"]') && section.textContent.includes('about 5× its usual day')));
+      eq('only the two older spikes have warning rows', [...warnings.querySelectorAll('.grow b')].map(b => b.textContent), ['Homework Helper', 'Soccer Schedule']);
+      ok("the last day's spike is not in the box (it is under Recommended)", !warnings.textContent.includes('Piano Practice') && warnings.textContent.includes('Earlier this week'));
       ok('no intro paragraph', !fleetUsageDlg.textContent.includes('Usage, not a bill'));
       ok('a plan is a footnote, not a paragraph', body2.textContent.includes('* Claude plan use priced at API rates — not money you pay.') && !body2.textContent.includes('the room it takes'));
       ok('the title is Usage', fleetUsageDlg.querySelector('.v2ptitle, h3').textContent.trim().startsWith('Usage'));
@@ -2232,7 +2694,7 @@
       // A poll must not reload the Files or Discord tab under someone (night review #18).
       // Cleans up even when it fails: a leftover STOPPED override broke the checks after it.
       try { await sheetPollKeepsTabsBody(); }
-      finally { try { v2Close(); } catch {} delete window.__override['/v1/agents']; delete window.__override['/v1/agents/a1/fs']; delete window.__override['/v1/agents/a2/channels']; await refresh(false); }
+      finally { v2Close(); delete window.__override['/v1/agents']; delete window.__override['/v1/agents/a1/fs']; delete window.__override['/v1/agents/a2/channels']; await refresh(false); }
     },
   };
   async function sheetPollKeepsTabsBody() {
@@ -2256,7 +2718,7 @@
         const pane = document.getElementById('v2Pane');
         const a = agents.find((x) => x.id === 'a1');
         const filled = [...pane.querySelectorAll('input, textarea, select')].filter((i) => (i.value && i.tagName !== 'SELECT') || i === document.activeElement).map((i) => i.id || i.name || i.tagName);
-        throw new Error('a real change (stopped) did not repaint the Files tab: tab=' + v2Tab + ' open=' + v2AgentDlg.open + ' state=' + a?.state + ' sigChanged=' + (v2SheetSigOf(a) !== v2SheetSig) + ' filled=' + JSON.stringify(filled) + ' fs=' + fsCalls() + '/' + before);
+        throw new Error('a real change (stopped) did not repaint the Files tab: tab=' + v2Tab + ' open=' + v2AgentDlg.open + ' state=' + a?.state + ' sigChanged=' + (v2SheetSigOf(a) !== sheetSession.signature) + ' filled=' + JSON.stringify(filled) + ' fs=' + fsCalls() + '/' + before);
       });
       v2Close(); delete window.__override['/v1/agents']; delete window.__override['/v1/agents/a1/fs'];
       await refresh(false);

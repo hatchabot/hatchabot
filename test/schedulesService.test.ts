@@ -1,3 +1,4 @@
+import { answerCommand } from './helpers/answerCommand.js';
 import { provisionRunning } from './helpers/provisionRunning.js';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
@@ -79,7 +80,7 @@ async function world(opts: { state?: Agent['state']; sweepsOn?: boolean; opencla
   w.deps = deps;
   w.schedules = createSchedules(deps);
   w.agent = store.getAgent('a1')!;
-  w.answer = (command, stdout, code = 0, cutOff = false) => provider.execResponses.set(command, { code, stdout, stderr: code ? stdout : '', ...(cutOff ? { timedOut: true } : {}) });
+  w.answer = (command, stdout, code, cutOff) => answerCommand(provider, command, stdout, code, cutOff);
   w.cron = (verb, stdout, code, cutOff) => w.answer(`cron ${verb}`, stdout, code, cutOff);
   w.taskStore = (jobs) => provider.shellAnswers.set('readCronStore', { code: 0, stderr: '', stdout: JSON.stringify({ jobs }) });
   return w;

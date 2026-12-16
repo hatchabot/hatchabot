@@ -37,7 +37,7 @@ export function registerBootSchedules(shutdown: AppShutdown, signals: Pick<Event
     },
     /** Every HATCHABOT_RECONCILE_MS, read as the loop starts: from the catalogue (`env` read alone when it is not the process's own). */
     startReconcile(store: Store, providers: Providers, log: (event: string, detail: Record<string, unknown>) => void,
-      bootReconcile: Promise<unknown>, opts: ReconcileOptions = {}) {
+      bootReconcile: Promise<unknown>, opts: ReconcileOptions) {
       startReconcileLoop(store, providers, log, envSettings.reconcileMs.read(env), bootReconcile, shutdown, opts);
     },
     startMaintenanceTimers(retryNames: () => void, checkPosture: () => void) {
@@ -85,5 +85,7 @@ export function serviceIntervals(env: NodeJS.ProcessEnv = process.env) {
     searchCheck: checkEveryMs > 0 ? checkEveryMs : undefined,
     searchTick: env.VITEST ? 0 : 10 * 60_000,
     pinSweepDelay: sweepsOn ? Number(env.HATCHABOT_PINS_BOOT_MS) || 60_000 : undefined,
+    /** Between looks at a started agent's gateway before its waiting app install (afterStart.ts). */
+    upPoll: env.VITEST ? 20 : 5000,
   };
 }

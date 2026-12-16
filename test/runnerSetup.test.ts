@@ -6,8 +6,10 @@
  */
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { describe, expect, it, vi } from 'vitest';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { escapeRegExp, readerHome, shellWord } from './helpers/scriptEnv.js';
+
 import { dirname, join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { formatBuildInputs, type BuildInputs } from '../src/orchestrator/machines/buildInputs.js';
@@ -65,7 +67,7 @@ describe('parseSshEndpoint', () => {
 
 describe('ensureRunnerKey', () => {
   it('keeps the key in HATCHABOT_SSH_DIR as it is at each setup; a folder handed in comes first, unset is ~/.ssh, and empty the folder it runs from (HB-1650)', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'hb-sshdir-setting-'));
+    const root = readerHome('hb-sshdir-setting-');
     // A key already made in each folder, its public half saying which: nothing runs ssh-keygen.
     const keyIn = (dir: string, which: string) => {
       mkdirSync(dir, { recursive: true });
@@ -113,7 +115,7 @@ describe('ensureRunnerKey', () => {
   });
 
   it('creates a passphrase-less key once and returns the same pubkey after', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const pub1 = await ensureRunnerKey({ sshDir: dir });
     expect(pub1).toMatch(/^ssh-ed25519 /);
     expect(existsSync(join(dir, 'agentclaw_runner'))).toBe(true);
@@ -126,14 +128,14 @@ describe('ensureRunnerKey', () => {
     const real = execFileSync('sh', ['-c', 'command -v ssh-keygen'], { encoding: 'utf8' }).trim();
     const bin = join(dir, 'bin');
     mkdirSync(bin);
-    writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\necho "$*" >> "${join(dir, 'runs')}"\n[ -e "${join(dir, 'fail')}" ] && exit 1\nsleep 0.2\nexec "${real}" "$@" </dev/null\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\necho "$*" >> ${shellWord(join(dir, 'runs'))}\n[ -e ${shellWord(join(dir, 'fail'))} ] && exit 1\nsleep 0.2\nexec ${shellWord(real)} "$@" </dev/null\n`, { mode: 0o755 });
     const old = process.env.PATH;
     process.env.PATH = `${bin}:${old}`;
     try { return await run(); } finally { process.env.PATH = old; }
   }
 
   it('two first setups at once make one key with one ssh-keygen, and leave no half key (HB-0577)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const keys = join(dir, 'keys');
     const [a, b] = await withKeygenShim(dir, () => Promise.all([ensureRunnerKey({ sshDir: keys }), ensureRunnerKey({ sshDir: keys })]));
     expect(a).toMatch(/^ssh-ed25519 /);
@@ -145,7 +147,7 @@ describe('ensureRunnerKey', () => {
   });
 
   it('two processes making the key at once: the first one in place is the key, both halves match, and both get it (HB-0577 review)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const keys = join(dir, 'keys');
     mkdirSync(keys, { mode: 0o700 });
     // Another process's view of the same folder: by another path, so this
@@ -157,7 +159,7 @@ describe('ensureRunnerKey', () => {
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     const runs = join(dir, 'runs');
-    writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\necho "$*" >> "${runs}"\nn=$(wc -l < "${runs}")\nsleep 0.$((n * 3))\nexec "${real}" "$@" </dev/null\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\necho "$*" >> ${shellWord(runs)}\nn=$(wc -l < ${shellWord(runs)})\nsleep 0.$((n * 3))\nexec ${shellWord(real)} "$@" </dev/null\n`, { mode: 0o755 });
     const old = process.env.PATH;
     process.env.PATH = `${bin}:${old}`;
     let a: string, b: string;
@@ -178,7 +180,7 @@ describe('ensureRunnerKey', () => {
   });
 
   it('a private key with no public half (stopped between the two): the public half is made from it (HB-0577 review)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const pub = await ensureRunnerKey({ sshDir: dir });
     rmSync(join(dir, 'agentclaw_runner.pub'));
     const again = await ensureRunnerKey({ sshDir: dir });
@@ -200,10 +202,10 @@ describe('ensureRunnerKey', () => {
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh
-echo "$*" >> "${join(dir, 'runs')}"
-case "$*" in *"-t ed25519"*) cp "${winner}" "${join(keys, 'agentclaw_runner')}"; chmod 600 "${join(keys, 'agentclaw_runner')}"; cp "${pub === 'winner' ? `${winner}.pub` : pub}" "${join(keys, 'agentclaw_runner.pub')}" ;; esac
-case "$*" in *"-y "*) [ -e "${join(dir, 'no-derive')}" ] && exit 1 ;; esac
-exec "${real}" "$@" </dev/null
+echo "$*" >> ${shellWord(join(dir, 'runs'))}
+case "$*" in *"-t ed25519"*) cp ${shellWord(winner)} ${shellWord(join(keys, 'agentclaw_runner'))}; chmod 600 ${shellWord(join(keys, 'agentclaw_runner'))}; cp ${shellWord(pub === 'winner' ? `${winner}.pub` : pub)} ${shellWord(join(keys, 'agentclaw_runner.pub'))} ;; esac
+case "$*" in *"-y "*) [ -e ${shellWord(join(dir, 'no-derive'))} ] && exit 1 ;; esac
+exec ${shellWord(real)} "$@" </dev/null
 `, { mode: 0o755 });
     const old = process.env.PATH;
     process.env.PATH = `${bin}:${old}`;
@@ -211,7 +213,7 @@ exec "${real}" "$@" </dev/null
   }
 
   it('key.pub is read as it is on every later setup: ssh-keygen runs only to make the key (HB-0577, sixth review)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const keys = join(dir, 'keys');
     const runs = () => readFileSync(join(dir, 'runs'), 'utf8').trim().split('\n');
     await withKeygenShim(dir, async () => {
@@ -225,7 +227,7 @@ exec "${real}" "$@" </dev/null
   });
 
   it("right after another process's key won the race, a key.pub that is not that key's is written again from it (HB-0577, fifth and sixth reviews)", async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const keys = join(dir, 'keys');
     // The losing pair's public half, as two makers at once could leave it.
     const other = join(dir, 'other');
@@ -238,7 +240,7 @@ exec "${real}" "$@" </dev/null
   });
 
   it('an ssh-keygen -y that fails after a lost race: key.pub is the answer, and that is noted (HB-0577, sixth review)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const keys = join(dir, 'keys');
     writeFileSync(join(dir, 'no-derive'), '');
     const notes: Array<[string, Record<string, unknown>]> = [];
@@ -258,7 +260,7 @@ exec "${real}" "$@" </dev/null
     for (const code of ['EXDEV', 'EPERM', 'ENOTSUP']) {
       fsHooks.linkFails = code;
       try {
-        const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+        const dir = readerHome('acl-sshdir-');
         const pub = await ensureRunnerKey({ sshDir: dir });
         const derived = execFileSync(realKeygen(), ['-y', '-f', join(dir, 'agentclaw_runner')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
         expect(keyPart(pub)).toBe(keyPart(derived));
@@ -269,14 +271,14 @@ exec "${real}" "$@" </dev/null
     // A lock left by a process that stopped while it held it is taken over.
     fsHooks.linkFails = 'EXDEV';
     try {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+      const dir = readerHome('acl-sshdir-');
       writeFileSync(join(dir, 'agentclaw_runner.lock'), '');
       utimesSync(join(dir, 'agentclaw_runner.lock'), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
       expect(await ensureRunnerKey({ sshDir: dir })).toMatch(/^ssh-ed25519 /);
       expect(readdirSync(dir).sort()).toEqual(['agentclaw_runner', 'agentclaw_runner.pub']);
     } finally { fsHooks.linkFails = undefined; }
     // Another process's key got there first: replaced, never.
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const keys = join(dir, 'keys');
     fsHooks.linkFails = 'EXDEV';
     try {
@@ -288,9 +290,9 @@ exec "${real}" "$@" </dev/null
   });
 
   it('two setups that both find a stale lock on a filesystem with no hard links: one takes it over, and only one puts a key in place (HB-0577, eighth review)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     // The second setup reaches the same folder by another path, as a second process would: it does not wait on the first's in this one.
-    const other = join(mkdtempSync(join(tmpdir(), 'acl-sshlink-')), 'ssh');
+    const other = join(readerHome('acl-sshlink-'), 'ssh');
     symlinkSync(dir, other);
     writeFileSync(join(dir, 'agentclaw_runner.lock'), '');
     utimesSync(join(dir, 'agentclaw_runner.lock'), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
@@ -331,9 +333,9 @@ exec "${real}" "$@" </dev/null
   });
 
   it('three setups: a waiter that took a fresh lock for a stale one puts it back only where none is, and the holder that lost it starts over: one key is put in place (HB-0577, ninth review)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     // Three paths to one folder, as three processes would each have.
-    const via = () => { const p = join(mkdtempSync(join(tmpdir(), 'acl-sshlink-')), 'ssh'); symlinkSync(dir, p); return p; };
+    const via = () => { const p = join(readerHome('acl-sshlink-'), 'ssh'); symlinkSync(dir, p); return p; };
     const [b, c] = [via(), via()];
     writeFileSync(join(dir, 'agentclaw_runner.lock'), '');
     utimesSync(join(dir, 'agentclaw_runner.lock'), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
@@ -391,7 +393,7 @@ exec "${real}" "$@" </dev/null
   });
 
   it('a key at its place that does not read, with no public half: the error says what to remove, rather than failing the same way for ever (HB-0577, seventh review)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     writeFileSync(join(dir, 'agentclaw_runner'), 'the first lines of a key, cut short\n', { mode: 0o600 });
     await expect(ensureRunnerKey({ sshDir: dir })).rejects.toThrow(new RegExp(`cannot be read.*remove ${join(dir, 'agentclaw_runner').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} and add the runner again`));
     // Removed as it says: a new key is made.
@@ -401,7 +403,7 @@ exec "${real}" "$@" </dev/null
 
   it('an ssh-keygen stopped by a signal from elsewhere (killed false) while it reads a good key with no public half: could not be checked, try again — never called damaged (HB-0657)', async () => {
     for (const signal of ['TERM', 'KILL']) {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+      const dir = readerHome('acl-sshdir-');
       const keys = join(dir, 'keys');
       const pub = await ensureRunnerKey({ sshDir: keys });
       rmSync(join(keys, 'agentclaw_runner.pub'));
@@ -409,7 +411,7 @@ exec "${real}" "$@" </dev/null
       // A shim on PATH (sandboxed): its -y is stopped by the signal, as the OOM killer or a SIGTERM would.
       const real = realKeygen();
       const bin = join(dir, 'bin'); mkdirSync(bin);
-      writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\ncase "$*" in *"-y "*) [ -e "${join(dir, 'stop')}" ] && kill -${signal} $$ ;; esac\nexec "${real}" "$@" </dev/null\n`, { mode: 0o755 });
+      writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\ncase "$*" in *"-y "*) [ -e ${shellWord(join(dir, 'stop'))} ] && kill -${signal} $$ ;; esac\nexec ${shellWord(real)} "$@" </dev/null\n`, { mode: 0o755 });
       writeFileSync(join(dir, 'stop'), '');
       const old = process.env.PATH;
       process.env.PATH = `${bin}:${old}`;
@@ -426,7 +428,7 @@ exec "${real}" "$@" </dev/null
   });
 
   it('a good key ssh-keygen will not open, with no public half: said as that, with the fix, never called damaged (review of HB-0657)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const keys = join(dir, 'keys');
     const key = join(keys, 'agentclaw_runner');
     const pub = await ensureRunnerKey({ sshDir: keys });
@@ -446,7 +448,7 @@ exec "${real}" "$@" </dev/null
     const real = realKeygen();
     const bin = join(dir, 'bin'); mkdirSync(bin);
     const said = join(dir, 'said');
-    writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\ncase "$*" in *"-y "*) case "$(cat "${said}" 2>/dev/null)" in\n  denied) echo "Load key \\"$3\\": Permission denied" >&2; exit 255 ;;\n  passphrase) echo "Load key \\"$3\\": incorrect passphrase supplied to decrypt private key" >&2; exit 255 ;;\n  invalid) echo "Load key \\"$3\\": invalid format" >&2; exit 255 ;;\n  incomplete) echo "Load key \\"$3\\": incomplete message" >&2; exit 255 ;;\n  large) echo "Load key \\"$3\\": string is too large" >&2; exit 255 ;;\n  keytype) echo "Load key \\"$3\\": unknown or unsupported key type" >&2; exit 255 ;;\n  crash) kill -SEGV $$ ;;\n  abort) kill -ABRT $$ ;;\nesac ;; esac\nexec "${real}" "$@" </dev/null\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'ssh-keygen'), `#!/bin/sh\ncase "$*" in *"-y "*) case "$(cat ${shellWord(said)} 2>/dev/null)" in\n  denied) echo "Load key \\"$3\\": Permission denied" >&2; exit 255 ;;\n  passphrase) echo "Load key \\"$3\\": incorrect passphrase supplied to decrypt private key" >&2; exit 255 ;;\n  invalid) echo "Load key \\"$3\\": invalid format" >&2; exit 255 ;;\n  incomplete) echo "Load key \\"$3\\": incomplete message" >&2; exit 255 ;;\n  large) echo "Load key \\"$3\\": string is too large" >&2; exit 255 ;;\n  keytype) echo "Load key \\"$3\\": unknown or unsupported key type" >&2; exit 255 ;;\n  crash) kill -SEGV $$ ;;\n  abort) kill -ABRT $$ ;;\nesac ;; esac\nexec ${shellWord(real)} "$@" </dev/null\n`, { mode: 0o755 });
     const old = process.env.PATH;
     process.env.PATH = `${bin}:${old}`;
     try {
@@ -477,7 +479,7 @@ exec "${real}" "$@" </dev/null
   });
 
   it('a keygen that fails leaves nothing behind, and the next setup makes the key (HB-0577)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshdir-'));
+    const dir = readerHome('acl-sshdir-');
     const keys = join(dir, 'keys');
     writeFileSync(join(dir, 'fail'), '');
     await withKeygenShim(dir, async () => {
@@ -506,7 +508,7 @@ function sshResolve(file: string, host: string): string {
 
 describe('ensureSshConfigBlock', () => {
   it('writes an IdentitiesOnly block once per host and leaves other config alone', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshcfg-'));
+    const dir = readerHome('acl-sshcfg-');
     writeFileSync(join(dir, 'config'), '# my own stuff\nHost mine\n    User me\n');
     await ensureSshConfigBlock('ssh://bob@runner.example:2222', { sshDir: dir });
     const cfg = readFileSync(join(dir, 'config'), 'utf8');
@@ -524,7 +526,7 @@ describe('ensureSshConfigBlock', () => {
   });
 
   it('quotes a key path with spaces (or %) so ssh reads the real file (#153)', async () => {
-    const dir = join(mkdtempSync(join(tmpdir(), 'acl-sshcfg-')), 'Ada Lovelace 100%', '.ssh');
+    const dir = join(readerHome('acl-sshcfg-'), 'Ada Lovelace 100%', '.ssh');
     await ensureSshConfigBlock('ssh://bob@runner.example', { sshDir: dir });
     const cfg = readFileSync(join(dir, 'config'), 'utf8');
     expect(cfg).toContain(`IdentityFile "${dir.replace(/%/g, '%%')}/agentclaw_runner"`);
@@ -536,7 +538,7 @@ describe('ensureSshConfigBlock', () => {
   });
 
   it('a second address for the same machine on the default port is not sent to the first one\'s port (HB-0300)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshcfg-'));
+    const dir = readerHome('acl-sshcfg-');
     await ensureSshConfigBlock('ssh://bob@runner.example:2222', { sshDir: dir });
     await ensureSshConfigBlock('ssh://runner.example', { sshDir: dir });
     const cfg = readFileSync(join(dir, 'config'), 'utf8');
@@ -549,7 +551,7 @@ describe('ensureSshConfigBlock', () => {
   });
 
   it('wins over a Host * written before it, and leaves what was there in force for every host (HB-0316)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshcfg-'));
+    const dir = readerHome('acl-sshcfg-');
     const mine = 'ServerAliveInterval 42\nHost *\n    IdentitiesOnly no\n    StrictHostKeyChecking ask\nHost mine\n    User me\n';
     writeFileSync(join(dir, 'config'), mine);
     await ensureSshConfigBlock('ssh://bob@runner.example', { sshDir: dir });
@@ -571,7 +573,7 @@ describe('ensureSshConfigBlock', () => {
   });
 
   it('two runners added at once both get their block; a symlinked config stays a symlink', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshcfg-'));
+    const dir = readerHome('acl-sshcfg-');
     const real = join(dir, 'dotfiles-config');
     writeFileSync(real, '# my own stuff\n', { mode: 0o644 });
     symlinkSync(real, join(dir, 'config'));
@@ -586,7 +588,7 @@ describe('ensureSshConfigBlock', () => {
   });
 
   it('ignores tcp endpoints (no ssh side to configure)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-sshcfg2-'));
+    const dir = readerHome('acl-sshcfg2-');
     await ensureSshConfigBlock('tcp://runner:2376', { sshDir: dir });
     expect(existsSync(join(dir, 'config'))).toBe(false);
   });
@@ -605,7 +607,7 @@ describe('runnerSetupSnippet', () => {
 
 describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME and a PATH of shims, no docker)', () => {
   const sandbox = () => {
-    const home = mkdtempSync(join(tmpdir(), 'acl-runnerhome-'));
+    const home = readerHome('acl-runnerhome-');
     mkdirSync(join(home, 'bin'));
     for (const c of ['mkdir', 'chmod', 'grep', 'cat', 'rm', 'cp', 'mv', 'tail', 'awk']) {
       const at = ['/usr/bin', '/bin'].map((d) => join(d, c)).find((f) => existsSync(f));
@@ -753,7 +755,7 @@ describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME and a PATH o
         keys(home, GLUED);
         const awk = readlinkSync(join(home, 'bin', 'awk'));
         rmSync(join(home, 'bin', 'awk'));
-        writeFileSync(join(home, 'bin', 'awk'), `#!/bin/sh\ncase "$*" in *m=fix*) echo half; exit 1 ;; esac\nexec '${awk}' "$@"\n`, { mode: 0o755 });
+        writeFileSync(join(home, 'bin', 'awk'), `#!/bin/sh\ncase "$*" in *m=fix*) echo half; exit 1 ;; esac\nexec ${shellWord(awk)} "$@"\n`, { mode: 0o755 });
         const r = paste(shells[0]!, env);
         expect(r.stdout).toContain(`could not write ${home}/.ssh/${COPY}, so ${home}/.ssh/authorized_keys was left as it was`);
         expect(keys(home)).toBe(GLUED);
@@ -868,7 +870,7 @@ describe('runnerSetupSnippet on a runner (in a sandbox: a temp HOME and a PATH o
 describe('installRuntimeImage', () => {
   /** A docker on both sides; both say they run on the same CPU unless the script answers `info` itself. */
   const stub = (script: string, sameCpu = true) => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-imgdocker-'));
+    const dir = readerHome('acl-imgdocker-');
     const bin = join(dir, 'docker');
     const cpu = sameCpu ? 'if [ "$1" = info ] || { [ "$1" = -H ] && [ "$3" = info ]; }; then echo x86_64; exit 0; fi\nif [ "$1" = image ] && [ "$2" = inspect ]; then echo amd64; exit 0; fi\n' : '';
     writeFileSync(bin, `#!/usr/bin/env bash\n${cpu}${script}`, { mode: 0o755 });
@@ -895,9 +897,9 @@ cat > /dev/null; echo 'no space left' >&2; exit 1
   });
 
   it('a receiver that fails early takes the sender with it (no docker save left blocked on its pipe, audit 2026-10-22)', async () => {
-    const pidFile = join(mkdtempSync(join(tmpdir(), 'acl-imgpid-')), 'save.pid');
+    const pidFile = join(readerHome('acl-imgpid-'), 'save.pid');
     const docker = stub(`
-if [ "$1" = save ]; then echo $$ > ${JSON.stringify(pidFile)}; echo start; exec sleep 30; fi
+if [ "$1" = save ]; then echo $$ > ${shellWord(pidFile)}; echo start; exec sleep 30; fi
 echo 'load refused' >&2; exit 1
 `);
     const res = await installRuntimeImage('ssh://r@x', { docker, stallMs: 10_000 });
@@ -912,11 +914,11 @@ echo 'load refused' >&2; exit 1
   });
 
   it('sends it compressed (docker load reads gzip) and reports how far it has come', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-imgcopy-'));
+    const dir = readerHome('acl-imgcopy-');
     const got = join(dir, 'received.gz');
     const docker = stub(`
 if [ "$1" = save ]; then head -c 300000 /dev/zero; exit 0; fi
-cat > ${JSON.stringify(got)}; exit 0
+cat > ${shellWord(got)}; exit 0
 `);
     const seen: number[] = [];
     const res = await installRuntimeImage('ssh://r@x', { docker, total: 300000, onProgress: (p) => seen.push(p.bytes) });
@@ -940,7 +942,7 @@ cat > /dev/null; exit 0
   });
 
   it('a receiver that has loaded it before the sender closes is a good copy, not a failed one (HB-0319)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'acl-imgorder-'));
+    const dir = readerHome('acl-imgorder-');
     const docker = join(dir, 'docker');
     const loadPid = join(dir, 'load.pid');
     // The sender closes its output, then exits only once the receiver is gone (its pid no longer there: exited, and
@@ -981,11 +983,11 @@ cat > /dev/null; sleep 1; exit 0  # load: still unpacking after save ended
     const gone = async (pid: number) => { for (let i = 0; i < 200 && alive(pid); i++) await new Promise((r) => setTimeout(r, 10)); expect(alive(pid), 'its docker is killed').toBe(false); };
 
     it('a copy to a runner of the same CPU: its docker save and load are killed, and it ends "Stopped: …"', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgstop-'));
+      const dir = readerHome('acl-imgstop-');
       const pidFile = join(dir, 'save.pid'), loadPid = join(dir, 'load.pid');
       const docker = stub(`
-if [ "$1" = save ]; then echo $$ > ${JSON.stringify(pidFile)}; echo start; exec sleep 30; fi
-echo $$ > ${JSON.stringify(loadPid)}; exec cat > /dev/null
+if [ "$1" = save ]; then echo $$ > ${shellWord(pidFile)}; echo start; exec sleep 30; fi
+echo $$ > ${shellWord(loadPid)}; exec cat > /dev/null
 `);
       const stop = new AbortController();
       const copy = installRuntimeImage('ssh://r@x', { docker, stallMs: 10_000, signal: stop.signal });
@@ -996,13 +998,13 @@ echo $$ > ${JSON.stringify(loadPid)}; exec cat > /dev/null
     });
 
     it('a pull for a runner on another CPU: its docker pull is killed, nothing is tagged, and it ends "Stopped: …"; one stopped before it began runs no docker', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgstop-'));
+      const dir = readerHome('acl-imgstop-');
       const pidFile = join(dir, 'pull.pid');
       const docker = stub(`
-echo "$*" >> ${JSON.stringify(join(dir, 'calls'))}
+echo "$*" >> ${shellWord(join(dir, 'calls'))}
 if [ "$1" = image ] && [ "$2" = inspect ]; then echo arm64; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then echo x86_64; exit 0; fi
-if [ "$3" = pull ]; then echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30; fi
+if [ "$3" = pull ]; then echo $$ > ${shellWord(pidFile)}; exec sleep 30; fi
 exit 0
 `, false);
       const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
@@ -1021,12 +1023,12 @@ exit 0
 
     it('a pull is given an hour at most, whatever the install\'s own limit: one that hangs is killed then, and said so', async () => {
       expect(PULL_CEILING_MS).toBe(3600_000);
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgstop-'));
+      const dir = readerHome('acl-imgstop-');
       const pidFile = join(dir, 'pull.pid');
       const docker = stub(`
 if [ "$1" = image ] && [ "$2" = inspect ]; then echo arm64; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then echo x86_64; exit 0; fi
-if [ "$3" = pull ]; then echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30; fi
+if [ "$3" = pull ]; then echo $$ > ${shellWord(pidFile)}; exec sleep 30; fi
 exit 0
 `, false);
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -1046,12 +1048,12 @@ exit 0
     });
 
     it('a shorter timeoutMs shortens the pull too, and the message gives the time it had (review of HB-1254)', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgstop-'));
+      const dir = readerHome('acl-imgstop-');
       const pidFile = join(dir, 'pull.pid');
       const docker = stub(`
 if [ "$1" = image ] && [ "$2" = inspect ]; then echo arm64; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then echo x86_64; exit 0; fi
-if [ "$3" = pull ]; then echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30; fi
+if [ "$3" = pull ]; then echo $$ > ${shellWord(pidFile)}; exec sleep 30; fi
 exit 0
 `, false);
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -1069,12 +1071,12 @@ exit 0
 
     it('the time a shorter pull had is said in the right number: a minute, or a second (review of HB-1254, round 2)', async () => {
       for (const [ms, words] of [[75_000, 'within 1 minute,'], [1_000, 'within 1 second,'], [150_000, 'within 3 minutes,']] as const) {
-        const dir = mkdtempSync(join(tmpdir(), 'acl-imgstop-'));
+        const dir = readerHome('acl-imgstop-');
         const pidFile = join(dir, 'pull.pid');
         const docker = stub(`
 if [ "$1" = image ] && [ "$2" = inspect ]; then echo arm64; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then echo x86_64; exit 0; fi
-if [ "$3" = pull ]; then echo $$ > ${JSON.stringify(pidFile)}; exec sleep 30; fi
+if [ "$3" = pull ]; then echo $$ > ${shellWord(pidFile)}; exec sleep 30; fi
 exit 0
 `, false);
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -1094,7 +1096,7 @@ exit 0
 
   describe('a runner on another CPU (2026-10-09)', () => {
     const archStub = (dir: string, extra = '') => stub(`
-echo "$*" >> ${JSON.stringify(join(dir, 'calls'))}
+echo "$*" >> ${shellWord(join(dir, 'calls'))}
 if [ "$1" = image ] && [ "$2" = inspect ]; then echo arm64; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then echo x86_64; exit 0; fi
 ${extra}
@@ -1102,14 +1104,14 @@ if [ "$1" = save ]; then echo image-bytes; exit 0; fi
 cat > /dev/null; exit 0
 `, false);
     it('is not sent this machine\'s image (it would not run there)', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const dir = readerHome('acl-imgarch-');
       const res = await installRuntimeImage('ssh://r@x', { docker: archStub(dir) });
       expect(res.ok).toBe(false);
       expect(res.error).toMatch(/built for arm64.*runner is amd64/);
       expect(readFileSync(join(dir, 'calls'), 'utf8')).not.toMatch(/^save /m);
     });
     it('pulls the published image of the same OpenClaw there and tags it as the runtime image', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const dir = readerHome('acl-imgarch-');
       const docker = archStub(dir, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi`);
       const res = await installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' } });
       expect(res).toEqual({ ok: true, pulled: 'registry.example.org/runtime:2026.9.8' });
@@ -1119,7 +1121,7 @@ cat > /dev/null; exit 0
       expect(calls).not.toMatch(/^save /m);
     });
     it('refuses a published image whose label says another OpenClaw', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const dir = readerHome('acl-imgarch-');
       const docker = archStub(dir, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.7.1; exit 0; fi`);
       const res = await installRuntimeImage('ssh://r@x', { docker, published: { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' } });
       expect(res.ok).toBe(false);
@@ -1127,20 +1129,20 @@ cat > /dev/null; exit 0
       expect(readFileSync(join(dir, 'calls'), 'utf8')).not.toMatch(/ tag /);
     });
     it('this machine\'s extra packages are built onto the published image there, under the image\'s name (HB-1062)', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
-      const built = `if [ "$3" = build ]; then cat "\${@: -1}/Dockerfile" >> ${JSON.stringify(join(dir, 'calls'))}; exit 0; fi`;
+      const dir = readerHome('acl-imgarch-');
+      const built = `if [ "$3" = build ]; then cat "\${@: -1}/Dockerfile" >> ${shellWord(join(dir, 'calls'))}; exit 0; fi`;
       const docker = archStub(dir, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi\n${built}`);
       const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
       const res = await installRuntimeImage('ssh://r@x', { docker, published, extraPackages: ['jq', 'g++'] });
       expect(res).toEqual({ ok: true, pulled: 'registry.example.org/runtime:2026.9.8' });
       const calls = readFileSync(join(dir, 'calls'), 'utf8');
       expect(calls).toContain('-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8');
-      expect(calls).toMatch(/^-H ssh:\/\/r@x build -t hatchabot-runtime:latest --label org\.hatchabot\.extra-packages=jq g\+\+ --label org\.hatchabot\.rebuilt-from-recipe=1 \S+$/m);
+      expect(calls).toMatch(new RegExp(`^-H ssh://r@x build -t hatchabot-runtime:latest --label org\\.hatchabot\\.extra-packages=jq g\\+\\+ --label org\\.hatchabot\\.rebuilt-from-recipe=1 ${escapeRegExp(join(tmpdir(), 'hatchabot-install-'))}\\w+$`, 'm'));
       expect(calls).toContain('FROM registry.example.org/runtime:2026.9.8\nUSER root\nRUN apt-get update && apt-get install -y --no-install-recommends jq g++');
       // Built under the name, never the stock image tagged as it first.
       expect(calls).not.toMatch(/ tag /);
       // A build that fails there leaves the runner's image as it was, and says so.
-      const failing = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const failing = readerHome('acl-imgarch-');
       const no = await installRuntimeImage('ssh://r@x', {
         docker: archStub(failing, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi\nif [ "$3" = build ]; then echo 'E: Unable to locate package jq' >&2; exit 1; fi`),
         published, extraPackages: ['jq'],
@@ -1149,7 +1151,7 @@ cat > /dev/null; exit 0
       expect(no.error).toMatch(/adding this machine's extra packages \(jq\) to it there failed, and the runner keeps the image it had: E: Unable to locate package jq/);
       expect(readFileSync(join(failing, 'calls'), 'utf8')).not.toMatch(/ tag /);
       // A recorded name that is not one never reaches a RUN line.
-      const odd = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const odd = readerHome('acl-imgarch-');
       const bad = await installRuntimeImage('ssh://r@x', { docker: archStub(odd), published, extraPackages: ['jq;reboot'] });
       expect(bad.error).toMatch(/records an extra package "jq;reboot" that is not a package name/);
       expect(readFileSync(join(odd, 'calls'), 'utf8')).not.toMatch(/pull|build| tag /);
@@ -1161,7 +1163,7 @@ cat > /dev/null; exit 0
       });
       const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
       const at = (theirs: string) => {
-        const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+        const dir = readerHome('acl-imgarch-');
         return archStub(dir, `if [ "$3" = image ] && [ "$4" = inspect ]; then echo '2026.9.8|${theirs}'; exit 0; fi`);
       };
       // This machine's image is engine-free, with jq; the published one has the engine.
@@ -1186,21 +1188,21 @@ cat > /dev/null; exit 0
       const labels = '-H ssh://r@x image inspect --format {{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "org.hatchabot.build-inputs" }} registry.example.org/runtime:2026.9.8';
       const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
       // Another CPU: pull, its labels, then the tag.
-      const tagged = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const tagged = readerHome('acl-imgarch-');
       expect(await installRuntimeImage('ssh://r@x', { docker: archStub(tagged, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi'), published })).toEqual({ ok: true, pulled: published.ref });
       expect(lines(tagged).slice(0, 2).sort()).toEqual(cpuQuestions);
       expect(lines(tagged).slice(2)).toEqual(['-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8', labels, '-H ssh://r@x tag registry.example.org/runtime:2026.9.8 hatchabot-runtime:latest']);
       // With extra packages: pull, its labels, then the build under the image's name.
-      const built = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const built = readerHome('acl-imgarch-');
       expect(await installRuntimeImage('ssh://r@x', { docker: archStub(built, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi\nif [ "$3" = build ]; then exit 0; fi'), published, extraPackages: ['jq'] })).toEqual({ ok: true, pulled: published.ref });
       expect(lines(built).slice(0, 2).sort()).toEqual(cpuQuestions);
       expect(lines(built).slice(2, 4)).toEqual(['-H ssh://r@x pull --quiet registry.example.org/runtime:2026.9.8', labels]);
-      expect(lines(built)[4]).toMatch(/^-H ssh:\/\/r@x build -t hatchabot-runtime:latest --label org\.hatchabot\.extra-packages=jq --label org\.hatchabot\.rebuilt-from-recipe=1 \/\S+\/hatchabot-install-\w+$/);
+      expect(lines(built)[4]).toMatch(new RegExp(`^-H ssh://r@x build -t hatchabot-runtime:latest --label org\\.hatchabot\\.extra-packages=jq --label org\\.hatchabot\\.rebuilt-from-recipe=1 ${escapeRegExp(join(tmpdir(), 'hatchabot-install-'))}\\w+$`));
       expect(lines(built)).toHaveLength(5);
       // The same CPU: the save here and the load there, started together.
-      const copied = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const copied = readerHome('acl-imgarch-');
       const same = stub(`
-echo "$*" >> ${JSON.stringify(join(copied, 'calls'))}
+echo "$*" >> ${shellWord(join(copied, 'calls'))}
 if [ "$1" = image ] && [ "$2" = inspect ]; then echo amd64; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then echo x86_64; exit 0; fi
 if [ "$1" = save ]; then echo image-bytes; exit 0; fi
@@ -1211,7 +1213,7 @@ cat > /dev/null; exit 0
       expect(lines(copied).slice(2).sort()).toEqual(['-H ssh://r@x load', 'save hatchabot-runtime:latest']);
     });
     it('pulls nothing when this machine\'s extra packages could not be read: the stock image would lack them (HB-1062)', async () => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const dir = readerHome('acl-imgarch-');
       const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
       const res = await installRuntimeImage('ssh://r@x', { docker: archStub(dir, 'if [ "$3" = image ] && [ "$4" = inspect ]; then echo 2026.9.8; exit 0; fi'), published, extrasUnread: "this machine's images could not be read" });
       expect(res.ok).toBe(false);
@@ -1229,9 +1231,9 @@ cat > /dev/null; exit 0
   it("judges by the CPU this machine's image is built for, not the one this machine runs on (HB-1188)", async () => {
     // This machine runs on arm64 and holds an amd64 image (built under emulation).
     const at = (runner: string) => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const dir = readerHome('acl-imgarch-');
       const docker = stub(`
-echo "$*" >> ${JSON.stringify(join(dir, 'calls'))}
+echo "$*" >> ${shellWord(join(dir, 'calls'))}
 if [ "$1" = info ]; then echo aarch64; exit 0; fi
 if [ "$1" = image ] && [ "$2" = inspect ]; then echo amd64; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then echo ${runner}; exit 0; fi
@@ -1257,9 +1259,9 @@ cat > /dev/null; exit 0
 
   it("no such image here is said by its name; one that says no CPU is judged by this machine's, as before (review of HB-1188)", async () => {
     const at = (local: string, info: string, runner = 'x86_64') => {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const dir = readerHome('acl-imgarch-');
       const docker = stub(`
-echo "$*" >> ${JSON.stringify(join(dir, 'calls'))}
+echo "$*" >> ${shellWord(join(dir, 'calls'))}
 if [ "$1" = info ]; then ${info}; exit 0; fi
 if [ "$1" = image ] && [ "$2" = inspect ]; then ${local}; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then echo ${runner}; exit 0; fi
@@ -1271,7 +1273,7 @@ cat > /dev/null; exit 0
     };
     const published = { ref: 'registry.example.org/runtime:2026.9.8', openclawVersion: '2026.9.8' };
     for (const said of ['Error: No such image: hatchabot-runtime:latest', 'Error response from daemon: No such image: hatchabot-runtime:latest', 'Error: hatchabot-runtime:latest: image not known']) {
-      const gone = at(`echo ${JSON.stringify(said)} >&2; exit 1`, 'echo x86_64');
+      const gone = at(`echo ${shellWord(said)} >&2; exit 1`, 'echo x86_64');
       expect(await installRuntimeImage('ssh://r@x', { docker: gone.docker, published }), said)
         .toEqual({ ok: false, error: 'There is no image hatchabot-runtime:latest on this machine, so nothing was copied: build or pull it here first.' });
       expect(gone.calls()).not.toMatch(/^save |load|pull| tag /m);
@@ -1298,9 +1300,9 @@ cat > /dev/null; exit 0
       ['echo "Cannot connect to the Docker daemon" >&2; exit 1', 'echo x86_64', "this machine's image is built for (docker image inspect did not say)"],
       ['exit 1', 'exit 1', "this machine's image is built for or that runner runs on (docker did not say)"],
     ] as const) {
-      const dir = mkdtempSync(join(tmpdir(), 'acl-imgarch-'));
+      const dir = readerHome('acl-imgarch-');
       const docker = stub(`
-echo "$*" >> ${JSON.stringify(join(dir, 'calls'))}
+echo "$*" >> ${shellWord(join(dir, 'calls'))}
 if [ "$1" = image ] && [ "$2" = inspect ]; then ${local}; exit 0; fi
 if [ "$1" = -H ] && [ "$3" = info ]; then ${remote}; exit 0; fi
 if [ "$1" = save ]; then echo image-bytes; exit 0; fi

@@ -57,6 +57,18 @@ async function agentIn(w: Awaited<ReturnType<typeof makeWorld>>, id: string): Pr
   return seedRunningAgent(w, { id, slug: id, accountId: `${id.replace(/-/g, '')}bot` });
 }
 
+// The replacement exists on the machine and its identity was saved before the restart.
+async function interruptedRebuild(w: Awaited<ReturnType<typeof makeWorld>>, id: string) {
+  await agentIn(w, id);
+  const op = beginOperation(quietOperations(w.store), 'rebuild', id, {});
+  w.store.setAgentState(id, 'REBUILDING');
+  const { runtimeRef, instanceRef } = await w.provider.provision({ ...w.provider.lastSpec!, buildRevision: op.id });
+  op.step('replacing', { buildRevision: op.id, replacementRef: instanceRef });
+  await w.provider.start(runtimeRef);
+  w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
+  return op;
+}
+
 describe('each change that replaces files counts once, as its row begins', () => {
   it('an archive: in the tick it is taken, once its checks pass; one its checks refuse, or of an agent archived already, is taken and counts nothing', async () => {
     const w = await makeWorld();
@@ -163,7 +175,7 @@ describe('each change that replaces files counts once, as its row begins', () =>
       seen = { agentId: op.agentId, count: count(op.agentId!), busy: isBusy(op.agentId!) };
       throw new SimulatedCrash();
     });
-    await expect(importAgent(dst.deps, data, { ownerId: 'importer' })).rejects.toBeInstanceOf(SimulatedCrash);
+    await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer' })).rejects.toBeInstanceOf(SimulatedCrash);
     expect(seen).toMatchObject({ count: 1, busy: true });
     expect(count(seen!.agentId!)).toBe(1);
   });
@@ -368,27 +380,32 @@ describe('settled again: a resume, a recover, a reuse', () => {
     expect(count(id)).toBe(c0 + 1);
   });
 
-  it("Try again on a held rebuild: counted when its steps run again under the choice's own take, once the machine answered; not when its container is not up", async () => {
+  it("Try again after a rebuild result write fails: counted once after the machine answers under the owner's take, only if the replacement is up", async () => {
     const w = await makeWorld();
-    const id = await agentIn(w, 'fr-reuse');
-    w.store.setAgentState(id, 'REBUILDING');
-    const op = beginOperation(quietOperations(w.store), 'rebuild', id, {});
-    op.hold('Held for its owner (made up).', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
+    const id = 'fr-reuse', other = 'fr-reuse-2';
+    const op = await interruptedRebuild(w, id);
+    const op2 = await interruptedRebuild(w, other);
+    w.db!.exec(`CREATE TEMP TRIGGER refuse_rebuild_result BEFORE UPDATE OF step ON operations WHEN NEW.step = 'rebuilt'
+      BEGIN SELECT RAISE(ABORT, 'fixture refused rebuild result'); END`);
+    await resumeOperations(resumeCtx(w));
+    w.db!.exec('DROP TRIGGER refuse_rebuild_result');
+    for (const held of [op, op2]) {
+      expect(held.get()).toMatchObject({
+        status: 'held', outcome: expect.stringContaining('fixture refused rebuild result'),
+        recovery: { actions: [{ action: 'retry', label: 'Try again' }] },
+      });
+    }
     const c0 = count(id);
     const choosing = recoverOperation(resumeCtx(w), op.id, 'retry');
     expect(isBusy(id)).toBe(true);
-    // Its machine is asked first: not counted in the tick of the take.
     expect(count(id)).toBe(c0);
-    await choosing.catch(() => undefined);
+    await expect(choosing).resolves.toMatchObject({ status: 'succeeded' });
     expect(count(id)).toBe(c0 + 1);
+    expect(isBusy(id)).toBe(false);
 
-    const other = await agentIn(w, 'fr-reuse-2');
-    w.store.setAgentState(other, 'REBUILDING');
     await w.provider.stop(w.store.getAgent(other)!.runtimeRef!);
-    const op2 = beginOperation(quietOperations(w.store), 'rebuild', other, {});
-    op2.hold('Held for its owner (made up).', { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
     const o0 = count(other);
-    await recoverOperation(resumeCtx(w), op2.id, 'retry').catch(() => undefined);
+    await expect(recoverOperation(resumeCtx(w), op2.id, 'retry')).resolves.toMatchObject({ status: 'failed' });
     expect(count(other)).toBe(o0);
   });
 });
@@ -451,10 +468,8 @@ describe('the setup and rebuild queue: counted as each is taken, under its take 
 describe('settled again, the rest: a rebuild resumed, a reuse under a setup, and kinds that replace nothing', () => {
   it('a rebuild cut off with its new container up: counted where its steps run again, once the machine answered, under its take; one another holder refuses, or whose container is not up, counts nothing', async () => {
     const w = await makeWorld();
-    const id = await agentIn(w, 'fr-rebuild-up');
-    w.store.setAgentState(id, 'REBUILDING');
-    const op = beginOperation(quietOperations(w.store), 'rebuild', id, {});
-    w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
+    const id = 'fr-rebuild-up';
+    const op = await interruptedRebuild(w, id);
     const release = markBusy(id); // another holder: a stand-in
     const c0 = count(id);
     const passing = resumeOperations(resumeCtx(w));
@@ -470,11 +485,9 @@ describe('settled again, the rest: a rebuild resumed, a reuse under a setup, and
     expect(count(id)).toBe(c0 + 1);
     expect(w.store.getOperation(op.id)!.status).toBe('succeeded');
 
-    const other = await agentIn(w, 'fr-rebuild-down');
-    w.store.setAgentState(other, 'REBUILDING');
+    const other = 'fr-rebuild-down';
+    const op2 = await interruptedRebuild(w, other);
     await w.provider.stop(w.store.getAgent(other)!.runtimeRef!);
-    const op2 = beginOperation(quietOperations(w.store), 'rebuild', other, {});
-    w.store.updateOperation(op2.id, { bootId: 'an-earlier-boot' });
     const o0 = count(other);
     await resumeOperations(resumeCtx(w));
     expect(count(other)).toBe(o0);
@@ -530,7 +543,7 @@ const queues: Array<ReturnType<typeof createRebuildQueue>> = [];
 afterEach(() => { for (const q of queues.splice(0)) q.stop(); });
 
 function resumeCtx(w: Awaited<ReturnType<typeof makeWorld>>): ResumeContext {
-  return { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: (h) => (h === 'h1' ? w.provider : undefined) };
+  return { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, sleep: async () => {}, providerForHost: (h) => (h === 'h1' ? w.provider : undefined) };
 }
 
 /** An agent on this machine and a second machine to move it to (as test/operations.test.ts's moveWorld). */
@@ -540,7 +553,7 @@ async function moveWorld() {
   const target = new MockProvider();
   w.providers.set('mock2', target);
   const id = await agentIn(w, 'fr-move');
-  const deps = { store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {}, sourceHostId: 'h1' };
+  const deps = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target, sleep: async () => {}, sourceHostId: 'h1' };
   return { w, target, id, deps };
 }
 
@@ -567,6 +580,7 @@ async function migrateWorld(id = 'fr-migrate') {
   const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as never, sleep: async () => {}, peerFetch: viaGlobalFetch };
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: string | URL | Request) => {
     const u = String(url);
+    if (u.includes('/v1/moves/')) return Response.json({ state: 'unknown' });
     if (u.endsWith('/v1/agents/preflight')) return new Response(JSON.stringify({ ok: true, reasons: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
     throw new Error(`unexpected fetch ${u}`);
   });
@@ -582,7 +596,7 @@ async function importWorlds() {
     store.insertHost({ id: 'h1', ownerId: owner, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: owner, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     await secrets.put('ai/p1', 'not-a-key');
-    return { store, secrets, provider, deps: { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as never, sleep: async () => {} } };
+    return { store, secrets, provider, deps: { afterStart: () => {}, store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel: { kind: 'telegram' } as never, sleep: async () => {} } };
   };
   const src = await mk('o');
   src.store.insertAgent({ id: 'fr-export', ownerId: 'o', name: 'Test Agent', slug: 'test-agent', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: 'helps', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });

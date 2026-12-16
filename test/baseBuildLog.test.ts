@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { createRuntimeImages, type RuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
 import { beginOperation, newBootForTests } from '../src/orchestrator/coordination/operations.js';
+import { readerHome, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { quietOperations, withQuietOperations } from './helpers/quietOperations.js';
 import { envSettings } from '../src/config/envCatalog.js';
@@ -67,7 +67,7 @@ const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catc
 const pidIn = async (file: string) => Number(await until(`the shim to write its pid to ${file}`, () => existsSync(file) && readFileSync(file, 'utf8').trim()));
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'hb-base-log-'));
+  dir = readerHome('hb-base-log-');
   path = process.env.PATH;
   process.env.PATH = join(dir, 'bin');
   told = [];
@@ -90,7 +90,7 @@ afterEach(() => {
 
 describe('the base build log (HB-0878)', () => {
   it('a log that cannot be opened fails the build, says why, and runs no script', async () => {
-    shim(`${tool('touch')} "${join(dir, 'ran')}"; echo built`);
+    shim(`${tool('touch')} ${shellWord(join(dir, 'ran'))}; echo built`);
     mkdirSync(logPath(), { recursive: true }); // a directory where the log goes: EISDIR
     images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
     const b = await settled();
@@ -104,7 +104,7 @@ describe('the base build log (HB-0878)', () => {
     const pidFile = join(dir, 'pid');
     // The shim prints without end, as a long build does, so output is still
     // queued when the log fails: unread, it would hold the build open.
-    shim(`echo $$ > "${pidFile}"; while :; do echo step; done`);
+    shim(`echo $$ > ${shellWord(pidFile)}; while :; do echo step; done`);
     mkdirSync(join(dir, 'data', 'derived-builds'), { recursive: true });
     symlinkSync('/dev/full', logPath()); // opens, then every write is ENOSPC
     images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
@@ -128,7 +128,7 @@ describe('the base build log (HB-0878)', () => {
     const pidFile = join(dir, 'pid');
     const go = join(dir, 'go');
     // The part's wait is bounded (20 s), and the test lets it go in a finally, so none outlives the test's folder.
-    shim(`echo $$ > "${pidFile}"; echo first; (n=0; while [ ! -e "${go}" ] && [ "$n" -lt 400 ]; do ${sleep} 0.05; n=$((n + 1)); done; echo late; ${sleep} 0.5; echo later; ${sleep} 0.5) & exit 0`);
+    shim(`echo $$ > ${shellWord(pidFile)}; echo first; (n=0; while [ ! -e ${shellWord(go)} ] && [ "$n" -lt 400 ]; do ${sleep} 0.05; n=$((n + 1)); done; echo late; ${sleep} 0.5; echo later; ${sleep} 0.5) & exit 0`);
     mkdirSync(join(dir, 'data', 'derived-builds'), { recursive: true });
     execFileSync(tool('mkfifo'), [logPath()]);
     // Read by hand, without blocking: a ReadStream keeps a read waiting on
@@ -180,7 +180,7 @@ describe('the base build log (HB-0878)', () => {
     // until the part ended on its own.
     const partPid = join(dir, 'part-pid');
     // The part would hold the output two minutes: past every wait here, so a build the limit did not end fails.
-    shim(`${tool('sleep')} 120 & echo $! > "${partPid}"; echo waiting; wait`);
+    shim(`${tool('sleep')} 120 & echo $! > ${shellWord(partPid)}; echo waiting; wait`);
     const was = process.env.HATCHABOT_BASE_BUILD_TIMEOUT_MS;
     process.env.HATCHABOT_BASE_BUILD_TIMEOUT_MS = '500';
     let part = 0;
@@ -214,7 +214,7 @@ describe('the base build log (HB-0878)', () => {
   it.runIf(existsSync(tool('sleep')))('the time limit is HATCHABOT_BASE_BUILD_TIMEOUT_MS as each build starts: 90 minutes unset, the number as written otherwise (HB-1650)', async () => {
     const started = join(dir, 'started');
     // The script says it started, then waits for ever: only the limit ends it.
-    shim(`echo $$ > "${started}"; exec ${tool('sleep')} 7200`);
+    shim(`echo $$ > ${shellWord(started)}; exec ${tool('sleep')} 7200`);
     const was = envSettings.baseBuildTimeoutMs.default;
     /** A build started now runs until its limit: still at `limit - 1` ms, stopped at `limit`. */
     const stopsAt = async (limit: number, said: string, what: string) => {
@@ -260,7 +260,7 @@ describe('the base build log (HB-0878)', () => {
     const buildPid = join(dir, 'build-pid');
     const partPid = join(dir, 'part-pid');
     // The part lives two minutes, past every wait here: one the stop did not end fails them, not the test's timeout.
-    shim(`echo $$ > "${buildPid}"; ${tool('sleep')} 120 & echo $! > "${partPid}"; wait`);
+    shim(`echo $$ > ${shellWord(buildPid)}; ${tool('sleep')} 120 & echo $! > ${shellWord(partPid)}; wait`);
     const pids: number[] = [];
     try {
       images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
@@ -284,7 +284,7 @@ describe('the base build log (HB-0878)', () => {
     const buildPid = join(dir, 'build-pid');
     const partPid = join(dir, 'part-pid');
     // The part lives two minutes, past every wait here: one the start did not end fails them, not the test's timeout.
-    shim(`echo $$ > "${buildPid}"; ${tool('sleep')} 120 & echo $! > "${partPid}"; wait`);
+    shim(`echo $$ > ${shellWord(buildPid)}; ${tool('sleep')} 120 & echo $! > ${shellWord(partPid)}; wait`);
     const pids: number[] = [];
     const file = join(dir, 'hatchabot.db');
     const deps = (store: Store) => ({
@@ -342,7 +342,7 @@ describe('the base build log (HB-0878)', () => {
     // the service had stopped.
     const partPid = join(dir, 'part-pid');
     // The part lives two minutes, past every wait here: one the stop did not end fails them, not the test's timeout.
-    shim(`${tool('setsid')} ${tool('sleep')} 120 & echo $! > "${partPid}"; echo waiting; wait`);
+    shim(`${tool('setsid')} ${tool('sleep')} 120 & echo $! > ${shellWord(partPid)}; echo waiting; wait`);
     let part = 0;
     try {
       images.startBaseBuild({ candidate: true, forOwner: 'owner-a' });
@@ -399,7 +399,7 @@ describe('the repository the base build writes to (HB-1352)', () => {
   it("is the fleet's, the one the image list and its guards read, whatever HATCHABOT_IMAGE_REPO says in the service's environment", async () => {
     // The shim says which repository the script was told, and the image it was given.
     const said = join(dir, 'said');
-    shim(`echo "\${HATCHABOT_IMAGE_REPO-unset} \${HATCHABOT_IMAGE-unset}" > "${said}"`);
+    shim(`echo "\${HATCHABOT_IMAGE_REPO-unset} \${HATCHABOT_IMAGE-unset}" > ${shellWord(said)}`);
     const was = process.env.HATCHABOT_IMAGE_REPO;
     try {
       // An ordinary install: the script is told the repository it read for itself (its own

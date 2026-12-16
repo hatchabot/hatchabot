@@ -1,7 +1,7 @@
 import type { CapOutcome } from '../../domain/capOutcome.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import { backfillModelLedger, evaluateModelChanges, recordChanges, rightSizeSavings, snapshotModels, EARLY_TURNS as EARLY_TURNS_N, VERDICT_AFTER_DAYS as VERDICT_DAYS, type ChangeMeta, type LedgerStorage, type ModelFigures } from './modelLedger.js';
+import { backfillModelLedger, evaluateModelChanges, recordChanges, rightSizeSavings, snapshotModels, EARLY_TURNS as EARLY_TURNS_N, VERDICT_AFTER_DAYS as VERDICT_DAYS, type CardStorage, type ChangeMeta, type LedgerStorage, type ModelFigures } from './modelLedger.js';
 import { modelOptionsFor } from '../../domain/modelOptions.js';
 
 /** A line to the server's log: its detail, then its words. */
@@ -41,15 +41,16 @@ export interface ModelChanges {
 
 /**
  * What the model changes service reads and writes: the ledger's operations
- * (ModelLedgerStore) and the shared reads its views and its context-cap
+ * (ModelLedgerStore), the confirmed set_model cards its start-up backfill
+ * reads (MgmtCardStore), and the shared reads its views and its context-cap
  * follow-up need. Nothing else of the Store is within its reach.
  */
 export type ModelChangesStore = LedgerStorage<
   'listModelChanges' | 'nextModelChange' | 'setModelChangeBefore' | 'setModelChangeOutcome' | 'pruneModelChanges'
   | 'modelChangeForProposal' | 'getModelChange' | 'addModelChange',
   'listAIProfiles' | 'listAgents' | 'listAllActiveAgents' | 'listTokenActions' | 'getAgent' | 'getAIProfile' | 'modelProfiles'
-  | 'getContextCap' | 'afterCommit' | 'confirmedModelProposals'
->;
+  | 'getContextCap' | 'afterCommit'
+> & CardStorage<'confirmedModelProposals'>;
 
 /**
  * `S`: the store as the caller has it (the whole Store, in registerRoutes).

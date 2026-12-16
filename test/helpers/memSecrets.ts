@@ -1,3 +1,4 @@
+import type Database from 'better-sqlite3';
 import { SecretNotFoundError, type SecretStore } from '../../src/secrets/secretStore.js';
 
 /** One call on the secret store, as a test's hook sees it. */
@@ -29,6 +30,24 @@ export interface MemSecretsOptions {
  * `after` (both may be set or changed later), never a store of its own.
  */
 export class MemSecrets implements SecretStore {
+  putWithRow(_db: Database.Database, ref: string, value: string, save: () => void) {
+    const snapshot = new Map(this.map);
+    try {
+      if (this.before?.({ op: 'put', ref, value })) throw new Error('A row transaction cannot wait for an asynchronous hook.');
+      this.map.set(ref, value);
+      this.after?.({ op: 'put', ref, value });
+      save();
+    } catch (error) {
+      this.map.clear();
+      for (const [key, previous] of snapshot) this.map.set(key, previous);
+      throw error;
+    }
+  }
+  deleteOn(_db: Database.Database, ref: string) {
+    this.before?.({ op: 'delete', ref });
+    this.map.delete(ref);
+    this.after?.({ op: 'delete', ref });
+  }
   readonly map: Map<string, string>;
   before?: MemSecretsOptions['before'];
   after?: MemSecretsOptions['after'];
@@ -51,6 +70,9 @@ export class MemSecrets implements SecretStore {
     if (value === undefined) throw new SecretNotFoundError(ref);
     this.observed({ op: 'get', ref, value }, () => {});
     return value;
+  }
+  async deleteIfValue(ref: string, expected: string) {
+    if (this.map.get(ref) === expected) this.map.delete(ref);
   }
   async delete(ref: string) {
     const held = this.before?.({ op: 'delete', ref });

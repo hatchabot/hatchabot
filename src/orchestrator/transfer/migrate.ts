@@ -1,8 +1,14 @@
+import { requireSettledClass } from '../coordination/classDetach.js';
+import { runningVersionForMove } from '../machines/buildInputs.js';
+import { moveCrossesDown, versionBehind } from '../../openclaw/compatibility.js';
+export { versionBehind } from '../../openclaw/compatibility.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { exportAgent, importProfile, TransferError } from './transfer.js';
+import { isOfferedMoveId, MOVE_RETENTION_MS, type MoveReceiptStore, type MoveState } from '../../store/moveReceiptStore.js';
+import { exportAgent, exportImage, type ExportManifest, importProfile, retryBusyWrite, TransferError } from './transfer.js';
 import { existsSync } from 'node:fs';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
+import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
 import { whileBusy } from '../coordination/busy.js';
 import { beginOperation, currentBootId, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
 import { randomUUID } from 'node:crypto';
@@ -15,7 +21,7 @@ import { pinnedPeerFetch, type PeerFetch, type PeerRequestInit } from '../../uti
  * runtime — two live copies flip-flop messages between them. So the order is
  * chosen so that at every instant the agent is running on at most one side:
  *
- *   1. preflight   — ask the destination if it *would* accept, changing nothing
+ *   1. preflight   — ask if the destination would accept and request a one-use move id
  *   2. export      — snapshots and STOPS the source (now nobody is polling)
  *   3. import      — destination provisions and starts (now it is the only one)
  *   4. verify      — destination reports RUNNING, or we undo
@@ -41,6 +47,12 @@ export interface MigrateDeps extends ProvisionDeps {
   secrets: SecretStore;
   /** How the other server is called: pinnedPeerFetch unless a test stubs it. */
   peerFetch?: PeerFetch;
+  /**
+   * What a Start runs once it is up (the after-start's startHooksFor), for
+   * an agent an undone move started here again: its waiting app install
+   * among it (HB-1756).
+   */
+  afterStart: (agentId: string) => void;
 }
 
 export class MigrateError extends Error {
@@ -63,6 +75,10 @@ export interface SourceChoice {
 }
 
 export interface PreflightAnswer {
+  /** A destination-issued id whose unused offer proves the first delivery has never been admitted. */
+  moveId?: string;
+  /** The account authenticated by the peer token on this destination. */
+  ownerId?: string;
   ok: boolean;
   /** Why not, in words the owner can act on. */
   reasons: string[];
@@ -80,64 +96,39 @@ export interface PreflightAnswer {
   sourceChoice?: SourceChoice;
 }
 
+/** Explain both ways to finish a move whose requested image cannot be used. */
+export function moveImageRefusal(destination: string, image: string | undefined, decision: { has?: unknown; problem?: string }, sourceState?: string): string {
+  const head = decision.has === 'same' ? `${destination} has the image ${image} but won't pin this agent to it for this move`
+    : decision.has === 'other' ? `${destination} has another image named ${image} and won't build this one over it for this move`
+      : `${destination} doesn't have the image ${image} and won't build it for this move`;
+  const why = decision.has === 'same' ? "only that server's owner can pin an agent to a particular image"
+    : decision.problem || "only that server's owner may build images there";
+  return `${head} (${why}). ${sourceState ? sourceState + '. ' : ''}` +
+    "Move it on that server's default image (CLI: --drop-pin), or Download a copy and import it there as its owner.";
+}
+
 /**
- * Answer "would I accept this agent?" without changing anything. Every reason
+ * Preview acceptance. A sender about to export also requests a one-use move id. Every reason
  * here is a failure the import would otherwise hit halfway through.
  */
-/**
- * Dotted-version compare for OpenClaw image versions (e.g. "2026.7.1-2").
- * Lexicographic string compare lies ("2026.10" < "2026.7"), so compare each
- * numeric segment. After the release, a number ("-2") is a later build of
- * it, but a word ("-rc.1", "-beta.2") is a prerelease that comes BEFORE it:
- * read as numbers, "2026.9.6-rc.1" was ahead of 2026.9.6 (#158). True when
- * `a` is strictly behind `b`.
- */
-export function versionBehind(a: string, b: string): boolean {
-  return compareVersions(a, b) < 0;
-}
-
-function compareVersions(a: string, b: string): number {
-  const split = (v: string) => {
-    const i = v.indexOf('-');
-    const main = (i < 0 ? v : v.slice(0, i)).split('.').map((s) => Number.parseInt(s, 10) || 0);
-    const tail = i < 0 ? '' : v.slice(i + 1);
-    // 0 = a prerelease, 1 = the release itself, 2 = a later build of it.
-    const rank = !tail ? 1 : /^\d+([.-]\d+)*$/.test(tail) ? 2 : 0;
-    return { main, tail: tail.split(/[.-]/), rank };
-  };
-  const [x, y] = [split(a), split(b)];
-  for (let i = 0; i < Math.max(x.main.length, y.main.length); i++) {
-    const d = (x.main[i] ?? 0) - (y.main[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  if (x.rank !== y.rank) return x.rank - y.rank;
-  if (x.rank === 1) return 0;
-  // Same kind of suffix: identifier by identifier, numbers as numbers (rc.2 < rc.10).
-  for (let i = 0; i < Math.max(x.tail.length, y.tail.length); i++) {
-    const [p, q] = [x.tail[i], y.tail[i]];
-    if (p === undefined || q === undefined) return p === undefined ? -1 : 1;
-    const [pn, qn] = [/^\d+$/.test(p), /^\d+$/.test(q)];
-    const d = pn && qn ? Number(p) - Number(q) : pn !== qn ? (pn ? -1 : 1) : p < q ? -1 : p > q ? 1 : 0;
-    if (d !== 0) return d;
-  }
-  return 0;
-}
-
 export function preflight(
   store: Store,
   ownerId: string,
   req: {
+    offerMove?: boolean;
     slug: string;
     accountId: string;
     vendor?: string;
     sharedPaths?: string[];
+    image?: ExportManifest['image'];
+    imageChoice?: 'build' | 'drop';
     /** The SOURCE's runtime-image OpenClaw version, for skew detection. */
     openclawVersion?: string;
     /** A source here the owner chose for the agent (SourceChoice), instead of the one the import would pick. */
     aiProfileId?: string;
   },
   /** Facts about THIS box the route supplies (async to gather, so not read here). */
-  local: { openclawVersion?: string } = {},
+  local: { openclawVersion?: string; selectedImage?: string } = {},
 ): PreflightAnswer {
   const reasons: string[] = [];
 
@@ -154,12 +145,13 @@ export function preflight(
   if (
     req.openclawVersion &&
     local.openclawVersion &&
-    versionBehind(local.openclawVersion, req.openclawVersion)
+    (moveCrossesDown(req.openclawVersion, local.openclawVersion) || versionBehind(local.openclawVersion, req.openclawVersion))
   ) {
     reasons.push(
       `This server's runtime image is OpenClaw ${local.openclawVersion}, older than the agent's ` +
-        `${req.openclawVersion} — its config may not load there. Upgrade that server's image first ` +
-        `(hatchabot upgrade-image).`,
+        `${req.openclawVersion} — its config may not load there. ` +
+        (local.selectedImage ? `Update ${local.selectedImage} or choose a compatible image for the agent before retrying the move.`
+          : "Upgrade that server's default image first (hatchabot upgrade-image)."),
     );
   }
   if (store.findAgentUsingAccount(req.accountId)) {
@@ -223,6 +215,8 @@ export function preflight(
 
   return {
     ok: reasons.length === 0,
+    ...(req.offerMove && reasons.length === 0 ? { moveId: store.moveReceipts.offerMove(ownerId) } : {}),
+    ownerId,
     reasons,
     warnings,
     hostName: host?.name,
@@ -265,68 +259,76 @@ async function peerFetch(
  * back" while the import was still on its way to RUNNING (issue #19, 2026-10-09).
  */
 export const MOVE_HEADER = 'x-hatchabot-move';
+export const MOVE_OWNER_HEADER = 'x-hatchabot-move-owner';
 
-/** A move id as the header may carry it; anything else is ignored, never refused. */
+/** A move id as the header or route may carry it. */
 export function moveIdFrom(v: unknown): string | undefined {
   return typeof v === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(v) ? v : undefined;
 }
 
-export type MoveState = 'running' | 'landed' | 'failed' | 'unknown';
+export type { MoveState };
 
-/**
- * Destination side: record an announced move before the import awaits
- * anything (a store write is synchronous), then follow the import to its end.
- * Without an id (an older Hatchabot sending) it records nothing.
- *
- * The receipt is its first request's account's, and bound to it (audit #002):
- * a request from another account naming the same id writes nothing — its
- * failure used to read as the first one's. A repeat from the same account (a
- * proxy resending the POST) is not refused, since its mover would take a
- * refusal as "undo" while the first import runs on. It may attach its
- * operation when none is attached yet (the one that lands is then found), but
- * an outcome it reaches without one is not written over the first request's.
- */
-export function receiveMove(store: Store, moveId: string | undefined, ownerId: string) {
-  const reserved = !!moveId && store.insertMoveReceipt({ id: moveId, ownerId, bootId: currentBootId() });
-  const sameOwner = reserved || (!!moveId && store.getMoveReceipt(moveId)?.ownerId === ownerId);
+export class ClosedMoveError extends Error {
+  constructor() { super('This move ID cannot accept this delivery. Keep your copy on the source server.'); }
+}
+
+export type ReceiveMoveStore = { moveReceipts: Pick<MoveReceiptStore,
+  'insertMoveReceipt' | 'linkMoveOperation' | 'attachMoveOperation' | 'finishMoveLease'> };
+export type MoveStateStore = { moveReceipts: Pick<MoveReceiptStore, 'moveState'> };
+
+/** Admission precedes every wait. Each callback carries the reservation and
+ * request it belongs to. Only an ordinary restore can import without a lease. */
+export function receiveMove(store: ReceiveMoveStore, moveHeader: unknown, ownerId: string) {
+  const moveId = moveIdFrom(moveHeader);
+  if (moveHeader !== undefined && !moveId) throw new ClosedMoveError();
+  const receipts = store.moveReceipts;
+  const lease = moveId ? receipts.insertMoveReceipt({ id: moveId, ownerId, bootId: currentBootId() }) : undefined;
+  if (lease === 'closed') {
+    throw new ClosedMoveError();
+  }
+  let mine: string | undefined;
   let attached = false;
+  const link = (opId: string) => {
+    if (!lease || mine === opId) return;
+    if (receipts.linkMoveOperation(lease, opId)) mine = opId;
+  };
   return {
-    /** The import's operation, once its agent row exists. */
-    operation: (opId: string) => {
-      if (!sameOwner || (!reserved && store.getMoveReceipt(moveId!)?.opId)) return;
-      store.updateMoveReceipt(moveId!, { opId });
-      attached = true;
+    // Roll back the agent and operation together if this delivery has lost its lease.
+    recordOperation: (opId: string) => {
+      link(opId);
+      if (lease && mine !== opId) throw new TransferError('This move reservation expired. Keep your copy on the source server.');
     },
-    finished: (outcome: 'landed' | 'failed') => { if (reserved || attached) store.updateMoveReceipt(moveId!, { outcome }); },
+    operation: (opId: string) => {
+      link(opId);
+      if (lease && mine === opId) attached = receipts.attachMoveOperation(lease, opId);
+    },
+    finished: async (outcome?: 'landed' | 'failed') => {
+      if (!lease) return;
+      return retryBusyWrite(() => receipts.finishMoveLease(lease, mine ?? null, attached, outcome));
+    },
   };
 }
 
-/**
- * Destination side: what became of an announced move, definitively where it
- * can be. `running` is the only answer that is not one: the import is still
- * on its way (or its own undo is held), so the mover keeps waiting.
- *  - its operation decides once there is one: done → landed; undone → failed,
- *    but only when its agent row is really gone;
- *  - before that: the request's own outcome (refused before any row → failed);
- *  - neither, and the process that took it is gone: a restart cut it off
- *    before any row, so nothing was made and nothing will be → failed;
- *  - never received (or someone else's): unknown.
- */
-export function moveState(store: Store, moveId: string, ownerId: string): MoveState {
-  const r = store.getMoveReceipt(moveId);
-  if (!r || r.ownerId !== ownerId) return 'unknown';
-  const op = r.opId ? store.getOperation(r.opId) : undefined;
-  if (op) {
-    if (op.status === 'succeeded') return 'landed';
-    if (op.status === 'rolled_back' || op.status === 'failed') {
-      const a = op.agentId ? store.getAgent(op.agentId) : undefined;
-      return !a || a.state === 'DELETED' ? 'failed' : 'running';
-    }
-    return 'running';
-  }
-  if (r.outcome) return r.outcome;
-  // An operation that existed and was pruned (90 days) would have left an outcome.
-  return r.bootId === currentBootId() && !r.opId ? 'running' : 'failed';
+export function moveState(store: MoveStateStore, moveId: string, ownerId: string, cancelMissing = false): MoveState {
+  return store.moveReceipts.moveState(moveId, ownerId, cancelMissing);
+}
+
+interface MoveClosure {
+  move: string;
+  ownerId: string;
+  closedUntil: number;
+  bootId: string;
+  monotonicDeadline: number;
+}
+
+function closureForMove(proof: MoveClosure | undefined, p: MigrateParams): proof is MoveClosure {
+  return !!proof && !!p.destinationOwnerId && proof.ownerId === p.destinationOwnerId && proof.move === p.moveId;
+}
+
+// Keep a margin for dispatch. A saved monotonic deadline belongs to one process.
+function currentClosure(proof: MoveClosure): boolean {
+  return proof.bootId === currentBootId() && performance.now() + 1000 < proof.monotonicDeadline
+    && Date.now() + 1000 < proof.closedUntil;
 }
 
 /** Source side: ask the destination about our move. undefined: no answer; 'unsupported': an older Hatchabot. */
@@ -334,14 +336,35 @@ async function askAboutMove(
   deps: Pick<MigrateDeps, 'secrets' | 'peerFetch'>,
   peer: Peer,
   moveId: string,
-): Promise<MoveState | 'unsupported' | undefined> {
+  ownerId?: string,
+  cancel = false,
+): Promise<Exclude<MoveState, 'failed'> | MoveClosure | 'unsupported' | 'mismatch' | undefined> {
   try {
-    const res = await peerFetch(deps, peer, `/v1/moves/${encodeURIComponent(moveId)}`, { method: 'GET', signal: AbortSignal.timeout(20_000) });
+    const askedAt = Date.now();
+    const started = performance.now();
+    const res = await peerFetch(deps, peer, `/v1/moves/${encodeURIComponent(moveId)}`, {
+      method: cancel ? 'DELETE' : 'GET', signal: AbortSignal.timeout(20_000),
+      ...(ownerId ? { headers: { [MOVE_OWNER_HEADER]: ownerId } } : {}),
+    });
     // The route answers every id it is asked about, so a 404 is a server without it.
     if (res.status === 404) return 'unsupported';
     if (!res.ok) return undefined;
-    const state = ((await res.json()) as { state?: unknown })?.state;
-    return state === 'running' || state === 'landed' || state === 'failed' || state === 'unknown' ? state : undefined;
+    const answer = await res.json() as { move?: unknown; ownerId?: unknown; state?: unknown; closedForMs?: unknown };
+    if (answer?.state === 'landed' && ((answer.move !== undefined && answer.move !== moveId)
+      || (ownerId !== undefined && answer.ownerId !== undefined && answer.ownerId !== ownerId))) return 'mismatch';
+    const matches = !!ownerId && answer?.move === moveId && answer.ownerId === ownerId;
+    if ((cancel || answer?.state === 'failed') && !matches) return 'unknown';
+    if (answer?.state === 'failed') {
+      // Count retention from before the request, on the source clock. The
+      // machines can disagree about the time and the reply can be delayed.
+      const duration = answer.closedForMs;
+      if (typeof duration !== 'number' || !(duration > 0 && duration <= MOVE_RETENTION_MS)) return 'unknown';
+      const closedUntil = askedAt + duration;
+      if (closedUntil <= Date.now() || started + duration <= performance.now()) return 'unknown';
+      return { move: moveId, ownerId: ownerId!, closedUntil, bootId: currentBootId(), monotonicDeadline: started + duration };
+    }
+    const state = answer?.state;
+    return state === 'running' || state === 'landed' || state === 'unknown' ? state : undefined;
   } catch {
     return undefined;
   }
@@ -349,17 +372,14 @@ async function askAboutMove(
 
 /**
  * Did the agent actually arrive at the destination? Consulted only when the
- * import call itself gave no answer. Three-state on purpose, like
+ * import call itself did not establish that the agent landed. Three-state on purpose, like
  * botPollState: "couldn't ask" must never read as "it isn't there".
  *
  * With a move id the destination answers about that import itself
  * (moveState): landed → yes, failed → no, running → wait. Its agent list is
- * the fallback (an older Hatchabot, or an id it never received): a slug
- * RUNNING there is yes, PROVISIONING is wait — and an ABSENT slug is no
- * answer at all, because the import makes its row only after it has looked
- * at the image (issue #19). It is "no" only for an id the destination says it
- * never received, asked twice 15 s apart (or on a later re-ask), and with the
- * slug not in its list: the request never reached its import.
+ * the fallback. A running row must match the slug, destination account and
+ * Telegram bot. After the last unknown poll and an empty search, ask the
+ * destination to close the move. Its reply decides which side won admission.
  */
 export async function destinationHasAgent(
   deps: Pick<MigrateDeps, 'secrets' | 'sleep' | 'peerFetch'>,
@@ -367,63 +387,67 @@ export async function destinationHasAgent(
   slug: string,
   attempts = 12,
   moveId?: string,
-): Promise<'yes' | 'no' | 'unknown'> {
+  move?: Pick<MigrateParams, 'destinationOwnerId' | 'accountId' | 'refusal'>,
+): Promise<'yes' | MoveClosure | 'unknown' | 'running'> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  let neverReceived = 0;
+  let absentPolls = 0;
+  let active = false;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await sleep(15_000);
-    const told = moveId ? await askAboutMove(deps, peer, moveId) : 'unsupported';
+    const told = moveId ? await askAboutMove(deps, peer, moveId, move?.destinationOwnerId) : 'unsupported';
+    if (told === 'mismatch') return 'unknown';
     if (told === 'landed') return 'yes';
-    if (told === 'failed') return 'no';
+    if (typeof told === 'object') return told;
     // Its import still under way: the receipt decides, not the list. A slug
     // RUNNING there may be another agent made meanwhile, and was taken for
     // this one's arrival (audit #091).
-    if (told === 'running') continue;
+    if (told === 'running') { active = true; continue; }
     // Otherwise its list too (an older Hatchabot, an id it never got, no answer).
-    let agents: Array<{ slug?: string; state?: string }>;
+    let agents: Array<{ slug: string; state?: string; ownerId?: string; botUsername?: string }>;
     try {
       // Bounded: a server that is down must not hold the question (or a
       // restart's recovery) for a whole TCP timeout.
       const res = await peerFetch(deps, peer, '/v1/agents', { method: 'GET', signal: AbortSignal.timeout(20_000) });
       if (!res.ok) continue;
-      agents = (await res.json()) as Array<{ slug?: string; state?: string }>;
+      agents = await res.json() as typeof agents;
     } catch {
       continue;
     }
-    const found = agents.find((a) => a.slug === slug);
-    if (found?.state === 'RUNNING') return 'yes';
-    // Mid-import — keep waiting for its own success-or-rollback to resolve.
-    if (found) continue;
-    if (told === 'unknown' && (++neverReceived >= 2 || attempts === 1)) return 'no';
-    // Absent from an older Hatchabot's list: maybe not made YET. Keep asking.
+    if (!Array.isArray(agents) || agents.some((a) => typeof a?.slug !== 'string')) continue;
+    let possibleMatch = false;
+    for (const a of agents) {
+      if (a.slug !== slug) continue;
+      const bot = typeof a.botUsername === 'string' && a.botUsername.toLowerCase();
+      if (move?.destinationOwnerId && move.accountId && typeof a.ownerId === 'string' && a.ownerId && bot) {
+        const own = a.ownerId === move.destinationOwnerId;
+        const sameBot = bot === move.accountId.toLowerCase();
+        if (own && sameBot && a.state === 'RUNNING') return 'yes';
+        // An admission refusal can precede reservation. This shared row
+        // belongs to a different owner and uses a different bot.
+        if (move.refusal && !own && !sameBot) continue;
+      }
+      possibleMatch = true;
+    }
+    if (possibleMatch) continue;
+    if (told === 'unknown' && moveId && move?.destinationOwnerId && (++absentPolls >= 2 || attempts === 1)) {
+      const final = await askAboutMove(deps, peer, moveId, move.destinationOwnerId, true);
+      if (typeof final === 'object') return final;
+      if (final === 'landed') return 'yes';
+      if (final !== 'running') return 'unknown';
+      active = true;
+    }
   }
-  return 'unknown';
+  return active ? 'running' : 'unknown';
 }
 
 /**
- * The statuses a refused import can come back with, and nothing else. Each is
- * either what our restore route, its auth or its body parser sends when it
- * says no before anything is committed (400 bad file / TransferError, 401/403
- * token, 404 no such route, 409 image decision, 413 too big, 415 wrong type,
- * 422 validation, 429 cap reached) or what a proxy sends INSTEAD of passing
- * the request on, so either way nothing reached the import. A timeout (408,
- * nginx's 499), 421, 425 or any other status is not on the list: a proxy
- * sends those while the import may still be running over there. A positive
- * list rather than "any 4xx", because a proxy's JSON timeout carries an
- * `error` string too and was taken for a refusal (issue #15, 2026-10-09).
- * Status only, no new marker, so older destinations keep working.
+ * A worded refusal from the restore route, its auth or its body parser.
+ * Timeouts (including a proxy's JSON 408 or 499) do not give a reliable
+ * reason for this delivery's failure.
  */
 const REFUSAL_STATUSES = new Set([400, 401, 403, 404, 409, 413, 415, 422, 429]);
 
-/**
- * Is this failed import a definite "no" from Hatchabot itself? Only a refusal
- * status (above) carrying Hatchabot's own JSON error body is: the restore
- * route sends those when it refuses, after its own rollback, so nothing is
- * left over there. Anything else — a proxy's 502/503/504 page, any 5xx, a 408
- * or 499 from something in between, with or without a JSON body — may come
- * while (or after) the destination commits the agent, so the caller must ask
- * before restarting the source.
- */
+/** A refusal of one request. Only reconciliation can say whether another delivery landed. */
 export function isDefiniteRefusal(
   status: number,
   body: unknown,
@@ -446,6 +470,7 @@ export interface MigrateResult {
 }
 
 export interface MigrateOptions {
+  machineOwner?: boolean;
   allowDroppedPin?: boolean;
   /** A source on the destination to run on (its preflight's sourceChoice), instead of the one its import picks. */
   aiProfileId?: string;
@@ -490,31 +515,98 @@ interface MigrateParams {
    * one was never announced, so only its agent list can be read.
    */
   moveId?: string;
+  destinationOwnerId?: string;
+  /** Older peers can reuse a pruned id. Only this process can bound the age of that delivery. */
+  legacySend?: { bootId: string; started: number };
+  /** A 404 during preflight, before any restore was sent. */
+  noReceipts?: boolean;
+  /** The destination's worded refusal, kept across a restart or another poll. */
+  refusal?: string;
+  undoAuthority?: MoveClosure | 'isolated';
+}
+
+function peerDetail(p: MigrateParams): string {
+  return (p.refusal ? ` ${p.peerName} said: ${p.refusal}` : '') +
+    (p.noReceipts ? ` ${p.peerName} does not support move receipts.` : '');
 }
 
 /** Put the source back as it was found: asleep again, or started if it ran. */
 async function undoSource(
-  deps: Pick<MigrateDeps, 'store' | 'log'>,
-  provider: MigrateDeps['provider'],
+  deps: MigrateDeps,
   agentId: string,
-  p: Pick<MigrateParams, 'wasRunning' | 'runtimeRef' | 'slept' | 'exportedBefore'>,
-  why: string,
-): Promise<boolean> {
-  const { store } = deps;
+  p: MigrateParams,
+  why: string, op: OpHandle, authority?: MigrateParams['undoAuthority'], peer?: Peer,
+): Promise<boolean | 'pending'> {
+  const { store, provider } = deps;
   const log = deps.log ?? (() => {});
+  const row = op.get();
+  // The source was already verified running and handed back to its owner.
+  // A later Stop or export belongs to them, even if the outcome write failed.
+  if (row.params.undoStart === 'handed-off') return true;
+  if (authority) op.step(row.step ?? 'undo-source', { undoAuthority: authority });
   log('migrate.rolled_back', { agentId, why });
-  if (p.slept && store.getAgent(agentId)?.state === 'STOPPED') store.setHibernated(agentId, p.slept.at, p.slept.mark);
-  if (p.exportedBefore !== undefined) store.setAgentExportedAt(agentId, p.exportedBefore);
-  if (!p.wasRunning) return true;
-  try {
-    await provider.start(p.runtimeRef);
-    if (store.getAgent(agentId)?.state !== 'RUNNING') store.setAgentState(agentId, 'RUNNING');
-    return true;
-  } catch (err) {
-    log('migrate.restart_failed', { agentId, error: String(err) });
-    store.markNotStarted(agentId, 'A move to another Hatchabot was undone, and it did not start again here. Press Start, or Rebuild if it will not start.');
-    return false;
+
+  // Unknown is recoverable, including a start whose reply or verification was lost.
+  const pending = () => {
+    store.updateOperation(op.id, { status: 'interrupted' });
+    return 'pending' as const;
+  };
+  const observe = () => provider.status(p.runtimeRef).catch((err: unknown) => { rethrowIfCrash(err); return { phase: 'unknown' as const }; });
+  let status = p.wasRunning && row.params.undoStart !== 'pending' ? await observe() : undefined;
+  if (status?.phase === 'stopped') op.step(row.step ?? 'undo-source', { undoStart: 'requested' });
+
+  // SQLite can wait for its write lock. Check both after persisting the intent
+  // and after persisting a replacement receipt, immediately before dispatch.
+  if (typeof authority === 'object' && !currentClosure(authority)) {
+    const fresh = peer && await askAboutMove(deps, peer, authority.move, authority.ownerId, true);
+    if (typeof fresh === 'object') {
+      op.step(row.step ?? 'undo-source', { undoAuthority: fresh });
+    }
+    if (typeof fresh !== 'object' || !currentClosure(fresh)) {
+      if (fresh !== 'running' && fresh !== 'landed' && row.recovery?.actions.some(a => a.action === 'delivery-blocked')) {
+        holdForBlockedDelivery(op, p.peerName, !!peer);
+        return 'pending';
+      }
+      op.hold(`This copy stays stopped because ${p.peerName} could not confirm cancellation with enough time to restart here. ${checkDestination(p.peerName)}`, unsettledChoices(p.peerName, !!peer));
+      return 'pending';
+    }
   }
+  if (typeof authority === 'object' && !isOfferedMoveId(p.moveId)) {
+    const sent = p.legacySend;
+    const elapsed = sent?.bootId === currentBootId() ? performance.now() - sent.started : NaN;
+    if (!(elapsed >= 0 && elapsed < MOVE_RETENTION_MS)) {
+      holdForBlockedDelivery(op, p.peerName, !!peer);
+      return 'pending';
+    }
+  }
+  if (!p.wasRunning) {
+    if (p.slept && store.getAgent(agentId)?.state === 'STOPPED') store.setHibernated(agentId, p.slept.at, p.slept.mark);
+    if (p.exportedBefore !== undefined) store.setAgentExportedAt(agentId, p.exportedBefore);
+    return true;
+  }
+  if (status) {
+    if (status.phase === 'stopped') {
+      await provider.start(p.runtimeRef).catch((err: unknown) => { rethrowIfCrash(err); });
+      status = await observe();
+    }
+    if (status.phase === 'unknown' || status.phase === 'starting') return pending();
+    if (status.phase !== 'running') {
+      log('migrate.restart_failed', { agentId, phase: status.phase });
+      if (p.exportedBefore !== undefined) store.setAgentExportedAt(agentId, p.exportedBefore);
+      store.markNotStarted(agentId, 'A move to another Hatchabot was undone, and it did not start again here. Press Start, or Rebuild if it will not start.');
+      return false;
+    }
+    store.transact(() => {
+      if (p.exportedBefore !== undefined) store.setAgentExportedAt(agentId, p.exportedBefore);
+      if (store.getAgent(agentId)?.state !== 'RUNNING') store.setAgentState(agentId, 'RUNNING');
+      op.step(row.step ?? 'undo-source', { undoStart: 'pending' });
+    }, 'immediate');
+  }
+  // afterStart consumes the handoff synchronously. A crash before dispatch leaves
+  // it pending. A later Stop supersedes the handoff and is never reversed.
+  if (store.getAgent(agentId)?.state === 'RUNNING') deps.afterStart(agentId);
+  op.step(row.step ?? 'undo-source', { undoStart: 'handed-off' });
+  return true;
 }
 
 /** The bot moved with the agent: tombstone this copy, and take a pool bot out of the pool here. */
@@ -545,6 +637,9 @@ async function settleArrived(deps: MigrateDeps, agentId: string, peerName: strin
   }
 }
 
+const checkDestination = (name: string) =>
+  `Check ${name} for this agent and any import still in progress. Leave this copy stopped while the transfer could still arrive.`;
+
 const unsettledChoices = (peerName: string, canAsk: boolean) => ({
   actions: [
     ...(canAsk ? [{ action: 'retry', label: `Ask ${peerName} again` }] : []),
@@ -553,6 +648,17 @@ const unsettledChoices = (peerName: string, canAsk: boolean) => ({
   ],
   recommended: canAsk ? 'retry' : undefined,
 });
+
+function holdForBlockedDelivery(op: OpHandle, name: string, canAsk: boolean): void {
+  const choices = unsettledChoices(name, canAsk);
+  choices.actions.push({ action: 'delivery-blocked', label: 'I blocked delivery and checked there is no other copy — keep it here' });
+  op.hold(
+    `If you find the agent there or on a server it moved to, keep it there and choose “It is running on ${name}”. ` +
+    `Otherwise, disconnect ${name} from the network and restart Hatchabot there. Before reconnecting it, revoke the move token to block queued deliveries. ` +
+    'Check Activity for unfinished imports and follow any later moves. Confirm below only after you know delivery is blocked and there is no copy elsewhere.',
+    choices,
+  );
+}
 
 async function migrateAgentInner(
   deps: MigrateDeps,
@@ -563,6 +669,7 @@ async function migrateAgentInner(
   const { store } = deps;
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new MigrateError('This agent has no runtime to move.');
+  requireSettledClass(store, agent);
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
     throw new MigrateError(`Can't move an agent while it is ${agent.state}.`);
   }
@@ -591,7 +698,7 @@ async function migrateAgentInner(
   const op = beginOperation(deps.operations, 'migrate', agentId, { ...p }, { requestedBy: opts.requestedBy });
   opts.onOperation?.(op.id);
   try {
-    return await migrateSteps(deps, op, agent, peer, p, channel.accountId, profile?.vendor, imageChoice, opts.aiProfileId);
+    return await migrateSteps(deps, op, agent, peer, p, channel.accountId, profile?.vendor, imageChoice, opts.aiProfileId, opts.machineOwner);
   } catch (err) {
     rethrowIfCrash(err);
     if (op.get().status === 'running') op.fail(err);
@@ -609,6 +716,7 @@ async function migrateSteps(
   vendor: string | undefined,
   imageChoice: 'drop' | 'build' | undefined,
   aiProfileId: string | undefined,
+  machineOwner = false,
 ): Promise<MigrateResult> {
   const { store, provider } = deps;
   const log = deps.log ?? (() => {});
@@ -620,9 +728,9 @@ async function migrateSteps(
   // read it: this machine's default image may be newer than an agent not
   // rebuilt since, and was refused as a downgrade it is not (audit #090).
   // Best-effort: an unknown version must not block the move.
-  const sourceVersion = agent.runtimeRef
-    ? await provider.info(agent.runtimeRef).then((i) => i.openclawVersion, () => undefined)
-    : undefined;
+  const sourceVersion = await runningVersionForMove(provider, agent.runtimeRef);
+
+  const image = await exportImage(deps, agent);
 
   // 1. Preflight — nothing has changed yet, so a refusal is free.
   let answer: PreflightAnswer;
@@ -631,6 +739,7 @@ async function migrateSteps(
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
+        offerMove: true,
         slug: agent.slug,
         accountId,
         vendor,
@@ -638,7 +747,7 @@ async function migrateSteps(
         // latter were left out, so the documented refusal ("the agent never arrives
         // blind") was dead for every folder added since Slice A (audit, 2026-10-23).
         sharedPaths: [...new Set([...(agent.sharedPaths ?? []), ...deps.store.listDataSources(agent.id).filter((d) => d.kind === 'folder' && d.hostPath).map((d) => d.hostPath!)])],
-        openclawVersion: sourceVersion,
+        openclawVersion: sourceVersion, image, imageChoice,
         ...(aiProfileId ? { aiProfileId } : {}),
       }),
     });
@@ -653,48 +762,34 @@ async function migrateSteps(
   if (!answer.ok) {
     throw new MigrateError(`${peer.name} can't accept this agent: ${answer.reasons.join(' ')}`, sourceChoiceFrom(answer.sourceChoice));
   }
+  p.moveId = moveIdFrom(answer.moveId) ?? p.moveId;
+  if (typeof answer.ownerId === 'string') p.destinationOwnerId = answer.ownerId;
+  const probe = await askAboutMove(deps, peer, p.moveId!, p.destinationOwnerId);
+  if (probe === undefined || probe === 'mismatch') throw new MigrateError(`Couldn't check move receipts on ${peer.name}. This agent stays here.`);
+  p.noReceipts = probe === 'unsupported';
   log('migrate.preflight_ok', { agentId, peer: peer.name });
-  op.step('preflight-ok');
+  if (!isOfferedMoveId(p.moveId)) p.legacySend = { bootId: currentBootId(), started: performance.now() };
+  op.step('preflight-ok', { moveId: p.moveId, legacySend: p.legacySend, noReceipts: p.noReceipts, destinationOwnerId: p.destinationOwnerId });
 
   // 2. Export — this STOPS the source, so from here nothing is polling the bot.
-  const { data } = await exportAgent(deps, agentId);
+  const { data } = await exportAgent(deps, agentId, { version: sourceVersion, image }, machineOwner);
   log('migrate.exported', { agentId, bytes: data.length });
   // From here a restart asks the other server before anything is started
   // again here (resumeMigrate): the two-pollers case.
   op.step('exported');
 
-  /**
-   * Put the source back exactly as we found it. What the owner is told, and
-   * how the operation ends: never "unchanged" for an agent the move stopped
-   * and that did not come back, and an operation they will see (HB-0416).
-   */
-  const undo = async (why: string) => {
-    const back = await undoSource(deps, provider, agentId, p, why);
-    return {
-      said: back ? 'Your agent is unchanged' : 'It was stopped for the move and did not start again here: press Start',
-      end: (e: MigrateError) => { if (back) op.rolledBack(e.userMessage); else op.fail(e.userMessage); },
-    };
-  };
-
-  /**
-   * The import gave no definite answer. The import takes minutes (volume
-   * restore + health wait); a dropped connection or a proxy timeout can lose
-   * the response AFTER the destination committed and started polling.
-   * Restarting the source on that guess is how a "failed" migration ends
-   * with two live pollers. Ask the destination before undoing.
-   *
-   * `status` is the HTTP status the owner should see, when there was one;
-   * without it the wording is the lost-connection one.
-   */
-  const settleUnanswered = async (why: string, status?: string): Promise<never> => {
-    const landed = await destinationHasAgent(deps, peer, agent.slug, 12, p.moveId);
-    if (landed === 'no') {
-      const undone = await undo(`transfer failed: ${why}`);
-      const e = new MigrateError(
-        `The transfer to ${peer.name} failed${status ? ` (it answered ${status})` : ''}. ${undone.said}.`,
-      );
-      undone.end(e);
-      throw e;
+  // A refusal describes one delivery. The proxy may also have delivered a
+  // copy that is still importing or already running. Consult the move before
+  // undoing even when the destination gave a worded reason for that refusal.
+  const undoIfAbsent = async (why: string, status?: string) => {
+    const landed = await destinationHasAgent(deps, peer, agent.slug, 12, p.moveId, p);
+    if (typeof landed === 'object') {
+      const back = await undoSource(deps, agentId, p, why, op, landed, peer);
+      if (back === 'pending') throw new MigrateError(op.get().outcome ?? 'The source start has not been confirmed. Hatchabot will check it again.');
+      return {
+        said: back ? 'Your agent is unchanged' : 'It was stopped for the move and did not start again here: press Start',
+        end: (e: MigrateError) => { if (back) op.rolledBack(e.userMessage); else op.fail(e.userMessage); },
+      };
     }
     if (landed === 'yes') {
       log('migrate.landed_despite_error', { agentId, peer: peer.name, error: why });
@@ -714,23 +809,32 @@ async function migrateSteps(
       `The transfer to ${peer.name} failed${status ? ` (it answered ${status})` : ''} and we couldn't ` +
         `confirm whether the agent arrived there. This copy is left stopped to be safe — check ` +
         `${peer.name}, then say on this agent's page (Alerts) whether it arrived; Hatchabot also asks ` +
-        `${peer.name} again every 10 minutes.`,
+        `${peer.name} again every 10 minutes.${peerDetail(p)}`,
     );
     op.hold(
-      `The move to ${peer.name} could not be confirmed. This copy stays stopped so two copies never answer the same bot; Hatchabot asks ${peer.name} again every 10 minutes.`,
+      `The move to ${peer.name} could not be confirmed. This copy stays stopped so two copies never answer the same bot. Hatchabot asks ${peer.name} again every 10 minutes. ${checkDestination(peer.name)}${peerDetail(p)}`,
       unsettledChoices(peer.name, true),
     );
     throw e;
   };
 
-  // 3. Import on the destination. Its own rollback guarantees it leaves
-  //    nothing behind when it REFUSES, so then we only have to undo our side.
+  const settleUnanswered = async (why: string, status?: string): Promise<never> => {
+    const undone = await undoIfAbsent(`transfer failed: ${why}`, status);
+    const e = new MigrateError(
+      `The transfer to ${peer.name} failed${status ? ` (it answered ${status})` : ''}. ${undone.said}.`,
+    );
+    undone.end(e);
+    throw e;
+  };
+
+  // 3. Import on the destination.
   let res: Response;
   try {
     const query = new URLSearchParams({ ...(imageChoice ? { image: imageChoice } : {}), ...(aiProfileId ? { aiProfileId } : {}) }).toString();
     res = await peerFetch(deps, peer, `/v1/agents/restore${query ? `?${query}` : ''}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/octet-stream', ...(p.moveId ? { [MOVE_HEADER]: p.moveId } : {}) },
+      headers: { 'content-type': 'application/octet-stream', ...(p.moveId ? { [MOVE_HEADER]: p.moveId } : {}),
+        ...(p.destinationOwnerId ? { [MOVE_OWNER_HEADER]: p.destinationOwnerId } : {}) },
       body: new Uint8Array(data),
     });
   } catch (err) {
@@ -748,24 +852,15 @@ async function migrateSteps(
       // 408 or 499 timeout, even one with a JSON error body (issue #15).
       return settleUnanswered(`HTTP ${status}`, status);
     }
-    // A real answer from the destination: it refused and rolled back.
-    op.step('answered');
-    const undone = await undo(`import rejected: ${body.error}`);
+    // Preserve the destination's reason when the move confirms nothing landed.
+    p.refusal = [body.error, body.problem].filter((s) => typeof s === 'string').join(' ').slice(0, 300);
+    op.step('answered', { refusal: p.refusal });
+    const undone = await undoIfAbsent(`import rejected: ${body.error}`, status);
     // What the destination has of that name, as it says (HB-1515 review):
     // "doesn't have the image" was said of one it has. A server from before
     // it says nothing, which is taken as none, as before.
-    const head = body.has === 'same' ? `${peer.name} has the image ${agent.image} but won't pin this agent to it for this move`
-      : body.has === 'other' ? `${peer.name} has another image named ${agent.image} and won't build this one over it for this move`
-        : `${peer.name} doesn't have the image ${agent.image} and won't build it for this move`;
-    // Its own image there is refused for one reason, said in that server's
-    // words ("only this machine's owner…"), which read as this one's here.
-    const why = body.has === 'same' ? "only that server's owner can pin an agent to a particular image" : body.problem;
     const e = body.code === 'image_decision'
-      ? new MigrateError(
-        head +
-          `${why ? ` (${why})` : " (only that server's owner may build images there)"}. ` +
-          `${undone.said}. Move it on that server's default image (CLI: --drop-pin), or Download a copy and import it there as its owner.`,
-      )
+      ? new MigrateError(moveImageRefusal(peer.name, agent.image, body, undone.said))
       : new MigrateError(`${peer.name} couldn't import it: ${body.error}. ${undone.said}.`);
     undone.end(e);
     throw e;
@@ -781,7 +876,7 @@ async function migrateSteps(
 
   // 4. Verify it actually came up there before we consider this done.
   if (remote.state !== 'RUNNING') {
-    const undone = await undo(`remote state ${remote.state}`);
+    const undone = await undoIfAbsent(`remote state ${remote.state}`, String(res.status));
     const e = new MigrateError(
       `${peer.name} accepted the agent but it is ${remote.state} there. ${undone.said} — ` +
         `check that server before trying again.`,
@@ -799,6 +894,18 @@ async function migrateSteps(
     sourceState: store.getAgent(agentId)!.state,
     operation: op.id,
   };
+}
+
+async function stopProvisionalStart(deps: MigrateDeps, op: OpHandle, agentId: string, p: MigrateParams) {
+  const row = op.get();
+  const laterStop = row.params.undoStart === 'handed-off' && deps.store.getAgent(agentId)?.state === 'STOPPED';
+  await stopAndConfirm(deps.provider, p.runtimeRef);
+  if (!row.params.undoStart && !row.params.undoAuthority && deps.store.getAgent(agentId)?.state === 'STOPPED') return;
+  deps.store.transact(() => {
+    deps.store.setAgentState(agentId, 'STOPPED');
+    if (laterStop) p.wasRunning = false;
+    op.step(row.step ?? 'undo-source', { undoStart: undefined, undoAuthority: undefined, wasRunning: p.wasRunning });
+  }, 'immediate');
 }
 
 /**
@@ -820,7 +927,8 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
   if (!agent || agent.state === 'DELETED') { op.fail('The agent is gone.'); return; }
   if (agent.migratedTo) { op.done(`Moved to ${agent.migratedTo}.`); return; }
   if (!stepReached(row.kind, row.step, 'exported')) {
-    const back = await undoSource(deps, deps.provider, agent.id, p, 'interrupted before anything was sent');
+    const back = await undoSource(deps, agent.id, p, 'interrupted before anything was sent', op);
+    if (back === 'pending') return;
     op.fail(
       `The move to ${p.peerName} was interrupted by a restart before anything was sent` +
         (p.wasRunning ? (back ? '; it was started here again.' : ', and it did not start here again — Start it.') : '.'),
@@ -828,31 +936,45 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
     return;
   }
   const peer = store.getPeer(p.ownerId, p.peerId);
-  if (!peer) {
-    op.hold(
-      `The move to ${p.peerName} was interrupted, and ${p.peerName} is no longer among this machine's servers, so it can't be asked whether the agent arrived. This copy stays stopped.`,
-      unsettledChoices(p.peerName, false),
-    );
-    return;
+  const name = peer?.name ?? p.peerName;
+  const authority = p.undoAuthority;
+  // A completed, authorized handoff only needs its outcome recorded. Preserve
+  // a later owner Stop even if the destination has since expired the receipt.
+  const matching = authority !== 'isolated' && closureForMove(authority, p);
+  const handedOff = row.params.undoStart === 'handed-off' && (authority === 'isolated' || matching);
+  const manualConfirmation = row.status === 'held' && row.recovery?.actions.some(a => a.action === 'delivery-blocked');
+  if (!handedOff) {
+    try {
+      await stopProvisionalStart(deps, op, agent.id, p);
+    } catch (err) {
+      if (manualConfirmation && err instanceof UnconfirmedStop) return holdForBlockedDelivery(op, name, !!peer);
+      throw err;
+    }
   }
-  const landed = await destinationHasAgent(deps, peer, p.slug, attempts, p.moveId);
+  const settledHere = handedOff || authority === 'isolated' || (row.status !== 'held' && matching && currentClosure(authority));
+  const landed = settledHere ? authority : peer ? await destinationHasAgent(deps, peer, p.slug, attempts, p.moveId, p) : 'unknown';
   if (landed === 'yes') {
-    await settleArrived(deps, agent.id, peer.name, p.accountId);
-    deps.log?.('migrate.done', { agentId: agent.id, peer: peer.name, afterRestart: true });
-    op.done(`Moved to ${peer.name} (a restart interrupted it; ${peer.name} says it is running there). This copy stays stopped, marked as moved.`);
+    await settleArrived(deps, agent.id, name, p.accountId);
+    deps.log?.('migrate.done', { agentId: agent.id, peer: name, afterRestart: true });
+    op.done(`Moved to ${name} (a restart interrupted it; ${name} says it is running there). This copy stays stopped, marked as moved.`);
     return;
   }
-  if (landed === 'no') {
-    const back = await undoSource(deps, deps.provider, agent.id, p, `interrupted; not on ${peer.name}`);
+  if (landed === 'isolated' || typeof landed === 'object') {
+    const back = await undoSource(deps, agent.id, p, `interrupted; not on ${name}`, op, landed, peer);
+    if (back === 'pending') return;
     op.rolledBack(
-      `The move to ${peer.name} was interrupted by a restart and it did not arrive there — it stays here` +
-        (p.wasRunning ? (back ? ' and is running again.' : ', but it did not start again — Start it.') : '.'),
+      `The move to ${name} was interrupted by a restart and it did not arrive there — it stays here` +
+        (p.wasRunning ? (back ? ' and was running again when the move was undone.' : ', but it did not start again — Start it.') : '.'),
     );
     return;
   }
+  if (landed === 'unknown' && manualConfirmation) return holdForBlockedDelivery(op, name, !!peer);
+  const reason = peer
+    ? `${name} hasn't said whether it arrived. This copy stays stopped so two copies never answer the same bot. Hatchabot asks ${name} again every 10 minutes.`
+    : `${name} is no longer among this machine's servers, so it can't be asked whether the agent arrived. This copy stays stopped.`;
   op.hold(
-    `The move to ${peer.name} was interrupted by a restart, and ${peer.name} hasn't said whether it arrived. This copy stays stopped so two copies never answer the same bot; Hatchabot asks ${peer.name} again every 10 minutes.`,
-    unsettledChoices(peer.name, true),
+    `The move to ${name} was interrupted by a restart, and ${reason} ${checkDestination(name)}${peerDetail(p)}`,
+    unsettledChoices(name, !!peer),
   );
 }
 
@@ -864,13 +986,35 @@ export async function recoverMigrate(deps: MigrateDeps, opId: string, action: st
   const p = row.params as unknown as MigrateParams;
   const agentId = row.agentId!;
   if (action === 'retry') return resumeMigrate(deps, opId, 1);
+  await stopProvisionalStart(deps, op, agentId, p);
   if (action === 'arrived') {
     await settleArrived(deps, agentId, p.peerName, p.accountId);
     op.done(`Marked as moved to ${p.peerName} (you said it is running there). This copy stays stopped.`);
     return;
   }
-  if (action === 'start-here') {
-    const back = await undoSource(deps, deps.provider, agentId, p, 'the owner said it is not on the other server');
+  if (action === 'start-here' || action === 'delivery-blocked') {
+    const peer = store.getPeer(p.ownerId, p.peerId);
+    let authority: MigrateParams['undoAuthority'] = 'isolated';
+    if (action === 'start-here') {
+      const state = peer && p.moveId && p.destinationOwnerId
+        ? await askAboutMove(deps, peer, p.moveId, p.destinationOwnerId, true) : undefined;
+      if (state === 'landed') {
+        await settleArrived(deps, agentId, p.peerName, p.accountId);
+        op.done(`Moved to ${p.peerName}. This copy stays stopped.`);
+        return;
+      }
+      if (typeof state !== 'object') {
+        if (state === 'running') {
+          op.hold(`${p.peerName} is still importing this agent. Leave this copy stopped until the import finishes.`, unsettledChoices(p.peerName, !!peer));
+        } else {
+          holdForBlockedDelivery(op, p.peerName, !!peer);
+        }
+        return;
+      }
+      authority = state;
+    }
+    const back = await undoSource(deps, agentId, p, 'keeping this agent here', op, authority, peer);
+    if (back === 'pending') return;
     op.rolledBack(`Kept here (you said it is not on ${p.peerName})${p.wasRunning ? (back ? ' and running again.' : ', but it did not start — Start it.') : '.'}`);
     return;
   }

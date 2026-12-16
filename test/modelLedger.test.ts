@@ -278,7 +278,7 @@ describe('the quality guard\'s switch-back card', () => {
     expect(card.summary).toMatch(/Nothing changes unless you Confirm/);
     expect(pushes).toEqual([[OWNER, '↩ Hatchabot suggests switching "Agent a1" back to claude-opus-4-8: it does worse on claude-haiku-4-5.', expect.stringMatching(/failed turns/)]]);
     // Once per switch: the next pass files nothing, even after the card is cancelled.
-    store.resolveMgmtProposal(filed[0]!, 'cancelled', now);
+    store.mgmtCards.resolveMgmtProposal(filed[0]!, 'cancelled', now);
     expect(fileGuardProposals({ store, now: now + DAY })).toEqual([]);
     expect(store.getModelChange(row.id)!.guardProposalId).toBe(filed[0]);
     // Nothing switched by itself.
@@ -289,13 +289,13 @@ describe('the quality guard\'s switch-back card', () => {
     const now = T0 + 8 * DAY;
     const { store, row } = switched(turnsAfter(10, { failed: 3, malformed: 3 }), now);
     evaluateModelChanges(store, now);
-    const put = store.putMgmtProposal.bind(store);
-    store.putMgmtProposal = () => { throw new Error('database or disk is full'); };
+    const put = store.mgmtCards.putMgmtProposal.bind(store.mgmtCards);
+    store.mgmtCards.putMgmtProposal = () => { throw new Error('database or disk is full'); };
     const events: string[] = [];
     expect(fileGuardProposals({ store, now, log: (e) => events.push(e) })).toEqual([]);
     expect(events).toContain('model.guard_failed');
     expect(store.getModelChange(row.id)!.guardProposalId).toBeFalsy();
-    store.putMgmtProposal = put;
+    store.mgmtCards.putMgmtProposal = put;
     expect(fileGuardProposals({ store, now })).toHaveLength(1);
   });
 
@@ -312,7 +312,7 @@ describe('the quality guard\'s switch-back card', () => {
     // The process ends as the card is written: what a restart finds is what
     // was committed at that instant, read here by another connection.
     const onDisk = file.replace(/\.db$/, '-at-exit.db');
-    store.putMgmtProposal = () => {
+    store.mgmtCards.putMgmtProposal = () => {
       const other = new Database(file, { readonly: true });
       other.exec(`VACUUM INTO '${onDisk.replace(/'/g, "''")}'`);
       other.close();
@@ -579,14 +579,14 @@ describe('every model change is recorded, by whichever path', () => {
   it('a card the management agent filed and the owner confirmed: by the agent, with its why', async () => {
     const { call, rows, store, f } = await routesWorld();
     const now = Date.now();
-    store.putMgmtProposal({ id: 'c_agentcard', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model',
+    store.mgmtCards.putMgmtProposal({ id: 'c_agentcard', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model',
       resolved: { agentId: 'a2', agentName: 'Agent a2', model: 'claude-haiku-4-5' }, summary: 'Set "Agent a2" model → claude-haiku-4-5',
       createdAtMs: now, expiresAtMs: now + HOUR, status: 'pending', source: 'agent', note: 'Recipe lookups; no tools' } as PendingConfirm);
     const res = await call('POST', '/v1/proposals/c_agentcard/confirm', {});
     expect(res.statusCode).toBe(200);
     expect(rows('a2')[0]).toMatchObject({ to: 'claude-haiku-4-5', by: 'agent', via: 'proposal', proposalId: 'c_agentcard', why: 'Recipe lookups; no tools' });
     // A proposal id of another account's is not taken at its word.
-    store.putMgmtProposal({ id: 'c_theirs', ownerId: MEMBER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'm1', agentName: 'x', model: 'claude-haiku-4-5' },
+    store.mgmtCards.putMgmtProposal({ id: 'c_theirs', ownerId: MEMBER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'm1', agentName: 'x', model: 'claude-haiku-4-5' },
       summary: 'x', createdAtMs: now, expiresAtMs: now + HOUR, status: 'pending', source: 'agent', note: 'not yours' } as PendingConfirm);
     await call('POST', '/v1/agents/a2/model', { model: 'claude-sonnet-5' }, { 'x-hatchabot-proposal': 'c_theirs' });
     expect(rows('a2')[0]).toMatchObject({ by: 'owner', via: 'app' });
@@ -815,17 +815,17 @@ describe('the start-up backfill', () => {
       'claude-haiku-4-5': stats({ calls: 12, input: 1e5, turns: 6, first: T0 + 60_000, last: T0 + 2.5 * HOUR }),
     }, { hourly: false }), iso(readAt));
     const card = (id: string, agentId: string, name: string, model: string, atMs: number, outcome = `✅ Set "${name}" model → ${model}`) => {
-      w.store.putMgmtProposal({ id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId, agentName: name, model },
+      w.store.mgmtCards.putMgmtProposal({ id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId, agentName: name, model },
         summary: `Set "${name}" model → ${model}`, createdAtMs: atMs - 60_000, expiresAtMs: atMs + DAY, status: 'pending', source: 'agent', note: `Why ${name}` } as PendingConfirm);
-      w.store.resolveMgmtProposal(id, 'confirmed', atMs);
-      w.store.setMgmtProposalOutcome(id, outcome);
+      w.store.mgmtCards.resolveMgmtProposal(id, 'confirmed', atMs);
+      w.store.mgmtCards.setMgmtProposalOutcome(id, outcome, 'confirmed');
     };
     card('c_kitchen', 'a1', 'Kitchen', 'claude-haiku-4-5', T0);
     card('c_pik', 'pik', 'Friends Book', 'claude-haiku-4-5', T0 + 30_000);
     card('c_failed', 'a9', 'Quiet', 'claude-haiku-4-5', T0 + 60_000, '⚠ Failed — Set "Quiet" model → claude-haiku-4-5: no');
-    w.store.putMgmtProposal({ id: 'c_other', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'stop_agent', resolved: { agentId: 'a9', agentName: 'Quiet' },
+    w.store.mgmtCards.putMgmtProposal({ id: 'c_other', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'stop_agent', resolved: { agentId: 'a9', agentName: 'Quiet' },
       summary: 'Stop', createdAtMs: T0, expiresAtMs: T0 + DAY, status: 'pending' } as PendingConfirm);
-    w.store.resolveMgmtProposal('c_other', 'confirmed', T0);
+    w.store.mgmtCards.resolveMgmtProposal('c_other', 'confirmed', T0);
     return w;
   }
 

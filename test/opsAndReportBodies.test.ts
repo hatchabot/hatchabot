@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -19,11 +19,30 @@ vi.mock(import('../src/ops/opsServer.js'), async original => {
  * 14): a field of the wrong type, or a body that is not an object, is a 400
  * that changes nothing; null is as good as left out. Made-up names only.
  */
-// The shared fixture supplies defaults and respects overrides already in the runner.
-const readiness = vi.hoisted(() => ({
-  poll: process.env.HATCHABOT_READY_POLL_MS ?? '1',
-  timeout: process.env.HATCHABOT_READY_TIMEOUT_MS ?? '2000',
-}));
+/**
+ * The readiness waits' timings, the fixture's own: test/support/world.ts sets
+ * these only where the runner has none, and a runner's HATCHABOT_READY_POLL_MS
+ * of 30 s ran the default-source case past its wait for RUNNING (HB-1706).
+ */
+const READINESS = { HATCHABOT_READY_POLL_MS: '1', HATCHABOT_READY_TIMEOUT_MS: '2000' };
+/**
+ * The file runs as on a runner that exported slow ones, set by plain assignment so vi.unstubAllEnvs puts each test
+ * back to them: without the fixture's own, the default-source case waits out its wait for RUNNING (HB-1706).
+ */
+const RUNNERS = { HATCHABOT_READY_POLL_MS: '30000', HATCHABOT_READY_TIMEOUT_MS: '90000' };
+const beforeRunners: Record<string, string | undefined> = {};
+beforeAll(() => {
+  for (const [name, value] of Object.entries(RUNNERS)) {
+    beforeRunners[name] = process.env[name];
+    process.env[name] = value;
+  }
+});
+afterAll(() => {
+  for (const [name, value] of Object.entries(beforeRunners)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 const OWNER = 'user-owner';
 const H = { 'x-hatchabot-owner': OWNER };
 const JSON_H = { ...H, 'content-type': 'application/json' };
@@ -33,6 +52,7 @@ beforeEach(() => {
   const dir = mkdtempSync(resolve(tmpdir(), 'hb-ops-bodies-'));
   vi.stubEnv('HATCHABOT_DB', join(dir, 'hatchabot.sqlite'));
   vi.stubEnv('HATCHABOT_EMBED_DEFAULT', 'baked');
+  for (const [name, value] of Object.entries(READINESS)) vi.stubEnv(name, value);
   const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(offline);
   onTestFinished(() => {
     const calls = fetch.mock.calls.length;
@@ -48,7 +68,10 @@ async function world() {
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'openai', kind: 'api_key', model: 'gpt-5', secretRef: 'ai/p1', createdAt: 'now' });
   await secrets.put('ai/p1', ['made', 'up'].join('-'));
-  await register({ channel: { pool: { availableCount: () => 0 } } as never, allowUnjailedOps: true });
+  const routes = await register({ channel: { pool: { availableCount: () => 0 } } as never, allowUnjailedOps: true });
+  // The routes' work in the background (a setup under way) drained before the stubs above are taken away (the
+  // hooks run last-registered first): setup that ran on read the runner's own settings and fetch (HB-1706).
+  onTestFinished(() => routes.stop());
   return { store, f, provider };
 }
 
@@ -68,17 +91,26 @@ describe('the operator\'s profile', () => {
 });
 
 describe('making the Hatchabot agent', () => {
-  it('uses the route fixture readiness timings for background provisioning', () => {
-    expect(process.env.HATCHABOT_READY_POLL_MS).toBe(readiness.poll);
-    expect(process.env.HATCHABOT_READY_TIMEOUT_MS).toBe(readiness.timeout);
+  it('background setup waits by the fixture\'s own short readiness timings, whatever the runner exported', () => {
+    expect(process.env).toMatchObject(READINESS);
   });
 
-  it('polls an unsettled agent at the configured interval and lets it go live at the deadline', async () => {
+  it.each([
+    { timeoutMs: 21, polls: 3 },
+    // A deadline that is not three intervals: a setup that stopped after three, whatever its deadline, passed the
+    // first case alone (HB-1706).
+    { timeoutMs: 35, polls: 5 },
+  ])('polls an unsettled agent every 7 ms and lets it go live at its deadline of $timeoutMs ms, after $polls probes', async ({ timeoutMs, polls }) => {
     const { store, provider, f } = await world();
     vi.stubEnv('HATCHABOT_READY_POLL_MS', '7');
-    vi.stubEnv('HATCHABOT_READY_TIMEOUT_MS', '21');
+    vi.stubEnv('HATCHABOT_READY_TIMEOUT_MS', String(timeoutMs));
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    onTestFinished(() => { vi.useRealTimers(); });
+    // A case that fails part-way leaves its setup asleep on a faked timer, which the real timers would never wake:
+    // the drain then waited out its 10 s. Moved past the deadline first, the setup goes on and ends (HB-1706).
+    onTestFinished(async () => {
+      await vi.advanceTimersByTimeAsync(timeoutMs);
+      vi.useRealTimers();
+    });
 
     const probes: number[] = [];
     const exec = provider.exec.bind(provider);
@@ -96,16 +128,20 @@ describe('making the Hatchabot agent', () => {
       return probes.length;
     });
     const start = probes[0]!;
-    await vi.advanceTimersByTimeAsync(6);
-    expect(probes).toEqual([start]);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(probes).toEqual([start, start + 7]);
-    await vi.advanceTimersByTimeAsync(13);
+    const every = Array.from({ length: polls }, (_, k) => start + 7 * k);
+    for (let k = 1; k < polls; k++) {
+      await vi.advanceTimersByTimeAsync(6);
+      expect(probes).toEqual(every.slice(0, k));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(probes).toEqual(every.slice(0, k + 1));
+    }
+    const ready = () => store.listEvents([id]).find(e => e.event === 'runtime.ready');
+    await vi.advanceTimersByTimeAsync(timeoutMs - 7 * (polls - 1) - 1);
     expect(store.getAgent(id)?.state).toBe('PROVISIONING');
+    expect(ready()).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
-    expect(store.listEvents([id]).find(e => e.event === 'runtime.ready')?.detail)
-      .toMatchObject({ settled: false, polls: 3, afterHealthyMs: 21 });
-    expect(probes).toEqual([start, start + 7, start + 14]);
+    expect(ready()?.detail).toMatchObject({ settled: false, polls, afterHealthyMs: timeoutMs });
+    expect(probes).toEqual(every);
     await until('the agent to go live after the readiness deadline', () => store.getAgent(id)?.state === 'RUNNING');
     // Runtime-spec construction opens the door for its machine, which reads where itself.
     expect(door).toHaveBeenCalledWith(provider);

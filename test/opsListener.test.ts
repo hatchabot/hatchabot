@@ -25,6 +25,7 @@ import { createOperationsResume } from '../src/orchestrator/lifecycle/operations
 import { createBackups } from '../src/orchestrator/backups/backups.js';
 import { agentArchiveName, restoreAgentFromBackup } from '../src/orchestrator/backups/backupFiles.js';
 import { clearBusy } from '../src/orchestrator/coordination/busy.js';
+import { AdoptionBarrier } from '../src/util/adoptionBarrier.js';
 import { AppShutdown } from '../src/util/appShutdown.js';
 import { buildRuntimeSpec } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { createAgentRecord } from '../src/orchestrator/provisioning/setup.js';
@@ -83,6 +84,15 @@ function connect(port: number, key: string): Promise<number> {
 }
 
 describe('a door answers with the handlers it was built with (HB-1654)', () => {
+  it('a management request observes adoption admission before running a tool', async () => {
+    const door = listener('garden', 'garden-key');
+    const barrier = new AdoptionBarrier();
+    door.handlers.shutdown!.adoption = barrier;
+    const { port } = await door.open(undefined);
+    await barrier.exclusive(async () => expect((await mcp(port, 'garden-key')).status).toBe(503));
+    expect((await mcp(port, 'garden-key')).status).toBe(200);
+  });
+
   it('two doors in one process each answer with their own, and each knows only where it is bound', async () => {
     const a = listener('kitchen', 'kitchen-key');
     const b = listener('garden', 'garden-key');
@@ -410,9 +420,11 @@ exit 0
       const { door, shutdown, logged } = loggedListener();
       let reads = 0;
       const machine = { hostAddresses: { hostGatewayAddress: async (): Promise<string | undefined> => { reads++; throw notAnswering(); } } };
-      const opening = door.openWhenReadable(machine);
+      const waiting = vi.fn();
+      const opening = door.openWhenReadable(machine, { waiting });
       const readsAfter = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); return reads; };
       expect(await readsAfter(0)).toBe(1);
+      expect(waiting).toHaveBeenCalledOnce();
       expect(await readsAfter(999)).toBe(1);
       expect(await readsAfter(1)).toBe(2);
       expect(await readsAfter(2000)).toBe(3);
@@ -429,6 +441,7 @@ exit 0
       await shutdown.stop();
       expect(vi.getTimerCount()).toBe(0);
       expect(await opening).toBeUndefined();
+      expect(waiting).toHaveBeenCalledOnce();
       expect(await readsAfter(60_000)).toBe(187);
       expect(door.boundHost()).toBe('');
       expect(logged.map(([event]) => event)).toEqual(['ops.door_waiting', 'ops.door_wait_ended']);
@@ -442,9 +455,14 @@ exit 0
       const opening = door.openWhenReadable(machine, { firstMs: 5, maxMs: 5 });
       await until('the boot to have read once', () => reads >= 1);
       // A build on a machine with nothing to bind opens it.
+      expect(door.openedAt()).toBeUndefined();
       const built = await door.open(undefined);
+      const openedAt = door.openedAt();
+      expect(openedAt).toEqual(expect.any(String));
       expect(await opening).toEqual({ ...built, waits: expect.any(Number) });
       expect(logged.at(-1)).toEqual(['ops.door_wait_ended', { opened: true, host: '127.0.0.1', waits: expect.any(Number) }]);
+
+      expect(door.openedAt()).toBe(openedAt);
 
       // A port another process holds: refused at once, as the boot always logged it.
       const holder = net.createServer();
@@ -513,7 +531,7 @@ exit 0
       writeFileSync(join(dir, '2026-11-21', agentArchiveName(runtimeRef)), 'backed-up-memory');
       const operations = quietOperations(w.store);
       setStepHookForTests((_op, key) => { if (key === 'replaced') throw new SimulatedCrash(); });
-      await expect(restoreAgentFromBackup({ store: w.store, operations, provider }, agent.id, '2026-11-21')).rejects.toBeInstanceOf(SimulatedCrash);
+      await expect(restoreAgentFromBackup({ afterStart: () => {}, store: w.store, operations, provider }, agent.id, '2026-11-21')).rejects.toBeInstanceOf(SimulatedCrash);
       setStepHookForTests(undefined);
       clearBusy(agent.id);
       newBootForTests();
@@ -560,4 +578,22 @@ exit 0
       expect(door.asked).toHaveLength(1);
     });
   });
+});
+
+it('a disconnected management request releases admission after its peer check', async () => {
+  const { createOpsServer } = await import('../src/ops/opsServer.js');
+  const { EventEmitter } = await import('node:events');
+  const shutdown = new AppShutdown(() => {}), barrier = shutdown.adoption = new AdoptionBarrier();
+  let accept!: (v: boolean) => void;
+  const peer = new Promise<boolean>(resolve => { accept = resolve; });
+  const mcp = vi.fn();
+  const server = createOpsServer({ shutdown, peerOk: () => peer, mcp, allowedHosts: () => undefined });
+  const req = Object.assign(new EventEmitter(), { method: 'POST', url: '/mcp', socket: {}, headers: {}, destroyed: false });
+  server.emit('request', req, new EventEmitter());
+  try {
+    await expect(barrier.exclusive(() => true, 5)).rejects.toThrow();
+    req.destroyed = true; req.emit('close'); accept(true);
+    expect(await barrier.exclusive(() => true, 100)).toBe(true);
+    expect(mcp).not.toHaveBeenCalled();
+  } finally { accept(true); req.emit('end'); await shutdown.stop(); }
 });

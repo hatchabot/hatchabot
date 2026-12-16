@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { INSPECTABLE_FILES, InspectReadError, listInspectableFiles, readInspectableFile, readTranscript } from '../../orchestrator/diagnostics/inspect.js';
 import { queryLimit, type RouteContext } from '../routeContext.js';
@@ -15,7 +16,8 @@ import { queryLimit, type RouteContext } from '../routeContext.js';
  * it runs.
  */
 export function registerInspectRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { ownedAgent, providerFor } = ctx;
+  const { providerFor } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
 
   app.get<{ Params: { id: string } }>('/v1/agents/:id/inspect', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);

@@ -91,7 +91,6 @@ async function computeFleetUsage(deps: UsageReadingsDeps, ownerId: string) {
   // The owner's own agents only: usage is what their plan spends (30th audit; the same rule as the periods view).
   const visible = store.listAgents(ownerId);
   const running = visible.filter((a) => a.state === 'RUNNING' && a.runtimeRef);
-  const skipped0 = visible.filter((a) => a.state !== 'RUNNING' || !a.runtimeRef).length;
   const results = await sixAtATime(
     running, async (a) => {
       try {
@@ -116,8 +115,9 @@ async function computeFleetUsage(deps: UsageReadingsDeps, ownerId: string) {
       }
     },
   );
+  const stillOwned = new Set(store.listAgents(ownerId).map(a => a.id));
   const agentsUsage = results
-    .filter((r): r is NonNullable<typeof r> => r !== null)
+    .filter((r): r is NonNullable<typeof r> => r !== null && stillOwned.has(r.id))
     .sort((x, y) => y.totalTokens - x.totalTokens);
   const billed = agentsUsage.filter((a) => a.cost);
   const cost = billed.length
@@ -155,7 +155,7 @@ async function computeFleetUsage(deps: UsageReadingsDeps, ownerId: string) {
     totalTokens,
     totalSessions: agentsUsage.reduce((s, a) => s + a.sessions, 0),
     counted: agentsUsage.length,
-    skipped: skipped0 + (results.length - agentsUsage.length),
+    skipped: visible.filter(a => stillOwned.has(a.id)).length - agentsUsage.length,
     byBilling,
     cost,
   };

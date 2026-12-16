@@ -3,7 +3,7 @@ import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { refused, said, type Answer } from '../consult/answers.js';
 import type { AgentTurns } from '../consult/consults.js';
 import { checkpointMemory } from './checkpoint.js';
@@ -108,7 +108,7 @@ export function createMemoryTurns(deps: MemoryTurnsDeps): MemoryTurns {
     const text = String(sent ?? '').trim();
     if (!text) return refused(400, 'Say something.');
     if (text.length > 8000) return refused(413, 'That message is over 8,000 characters.');
-    if (isBusy(agent.id)) return refused(409, 'It is busy (rebuilding or moving) — try again shortly.');
+    if (agentWorkRefusal(agent.id)) return refused(409, 'It is busy (rebuilding or moving) — try again shortly.');
     // One turn at a time, shared with agent-to-agent consults: two turns racing
     // into one conversation interleave.
     const turn = turns.take(agent.id);

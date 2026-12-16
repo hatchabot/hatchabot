@@ -2,6 +2,10 @@
   // and the keyboard fixes before classic goes (docs/operations-and-one-interface-design.md, Part B).
   Object.assign(T, {
     plannedAgents: async () => {
+      scenarioReply('DELETE /v1/agent-todos/t1', { removed: true });
+      window.__answer['POST /v1/agent-todos'] = [{ body: { todo: { id: 't3', name: 'Chore Chart', createdAt: new Date().toISOString() } } }];
+      window.__answer['DELETE /v1/agent-todos/t1'] = [{ body: { removed: true } }];
+      window.__answer['DELETE /v1/agent-todos/t2'] = [{ body: { removed: true } }];
       const toastText = () => document.getElementById('toastBox').textContent;
       window.__override['/v1/agent-todos'] = { todos: [{ id: 't1', name: 'Recipe Box' }, { id: 't2', name: 'Book Club', note: 'for the reading group' }] };
       try {
@@ -53,12 +57,13 @@
       }
     },
     agentMoveKeepsTheNewSheet: async () => {
+      moveReply('a2');
       const h = auditHold(), beforeSort = v2Sort;
       try {
         v2SetView('group'); v2SetSort('manual');
         openV2Agent('a2', 'overview');
         await until(() => $('v2MoveEarlier'));
-        h.once(/^\/v1\/agents\/a2\/move$/, 'POST');
+        h.once('/v1/agents/a2/move', 'POST');
         const moving = v2MoveInGroup('a2', -1);
         await until(() => h.held.length === 1);
         openV2Agent('a1', 'overview');
@@ -70,6 +75,9 @@
       } finally { await h.free(); v2Close(); v2Sort = beforeSort; renderV2(); }
     },
     myOrder: async () => {
+      moveReply('a2');
+      moveReply('a3');
+      window.__answer['POST /v1/groups/sort'] = [{ body: { ok: true, sorted: 3, mode: 'name', desc: false } }];
       const toastText = () => document.getElementById('toastBox').textContent;
       const names = (group) => [...document.querySelector('.v2grid[data-v2drop="' + group + '"]').querySelectorAll('.v2agent .v2name')].map((n) => n.textContent);
       const famHead = () => byText('#v2groups .v2ghead', 'Family');
@@ -317,8 +325,7 @@
       // A cap or swap saved while its container kept the old limits (its machine asleep): kept for its next start, not "applied".
       const toastText = () => document.getElementById('toastBox').textContent;
       const a = agents.find((x) => x.state === 'RUNNING') || agents[0];
-      const was = editAgentId;
-      editAgentId = a.id;
+      openV2Agent(a.id, 'advanced');
       const capOpt = document.createElement('option'); capOpt.value = '2g'; capOpt.textContent = '2 GB';
       const swapOpt = document.createElement('option'); swapOpt.value = '1g'; swapOpt.textContent = '1 GB';
       $('editMemoryCap').append(capOpt); $('editSwapAllowance').append(swapOpt);
@@ -339,7 +346,7 @@
         ok('a cap that went on says so: ' + toastText(), toastText().includes('applied to the running container'));
       } finally {
         capOpt.remove(); swapOpt.remove();
-        window.__answer = {}; editAgentId = was;
+        window.__answer = {}; v2Close();
         await refresh(true);
       }
     },

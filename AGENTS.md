@@ -69,12 +69,16 @@ key that expired), not a bug. Say which it is.
   set -o pipefail && npm run -s typecheck && npm run -s check:web && npm run -s test:ui && npm test
   ```
 
-  `test:ui` clicks through the real web page with a stubbed API. A UI change
+  `test:ui` runs the broad click-through with its stubbed API and four Chrome
+  flows against an isolated server with the mock provider. To run just those
+  four, use `npm run -s test:ui -- --server-only`. A UI change
   gets a scenario in a file of `scripts/ui/`, run in the order
   `scripts/ui-clickthrough.mjs` lists them (`UI_FILES`).
   `npm run -s test:ui -- --only <name>` runs that scenario alone (several:
   commas or `--only` again; `name*` is every name that starts so), and
   `-- --check` only checks the files, with no Chrome.
+  Add `--shuffle` to shuffle each window's suite. Replay the printed
+  `--shuffle=<seed>` with the same selection. The PR gate uses the listed order.
   The page's scripts share one global scope: each `web/app/` file opens
   with `/* offers: … */`, the names other files may use of it, and
   `check:web` fails a use of another file's name it does not offer.

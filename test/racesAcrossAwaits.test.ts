@@ -15,7 +15,9 @@ import { agentMemoryLimits } from '../src/domain/swap.js';
 import { GOOGLE_CLIENT_REF, materializeConnections } from '../src/orchestrator/google/googleConnections.js';
 import { beginOperation, filesReplacingCount, noteFilesReplacing } from '../src/orchestrator/coordination/operations.js';
 import { midMonthClock } from './helpers/clock.js';
-import { turnWatch } from './helpers/lockTurns.js';
+import { onePendingChange } from '../src/orchestrator/apps/appPending.js';
+import { queuesForTests } from '../src/util/queues.js';
+import { until } from './helpers/until.js';
 import { quietOperations } from './helpers/quietOperations.js';
 
 /**
@@ -1546,9 +1548,9 @@ describe('a waiting app install prepared while the agent is deleted (HB-0569)', 
     const secrets = new MemSecrets();
     const w = await world({ appGit, secrets });
     w.store.setAgentState('a1', 'STOPPED');
-    // An install already waiting, its secret at the ref this one shares.
+    // An install already waiting, with a secret of its own.
     expect((await w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values: { app_password: 'made-up-first' } })).statusCode).toBe(200);
-    const ref = 'app-pending/a1/app_password';
+    const ref = (w.store.getAppPending('a1')!.values.app_password as { $secretRef: string }).$secretRef;
     expect(secrets.map.get(ref)).toBe(JSON.stringify('made-up-first'));
     const put = secrets.put.bind(secrets);
     secrets.put = async (r: string, v: string) => { await put(r, v); if (v === JSON.stringify('made-up-second')) { g.signal(); await g.held; } };
@@ -1559,7 +1561,27 @@ describe('a waiting app install prepared while the agent is deleted (HB-0569)', 
     expect((await replacing).statusCode).toBe(409);
     expect(w.store.getAppPending('a1')).toBeTruthy();
     expect(secrets.map.get(ref)).toBe(JSON.stringify('made-up-first'));
+    // And the refused one's own secret went again: only the waiting install's is stored.
+    expect([...secrets.map.keys()].filter((r) => r.startsWith('app-pending/'))).toEqual([ref]);
   });
+
+  // The drop now deletes the row and its credentials in one SQLite transaction.
+  // Hold the preceding turn so the drop and then the save queue on the real lock.
+  async function saveBehindDrop<T>(drop: () => PromiseLike<T>, save: () => PromiseLike<T>) {
+    const g = gate();
+    const prior = onePendingChange('a1', () => g.held);
+    const before = queuesForTests().waiting;
+    try {
+      const dropping = Promise.resolve(drop());
+      await until('the drop queued on the pending row', () => queuesForTests().waiting === before + 1);
+      const saving = Promise.resolve(save());
+      await until('the save queued behind the drop', () => queuesForTests().waiting === before + 2);
+      return Promise.all([dropping, saving]);
+    } finally {
+      g.release();
+      await prior;
+    }
+  }
 
   // Its turn on the row comes as the drop's ends. ARCHIVED is written in
   // that turn, so its first look finds the agent archived, however many
@@ -1578,23 +1600,14 @@ describe('a waiting app install prepared while the agent is deleted (HB-0569)', 
       const stdout = args.includes('show') ? JSON.stringify(manifest) : args.includes('--verify') ? 'made-up-commit' : '';
       return { code: 0, stdout: Buffer.from(stdout), stderr: '' };
     };
-    const g = gate();
     const secrets = new MemSecrets();
     const w = await world({ appGit, secrets });
     w.store.setAgentState('a1', 'STOPPED');
-    // An install already waiting, with a secret: the archive's drop deletes it, and is held there.
     expect((await w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values: { app_password: 'made-up-first' } })).statusCode).toBe(200);
-    const del = secrets.delete.bind(secrets);
-    let hold = true;
-    secrets.delete = async (r: string) => { if (hold && r.startsWith('app-pending/')) { hold = false; g.signal(); await g.held; } return del(r); };
-    const archiving = Promise.resolve(w.inject('POST', '/v1/agents/a1/archive', {}));
-    await g.reached;
-    // A save that passed the route's checks while the archive dropped the row: its turn on the row comes after the drop.
-    const turns = turnWatch();
-    const saving = Promise.resolve(w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values }));
-    await turns.waitsOrEnds("the save waiting for the row's turn", saving); // HB-1631: was 100 ms
-    g.release();
-    const [archived, saved] = await Promise.all([archiving, saving]);
+    const [archived, saved] = await saveBehindDrop(
+      () => w.inject('POST', '/v1/agents/a1/archive', {}),
+      () => w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values }),
+    );
     expect(archived.statusCode, archived.body).toBe(200);
     expect(w.store.getAgent('a1')?.state).toBe('ARCHIVED');
     expect(saved.statusCode, saved.body).toBe(409);
@@ -1612,23 +1625,16 @@ describe('a waiting app install prepared while the agent is deleted (HB-0569)', 
       const stdout = args.includes('show') ? JSON.stringify(manifest) : args.includes('--verify') ? 'made-up-commit' : '';
       return { code: 0, stdout: Buffer.from(stdout), stderr: '' };
     };
-    const g = gate();
     const secrets = new MemSecrets();
     const w = await world({ appGit, secrets });
     // Stopped, so the install waits (a running agent's goes in at once).
     w.store.setAgentState('a1', 'STOPPED');
     expect((await w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values: { app_password: 'made-up-first' } })).statusCode).toBe(200);
-    expect(secrets.map.has('app-pending/a1/app_password')).toBe(true);
-    const del = secrets.delete.bind(secrets);
-    let hold = true;
-    secrets.delete = async (r: string) => { if (hold && r.startsWith('app-pending/')) { hold = false; g.signal(); await g.held; } return del(r); };
-    const deleting = Promise.resolve(w.inject('DELETE', '/v1/agents/a1'));
-    await g.reached;
-    const turns = turnWatch();
-    const saving = Promise.resolve(w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values: {} }));
-    await turns.waitsOrEnds("the save waiting for the row's turn", saving); // HB-1631: was 100 ms
-    g.release();
-    const [deleted, saved] = await Promise.all([deleting, saving]);
+    expect(secrets.map.has((w.store.getAppPending('a1')!.values.app_password as { $secretRef: string }).$secretRef)).toBe(true);
+    const [deleted, saved] = await saveBehindDrop(
+      () => w.inject('DELETE', '/v1/agents/a1'),
+      () => w.inject('POST', '/v1/agents/a1/app/pending', { source: '/tmp', values: {} }),
+    );
     expect(deleted.statusCode, deleted.body).toBeLessThan(300);
     expect(w.store.getAgent('a1')?.state).toBe('DELETED');
     expect(saved.statusCode, saved.body).toBe(409);

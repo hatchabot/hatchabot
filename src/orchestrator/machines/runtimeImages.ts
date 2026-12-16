@@ -1,3 +1,5 @@
+import { factoryPhases, type FactoryStartup } from '../../util/startPhases.js';
+import { buildRelease, isPublishedRelease } from '../../openclaw/compatibility.js';
 import { envSettings } from '../../config/envCatalog.js';
 import { serviceEnvironment } from '../../config/liveSettings.js';
 import { execFileSync, spawn } from 'node:child_process';
@@ -7,12 +9,12 @@ import type { Agent, Host } from '../../domain/types.js';
 import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { fetchOpenclawDistTags, type OpenclawDistTags } from '../../openclaw/npmVersion.js';
 import { quoteOutput } from '../../ops/notify.js';
-import { beginOperation, currentBootId, handleFor, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
-import type { ImagesInUse, RuntimeProvider } from '../../providers/provider.js';
+import { beginOperation, currentBootId, handleFor, type OperationRecorder, type Operation, type OpHandle } from '../coordination/operations.js';
+import type { EmbedEngine, ImagesInUse, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
 import { descendants } from '../../util/processTree.js';
-import { isDerived, VERSION_TAG } from './buildInputs.js';
+import { isDerived } from './buildInputs.js';
 import { buildFailureReason, needsSharedEmbedder } from './buildFailure.js';
 import { APT_PACKAGE_NAME } from './imageRecipe.js';
 import { imageRepository } from '../../domain/imageRepository.js';
@@ -25,11 +27,11 @@ export type ImageBlocker = { kind: 'pin' | 'class' | 'derived' | 'container'; na
 export type BaseBuild = { running: boolean; version?: string; candidate: boolean; startedAt?: string; ok?: boolean; error?: string };
 
 /** A default base build's end (startBaseBuild): the tag it writes, the `latest` it moves, its OpenClaw, on which machine. */
-export type MakeDefault = { hostId: string; tag: string; latest: string; version: string };
+export type MakeDefault = { hostId: string; tag: string; latest: string; version: string; engine?: EmbedEngine };
 
 /** What a base build is asked for (the script's settings). */
 export type BaseBuildOpts = {
-  version?: string; candidate: boolean; logPath: string; packages?: string; engine?: 'none';
+  version?: string; candidate: boolean; logPath: string; packages?: string; engine?: EmbedEngine;
   /** Told the script's pid (the leader of its process group) once it has started: the record keeps it (HB-1507). */
   started?: (pid: number) => void;
 };
@@ -61,6 +63,7 @@ export const BASE_LOG_GRACE_MS = 10_000;
  * and words the answer.
  */
 export interface RuntimeImages {
+  resumeBaseBuild(op: Operation): Promise<void>;
   /** The fleet's default image (HATCHABOT_IMAGE, or hatchabot-runtime:latest), its repository, and where build logs are kept. */
   readonly defaultBase: string;
   readonly runtimeRepo: string;
@@ -97,7 +100,7 @@ export interface RuntimeImages {
    * script's), and the OpenClaw it runs, on this machine (`hostId`). It is moved as the build ends only
    * if no agent that runs `latest` would be stranded then, and Promote's other check holds (HB-1187).
    */
-  startBaseBuild(o: { version?: string; candidate: boolean; packages?: string; engine?: 'none'; forOwner: string; makeDefault?: MakeDefault }): void;
+  startBaseBuild(o: { version?: string; candidate: boolean; packages?: string; engine?: EmbedEngine; forOwner: string; makeDefault?: MakeDefault }): void;
   /** OpenClaw's npm dist-tags, read at most once an hour. */
   distTags(): Promise<OpenclawDistTags>;
   /** At shutdown: end the base build and the derived builds under way, the base build's ceiling timer and everything they started. */
@@ -106,6 +109,7 @@ export interface RuntimeImages {
 
 /** What the images need from the process they run in. Functions only, so a test hands them fakes. */
 export interface RuntimeImagesDeps {
+  factoryStartup?: FactoryStartup;
   store: Store;
   /** Who records a base build's operation (its row, and the journal its lines go to). */
   operations: OperationRecorder;
@@ -143,12 +147,12 @@ export const blockedMessage = (tag: string, blockers: ImageBlocker[]) =>
  * where the service runs cannot send a build where the image list, its
  * guards and the agents do not look (HB-1352).
  */
-export const baseBuildEnv = (opts: { version?: string; packages?: string; engine?: 'none'; candidate: boolean; repo?: string }): NodeJS.ProcessEnv => ({
+export const baseBuildEnv = (opts: { version?: string; packages?: string; engine?: EmbedEngine; candidate: boolean; repo?: string }): NodeJS.ProcessEnv => ({
   ...serviceEnvironment(),
   ...(opts.repo ? { HATCHABOT_IMAGE_REPO: opts.repo } : {}),
   ...(opts.version ? { OPENCLAW_VERSION: opts.version } : {}),
   ...(opts.packages ? { EXTRA_PACKAGES: opts.packages } : {}),
-  ...(opts.engine === 'none' ? { EMBED_ENGINE: 'none' } : {}),
+  ...(opts.engine ? { EMBED_ENGINE: opts.engine } : {}),
   NO_LATEST: opts.candidate ? '1' : '',
 });
 
@@ -183,7 +187,7 @@ export function posixCksum(text: string): number {
  * script's own dry run.
  */
 export function baseBuildTag(env: NodeJS.ProcessEnv, defaultVersion: string | undefined): string | undefined {
-  const version = env.OPENCLAW_VERSION || defaultVersion;
+  const version = buildRelease(env.OPENCLAW_VERSION, defaultVersion);
   if (!version) return undefined;
   const given = env.IMAGE_TAG || '';
   let tag = given || version;
@@ -199,12 +203,11 @@ export function baseBuildTag(env: NodeJS.ProcessEnv, defaultVersion: string | un
     if (names.length > 40 || /[^a-z0-9. ]/.test(extras)) plus = `${plus}-${posixCksum(extras)}`;
     tag = `${version}${plus}`;
   }
-  // Not a version the rule can read: the script's own rule bakes (runtime-pins.mjs).
   const rule = needsSharedEmbedder(version) === true ? 'none' : 'baked';
   if ((env.EMBED_ENGINE || rule) === 'none' && rule === 'baked' && tag === `${version}${plus}`) tag = `${version}-lite${plus}`;
   const custom = ['LLAMA_CPP_PROVIDER_VERSION', 'NODE_IMAGE', 'CHANNEL_PLUGIN_VERSION', 'BAKED_PLUGINS', 'PLUGIN_INSTALL']
     .filter((v) => env[v]).map((v) => `${v}=${env[v]} `).join('');
-  if (custom && !given && version === defaultVersion) tag = `${tag}-custom-${posixCksum(custom)}`;
+  if (custom && !given && version === buildRelease(defaultVersion)) tag = `${tag}-custom-${posixCksum(custom)}`;
   return tag;
 }
 
@@ -315,7 +318,20 @@ export const cleanPackages = (raw: unknown): { ok: true; value?: string } | { ok
   return { ok: true, value: list.join(' ') };
 };
 
+export const imageStartup = factoryPhases<{ store: Pick<Store, 'failInterruptedImageBuilds'>; claimBaseBuilds(): void }>([
+  { name: 'image-service', needs: [], run() {} },
+  // An interrupted derived build becomes available to rebuild or delete.
+  { name: 'derived-image-recovery', needs: ['snapshots', 'image-service'], run({ store }) { store.failInterruptedImageBuilds(); } },
+  { name: 'base-build-claims', needs: ['derived-image-recovery'], run(service) { service.claimBaseBuilds(); } },
+]);
+
 export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
+  const service = createRuntimeImageService(deps);
+  imageStartup.bind(deps.factoryStartup, { store: deps.store, claimBaseBuilds: service.claimBaseBuilds });
+  return service.api;
+}
+
+function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImages; claimBaseBuilds(): void } {
   const { store, providerFor, notify, log } = deps;
   const DEFAULT_BASE = deps.defaultBase;
   const RUNTIME_REPO = imageRepository(DEFAULT_BASE);
@@ -324,9 +340,8 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
   // In-process guard against two concurrent builds of the same name (the store's
   // BUILDING status is the cross-request signal; this stops a double-submit).
   const buildingImages = underWay();
-  // A build this process never finished (a restart mid-build) is FAILED,
-  // not BUILDING for ever with Rebuild and Delete greyed out (night review).
-  store.failInterruptedImageBuilds();
+  const settlingBuilds = underWay();
+  let startedHere = false;
   let baseBuild: BaseBuild = { running: false, candidate: true };
   /**
    * A default base build a restart cut off (HB-1255): it builds as a
@@ -338,8 +353,21 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
    * default's tag names its candidate already, as docker says: cut off after
    * the tag moved, it is the default (review of HB-1255).
    */
-  for (const op of store.operationsWithStatus(['queued', 'running', 'interrupted'])) {
-    if (op.kind !== 'base-build' || op.bootId === currentBootId()) continue;
+  async function resumeBaseBuild(op: Operation): Promise<void> {
+    if (op.kind !== 'base-build' || (op.bootId === currentBootId() && op.step !== 'checking-tags')) return;
+    const release = settlingBuilds.tryEnter(op.id);
+    if (!release) return;
+    try { await settleBaseBuild(op); } finally { release(); }
+  }
+
+  async function settleBaseBuild(op: Operation): Promise<void> {
+    const h = handleFor(deps.operations, op.id);
+    // Claim before consulting or stopping an outside process. A failed claim leaves
+    // the old boot id for the operations pass to pick up again.
+    store.transact(() => {
+      h.start();
+      h.step('checking-tags');
+    }, 'immediate');
     const p = op.params ?? {};
     // Still running: the process before this one died without its stop (a
     // crash, a SIGKILL under launchd), and its build's group ran on, to end
@@ -353,21 +381,18 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     }
     const error = left ? stoppedWords(p) : cutOffWords(p);
     const cutOff: BaseBuild = { running: false, candidate: false, ...(typeof p.version === 'string' ? { version: p.version } : {}), startedAt: op.requestedAt, ok: false, error };
-    baseBuild = cutOff;
-    const h = handleFor(deps.operations, op.id);
-    // This process's to settle once docker has answered, not the boot's
-    // pass's ("Interrupted by a restart."). Cut off again meanwhile, the
-    // start after asks again.
-    try { h.start(); } catch { continue; }
-    // Stopped before its end: the default's tag was not moved to it.
-    if (left) { try { h.fail(error); } catch { /* closing: the start after says it */ } continue; }
-    void movedBeforeCutOff(op.hostId, p)
-      .then((made) => {
-        if (!made) return h.fail(error);
-        h.done(made);
-        if (baseBuild === cutOff) baseBuild = { ...cutOff, ok: true, error: undefined };
-      })
-      .catch(() => { /* closing: the start after says it */ });
+    if (!startedHere) baseBuild = cutOff;
+    const made = left ? undefined : await movedBeforeCutOff(op.hostId, p);
+    if (!made) h.fail(error);
+    else {
+      h.done(made);
+      if (baseBuild === cutOff) baseBuild = { ...cutOff, ok: true, error: undefined };
+    }
+  }
+  function claimBaseBuilds() {
+    for (const op of store.operationsWithStatus(['queued', 'running', 'interrupted'])) {
+      void resumeBaseBuild(op).catch(() => { /* an unclaimed row goes through operation recovery */ });
+    }
   }
   /**
    * Stop the base build under way, its ceiling and its whole process group,
@@ -570,7 +595,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     const [pinned, tags] = await Promise.all([provider.currentImageInfo(DEFAULT_BASE).catch(() => ({} as { imageId?: string })), provider.listImageTags().catch(() => undefined)]);
     const short = (id: string) => id.replace(/^sha256:/, '').slice(0, 12);
     if (!pinned.imageId || !tags) return refused;
-    const rank = (tag: string) => { const name = tag.slice(RUNTIME_REPO.length + 1); return VERSION_TAG.test(name) ? 0 : name === 'latest' ? 2 : 1; };
+    const rank = (tag: string) => { const name = tag.slice(RUNTIME_REPO.length + 1); return isPublishedRelease(name) ? 0 : name === 'latest' ? 2 : 1; };
     const same = tags
       .filter((t) => t.tag.startsWith(`${RUNTIME_REPO}:`) && !isDerived(t) && !baseProblem(t.tag, RUNTIME_REPO) && t.imageId && short(t.imageId) === short(pinned.imageId!))
       .sort((a, b) => rank(a.tag) - rank(b.tag) || (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
@@ -641,7 +666,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     const moves = movesFleetDefault(d.latest, DEFAULT_BASE);
     const then = moves ? 'then promote it' : `then build it again to move ${d.latest}`;
     const built = await provider.currentImageInfo(d.tag).catch(() => ({} as { embedEngine?: string }));
-    if (built.embedEngine === 'none' && deps.sharedMemorySearchOn && !deps.sharedMemorySearchOn()) {
+    if ((d.engine === 'none' || built.embedEngine === 'none') && deps.sharedMemorySearchOn && !deps.sharedMemorySearchOn()) {
       return `it has no memory search engine of its own and the shared service is off, so no agent could be built on it. ${kept}: turn the service on (Settings → Hosts), ${then}.`;
     }
     const stuck = await strandedFollowers(store, d.hostId, provider, d.version, { tag: d.latest, defaultBase: DEFAULT_BASE });
@@ -714,6 +739,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
   const startBaseBuild: RuntimeImages['startBaseBuild'] = ({ version, candidate, packages, engine, forOwner, makeDefault }) => {
     const logPath = buildLogPath('_base', buildDataDir);
     mkdirSync(dirname(logPath), { recursive: true });
+    startedHere = true;
     baseBuild = { running: true, version, candidate, startedAt: new Date().toISOString(), ok: undefined, error: undefined };
     const run = deps.buildBase ?? buildBaseImage;
     // Made the default here, as it ends (madeDefault), not by the script:
@@ -729,7 +755,7 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     // Promote is off under such a pin (promoteRefusal): a candidate is made the default by the setting.
     const pinned = promoteRefusal(DEFAULT_BASE);
     const what = `base image${candidate ? ' candidate' : isDefault ? ' default' : ''} for OpenClaw ${version ?? 'the newest version'}` +
-      (packages ? ` with ${packages.split(' ').join(', ')}` : '') + (engine ? ' without its own memory search engine' : '');
+      (packages ? ` with ${packages.split(' ').join(', ')}` : '') + (engine === 'none' ? ' without its own memory search engine' : '');
     // On disk until it has taken the default's tag or failed: what a restart
     // may not lose, said at the next start (HB-1255). Its end is written as
     // best it can be: the database may be closing.
@@ -803,7 +829,8 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
     });
   };
 
-  return {
+  const api: RuntimeImages = {
+    resumeBaseBuild,
     defaultBase: DEFAULT_BASE,
     runtimeRepo: RUNTIME_REPO,
     dataDir: buildDataDir,
@@ -827,4 +854,5 @@ export function createRuntimeImages(deps: RuntimeImagesDeps): RuntimeImages {
       derivedHalt = new AbortController();
     },
   };
+  return { api, claimBaseBuilds };
 }

@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+import type { AdoptionBarrier } from './adoptionBarrier.js';
+
 export const SHUTDOWN_DEADLINE_MS = 10_000;
 
 type Cleanup = () => void | Promise<unknown>;
@@ -12,11 +14,12 @@ interface Work {
 }
 const current = new AsyncLocalStorage<Work>();
 const cleanup = new AsyncLocalStorage<AppShutdown>();
+const serving = new AsyncLocalStorage<AppShutdown>();
 
 /** Synchronous subprocess calls in a stop callback share its absolute deadline. */
 export const remainingCleanupMs = (): number => cleanup.getStore()?.remainingMs() ?? Infinity;
 
-export const currentShutdown = (): AppShutdown | undefined => current.getStore()?.owner;
+export const currentShutdown = (): AppShutdown | undefined => current.getStore()?.owner ?? serving.getStore();
 
 /** Run every part of a composite service stop even if a sibling fails. */
 export function stopEach(...stops: Array<() => void>): void {
@@ -26,15 +29,25 @@ export function stopEach(...stops: Array<() => void>): void {
 }
 
 /** A timer invokes this synchronously. Its async pass belongs to the app until settlement. */
-export function servicePass(owner: AppShutdown | undefined, start: () => Promise<unknown>): () => void | Promise<unknown> {
+export function servicePass(owner: AppShutdown | undefined, start: () => Promise<unknown>, adoption?: AdoptionBarrier): () => void | Promise<unknown> {
   return () => {
     if (owner?.stopping) return;
-    const pass = owner ? owner.run(start) : start();
+    const barrier = adoption ?? owner?.adoption;
+    const run = () => {
+      if (owner?.stopping) return Promise.resolve();
+      return owner ? owner.during(start) : start();
+    };
+    const pass = barrier ? barrier.reader(run, true) : run();
     return pass.catch((err) => {
       if (owner) owner.report('background pass', err);
       else console.error('background pass failed', err);
     });
   };
+}
+
+/** A detached owner-sensitive job has a reader even in a standalone service. */
+export function ownerJob<T>(barrier: AdoptionBarrier, start: () => Promise<T>, owner = currentShutdown()): Promise<T> {
+  return barrier.reader(() => owner ? owner.during(start) : start());
 }
 
 /** A detached operation takes its own place in the drain even after its request answers. */
@@ -72,9 +85,27 @@ export class AppShutdown {
   #stopped?: Promise<void>;
   #drained?: () => void;
   #closed = false;
+  readonly #budget = new AbortController();
+  get deadlineSignal(): AbortSignal { return this.#budget.signal; }
   #deadline = Infinity;
   remainingMs(): number { return Math.max(0, Math.floor(this.#deadline - performance.now())); }
   constructor(readonly report: (name: string, error: unknown) => void, readonly deadlineMs = SHUTDOWN_DEADLINE_MS) {}
+
+  adoption?: AdoptionBarrier;
+
+  /** A standalone barrier lease counts toward its own drain. Give its work the
+   * mount's deadline, preserving the owner of a request on a shared Store. */
+  servingWork<T>(start: () => T): T {
+    const owner = currentShutdown() ?? this;
+    owner.deadlineSignal.throwIfAborted();
+    return serving.run(owner, start);
+  }
+
+  /** An HTTP request or console upgrade begins a fresh admission, including nested internal requests. */
+  async request<T>(start: () => Promise<T>, nested = false): Promise<T> {
+    if (nested) return this.run(start);
+    return this.adoption ? this.adoption.admit(() => this.during(start)) : this.during(start);
+  }
 
   get stopping(): boolean { return !!this.#stopped; }
 
@@ -138,7 +169,7 @@ export class AppShutdown {
 
   /** Enter synchronously, so work started before the first await belongs to this app too. */
   async run<T>(start: () => Promise<T>): Promise<T> {
-    return this.during(start);
+    return this.adoption ? this.adoption.child(() => this.during(start)) : this.during(start);
   }
 
   /** Also supports a synchronous HTTP handler that sends its response later. */
@@ -146,9 +177,11 @@ export class AppShutdown {
     const parent = current.getStore();
     // Work already admitted can hand off part of its operation during the drain.
     if (this.#closed || (this.stopping && !(parent && this.#work.has(parent)))) throw new Error('Hatchabot is stopping');
+    const releaseAdoption = this.adoption?.holdWork();
     const work: Work = { owner: this, resources: new Set() };
     this.#work.add(work);
     const done = () => {
+      releaseAdoption?.();
       this.#work.delete(work);
       for (const resource of work.resources) this.#releaseIfUnused(resource);
       work.resources.clear();
@@ -193,7 +226,7 @@ export class AppShutdown {
     this.#deadline = performance.now() + this.deadlineMs;
     let finish!: () => void;
     this.#stopped = new Promise<void>((resolve) => { finish = resolve; });
-    const budget = new AbortController();
+    const budget = this.#budget;
     let expire!: () => void;
     const expired = new Promise<void>((resolve) => {
       expire = () => {
@@ -208,6 +241,9 @@ export class AppShutdown {
     this.#timers.clear();
     for (const cancel of this.#cancelWaits) cancel();
     const waits = this.#stops.splice(0).map(([name, fn]) => this.#clean(name, fn));
+    // A standalone job can hold the Store's barrier without an HTTP work item.
+    const barrier = this.adoption;
+    if (barrier) waits.push(new Promise<void>(resolve => barrier.whenIdle(resolve)));
     if (this.#work.size) waits.push(new Promise<void>((resolve) => { this.#drained = resolve; }));
 
     const close = async () => {

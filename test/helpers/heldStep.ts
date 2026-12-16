@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { shellWord } from './scriptEnv.js';
 import { until } from './until.js';
 
 /**
@@ -21,7 +22,9 @@ import { until } from './until.js';
  */
 export function heldStep(dir: string, timeout: string) {
   const outer = join(dir, 'step-timeout.pid'), inner = join(dir, 'step.pid'), go = join(dir, 'step-go');
-  const line = `"${timeout}" 30 bash -c 'echo $$ > "${inner}"; n=0; until [ -e "${go}" ] || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done' & echo $! > "${outer}"; wait $!`;
+  // Each path is one single-quoted word, and the inner shell gets its two as arguments: a folder named with a space, `$HOME`,
+  // `$(…)` or `$$` is that name in the line and never run (HB-1771).
+  const line = `${shellWord(timeout)} 30 bash -c 'echo $$ > "$1"; n=0; until [ -e "$2" ] || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done' _ ${shellWord(inner)} ${shellWord(go)} & echo $! > ${shellWord(outer)}; wait $!`;
   const pidIn = (f: string) => (existsSync(f) ? Number(readFileSync(f, 'utf8').trim()) || 0 : 0);
   return {
     line,

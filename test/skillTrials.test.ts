@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { runUsageReader } from './helpers/usageReader.js';
+import { putPath, readerHome, scriptEnv } from './helpers/scriptEnv.js';
 import { CURATED_SKILLS } from '../src/openclaw/skills.js';
 import { describeSkillTrial, PRACTICE_OPENCLAW, practiceReleaseWords, runSkillTrial, skillTrialScript } from '../src/orchestrator/skills/skillTrials.js';
 import type { ExecResult } from '../src/providers/provider.js';
-import { USAGE_READER_SCRIPT } from '../src/orchestrator/usage/usage.js';
 import Database from 'better-sqlite3';
 
 const dirs: string[] = [];
@@ -16,7 +16,7 @@ const skill = { id: 'hatchabot-writing', content: '---\nname: hatchabot-writing\
 const response = (value: unknown, extra: Partial<ExecResult> = {}): ExecResult => ({ code: 0, stdout: JSON.stringify(value), stderr: '', ...extra });
 
 function sandbox({ mode = 'ok', native = false, providerNative = false, runtimeModelId = 'anthropic/fixture', codeMode = true, version = '2026.9.8', expiresAt, own }: { mode?: string; native?: boolean; providerNative?: boolean; runtimeModelId?: string; codeMode?: boolean; version?: string; expiresAt?: number; own?: 'db' | 'jsonl' } = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'hb-skill-trial-test-')); dirs.push(home);
+  const home = readerHome('hb-skill-trial-test-'); dirs.push(home);
   const bin = join(home, 'bin'), state = join(home, '.openclaw'), temporary = join(home, 'tmp');
   mkdirSync(bin); mkdirSync(state); mkdirSync(temporary);
   symlinkSync(process.execPath, join(bin, 'node'));
@@ -140,10 +140,16 @@ if(mode==='unicode-chunks'){
   process.stdout.write(bytes.subarray(0,split));setTimeout(()=>process.stdout.write(bytes.subarray(split)),20);
 }else process.stdout.write(output);
 `, { mode: 0o700 });
-  const script = skillTrialScript(target, skill, expiresAt).replaceAll('/home/node/.openclaw', state);
+  // The state folder is a JavaScript string literal inside the runner's one single-quoted shell word (its own quotes already closed and
+  // reopened there), so any path is that path and nothing more once it is JSON text with each `'` closed and reopened the same way,
+  // put in by a callback (HB-1771).
+  const inShell = (text: string) => text.replaceAll("'", `'\\''`);
+  const literal = inShell("'/home/node/.openclaw'");
+  const generated = skillTrialScript(target, skill, expiresAt);
+  expect(generated.split(literal)).toHaveLength(2);
+  const script = putPath(generated, literal, inShell(JSON.stringify(state)));
   const run = () => {
-    const result = spawnSync('/bin/sh', ['-c', script], { cwd: home,
-      env: { HOME: home, PATH: bin, TMPDIR: temporary, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
+    const result = spawnSync('/bin/sh', ['-c', script], { cwd: home, env: scriptEnv(home, bin, { TMPDIR: temporary }),
       encoding: 'utf8', timeout: 12000, maxBuffer: 1024 * 1024 });
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(join(state, 'openclaw.json'), 'utf8')).toBe(original);
@@ -151,9 +157,10 @@ if(mode==='unicode-chunks'){
   };
   /** The usage sampler's reading of the agent's own transcripts now (usage.ts USAGE_READER_SCRIPT). */
   const sampler = () => {
-    const r = spawnSync(process.execPath, ['-e', USAGE_READER_SCRIPT.replace('"/home/node/.openclaw/agents"', JSON.stringify(join(state, 'agents')))], { cwd: home, env: { HOME: home, PATH: bin }, encoding: 'utf8', timeout: 8000 });
-    expect(r.status, r.stderr).toBe(0);
-    return JSON.parse(r.stdout).models as Record<string, { calls: number; input: number }>;
+    // The shared confined runner (test/helpers/usageReader.ts): the fixture-only fs guard included.
+    const r = runUsageReader(home, join(state, 'agents'));
+    expect(r.code, r.stderr).toBe(0);
+    return r.out.models as Record<string, { calls: number; input: number }>;
   };
   return { run, capture, state, temporary, sampler, ownDb: join(ownDir, 'agent', 'openclaw-agent.sqlite') };
 }
@@ -370,6 +377,17 @@ describe('what a practice run spent, read before its folder goes, counted once (
 });
 
 describe('provider boundary and safe result projection', () => {
+  it('takes only a release that Practice can identify in the CLI output', () => {
+    for (const [release, accepted] of [
+      ['2026.8.0-1', true], ['2026.9.8-rc.2', true], ['v2026.9.8', false],
+      ['nightly', false], ['2026.8', false], ['2026.123.1', false],
+    ] as const) {
+      const script = () => skillTrialScript(target, skill, Date.now() + 75_000, { release });
+      if (accepted) expect(script).not.toThrow();
+      else expect(script).toThrow(/OpenClaw release/);
+    }
+  });
+
   it("says Practice was refused for the agent's OpenClaw release, by name, and only a release's shape is put in words (HB-1253)", async () => {
     const said = async (value: unknown) => (await runSkillTrial({ execShell: async () => response(value) }, target, skill)).message;
     const plain = 'This runtime or model harness does not support the isolated practice check.';

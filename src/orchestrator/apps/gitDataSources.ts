@@ -18,7 +18,7 @@ import type { RuntimeProvider } from '../../providers/provider.js';
  * after the removal had scrubbed it and said so, and nothing was left to
  * retry the scrub (HB-0274).
  */
-const gitAccessTurns = keyedLock();
+const gitAccessTurns = keyedLock({ name: 'gitAccessTurns' });
 
 function inGitAccessTurn<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
   return gitAccessTurns.run(agentId, fn);

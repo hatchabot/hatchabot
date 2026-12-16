@@ -1,5 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import type { AgentMemory } from '../src/orchestrator/memory/agentMemory.js';
 import { buildMemoryServices, createMemoryHistoryPort } from '../src/api/chat/memoryServices.js';
@@ -129,6 +132,27 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
     return store.getAgent(id)!;
   };
   return w;
+}
+
+/**
+ * A world over a database file, and a second Store over the same file, as a
+ * second process would open it (the lost-context offer's two-connection
+ * tests; test/contextResetStore.test.ts holds the rest of it).
+ */
+function onFile(): { w: World; other: Store } {
+  const dir = mkdtempSync(join(tmpdir(), 'hb-memory-'));
+  const path = join(dir, 'store.sqlite');
+  const w = world({ db: new Database(path), files: new Map() });
+  w.store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
+  w.store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
+  const other = new Store(new Database(path));
+  other.rawDb().pragma('busy_timeout = 0');
+  onTestFinished(() => {
+    w.m.stop();
+    for (const s of [w.store, other]) if (s.rawDb().open) s.rawDb().close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { w, other };
 }
 
 /** A turn that waits until the test lets it answer. */
@@ -425,7 +449,7 @@ describe('Recover context', () => {
     // Nothing current, only what an older reset ended, which the owner dismissed: not offered again.
     const s = world();
     s.stats = stats({ lastReset: '2026-09-01T10:00:00.000Z', lostMessages: 5, liveMessages: 0 });
-    await skipped(s, 'e', () => { s.store.setContextReset('e', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 }); s.store.clearContextReset('e'); });
+    await skipped(s, 'e', () => { s.store.setContextReset('e', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 }); s.store.contextResets.clearContextReset('e'); });
     await new Promise((done) => setImmediate(done));
     expect(s.store.getContextReset('e')).toBeUndefined();
     // An offer the owner dismisses while the context is read stays dismissed.
@@ -434,12 +458,201 @@ describe('Recover context', () => {
     r.statsWait = new Promise<void>((done) => { read = done; });
     r.stats = stats({ lastReset: '2026-09-01T10:00:00.000Z', lostMessages: 5, liveMessages: 9 });
     await skipped(r, 'f', () => r.store.setContextReset('f', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 }));
-    r.store.clearContextReset('f'); // while the context is read
+    r.store.contextResets.clearContextReset('f'); // while the context is read
     read();
     for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
     expect(r.store.getContextReset('f')).toBeUndefined();
     expect(r.traced.filter((e) => e.startsWith('f context.'))).toEqual([]);
     for (const x of [w, v, u, t, s, r]) x.m.stop();
+  });
+
+  it("an offer the owner dismisses on another connection while the context is read after a switch's rebuild stays dismissed; with none dismissed, the offer is made (HB-1176)", async () => {
+    const { w, other } = onFile();
+    let read!: () => void;
+    w.statsWait = new Promise<void>((done) => { read = done; });
+    w.stats = { code: 0, stdout: JSON.stringify({ lastReset: '2026-09-01T10:00:00.000Z', lostMessages: 5, liveMessages: 9, liveStarted: null, conversations: 2 }), stderr: '' };
+    w.agent('a');
+    w.agent('b');
+    // Only one of the two has an offer to dismiss.
+    w.store.setContextReset('a', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 });
+    const asks: Array<() => void> = [];
+    for (const id of ['a', 'b']) {
+      let rebuilt!: () => void;
+      w.rebuilding.set(id, new Promise<void>((r) => { rebuilt = r; }));
+      w.m.history.afterRebuild(id);
+      w.store.setAgentApplied(id, 'p1', 'claude-opus-4-8');
+      asks.push(w.consults.turns.take(id)!); // an ask to the rebuilt agent
+      rebuilt();
+    }
+    await vi.waitFor(() => expect(w.shells.filter((s) => s === 'stats')).toHaveLength(2));
+    // The owner's Dismiss, in the other process, while both contexts are read.
+    other.contextResets.clearContextReset('a');
+    read();
+    for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done));
+    expect(other.getContextReset('a')).toBeUndefined();
+    expect(w.traced.filter((e) => e.startsWith('a context.'))).toEqual([]);
+    // What the switch would have restored (the ended conversation and the current one) is offered for the other.
+    expect(other.getContextReset('b')).toMatchObject({ lostMessages: 14 });
+    expect(w.traced).toContain('b context.recover_offered_after_switch');
+    for (const ask of asks) ask();
+  });
+
+  it("Recover context takes the offer another connection recorded: once its history is staged, the offer is no longer made, and no other agent's goes", async () => {
+    const { w, other } = onFile();
+    const a = w.agent('a');
+    w.agent('b');
+    other.setContextReset('a', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 });
+    other.setContextReset('b', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 7 });
+    // A staging that finds nothing left to restore: the offer is taken all the same.
+    w.staged = { conversations: 0, messages: 0 };
+    expect(await w.m.history.recover(a, false)).toMatchObject({ ok: true, body: { started: false } });
+    expect(other.getContextReset('a')).toBeUndefined();
+    expect(other.getContextReset('b')).toMatchObject({ resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 7 });
+  });
+
+  it("after a switch's rebuild, the offer's look again and its write run with nothing awaited between: a Dismiss from another connection queued at the look comes after the write and holds", async () => {
+    const { w, other } = onFile();
+    w.stats = { code: 0, stdout: JSON.stringify({ lastReset: '2026-09-01T10:00:00.000Z', lostMessages: 5, liveMessages: 9, liveStarted: null, conversations: 2 }), stderr: '' };
+    w.agent('a');
+    // Its offer is showing and not dismissed, so the look again lets it reach the write.
+    w.store.setContextReset('a', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 });
+    const offers = w.store.contextResets;
+    const get = offers.contextResetRow.bind(offers);
+    const set = offers.setContextReset.bind(offers);
+    let looks = 0;
+    let ran = false;
+    const ranAtWrite: boolean[] = [];
+    // The look again (the second read of the row for 'a') queues a microtask: the owner's Dismiss, in the other process.
+    offers.contextResetRow = (id) => {
+      const r = get(id);
+      if (id === 'a' && ++looks === 2) queueMicrotask(() => { ran = true; other.contextResets.clearContextReset('a'); });
+      return r;
+    };
+    offers.setContextReset = (id, r) => { if (id === 'a') ranAtWrite.push(ran); set(id, r); };
+    let rebuilt!: () => void;
+    w.rebuilding.set('a', new Promise<void>((r) => { rebuilt = r; }));
+    w.m.history.afterRebuild('a');
+    w.store.setAgentApplied('a', 'p1', 'claude-opus-4-8');
+    const ask = w.consults.turns.take('a')!; // an ask to the rebuilt agent
+    rebuilt();
+    await vi.waitFor(() => expect(ranAtWrite).toHaveLength(1));
+    await vi.waitFor(() => expect(ran).toBe(true));
+    // The write came before anything the look queued: nothing was awaited between them.
+    expect(looks).toBe(2);
+    expect(ranAtWrite).toEqual([false]);
+    // So the Dismiss queued at the look came after the offer and holds; with an await between, the offer (now, so newer) is news again.
+    expect(other.getContextReset('a')).toBeUndefined();
+    expect(w.traced).toContain('a context.recover_offered_after_switch');
+    ask();
+  });
+
+  it("an offer another connection records and the owner dismisses while the context is read after a switch's rebuild stays dismissed, though none showed before the read (HB-1757)", async () => {
+    const { w, other } = onFile();
+    let read!: () => void;
+    w.statsWait = new Promise<void>((done) => { read = done; });
+    // A conversation still current: what the switch would have restored is offered "now", newer than any reset.
+    w.stats = { code: 0, stdout: JSON.stringify({ lastReset: '2026-09-01T10:00:00.000Z', lostMessages: 5, liveMessages: 9, liveStarted: null, conversations: 2 }), stderr: '' };
+    w.agent('a');
+    let rebuilt!: () => void;
+    w.rebuilding.set('a', new Promise<void>((r) => { rebuilt = r; }));
+    w.m.history.afterRebuild('a');
+    w.store.setAgentApplied('a', 'p1', 'claude-opus-4-8');
+    const ask = w.consults.turns.take('a')!; // an ask to the rebuilt agent
+    // The look before the read and the look again after it, each a read of the row (review 1: the assertions wait for the second).
+    const offers = w.store.contextResets;
+    const get = offers.contextResetRow.bind(offers);
+    let looks = 0;
+    offers.contextResetRow = (id) => { if (id === 'a') looks++; return get(id); };
+    rebuilt();
+    await vi.waitFor(() => expect(w.shells).toContain('stats'));
+    // No offer showed before the read. While it runs, the other process's rebuild look records one, and the owner dismisses it there.
+    expect(looks).toBe(1);
+    expect(w.store.getContextReset('a')).toBeUndefined();
+    other.setContextReset('a', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 });
+    other.contextResets.clearContextReset('a', '2026-09-01T10:00:00.000Z');
+    read();
+    // The look again ran, and the write it would have let through comes with nothing awaited after it.
+    await vi.waitFor(() => expect(looks).toBe(2));
+    // Was: offered again "now", over the owner's dismissal.
+    expect(other.getContextReset('a')).toBeUndefined();
+    expect(w.traced.filter((e) => e.startsWith('a context.'))).toEqual([]);
+    ask();
+  });
+
+  it("an offer whose row is forgotten while the context is read after a switch's rebuild (its agent deleted) is not written back (HB-1757, review 1)", async () => {
+    const { w, other } = onFile();
+    let read!: () => void;
+    w.statsWait = new Promise<void>((done) => { read = done; });
+    w.stats = { code: 0, stdout: JSON.stringify({ lastReset: '2026-09-01T10:00:00.000Z', lostMessages: 5, liveMessages: 9, liveStarted: null, conversations: 2 }), stderr: '' };
+    w.agent('a');
+    // Its offer is showing before the read.
+    w.store.setContextReset('a', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 });
+    const offers = w.store.contextResets;
+    const get = offers.contextResetRow.bind(offers);
+    let looks = 0;
+    offers.contextResetRow = (id) => { if (id === 'a') looks++; return get(id); };
+    let rebuilt!: () => void;
+    w.rebuilding.set('a', new Promise<void>((r) => { rebuilt = r; }));
+    w.m.history.afterRebuild('a');
+    w.store.setAgentApplied('a', 'p1', 'claude-opus-4-8');
+    const ask = w.consults.turns.take('a')!; // an ask to the rebuilt agent
+    rebuilt();
+    await vi.waitFor(() => expect(w.shells).toContain('stats'));
+    expect(looks).toBe(1);
+    // The agent's delete, in the other process, forgets its row while the context is read.
+    expect(other.contextResets.forgetContextReset('a')).toBe(1);
+    read();
+    await vi.waitFor(() => expect(looks).toBe(2));
+    // Was: a new offer row for the deleted agent, which nothing clears.
+    expect(other.contextResets.contextResetRow('a')).toBeUndefined();
+    expect(w.traced.filter((e) => e.startsWith('a context.'))).toEqual([]);
+    ask();
+  });
+
+  it("Recover context takes the offer the page showed: a newer reset another connection records while it stages stays offered, and so it does with none given (HB-1757)", async () => {
+    const { w, other } = onFile();
+    const a = w.agent('a');
+    const b = w.agent('b');
+    const OLD = '2026-09-01T10:00:00.000Z', NEWER = '2026-09-21T18:00:00.000Z';
+    for (const [agent, shown] of [[a, OLD], [b, undefined]] as const) {
+      other.setContextReset(agent.id, { resetAt: OLD, lostMessages: 5 });
+      let staged!: () => void;
+      w.staging = new Promise<void>((done) => { staged = done; });
+      const recovering = w.m.history.recover(agent, false, shown);
+      await vi.waitFor(() => expect(w.shells.filter((s) => s === 'stage')).toHaveLength(agent === a ? 1 : 2));
+      // The agent loses its context again while its history is staged: the other process records it.
+      other.setContextReset(agent.id, { resetAt: NEWER, lostMessages: 42 });
+      staged();
+      expect(await recovering).toMatchObject({ ok: true, body: { started: true } });
+      // Was: taken with the one shown, never seen.
+      expect(other.getContextReset(agent.id)).toMatchObject({ resetAt: NEWER, lostMessages: 42 });
+      w.staging = undefined;
+    }
+  });
+
+  it("Recover context that starts takes the offer another connection recorded, and no other agent's", async () => {
+    const { w, other } = onFile();
+    const a = w.agent('a');
+    w.agent('b');
+    other.setContextReset('a', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 });
+    other.setContextReset('b', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 7 });
+    // The world's staging: two conversations, twelve messages; the recovery turn is launched.
+    expect(await w.m.history.recover(a, false)).toMatchObject({ ok: true, body: { started: true, conversations: 2, messages: 12 } });
+    expect(w.shells).toContain('recovery turn');
+    expect(other.getContextReset('a')).toBeUndefined();
+    expect(other.getContextReset('b')).toMatchObject({ resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 7 });
+  });
+
+  it('a Recover context whose staging fails keeps the offer, so the owner can try again', async () => {
+    const { w, other } = onFile();
+    const a = w.agent('a');
+    other.setContextReset('a', { resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 });
+    const failing = Promise.reject(new Error('render failed'));
+    failing.catch(() => {});
+    w.staging = failing;
+    expect(await w.m.history.recover(a, false)).toEqual({ ok: false, status: 502, error: "Couldn't recover the history: render failed" });
+    expect(w.m.history.recovering('a')).toBe(false);
+    expect(other.getContextReset('a')).toMatchObject({ resetAt: '2026-09-01T10:00:00.000Z', lostMessages: 5 });
   });
 
   it("after a switch's rebuild, a look that throws (its machine no longer known) frees the slot it reserved", async () => {
@@ -560,7 +773,7 @@ describe('Recover context', () => {
     const sources = createAiSources({
       store: w.store, secretOf: async (ref) => `secret-for-${ref}`, providerFor: () => new MockProvider(), agentGone: () => false,
       models: {
-        sourceSwitchRuntime: async () => ({}), subscriptionRuntimeProblem: async () => undefined,
+        sourceSwitchRuntime: async () => ({}), subscriptionRuntimeCheck: async () => ({}),
         applyModelToRuntime: async () => 'live', askToApply: () => {}, pushModelList: async () => {},
       },
       detachClassIfDrifted: () => ({ detached: false }),
@@ -768,6 +981,102 @@ describe('a child\'s distillation and its merge', () => {
       expect(free).toBeTypeOf('function');
       free!();
     }
+  });
+
+  const TOO_MANY = 'This agent already has 3 proposals waiting on its master — they need review (or dismissal) first.';
+  const DISTILLED = '## Water before noon\nA garden watered in the evening keeps its leaves wet all night.';
+  const lessonOf = (store: Store, id: string) => store.insertProposal({ id, masterAgentId: 'm', childAgentId: 'c', childName: 'Agent c', text: 'A lesson worth keeping.' });
+  const fromChild = (store: Store) => store.listProposals('m').filter((p) => p.childAgentId === 'c').map((p) => p.id).sort();
+
+  it("counts the child's waiting proposals again at its insert: a merge that fails during the child's turn and puts its proposal back leaves three waiting, and no fourth is parked (HB-1719)", async () => {
+    const w = world();
+    w.agent('m');
+    const c = w.agent('c', { parent: 'm' });
+    for (const id of ['p1', 'p2', 'p3']) lessonOf(w.store, id);
+    // A merge of the third has claimed it: two wait, so the route's first look lets the distillation in.
+    expect(w.store.resolveProposal('m', 'p3', 'merging')).toBe(true);
+    expect(w.m.proposals.cannotDistill(c)).toBeUndefined();
+    // During the child's turn that merge fails, and its claim goes back to waiting (in this one process).
+    w.answer = async () => { w.store.memoryProposals.reopenProposal('m', 'p3'); return { code: 0, stdout: DISTILLED, stderr: '' }; };
+    // Was: parked as a fourth.
+    expect(await w.m.proposals.distill(c, '')).toEqual({ ok: false, status: 409, error: TOO_MANY });
+    expect(fromChild(w.store)).toEqual(['p1', 'p2', 'p3']);
+  });
+
+  it("sees a proposal another connection parks during the child's turn: the third counts, and no fourth is parked (HB-1719)", async () => {
+    const { w, other } = onFile();
+    w.agent('m');
+    const c = w.agent('c', { parent: 'm' });
+    for (const id of ['p1', 'p2']) lessonOf(w.store, id);
+    expect(w.m.proposals.cannotDistill(c)).toBeUndefined();
+    w.answer = async () => { lessonOf(other, 'theirs'); return { code: 0, stdout: DISTILLED, stderr: '' }; };
+    expect(await w.m.proposals.distill(c, '')).toEqual({ ok: false, status: 409, error: TOO_MANY });
+    expect(fromChild(other)).toEqual(['p1', 'p2', 'theirs']);
+  });
+
+  /** Run `write` on the other connection as `w`'s next transaction begins, once the child's turn has answered (review 1 of HB-1719). */
+  const atTransaction = (w: World, write: () => void) => {
+    const transact = w.store.transact.bind(w.store);
+    let armed = false, ran = 0;
+    const hook = vi.spyOn(w.store, 'transact').mockImplementation(((fn: () => unknown, mode?: 'deferred' | 'immediate') => {
+      if (armed && !ran++) write();
+      return transact(fn, mode);
+    }) as Store['transact']);
+    onTestFinished(() => hook.mockRestore());
+    w.answer = async () => { armed = true; return { code: 0, stdout: DISTILLED, stderr: '' }; };
+    return () => ran;
+  };
+
+  it("counts the child's waiting proposals inside its transaction: a third another connection parks as it begins counts, and no fourth is parked (HB-1719, review 1)", async () => {
+    const { w, other } = onFile();
+    w.agent('m');
+    const c = w.agent('c', { parent: 'm' });
+    for (const id of ['p1', 'p2']) lessonOf(w.store, id);
+    expect(w.m.proposals.cannotDistill(c)).toBeUndefined();
+    const ran = atTransaction(w, () => lessonOf(other, 'theirs'));
+    expect(await w.m.proposals.distill(c, '')).toEqual({ ok: false, status: 409, error: TOO_MANY });
+    expect(ran()).toBe(1);
+    expect(fromChild(other)).toEqual(['p1', 'p2', 'theirs']);
+  });
+
+  it("looks at its master inside its transaction: a master another connection marks for deletion as it begins gets no proposal (HB-1719, review 1)", async () => {
+    const { w, other } = onFile();
+    w.agent('m');
+    const c = w.agent('c', { parent: 'm' });
+    lessonOf(w.store, 'p1');
+    const ran = atTransaction(w, () => other.setAgentState('m', 'DELETING'));
+    expect(await w.m.proposals.distill(c, '')).toEqual({ ok: false, status: 409, error: 'Its master was deleted, or it was taken off it, while it wrote this: nothing was proposed.' });
+    expect(ran()).toBe(1);
+    expect(fromChild(other)).toEqual(['p1']);
+  });
+
+  it("holds the writer lock from its count and its look at the master to its insert: another connection cannot park a proposal between them (HB-1719)", async () => {
+    const { w, other } = onFile();
+    w.agent('m');
+    const c = w.agent('c', { parent: 'm' });
+    lessonOf(w.store, 'p1');
+    w.answer = async () => ({ code: 0, stdout: DISTILLED, stderr: '' });
+    // The other process's distillation of the same child, at the moment the insert is about to run.
+    const db = w.store.rawDb();
+    const prepare = db.prepare.bind(db);
+    let refused: unknown, ran = 0;
+    const hook = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+      const statement = prepare(sql);
+      if (sql.includes('INTO agent_proposals') && !ran) {
+        const run = statement.run.bind(statement);
+        vi.spyOn(statement, 'run').mockImplementationOnce((...args) => {
+          ran++;
+          try { lessonOf(other, 'theirs'); } catch (err) { refused = err; }
+          return run(...args);
+        });
+      }
+      return statement;
+    });
+    onTestFinished(() => hook.mockRestore());
+    expect(await w.m.proposals.distill(c, '')).toEqual({ ok: true, body: { id: expect.any(String), text: DISTILLED } });
+    expect(ran).toBe(1);
+    expect(String(refused)).toMatch(/database is locked/);
+    expect(fromChild(other)).toHaveLength(2);
   });
 
   it('parks the child\'s text on the master, and the merge appends it once in the master\'s files turn', async () => {

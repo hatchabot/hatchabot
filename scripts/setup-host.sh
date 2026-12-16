@@ -186,7 +186,7 @@ if [ "$IMAGE" != "$IMAGE_REPO" ] && [ "$IMAGE" != "$IMAGE_REPO:latest" ] || [ "$
   PIN_VERSION="${IMAGE#"$IMAGE_REPO":}"
   if docker image inspect "$IMAGE" >/dev/null 2>&1; then
     say "The runtime image is pinned to $IMAGE (HATCHABOT_IMAGE) — keeping it."
-  elif [ "$IMAGE" = "${IMAGE%@*}" ] && [ "${HATCHABOT_IMAGE_REPO:-$IMAGE_REPO}" = "$IMAGE_REPO" ] && [[ "$PIN_VERSION" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+  elif [ "$IMAGE" = "${IMAGE%@*}" ] && [ "${HATCHABOT_IMAGE_REPO:-$IMAGE_REPO}" = "$IMAGE_REPO" ] && node scripts/runtime-pins.mjs published-build "$PIN_VERSION"; then
     say "The runtime image .env pins, $IMAGE (HATCHABOT_IMAGE), is not on this machine — fetching OpenClaw $PIN_VERSION's image (downloads it, or builds it if none is published)…"
     OPENCLAW_VERSION="$PIN_VERSION" NO_LATEST=1 ./scripts/build-runtime-image.sh || true
     if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -209,7 +209,7 @@ elif docker image inspect "$LATEST" >/dev/null 2>&1; then
     # (HB-0041). Kept, it left new agents building on whatever it holds.
     say "Runtime image here carries no OpenClaw version label; this release's default is $WANT — fetching it…"
     ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later, or Settings → Images."
-  elif [ -n "$WANT" ] && [ "$HAVE" != "$WANT" ] && [ "$(printf '%s\n%s\n' "$HAVE" "$WANT" | sed 's/-/~/' | sort -V | sed -n 1p)" = "$(printf '%s' "$HAVE" | sed 's/-/~/')" ]; then
+  elif [ "$(node scripts/runtime-pins.mjs version-behind "$HAVE" "$WANT")" = older ]; then
     say "Runtime image here carries OpenClaw $HAVE; this release's default is $WANT — fetching it…"
     ./scripts/build-runtime-image.sh || echo "⚠ Could not fetch the $WANT image now — run ./scripts/build-runtime-image.sh later, or Settings → Images."
   else
@@ -350,9 +350,17 @@ chmod 600 ~/.config/hatchabot/env
 
 say "Done. Next steps:"
 if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
-  echo "  (Rootless Docker: the first account needs the setup code even here —"
-  echo "   find \"first-run setup code\" in: journalctl --user -u hatchabot | tail -50,"
-  echo "   or create it from the command line: hatchabot accounts create <you> --host-owner)"
+  echo "  Rootless Docker: enter the first-run setup code from the service log on the setup page."
+  if [ "$(uname -s)" = "Darwin" ]; then
+    echo "  For CLI setup: launchctl unload -w \"$PLIST\""
+    echo "    hatchabot accounts create USERNAME --host-owner"
+    echo "    launchctl load -w \"$PLIST\"  # also after a failed create"
+  else
+    echo "  Find the code with journalctl --user -u hatchabot | tail -50"
+    echo "  For CLI setup: systemctl --user stop hatchabot"
+    echo "    hatchabot accounts create USERNAME --host-owner"
+    echo "    systemctl --user start hatchabot  # also after a failed create"
+  fi
 fi
 # The port the install actually has (.env, read above), not the first-run
 # default: a re-run on a PORT=8101 install said "open :8080" (night review).

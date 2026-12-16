@@ -114,7 +114,7 @@ it('projects the nested agent in background and recovery replies', async () => {
   w.store.insertOperation({ id: opId, agentId: 'a1', kind: 'migrate', status: 'succeeded', params: {}, bootId: currentBootId(),
     requestedAt: 'now', updatedAt: 'now' });
   vi.spyOn(copies, 'isTemplate').mockResolvedValue(false);
-  vi.spyOn(copies, 'importCopy').mockImplementation(async (_host, _file, opts) => { opts.onOperation(opId); return w.row(); });
+  vi.spyOn(copies, 'importCopy').mockImplementation(async (_host, _file, opts) => { opts.onOperation(opId, w.row().id); return w.row(); });
   const file = Buffer.from('fixture');
   for (const url of ['/v1/agents/import', '/v1/agents/restore?async=1']) await w.ask('POST', url, file, 202);
   vi.spyOn(w.ctx.backups.snapshots, 'restore').mockReturnValue(async onOp => { onOp?.(opId); return { restored: [] }; });

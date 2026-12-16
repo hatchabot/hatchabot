@@ -1,9 +1,9 @@
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { AgentBusyError, isBusy, whileBusy } from '../coordination/busy.js';
+import { AgentBusyError, whileBusy, type Reservation } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { TurnRefused } from '../files/coreFileTurns.js';
-import { operationRefusal } from '../coordination/operations.js';
 import { grantVoiceNetwork, voiceNetworkReady } from './voiceNetwork.js';
 import { configureVoice, readVoiceStatus, VoiceSetupError, type VoiceStatus } from './voice.js';
 
@@ -62,7 +62,7 @@ export function createAgentVoice(deps: AgentVoiceDeps): AgentVoice {
 
   // Read only: configuration readiness is not a microphone or provider test.
   // Talk requires operator.talk, which guests' console scopes do not grant.
-  const voiceWaiting = (a: Agent, locked = false) => (!locked && isBusy(a.id)) || isArchiving(a.id) || operationRefusal(store, a.id) ||
+  const voiceWaiting = (a: Agent, reservation?: Reservation) => agentWorkRefusal(a.id, { busyStore: store, isArchiving, reservation }) ||
     a.state === 'PROVISIONING' || a.state === 'REBUILDING';
   // These snapshots stay internal, never in the reply. The applied source
   // can differ from the desired source while a rebuild is pending.
@@ -101,21 +101,22 @@ export function createAgentVoice(deps: AgentVoiceDeps): AgentVoice {
     const session = caller.watch(), before = voiceContext(agent);
     try {
       const provider = providerFor(agent.hostId);
-      const stillCurrent = (locked = true) => {
+      const stillCurrent = (reservation?: Reservation) => {
         const fresh = caller.owned(agent.id);
         if (!session.valid() || !fresh || agentGone(agent.id)) throw new TurnRefused(404, 'Not found');
         let sameProvider = false;
         try { sameProvider = providerFor(fresh.hostId) === provider; } catch { /* a removed runner is a changed context */ }
-        if (voiceWaiting(fresh, locked) || fresh.state !== 'RUNNING' || !fresh.runtimeRef || voiceContext(fresh) !== before || !sameProvider)
+        if (voiceWaiting(fresh, reservation) || fresh.state !== 'RUNNING' || !fresh.runtimeRef || voiceContext(fresh) !== before || !sameProvider)
           throw new TurnRefused(409, 'The agent changed while setting up Talk. Reopen voice settings and try again.');
       };
-      const result = await whileBusy(agent.id, 'voice', async () => {
-        stillCurrent();
-        const configured = await configureVoice(provider, agent.runtimeRef!, agent.slug, stillCurrent);
-        stillCurrent();
+      const result = await whileBusy(agent.id, 'voice', async reservation => {
+        const verify = () => stillCurrent(reservation);
+        verify();
+        const configured = await configureVoice(provider, agent.runtimeRef!, agent.slug, verify);
+        verify();
         return configured;
       });
-      stillCurrent(false);
+      stillCurrent();
       if (result.status === 'configured') {
         const current = caller.owned(agent.id)!;
         grantVoiceNetwork(store, current, result.provider);

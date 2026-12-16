@@ -1,3 +1,4 @@
+import type { AgentChecks } from './agentChecks.js';
 import type { AgentView } from '../orchestrator/lifecycle/agentView.js';
 import type { IncomingMessage } from 'node:http';
 import type { FastifyReply, FastifyRequest } from 'fastify';
@@ -140,10 +141,10 @@ export interface RouteContext {
    * operationRefuses, or 409 when the agent is busy or being archived.
    * `deleting`: a Delete goes through a hold it ends (operations.ts holdDeleteEnds).
    */
-  busyNow: (agent: Agent, reply: FastifyReply, opts?: { deleting?: boolean }) => boolean;
+  refuseAgentWork: AgentChecks['refuseAgentWork'];
   /** 409 with the hold's words while this machine's Docker has none of its agents (HB-1733); `wake`: a "Rebuild here, empty" not made yet too. */
   heldOnDocker: (agent: Agent, reply: FastifyReply, asked?: 'wake') => boolean;
-  /** Is an archive of this agent under way? (busyNow's last check, for a route that words its own refusal.) */
+  /** Is an archive of this agent under way? (refuseAgentWork's last check, for a route that words its own refusal.) */
   isArchiving: (agentId: string) => boolean;
   /**
    * One request at a time for a key (a double-click): false when another

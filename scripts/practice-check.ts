@@ -57,7 +57,7 @@ const P = PRACTICE_OPENCLAW;
 /** Both hold: Practice may run on this release. */
 const holds = (how: string): never => end(0, release === P
   ? `Practice holds on OpenClaw ${release}, the release it runs on: ${how}`
-  : `Practice may move to OpenClaw ${release}: ${how}. A Hatchabot release may now move PRACTICE_OPENCLAW (src/orchestrator/skills/skillTrials.ts) from ${P} to ${release}`);
+  : `Practice may move to OpenClaw ${release}: ${how}. A Hatchabot release may now move PRACTICE_OPENCLAW (src/openclaw/releaseLabel.mjs) from ${P} to ${release}`);
 /** One does not: Practice stays where it is, or, on the release it runs on, counts wrong there. */
 const fails = (why: string): never => end(1, release === P
   ? `Practice runs on OpenClaw ${P} and counts it wrong there: ${why}. That is Practice's to fix (src/orchestrator/skills/skillTrials.ts), not this image's`

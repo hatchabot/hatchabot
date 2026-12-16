@@ -73,6 +73,18 @@ describe('POST /v1/agents/:id/env', () => {
     expect((await addEnv(f, { name: 'GOOD_NOTES', value: 'line one\nline two' })).statusCode).toBe(200);
   });
 
+  it('refuses the names a value with a line break rides under to the container, which are Hatchabot\'s (HB-1729)', async () => {
+    const { store, f } = await world();
+    for (const name of ['HATCHABOT_ENV_B64', 'HATCHABOT_ENV_B64_SERVICE_KEY_JSON', 'HATCHABOT_ENV_B64N']) {
+      const res = await addEnv(f, { name, value: 'x' });
+      expect(res.statusCode, name).toBe(400);
+      expect(res.json().error, name).toBe(`"${name}" is managed by Hatchabot and can't be set here.`);
+    }
+    expect(store.listAgentEnv('a1')).toHaveLength(0);
+    // A name that only begins alike is the agent's.
+    expect((await addEnv(f, { name: 'HATCHABOT_ENV_NOTES', value: 'x' })).statusCode).toBe(200);
+  });
+
   it('still allows a benign, non-credential variable', async () => {
     const { store, f } = await world();
     expect((await addEnv(f, { name: 'MARKETDATA_API_KEY', value: 'ok' })).statusCode).toBe(200);

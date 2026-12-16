@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { connect, type Socket } from 'node:net';
 import { once } from 'node:events';
 import Fastify from 'fastify';
-import { viaServe } from './helpers/viaServe.js';
+import { fetchClosingConnection, viaServe } from './helpers/viaServe.js';
 import { publicApp, freePort, type PublicApp } from './helpers/publicApp.js';
 import { tailscaleShim, SHIM_DNS, type Shim } from './helpers/tailscaleShim.js';
 import { _loginThrottleKeys, _resetLoginThrottle, noteFailure } from '../src/api/signIn/auth.js';
@@ -182,7 +182,7 @@ describe('X-Forwarded-For is believed only from a peer of another user (HB-1239,
     // and a later request through the listener comes after whatever its end set off.
     await until("the reset to reach the socket handed on", () => handed[0]!.destroyed);
     release();
-    const r = await fetch(`http://127.0.0.1:${l!.port}/x`);
+    const r = await fetchClosingConnection(`http://127.0.0.1:${l!.port}/x`);
     expect([r.status, await r.text()]).toEqual([200, 'ok']);
     expect(uncaught).toEqual([]);
     expect(handed).toHaveLength(1);
@@ -272,7 +272,7 @@ describe('X-Forwarded-For is believed only from a peer of another user (HB-1239,
     app.get('/x', async () => 'ok');
     let l: ProxyListener | undefined;
     for (let i = 0; i < 5 && !l?.listening; i++) l = await openProxyListener(app, await freePort(), {}, { peerUser: async () => OWN, ownUid: OWN });
-    for (let i = 0; i < 2; i++) await fetch(`http://127.0.0.1:${l!.port}/x`, { headers: { 'x-forwarded-for': '100.64.0.9' } });
+    for (let i = 0; i < 2; i++) await fetchClosingConnection(`http://127.0.0.1:${l!.port}/x`, { headers: { 'x-forwarded-for': '100.64.0.9' } });
     expect(lines).toEqual(['A connection to the listener for tailscale serve came from Hatchabot\'s own user (uid 1000) with X-Forwarded-For, which is not believed from that user: it is counted as itself. If Tailscale runs as your own user, every device on your tailnet shares one sign-in limit: hatchabot doctor says what to do.']);
     await l!.close(); await app.close();
   });
@@ -291,7 +291,7 @@ describe('whose address the sign-in limits count (HB-1239, HB-1435)', () => {
 
   it('on the proxy\'s listener, the address the proxy added is the bucket: a prefix the client sent changes nothing', async () => {
     const { proxy } = await withProxy();
-    const viaServe = async (xff: string | undefined, i: number) => (await fetch(`http://127.0.0.1:${proxy.port}/v1/login`, {
+    const viaServe = async (xff: string | undefined, i: number) => (await fetchClosingConnection(`http://127.0.0.1:${proxy.port}/v1/login`, {
       method: 'POST', headers: { 'content-type': 'application/json', ...(xff !== undefined ? { 'x-forwarded-for': xff } : {}) }, body: JSON.stringify(miss(i)),
     })).status;
     const a: number[] = [];
@@ -308,7 +308,7 @@ describe('whose address the sign-in limits count (HB-1239, HB-1435)', () => {
   it('a request on the proxy\'s listener is never "on this machine", whatever headers it lacks', async () => {
     const { h, proxy } = await withProxy();
     const first = { username: 'first', password: 'long-enough-password' };
-    const viaServe = await fetch(`http://127.0.0.1:${proxy.port}/v1/local-accounts/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(first) });
+    const viaServe = await fetchClosingConnection(`http://127.0.0.1:${proxy.port}/v1/local-accounts/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(first) });
     expect(viaServe.status).toBe(403);
     expect((await viaServe.json() as { error: string }).error).toMatch(/setup code/);
     expect(h.store.countLocalAccounts()).toBe(0);
@@ -318,14 +318,15 @@ describe('whose address the sign-in limits count (HB-1239, HB-1435)', () => {
 
   it('serves the app\'s routes, refuses a port another listener has, and has a fixed loopback default', async () => {
     const { h, proxy } = await withProxy();
-    expect((await fetch(`http://127.0.0.1:${proxy.port}/v1/config`)).status).toBe(200);
+    expect((await fetchClosingConnection(`http://127.0.0.1:${proxy.port}/v1/config`)).status).toBe(200);
     // On loopback only, never every interface.
     expect(proxy.host).toBe('127.0.0.1');
     // What the setup guide reads before it moves serve.
     expect(proxyListenerState()).toEqual({ listening: true, port: proxy.port });
     // And what doctor sees from outside: the app's page, with its version (the test app has no pages: one that does).
     const paged = Fastify();
-    paged.get('/', async (_req, reply) => reply.header('x-hatchabot-version', '2.192.0').type('text/html').send('<!doctype html>'));
+    paged.get('/', async (_req, reply) => reply.header('connection', 'close')
+      .header('x-hatchabot-version', '2.192.0').type('text/html').send('<!doctype html>'));
     const door = await viaServe(paged);
     expect(await probeProxyListener(door.port)).toEqual({ port: door.port, ok: true });
     await paged.close();

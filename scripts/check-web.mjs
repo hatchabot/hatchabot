@@ -21,7 +21,7 @@ import { Script } from 'node:vm';
 import { pageScripts, pageWithScripts } from './inline-scripts.mjs';
 import { loadOrderProblems } from './load-order.mjs';
 import { sheetFormIds, sheetStateProblems } from './sheet-state.mjs';
-import { bareIds, busyPairs, crossFileUses, elementIds, htmlWrites, idNames, nativeAsks, offersOf, rawFetches, rawMarkup, staleCounters, topNames } from './web-sinks.mjs';
+import { bareIds, busyPairs, crossFileUses, elementIds, htmlWrites, idNames, nativeAsks, offersOf, rawFetches, rawMarkup, registeredActions, staleCounters, topNames } from './web-sinks.mjs';
 
 let failed = false;
 /** How a run reads web/ (the disk, or a test's web/ with a file changed: checkWeb) and where it says what it found. */
@@ -40,17 +40,13 @@ let say = { log: (line) => console.log(line), error: (line) => console.error(lin
  * HB-1623): each one an element names for a toggle must be there, or it would
  * silently not run, and each one there must be named for a toggle.
  */
-function checkHandlers(file, html, js) {
+function checkHandlers(file, html, scripts) {
+  const js = scripts.map(sc => sc.code).join('\n');
   const fail = (msg) => { failed = true; say.error(`✗ web/${file}: ${msg}`); };
   for (const m of html.matchAll(/(?<![\w-])on([a-z]+)\s*=\s*\\?["']/g)) {
     const line = html.slice(0, m.index).split('\n').length;
     fail(`line ${line}: an inline on${m[1]}= handler; name an action with data-on-${m[1]} (onAction() in a script) instead`);
   }
-  // Definitions: function declarations and const/let/var fn = ...
-  const defined = new Set([
-    ...[...js.matchAll(/function\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]),
-    ...[...js.matchAll(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)].map((m) => m[1]),
-  ]);
   // A second top-level function of the same name silently replaces the first
   // in one script: Discord/Slack "Add to pool", the roster's "Copy invitation"
   // and the master's Proposals all ran someone else's function (2026-09-27).
@@ -75,13 +71,15 @@ function checkHandlers(file, html, js) {
     for (const n of toggles) if (set && !allowed.has(n)) fail(`the action "${n}" is named for a toggle but is not in TOGGLE_ACTIONS (web/app/actions.js), so it never runs: add it there if it is safe to run with no gesture (it notes a fold, or fills a drawer)`);
     for (const n of allowed) if (!toggles.has(n)) fail(`TOGGLE_ACTIONS (web/app/actions.js) names "${n}", which no toggle uses: remove it`);
   }
-  if (!named.size) return;
-  const table = /function actionFor\(name\) \{\s*ACTIONS \?\?= \{([^}]*)\};/.exec(js);
-  if (!table) { fail('names actions but has no action table (actionFor)'); return; }
-  const inTable = new Set(table[1].split(',').map((n) => n.trim()).filter(Boolean));
+  const inTable = new Set();
+  for (const { src, code } of scripts) {
+    for (const name of registeredActions(code, msg => fail(`${src}: ${msg}`), src)) {
+      if (inTable.has(name)) fail(`the action "${name}" is registered twice`);
+      inTable.add(name);
+    }
+  }
   for (const n of named) if (!inTable.has(n)) fail(`the action "${n}" is not in the action table (actionFor)`);
   for (const n of inTable) {
-    if (!defined.has(n)) fail(`the action table names "${n}", which is not defined`);
     if (!named.has(n)) fail(`the action table names "${n}", which nothing uses: remove it`);
   }
 }
@@ -237,7 +235,7 @@ export function checkWeb({ read, list, log, error } = {}) {
       failed = true;
       say.error(`✗ web/${file}: ${p}`);
     }
-    checkHandlers(file, pageWithScripts(html, readSrc), scripts.map((sc) => sc.code).join('\n'));
+    if (parsed) checkHandlers(file, pageWithScripts(html, readSrc), scripts);
     if (parsed) {
       const own = scripts.filter((sc) => sc.src !== null);
       const ids = elementIds(html, ...own.map((sc) => sc.code));
@@ -259,9 +257,10 @@ export function checkWeb({ read, list, log, error } = {}) {
   const sheet = sheetStateProblems(parsed, { formIds: sheetFormIds(files.read(join('web', 'index.html'))) });
   for (const p of sheet) { failed = true; say.error(`✗ ${p}`); }
   if (!sheet.length) say.log('✓ the agent sheet\'s forms take answers through their handles (sheet-state.mjs)');
+  const onProblem = message => { failed = true; say.error('✗ web/app/' + message); };
   for (const { name, code } of parsed) {
     const short = name.replace(/^web\/app\//, ''), seen = new Set();
-    crossUses.set(short, pageFor(short).owners.flatMap((owner) => crossFileUses(code, short, owner)).filter((u) => !seen.has(u.name) && seen.add(u.name)));
+    crossUses.set(short, pageFor(short).owners.flatMap((owner) => crossFileUses(code, short, owner, { onProblem })).filter((u) => !seen.has(u.name) && seen.add(u.name)));
     offers.set(short, offersOf(code));
   }
   checkOffers(parsed);
@@ -271,7 +270,7 @@ export function checkWeb({ read, list, log, error } = {}) {
 
 /**
  * What each file offers (HB-1625): a name in its `/* offers: … *\/` is declared at its top, and another file of a
- * page that loads it uses it (not through the action table alone), once each: the list says what is shared, no more.
+ * page that loads it uses it, once each: the list says what is shared, no more.
  */
 function checkOffers(scripts) {
   const taken = new Set([...crossUses.values()].flat().map((u) => `${u.from}\t${u.name}`));

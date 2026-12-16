@@ -26,13 +26,13 @@ const db = new Database(DB_PATH);
 const secrets = new LocalSecretStore(db, LocalSecretStore.keyFromEnv());
 const pool = new TelegramPoolProvisioner(db, secrets);
 
-for (const token of tokens) {
+for (const [index, token] of tokens.entries()) {
   try {
     const username = await verifyBotToken(token);
     await pool.addToPool(username, token);
     console.log(`✅ @${username} added to pool`);
-  } catch (err) {
-    console.error(`❌ token ${token.slice(0, 12)}…: ${err instanceof Error ? err.message : err}`);
+  } catch {
+    console.error(`❌ Bot ${index + 1} could not be verified or stored.`);
     process.exitCode = 1;
   }
 }

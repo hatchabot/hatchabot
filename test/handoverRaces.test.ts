@@ -1,3 +1,4 @@
+import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 /**
  * Bot handovers and the changes that run beside them (concurrency review,
  * 2026-10-09). A Telegram swap holds the agent's lifecycle lock from the
@@ -21,7 +22,10 @@ async function swapWorld(): Promise<{ w: World; id: string; released: string[] }
   const id = await seedRunningAgent(w, { accountId: 'pastedbot' }); // a pasted bot: not in the pool
   const released: string[] = [];
   await w.secrets.put('pool/sparebot', 'spare-bot-token');
-  w.channel.provision = async () => ({ accountId: 'sparebot', secretRef: 'pool/sparebot', deepLink: 'https://t.me/sparebot' });
+  new TelegramPoolProvisioner(w.store.rawDb(), w.secrets);
+  w.store.rawDb().prepare("INSERT INTO telegram_pool (username, secret_ref, leased_to) VALUES ('sparebot', 'pool/sparebot', ?)").run(id);
+  w.channel.pool.returnUnused = (bot: string) => { released.push(bot); };
+  w.channel.provision = async () => ({ poolLease: true, accountId: 'sparebot', secretRef: 'pool/sparebot', deepLink: 'https://t.me/sparebot' });
   w.channel.release = async (acct: string) => { released.push(acct); };
   return { w, id, released };
 }

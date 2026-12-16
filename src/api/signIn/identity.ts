@@ -1,4 +1,5 @@
 import { createPublicKey, createVerify } from 'node:crypto';
+import { envSettings } from '../../config/envCatalog.js';
 import type { Principal } from '../principal.js';
 import { coalescer } from '../../util/queues.js';
 
@@ -230,10 +231,11 @@ export function allowedEmailProblem(email: string | undefined): string | undefin
   return 'This installation only admits listed accounts.';
 }
 
+/** The same project and key the page is handed (src/orchestrator/reach/appConfig.ts), from the catalogue (HB-1731). */
 export function identityConfigFromEnv(env = process.env): IdentityConfig {
   return {
-    projectId: env.HATCHABOT_GCP_PROJECT ?? '',
-    apiKey: env.HATCHABOT_IDENTITY_API_KEY,
+    projectId: envSettings.gcpProject.read(env) ?? '',
+    apiKey: envSettings.identityApiKey.read(env),
   };
 }
 

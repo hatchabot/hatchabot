@@ -1,18 +1,31 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { bootStartEmbedder, EmbedderService, scheduleEmbedderBoot, embedKeyHash, fileMode, sha256File, EMBED_MODEL_FILE } from '../src/embedder/embedder.js';
+import { processAlive } from '../src/domain/processAlive.js';
+
+// Whether a part file's maker still runs is the test's to say, for made-up process ids: no real process is asked.
+vi.mock(import('../src/domain/processAlive.js'), async (original) => {
+  const real = await original();
+  return { ...real, processAlive: vi.fn(real.processAlive) };
+});
 
 /**
  * The machine's embedding service: model file, keys file, start/stop, and
  * the health loop that brings an enabled service back.
  */
+
+/** A temp folder of the test's own, removed once it has finished: most of this file's were left behind (HB-1770). */
+function ownTempDir(prefix: string) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  return dir;
+}
 
 const OWNER = 'o';
 function world() {
@@ -20,7 +33,7 @@ function world() {
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   const provider = new MockProvider();
   const secrets = new MemSecrets();
-  const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-'));
+  const dataDir = ownTempDir('hb-embed-');
   const events: Array<[string, Record<string, unknown>]> = [];
   const svc = new EmbedderService({
     provider: () => provider, secrets, store, dataDir, runtimeImage: 'hatchabot-runtime:latest',
@@ -201,7 +214,7 @@ describe('what provisioning is handed', () => {
   afterEach(() => { delete process.env.HATCHABOT_EMBED_URL; delete process.env.HATCHABOT_EMBED_KEY; delete process.env.HATCHABOT_EMBED_MODEL; process.env.HATCHABOT_DB = db; });
   async function app() {
     // The service keeps its files beside the database: a scratch one, never the checkout's data/.
-    process.env.HATCHABOT_DB = join(mkdtempSync(join(tmpdir(), 'hb-embed-app-')), 'hatchabot.sqlite');
+    process.env.HATCHABOT_DB = join(ownTempDir('hb-embed-app-'), 'hatchabot.sqlite');
     const { store, provider, register } = testWorld();
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'a1', slug: 'a1', state: 'RUNNING', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
@@ -435,7 +448,7 @@ describe('the boot timers the server sets (HB-0043: they sit behind !VITEST)', (
 
 describe('HB-0346: services starting at once share one model fetch', () => {
   it('a second service waits for the first one\'s copy instead of removing it, and no half-made file is ever at the model\'s path', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-model-'));
+    const dataDir = ownTempDir('hb-embed-model-');
     const content = Buffer.from('copied-model');
     const ref = join(dataDir, 'ref'); writeFileSync(ref, content);
     const want = await sha256File(ref);
@@ -476,7 +489,7 @@ describe('HB-0346: services starting at once share one model fetch', () => {
   });
 
   it('a copy that fails its checksum leaves nothing behind', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-model-'));
+    const dataDir = ownTempDir('hb-embed-model-');
     const ref = join(dataDir, 'ref'); writeFileSync(ref, 'copied-model');
     const svc = new EmbedderService({
       provider: () => ({ images: { copyFromImage: async (_i: string, _s: string, to: string) => { writeFileSync(to, 'wrong'); return true; } } }) as never,
@@ -488,7 +501,7 @@ describe('HB-0346: services starting at once share one model fetch', () => {
   });
 
   it('a model file that fails its checksum is removed even when the refetch fails, so the status does not call it present', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-model-'));
+    const dataDir = ownTempDir('hb-embed-model-');
     const ref = join(dataDir, 'ref'); writeFileSync(ref, 'copied-model');
     const svc = new EmbedderService({
       provider: () => ({}) as never, secrets: new MemSecrets(), store: {} as never, dataDir, runtimeImage: 'x:1',
@@ -502,14 +515,25 @@ describe('HB-0346: services starting at once share one model fetch', () => {
   });
 
   it('a half-made copy left by a process that is gone is cleared at the next fetch; one of a live process is not', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-model-'));
+    const dataDir = ownTempDir('hb-embed-model-');
     const content = Buffer.from('copied-model');
     const ref = join(dataDir, 'ref'); writeFileSync(ref, content);
     const models = join(dataDir, 'models');
     mkdirSync(models, { recursive: true });
-    const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
-    const stale = [`${EMBED_MODEL_FILE}.part`, `${EMBED_MODEL_FILE}.${dead.stdout}.0a1b2c3d.part`];
-    const live = `${EMBED_MODEL_FILE}.${process.ppid}.0a1b2c3d.part`;
+    // Two made-up makers, one gone and one running, as the stub says: the runner's own processes (its parent, a
+    // child that ended and whose id may be another's by now) decided it before (HB-1706).
+    const GONE = process.pid + 1, RUNNING = process.pid + 2;
+    const asked: number[] = [];
+    vi.mocked(processAlive).mockImplementation((pid) => {
+      asked.push(pid);
+      if (pid === GONE) return false;
+      if (pid === RUNNING) return true;
+      throw new Error(`processAlive asked of ${pid}, a process this test did not make up`);
+    });
+    onTestFinished(() => { vi.mocked(processAlive).mockReset(); });
+    // This process's own is left over too: the caller holds the file's turn, and nobody is asked of it.
+    const stale = [`${EMBED_MODEL_FILE}.part`, `${EMBED_MODEL_FILE}.${GONE}.0a1b2c3d.part`, `${EMBED_MODEL_FILE}.${process.pid}.0a1b2c3d.part`];
+    const live = `${EMBED_MODEL_FILE}.${RUNNING}.0a1b2c3d.part`;
     for (const f of [...stale, live, 'other.gguf.1.0a1b2c3d.part']) writeFileSync(join(models, f), 'half');
     const svc = new EmbedderService({
       provider: () => ({ images: { copyFromImage: async (_i: string, _s: string, to: string) => { writeFileSync(to, content); return true; } } }) as never,
@@ -518,6 +542,7 @@ describe('HB-0346: services starting at once share one model fetch', () => {
     });
     await svc.ensureModel();
     expect(readdirSync(models).sort()).toEqual([EMBED_MODEL_FILE, live, 'other.gguf.1.0a1b2c3d.part'].sort());
+    expect(asked.sort((a, b) => a - b)).toEqual([GONE, RUNNING]); // as numbers: 99999 sorts after 100000 as text
   });
 });
 
@@ -538,7 +563,7 @@ const runnerWith = (o: { pushEmbedKeys: (files: { serverKeyFile: string; keysFil
 
 describe('HB-0349: removing a runner\'s service waits out a key copy under way', () => {
   it('the copy under way lands before the volumes go, and one queued behind it is dropped', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-remove-'));
+    const dataDir = ownTempDir('hb-embed-remove-');
     const order: string[] = [];
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
@@ -582,7 +607,7 @@ describe('HB-0349: removing a runner\'s service waits out a key copy under way',
   });
 
   it('a copy asked for while the removal waits is not made at all', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-remove-'));
+    const dataDir = ownTempDir('hb-embed-remove-');
     const order: string[] = [];
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
@@ -613,7 +638,7 @@ describe('HB-0349: removing a runner\'s service waits out a key copy under way',
   });
 
   it('a runner that did not answer is removed at once, without waiting on a copy that hangs', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'hb-embed-remove-'));
+    const dataDir = ownTempDir('hb-embed-remove-');
     let entered!: () => void;
     const inPush = new Promise<void>((r) => { entered = r; });
     let removedThere = 0;

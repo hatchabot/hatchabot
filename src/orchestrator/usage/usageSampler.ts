@@ -1,10 +1,10 @@
-import type { AppShutdown } from '../../util/appShutdown.js';
+import { ownerJob, servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { CapOutcome } from '../../domain/capOutcome.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { snapshotDailyUsage } from './fleetUsage.js';
 import { evaluateModelChanges, fileGuardProposals } from './modelLedger.js';
 import { sampleSourceUsage } from './sourceUsage.js';
@@ -112,7 +112,7 @@ export function createUsageSampler(deps: UsageSamplerDeps): UsageSampler {
     await runTokenWatch({ store, tell: tellUsageSpike, log: (event, detail) => { trace(String(detail.agentId ?? ''))(event, detail); } })
       .catch((err) => log.warn({ err: String(err) }, 'token.watch_failed'));
     for (const a of store.listAllActiveAgents()) {
-      const cap = a.state === 'RUNNING' && a.runtimeRef && !isBusy(a.id) ? store.getContextCap(a.id) : undefined;
+      const cap = a.state === 'RUNNING' && a.runtimeRef && !agentWorkRefusal(a.id) ? store.getContextCap(a.id) : undefined;
       if (!cap) continue;
       // The model its container runs (a source switch waiting for its rebuild: the old one).
       const running = cappedModelOf(store, a);
@@ -145,14 +145,15 @@ export function createUsageSampler(deps: UsageSamplerDeps): UsageSampler {
         await deps.budgetPass();
         return r; })
       .catch((err) => log.warn({ err: String(err) }, 'usage.sample_failed'));
-  const runUsageSample = () => deps.shutdown?.stopping ? Promise.resolve(undefined) : usageSampling.run('', () => deps.shutdown ? deps.shutdown.run(sample) : sample());
+  const runUsageSample = () => deps.shutdown?.stopping ? Promise.resolve(undefined) : usageSampling.run('', () => ownerJob(store.adoption, sample, deps.shutdown));
 
   let firstPass: ReturnType<typeof setTimeout> | undefined;
   let passes: ReturnType<typeof setInterval> | undefined;
   const every = deps.sampleEveryMs;
   if (every > 0) {
-    firstPass = setTimeout(() => { void runUsageSample(); }, 90_000).unref();
-    passes = setInterval(() => { void runUsageSample(); }, every).unref();
+    const scheduled = servicePass(deps.shutdown, runUsageSample, store.adoption);
+    firstPass = setTimeout(scheduled, 90_000).unref();
+    passes = setInterval(scheduled, every).unref();
   }
 
   return {

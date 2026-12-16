@@ -1,6 +1,7 @@
 import { createPublicKey, verify as verifySig, type KeyObject } from 'node:crypto';
 import { statSync, readFileSync } from 'node:fs';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { envSettings } from '../../config/envCatalog.js';
 import type { Security } from '../../orchestrator/accounts/security.js';
 
 /**
@@ -139,7 +140,7 @@ export interface SigninLinkDeps {
   /** Where a link's nonce is spent, once (the accounts service's `security`). */
   links: Pick<Security, 'spendSigninLink'>;
   /** The mode's own sign-in: set the session cookie on `reply` (or arm a claim). */
-  signIn: (req: FastifyRequest, reply: FastifyReply, who: { owner: true } | { user: string }) => LinkSignIn;
+  signIn: (req: FastifyRequest, reply: FastifyReply, who: { owner: true } | { user: string }) => LinkSignIn | Promise<LinkSignIn>;
   guard: { throttled: (req: FastifyRequest, who?: string) => boolean; noteFailure: (req: FastifyRequest, who?: string) => void };
   /** Test seams. */
   env?: NodeJS.ProcessEnv;
@@ -206,8 +207,8 @@ export function registerSigninLink(app: FastifyInstance, deps: SigninLinkDeps): 
 
   /** Where to get a new link: the provider's page, when there is one. */
   const getAnother = (): string => {
-    const by = env.HATCHABOT_MANAGED_BY?.trim();
-    const help = env.HATCHABOT_SUPPORT_URL?.trim();
+    const by = envSettings.managedBy.read(env);
+    const help = envSettings.supportUrl.read(env);
     const where = by ? `your ${esc(by)} account page` : 'the page that gave you this link';
     const link = help && /^https?:\/\//i.test(help) ? ` <a href="${esc(help)}" rel="noopener noreferrer">Get help</a>.` : '';
     return `<p>Get a new one from ${where}.${link}</p><p><a href="/">Sign in another way</a></p>`;
@@ -245,7 +246,7 @@ export function registerSigninLink(app: FastifyInstance, deps: SigninLinkDeps): 
       if (!deps.links.spendSigninLink(claims.nonce, claims.sub, keepUntil, now())) return refuse('replayed');
 
       const who = claims.sub === 'owner' ? { owner: true as const } : { user: claims.sub.slice('user:'.length) };
-      const r = deps.signIn(req, reply, who);
+      const r = await deps.signIn(req, reply, who);
       if (r.kind === 'refused') {
         deps.guard.noteFailure(req);
         app.log.warn({ reason: r.why, sub: claims.sub }, 'signin_link.refused');

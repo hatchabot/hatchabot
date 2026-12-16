@@ -8,7 +8,7 @@ const argvs = (p: Parameters<typeof buildConfigCommands>[0]) => buildConfigComma
 const sets = (p: Parameters<typeof buildConfigCommands>[0]) =>
   Object.fromEntries(buildConfigCommands(p).filter((c) => c.argv[0] === 'config' && c.argv[1] === 'set').map((c) => [c.argv[2], c.argv[3]]));
 
-const slack = { botToken: 'xoxb-secret', appToken: 'xapp-secret', allowFrom: ['U1'], rooms: { mode: 'off' as const } };
+const slack = { botToken: 'made-up-bot-secret', appToken: 'made-up-app-secret', allowFrom: ['U1'], rooms: { mode: 'off' as const } };
 const discord = { token: 'discord-secret', applicationId: '123', allowFrom: ['9'], rooms: { mode: 'off' as const } };
 
 describe('channel config', () => {
@@ -28,7 +28,7 @@ describe('channel config', () => {
     expect(s['channels.slack.groupPolicy']).toBe('disabled');
     expect(JSON.parse(s['channels.slack.channels']!)).toEqual({});
     expect(JSON.parse(s['channels.slack.accounts']!)).toEqual({
-      hatchabot: { enabled: true, botToken: 'xoxb-secret', appToken: 'xapp-secret', dmPolicy: 'pairing', allowFrom: ['U1'] },
+      hatchabot: { enabled: true, botToken: 'made-up-bot-secret', appToken: 'made-up-app-secret', dmPolicy: 'pairing', allowFrom: ['U1'] },
     });
     expect(a).toContain('agents bind --agent ledger --bind slack:hatchabot');
     // Discord is in the image but not set up: switched off and emptied.
@@ -50,12 +50,12 @@ describe('channel config', () => {
 
   it('Discord takes its own proxy setting for the management agent', () => {
     const s = sets({ ...base, channelPlugins: ['discord'], discord: { ...discord, proxy: 'http://ops:k@10.0.0.1:8091' } });
-    expect(s['channels.discord.proxy']).toBe('http://ops:k@10.0.0.1:8091');
+    expect(JSON.parse(s['channels.discord.proxy']!)).toBe('http://ops:k@10.0.0.1:8091');
     expect(JSON.parse(s['channels.discord.accounts']!).hatchabot).toMatchObject({ token: 'discord-secret', applicationId: '123' });
   });
 
   it('tokens never reach the log', () => {
     const logged = describeConfigCommands(buildConfigCommands({ ...base, channelPlugins: ['slack', 'discord'], slack, discord: { ...discord, proxy: 'http://ops:k@h:1' } })).join('\n');
-    for (const secret of ['xoxb-secret', 'xapp-secret', 'discord-secret', 'ops:k@']) expect(logged).not.toContain(secret);
+    for (const secret of ['made-up-bot-secret', 'made-up-app-secret', 'discord-secret', 'ops:k@']) expect(logged).not.toContain(secret);
   });
 });

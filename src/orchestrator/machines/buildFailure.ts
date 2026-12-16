@@ -16,26 +16,4 @@ export function buildFailureReason(log: string, code: number | null): string {
   return err ? err.trim().slice(0, 300) : `The build stopped with code ${code ?? '?'}; see its log.`;
 }
 
-/**
- * From OpenClaw 2026.8 the embedding plugin runs a separate llama-server it
- * downloads later, instead of carrying its engine, so an image for those
- * versions cannot bake one: it is built engine-free (EMBED_ENGINE=none), and
- * every agent on it uses the machine's shared memory search service
- * (docs/embedder-and-openclaw-port-design.md). Building one is only worth
- * offering when that service is on.
- *
- * No version known (or one that is not a version) gives no answer: the
- * caller decides, by the version its build will use. A build with no version
- * builds the Dockerfile's, and was judged as one that bakes (HB-1185).
- */
-export const FIRST_ENGINELESS_OPENCLAW = [2026, 8, 0] as const;
-export function needsSharedEmbedder(version: string | undefined): boolean | undefined {
-  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '');
-  if (!m) return undefined;
-  const v = [Number(m[1]), Number(m[2]), Number(m[3])];
-  for (let i = 0; i < 3; i++) {
-    const have = v[i] ?? 0, first = FIRST_ENGINELESS_OPENCLAW[i] ?? 0;
-    if (have !== first) return have > first;
-  }
-  return true;
-}
+export { FIRST_ENGINELESS_OPENCLAW, needsSharedEmbedder } from '../../openclaw/compatibility.js';

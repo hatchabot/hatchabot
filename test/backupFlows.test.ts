@@ -8,8 +8,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { accessSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { makeWorld, seedRunningAgent, as, OWNER, type World } from './support/world.js';
+import { restartWorld, makeWorld, seedRunningAgent, as, OWNER, type World } from './support/world.js';
 import { agentArchiveName, BACKUP_LOCK } from '../src/orchestrator/backups/backupFiles.js';
+import { Store } from '../src/store/store.js';
+import { until } from './helpers/until.js';
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -119,6 +121,115 @@ describe('Backups restore — in the background (v2.156.0)', () => {
 });
 
 describe('Backups restore — POST /v1/backups/restore', () => {
+  it.each(['finish', 'put-back'])('keeps a held restore and its volume on %s while the detach is owed (HB-1819)', async action => {
+    let w = await makeWorld();
+    await seedRunningAgent(w, { id: 'a1', memory: 'current' });
+    const { store, provider } = w;
+    const date = '2026-08-20';
+    writeSet(date, w, ['a1']);
+    const safetyFile = join(base, date, 'before');
+    writeFileSync(safetyFile, 'before the restore');
+    store.upsertAgentClass({ id: 'light', ownerId: OWNER, name: 'Light', model: 'claude-sonnet-5' });
+    store.setAgentClassIf('a1', null, 'light');
+    store.setAgentHold('a1', 'class-detach', 'light');
+    store.insertOperation({ id: 'restore', agentId: 'a1', kind: 'restore-backup', status: 'held', step: 'replaced',
+      requestedAt: 'then', updatedAt: 'then', bootId: 'previous', params: { date, safetyFile, wasRunning: true },
+      recovery: { actions: [{ action: 'finish', label: 'Finish the restore' }, { action: 'put-back', label: 'Put back the copy from before' }] } });
+    const decision = vi.spyOn(Store.prototype, 'setAgentClassIf').mockImplementationOnce(() => { throw Error('fixture disk full'); });
+    try {
+      w = await restartWorld(w);
+      const held = w.store.getOperation('restore');
+      const stop = vi.spyOn(provider, 'stop');
+      const ref = w.store.getAgent('a1')!.runtimeRef!;
+      const response = await w.f.inject({ method: 'POST', url: '/v1/operations/restore/recover', headers: as(), payload: { action } });
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json().error).toBe('This class is busy while Hatchabot recovers a pending detach. Try again in a moment.');
+      expect(w.store.getOperation('restore')).toEqual(held);
+      expect(stop).not.toHaveBeenCalled();
+      expect(provider.stateStore.get(ref)?.toString()).toBe('current');
+      expect(existsSync(safetyFile)).toBe(true);
+    } finally { decision.mockRestore(); await w.routes?.stop(); await w.f.close(); }
+  });
+
+  it('refuses restore, download and move before touching the agent, then restores with its own limits during retry (HB-1819)', async () => {
+    let w = await makeWorld();
+    await seedRunningAgent(w, { id: 'a1', memory: 'current' });
+    await seedRunningAgent(w, { id: 'pond', slug: 'pond', accountId: 'pondbot' });
+    const { store, provider } = w;
+    store.setAgentState('pond', 'ARCHIVED');
+    store.upsertAgentClass({ id: 'light', ownerId: OWNER, name: 'Light', model: 'claude-sonnet-5', memoryCap: '4g', swapAllowance: '2g' });
+    for (const id of ['a1', 'pond']) {
+      store.setAgentClassIf(id, null, 'light');
+      store.setAgentHold(id, 'class-detach', 'light');
+    }
+    store.insertHost({ id: 'runner', ownerId: OWNER, name: 'Runner', kind: 'cloud', provider: 'mock', settings: {}, createdAt: 'then' });
+    store.insertPeer({ id: 'peer', ownerId: OWNER, name: 'Peer', url: 'https://peer.example.test', secretRef: 'peer', createdAt: 'then' });
+    writeSet('2026-08-20', w, ['a1']);
+    const ref = store.getAgent('a1')!.runtimeRef!;
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const refuse = () => { throw Error('fixture disk full'); };
+    const decision = vi.spyOn(Store.prototype, 'setAgentClassIf').mockImplementationOnce(refuse).mockImplementationOnce(refuse);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    try {
+      w = await restartWorld(w);
+      await w.routes!.resumeOperations();
+      const restore = () => w.f.inject({ method: 'POST', url: '/v1/backups/restore?wait=1', headers: as(), payload: { agentId: 'a1', date: '2026-08-20' } });
+      const stop = vi.spyOn(provider, 'stop');
+      const provisions = vi.spyOn(provider, 'provision');
+      const hold = vi.spyOn(w.store, 'setAgentHold');
+      for (const reply of [
+        await restore(),
+        await w.f.inject({ method: 'POST', url: '/v1/agents/pond/restore', headers: as() }),
+        await w.f.inject({ method: 'GET', url: '/v1/agents/a1/backup', headers: as() }),
+        await w.f.inject({ method: 'POST', url: '/v1/agents/a1/move-host', headers: as(), payload: { hostId: 'runner' } }),
+        await w.f.inject({ method: 'POST', url: '/v1/agents/a1/rehost', headers: as(), payload: { peerId: 'peer' } }),
+      ]) {
+        expect(reply.statusCode, String(reply.statusCode)).toBe(409);
+        expect(reply.json().error).toBe('This class is busy while Hatchabot recovers a pending detach. Try again in a moment.');
+      }
+      expect(hold).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+      expect(provisions).not.toHaveBeenCalled();
+      expect(store.listOperations(['a1'])).toEqual([]);
+      expect(store.getAgent('pond')?.state).toBe('ARCHIVED');
+      expect(provider.stateStore.get(ref)?.toString()).toBe('current');
+
+      store.setAgentMemoryCap('a1', '6g');
+      vi.stubEnv('HATCHABOT_AGENT_SWAP', '1g');
+      const update = vi.spyOn(provider, 'updateMemory').mockImplementationOnce(async () => wait);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(update.mock.calls).toEqual([[ref, '6g', '1g']]);
+      expect(store.getAgent('a1')?.classId).toBeUndefined();
+      const restored = await restore();
+      expect(restored.statusCode, restored.body).toBe(200);
+      expect(provisions.mock.calls.at(-1)?.[0]).toMatchObject({ memory: '6g', memorySwap: '1g' });
+      expect(provider.stateStore.get(ref)?.toString()).toBe('backup-of-a1');
+    } finally {
+      release();
+      decision.mockRestore();
+      await w.routes?.stop();
+      await w.f.close();
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('a restore by id runs the app install waiting for the agent once the restore lets it go (HB-1737 review)', async () => {
+    const w = await makeWorld();
+    await seedRunningAgent(w, { id: 'a1' });
+    writeSet('2026-08-20', w, ['a1']);
+    // A request whose repo cannot be read (this world's git is offline): run, it fails, saying why, for Try again.
+    const notARepo = mkdtempSync(join(tmpdir(), 'hb-not-a-repo-'));
+    w.store.setAppPending('a1', { source: notARepo, ref: 'HEAD', values: {} });
+    const res = await w.f.inject({ method: 'POST', url: '/v1/backups/restore?wait=1', headers: as(), payload: { agentId: 'a1', date: '2026-08-20' } });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json()).toMatchObject({ date: '2026-08-20', running: true });
+    await until('the waiting install run after the restore', () => !!w.store.getAppPending('a1')?.error);
+    expect(w.store.getAppPending('a1')!.error).toMatch(/test world is offline/);
+    rmSync(notARepo, { recursive: true, force: true });
+  });
+
   it('lets the host owner restore ANY agent on the box, overwriting its volume', async () => {
     const w = await makeWorld(); // OWNER owns the host
     await seedRunningAgent(w, { id: 'a2', slug: 'theirs', owner: 'owner-b', memory: 'current' });

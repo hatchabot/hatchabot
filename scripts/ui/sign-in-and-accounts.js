@@ -86,15 +86,15 @@
     accountReadLatestWins: async () => {
       // Polls overlap with sign-in and foreground reads. A late old reply cannot repaint
       // owner-only controls or replace the account whose newer read already finished.
-      const realFetch = window.fetch, account = myAccount;
+      const realFetch = window.__reply, account = myAccount;
       let reply, delayed = false;
-      window.fetch = async (input, init = {}) => {
+      window.__intercept('GET /v1/account', async (input, init = {}) => {
         if (String(input) === '/v1/account') {
-          if (delayed) return new Promise((done) => { reply = done; });
+          if (delayed) return window.__heldReply((done) => { reply = done; });
           return new Response(JSON.stringify({ ...account, hostOwner: false }));
         }
         return realFetch(input, init);
-      };
+      });
       try {
         for (const status of [200, 500]) {
           delayed = true; reply = null;
@@ -107,9 +107,10 @@
           eq('an old ' + status + ' reply cannot replace the newer account', myAccount.hostOwner, false);
           ok('owner-only forms stay hidden', $('mediaKeyDrawer').hidden);
         }
-      } finally { window.fetch = realFetch; myAccount = account; paintMachineOwnerOnly(); }
+      } finally { window.__reply = realFetch; myAccount = account; paintMachineOwnerOnly(); }
     },
     firstFactorKeepsItsCodes: async () => {
+      loginReply();
       // Review of HB-0446: at the public address, someone with no second factor cannot read who they are until they add one. That first read comes a poll later, and must not close their codes.
       const account = await (await fetch('/v1/account')).json();
       const expire = async () => {
@@ -193,6 +194,7 @@
       }
     },
     signInEmptiesTypedFields: async () => {
+      loginReply();
       // HB-0498: an AI key typed and not saved, and the plan box, are not left for the next account to see or send.
       const account = await (await fetch('/v1/account')).json();
       const view = v2View;
@@ -201,9 +203,13 @@
         v2SetView('group'); await loadTodos();
         (await until(() => $('v2TodoNew'))).value = 'Planned by the first person';
         $('aiKey').value = 'made-up-unsaved-key'; $('aiToken').value = 'made-up-unsaved-token'; $('aiName').value = 'First person source';
-        const secrets = ['mediaKey', 'searchKey', 'poolToken', 'dpoolToken', 'spoolBot', 'spoolApp', 'connClientSecret', 'envValue', 'wizBotToken', 'peerToken', 'adoptToken', 'acctCurPw', 'recCurPw'].filter((id) => $(id)); // adoptToken is drawn only for a channel being adopted
-        const texts = ['cronMsg', 'agentPersona', 'editDesc'];
-        for (const id of [...secrets, ...texts]) $(id).value = 'made-up-' + id;
+        openV2Agent('a1', 'advanced'); $('envValue').value = 'made-up-envValue';
+        openV2Agent('a1', 'personality'); $('editDesc').value = 'made-up-editDesc';
+        openV2Agent('a1', 'schedule');
+        $('cronMsg').value = 'made-up-cronMsg';
+        $('agentPersona').value = 'made-up-agentPersona';
+        const secrets = ['mediaKey', 'searchKey', 'poolToken', 'dpoolToken', 'spoolBot', 'spoolApp', 'connClientSecret', 'wizBotToken', 'peerToken', 'adoptToken', 'acctCurPw', 'recCurPw'].filter((id) => $(id));
+        for (const id of secrets) $(id).value = 'made-up-' + id;
         window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'auth required' } }] };
         await refresh(false);
         await until(() => loginDlg.open);
@@ -213,8 +219,12 @@
         await acctSignIn();
         ok('signed in', !loginDlg.open);
         eq('the key form is empty', ['aiKey', 'aiToken', 'aiName'].map((id) => $(id).value), ['', '', '']);
-        eq('every other key, token and current password', secrets.filter((id) => $(id).value), []);
-        eq('and the free-text forms', texts.filter((id) => $(id).value !== $(id).defaultValue), []);
+        eq('every other key, token and current password', secrets.filter((id) => $(id)?.value), []);
+        eq('the create form has its default persona', $('agentPersona').value, $('agentPersona').defaultValue);
+        openV2Agent('a1', 'schedule'); eq('the earlier task draft is gone', $('cronMsg').value, $('cronMsg').defaultValue);
+        openV2Agent('a1', 'advanced'); eq('the earlier environment draft is gone', $('envValue').value, '');
+        openV2Agent('a1', 'personality'); ok('the earlier description draft is gone', $('editDesc').value !== 'made-up-editDesc');
+        v2Close();
         eq('and so is the plan box, drawn again', (await until(() => $('v2TodoNew'))).value, '');
       } finally {
         window.__answer = {};
@@ -222,7 +232,8 @@
         delete window.__override['/v1/agent-todos'];
         for (const id of ['aiKey', 'aiToken', 'aiName']) $(id).value = '';
         for (const el of document.querySelectorAll('input[type=password]')) if (!el.closest('#loginDlg')) el.value = '';
-        for (const id of ['cronMsg', 'agentPersona', 'editDesc']) $(id).value = $(id).defaultValue;
+        v2Close();
+        $('agentPersona').value = $('agentPersona').defaultValue;
         if (loginDlg.open) loginDlg.close();
         await loadMyAccount();
         v2SetView(view); await loadTodos();
@@ -230,12 +241,13 @@
       }
     },
     ownCodesWaitForTheirPerson: async () => {
+      loginReply();
       // HB-0500: one-time codes open when the session ends leave the page, and come back to their own person alone,
       // even when this page never read who that was, or the read fails at the sign-in.
       const account = await (await fetch('/v1/account')).json();
       const lede = $('recoveryLede').innerHTML;
       const expire = async () => {
-        window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'auth required' } }] };
+        window.__answer = { [pagePerson ? 'GET /v1/agents' : 'GET /v1/account']: [{ status: 401, body: { error: 'auth required' } }] };
         await refresh(false);
         await until(() => loginDlg.open);
         window.__answer = {};
@@ -252,7 +264,7 @@
       const offThePage = () => !backupDlg.open && $('backupCodes').textContent === '';
       try {
         // Made in Settings by someone this page has never read: the server says whose they are.
-        pagePerson = null;
+        pagePerson = null; setRequestOwner(null);
         window.__answer = { 'POST /v1/second-factor/backup-codes': [{ body: { backupCodes: ['AAAA-BBBB-CCCC', 'DDDD-EEEE-FFFF'], ownerId: 'o-codes' } }] };
         const making = sfNewBackupCodes($('sfBackupBtn'));
         await until(codesShown);
@@ -309,6 +321,7 @@
       }
     },
     anotherAccountReloadsThePage: async () => {
+      loginReply();
       // HB-0491: another account than the one this page showed loads the page again; the same account does not;
       // and not while a second-factor step is under way: backup codes, a recovery code, an authenticator app being added.
       const account = await (await fetch('/v1/account')).json();
@@ -359,7 +372,7 @@
         eq('nothing yet: who it is is not known', reloads(), n);
         const madeUpKey = ['GEZDGNBV', 'GY3TQOJQ'].join('').repeat(2); // RFC 6238's seed in base32, split for secret scanners
         window.__answer = {
-          'GET /v1/account': readFails(),
+          'GET /v1/account': [{ body: window.__override['/v1/account'] }, ...readFails()], // Identify the setup write before the later page refresh.
           'POST /v1/second-factor/totp': [{ body: { id: 'sf-9', secret: madeUpKey, uri: 'otpauth://totp/x', qr: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg>' } }],
           'POST /v1/second-factor/totp/confirm': [{ body: { ok: true, backupCodes: ['AAAA-BBBB-CCCC', 'DDDD-EEEE-FFFF'], ownerId: 'code-person' } }],
         };
@@ -412,17 +425,17 @@
       // Review of HB-0491: the reload for another account is never held for ever, and never lands between a request and the codes it brings.
       const account = await (await fetch('/v1/account')).json();
       const outside = (dlg) => dlg.dispatchEvent(new MouseEvent('click', { clientX: 3, clientY: 3, bubbles: true, cancelable: true }));
-      const realFetch = window.fetch, realCreate = navigator.credentials.create;
+      const realFetch = window.__reply, realCreate = navigator.credentials.create;
       let n = 0;
       const reloaded = async (what) => { try { await until(() => window.__reloads === n + 1, 3000); } catch { throw new Error(what + ': no reload (' + window.__reloads + ', was ' + n + ')'); } n = window.__reloads; };
       const held = async (what) => { await sleep(50); eq(what, window.__reloads, n); };
       const factors = { factors: [{ id: 'f1', kind: 'totp', createdAt: new Date().toISOString() }], backupCodes: 3, need: 'yes', ownerRights: false, methods: ['totp'], publicAddress: false, localAccount: true, passkeyAddress: 'https://box.example.com', passkeyHere: true };
-      const slow = (match, reply, ms = 300) => { window.fetch = async (input, init = {}) => {
+      const slow = (match, reply, ms = 300) => { window.__intercept('POST /v1/second-factor/totp/confirm', async (input, init = {}) => {
         const url = String(typeof input === 'string' ? input : input.url);
-        if (!match(url, init)) return realFetch(input, init);
+
         await sleep(ms);
         return new Response(JSON.stringify(reply()), { status: 200, headers: { 'content-type': 'application/json' } });
-      }; };
+      }); };
       const readAs = async (ownerId) => { window.__override['/v1/account'] = { ...account, ownerId }; await loadMyAccount(); };
       try {
         await readAs(account.ownerId);
@@ -454,14 +467,14 @@
         await openAiDlg('access');
         await until(() => !$('sfBox').hidden);
         let asks = 0, codesArrived = -1;
-        window.fetch = async (input, init = {}) => {
+        window.__intercept('POST /v1/second-factor/backup-codes', async (input, init = {}) => {
           const url = String(typeof input === 'string' ? input : input.url);
-          if (!url.startsWith('/v1/second-factor/backup-codes')) return realFetch(input, init);
+
           if (++asks === 1) return new Response(JSON.stringify({ error: 'again', secondFactor: 'step-up' }), { status: 401, headers: { 'content-type': 'application/json' } });
           await sleep(300);
           codesArrived = window.__reloads - n;
           return new Response(JSON.stringify({ backupCodes: ['AAAA-BBBB-CCCC'], ownerId: account.ownerId }), { status: 200, headers: { 'content-type': 'application/json' } });
-        };
+        });
         window.__answer = { 'POST /v1/second-factor/verify': [{ body: { ok: true } }] };
         const making = sfNewBackupCodes($('sfBackupBtn'));
         await until(() => sfDlg.open);
@@ -481,13 +494,13 @@
         // Any request a prompt was for is held until it answers, not only the ones that bring codes.
         await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
         asks = 0;
-        window.fetch = async (input, init = {}) => {
+        window.__intercept('POST /v1/made-up-sensitive', async (input, init = {}) => {
           const url = String(typeof input === 'string' ? input : input.url);
-          if (!url.startsWith('/v1/made-up-sensitive')) return realFetch(input, init);
+
           if (++asks === 1) return new Response(JSON.stringify({ error: 'again', secondFactor: 'step-up' }), { status: 401, headers: { 'content-type': 'application/json' } });
           await sleep(300);
           return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
-        };
+        });
         window.__answer = { 'POST /v1/second-factor/verify': [{ body: { ok: true } }] };
         const sensitive = api('/v1/made-up-sensitive', { method: 'POST', body: {} });
         await until(() => sfDlg.open);
@@ -499,7 +512,7 @@
         await held('not while what the prompt was for is in flight');
         await sensitive;
         await reloaded('once it answered');
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         // An authenticator app's confirm in flight when Settings closes for another account: held until it answers.
         // Its codes are the last person's: not shown to the new one.
         await readAs(account.ownerId); n = window.__reloads; pageReloadWanted = false;
@@ -517,10 +530,10 @@
         ok('Settings closed for them', !aiDlg.open);
         await held('not while the confirm is in flight');
         await Promise.race([confirming, sleep(1000)]);
-        ok('the last person\'s codes are not shown: ' + $('toastBox').textContent, !backupDlg.open && !/QQQQ/.test($('backupCodes').textContent) && /not shown to this one/.test($('toastBox').textContent));
+        ok('the last person\'s codes are not shown: ' + $('toastBox').textContent, !backupDlg.open && !/QQQQ/.test($('backupCodes').textContent) && !$('sfTotpSecret').textContent);
         await reloaded('once it answered');
       } finally {
-        window.fetch = realFetch; navigator.credentials.create = realCreate;
+        window.__reply = realFetch; navigator.credentials.create = realCreate;
         window.__answer = {};
         window.__override['/v1/account'] = account;
         delete window.__override['/v1/second-factor'];
@@ -539,13 +552,14 @@
       const account = await (await fetch('/v1/account')).json();
       try {
         await loadMyAccount();
+        openV2Agent('a1', 'schedule');
+        $('cronMsg').value = 'typed by the last person';
         const n = window.__reloads; pageReloadWanted = false;
         window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'auth required' } }] };
         await refresh(false);
         await until(() => loginDlg.open);
-        window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'second factor', secondFactor: 'required' } }], 'POST /v1/second-factor/verify': [{ body: { ok: true } }] };
+        window.__answer = { 'GET /v1/account': [{ status: 401, body: { error: 'second factor', secondFactor: 'required' } }], 'POST /v1/second-factor/verify': [{ body: { ok: true } }] };
         window.__override['/v1/account'] = { ...account, ownerId: 'other-tab-person' };
-        $('cronMsg').value = 'typed by the last person';
         const poll = refresh(false);
         await until(() => sfDlg.open);
         ok('the prompt took the sign-in screen\'s place', !loginDlg.open);
@@ -555,7 +569,7 @@
         window.__answer = {};
         await until(() => pagePerson === 'other-tab-person', 3000).catch(() => {});
         eq('who it is was read', pagePerson, 'other-tab-person');
-        eq('and the page was cleared for them', $('cronMsg').value, '');
+        eq('and the task draft was disposed', [scheduleSession, $('cronMsg')], [null, null]);
         await until(() => window.__reloads === n + 1, 3000).catch(() => {});
         eq('and the page loads again for them', window.__reloads, n + 1);
         eq('no sign-in left counted', pageSignIns, 0);
@@ -575,24 +589,66 @@
       const account = await (await fetch('/v1/account')).json();
       const outside = (dlg) => dlg.dispatchEvent(new MouseEvent('click', { clientX: 3, clientY: 3, bubbles: true, cancelable: true }));
       const lede = $('recoveryLede').innerHTML;
+      const text = '2 shared-owner CLI tokens ended. Make a new personal token in Settings → Security. Open pairing windows for the shared owner close. Your chats keep working. Confirm any carried-over Telegram or Discord in Settings before it can receive reset links.';
+      const coversSwitch = s => /CLI tokens end/i.test(s) && /new .*Settings/i.test(s) && /pairing windows.*close/i.test(s)
+        && /confirm.*Telegram or Discord in Settings.*reset links/i.test(s);
+      const mode = appConfig.authMode;
       try {
         window.__override['/v1/account'] = { ...account, ownerId: 'dev-owner' };
         await loadMyAccount();
         $('famUser').value = 'made-up-owner'; $('famPw').value = 'made-up-password-1';
-        window.__answer = { 'POST /v1/auth/family-accounts': [{ body: { ok: true, username: 'made-up-owner', adopted: 0, restarting: false, recoveryCode: 'RCVR-CODE-MADE-UP1', ownerId: 'acct-made-up' } }] };
+        window.__answer = { 'POST /v1/auth/family-accounts': [{ body: { ok: true, username: 'made-up-owner', adopted: 0, revokedCliTokens: 2, adoptionNotice: text, restarting: false, recoveryCode: 'RCVR-CODE-MADE-UP1', ownerId: 'acct-made-up' } }] };
         let done = false;
         turnOnFamilyAccounts(document.createElement('button')).then(() => { done = true; });
         await until(() => recoveryDlg.open, 3000).catch(() => {});
         ok('the recovery code is shown: ' + $('toastBox').textContent, recoveryDlg.open && $('recoveryCode').textContent === 'RCVR-CODE-MADE-UP1');
+        ok('the switch explains the ended tokens before restart', /2 shared-owner CLI tokens ended.*Settings/.test($('recoveryLede').textContent));
+        ok('the confirmation explains token replacement, pairing and reset links', coversSwitch(window.__confirms.at(-1)));
+        ok('the recovery code carries the same instructions', coversSwitch($('recoveryLede').textContent));
         outside(recoveryDlg);
         await sleep(100);
         ok('and stays until it is saved', recoveryDlg.open && !done && $('recoveryDone').disabled);
         $('recoverySaved').click(); $('recoveryDone').click();
         await until(() => done);
         ok('then the switch goes on: ' + $('famErr').textContent, !recoveryDlg.open && /now restart/.test($('famErr').textContent));
+        appConfig.authMode = 'accounts';
+        window.__override['/v1/account'] = { ...account, ownerId: 'acct-made-up', pendingRecovery: [{ kind: 'telegram', id: '555' }] };
+        const report = { id: 'switch-report', kind: 'owner-adoption', text };
+        const alert = { id: 'new-browser', kind: 'new-device', aboutOwner: 'acct-member', text: 'Unfamiliar device. You can sign this member out everywhere.' };
+        const notices = { notices: [alert, report], canSignOutOthers: true };
+        window.__override['/v1/security/notices'] = notices;
+        await pageSignedIn();
+        await until(() => !$('secNotice').hidden && $('secNotice').textContent.includes(text));
+        ok('the device alert is visible alongside the adoption report', $('secNotice').textContent.includes(alert.text));
+        const signOut = 'POST /v1/security/sign-out/acct-member';
+        window.__answer[signOut] = [{ body: { ok: true } }];
+        byText('#secNotice button', 'Sign them out everywhere').click();
+        await until(() => window.__answer[signOut].length === 0);
+        window.__routes['POST /v1/security/notices/switch-report/seen'] = { body: () => {
+          notices.notices = [alert];
+          return { ok: true };
+        } };
+        byText('#secNotice button', 'Dismiss').click();
+        await until(() => !$('secNotice').textContent.includes(text));
+        ok('dismissing the report keeps the device alert actionable', byText('#secNotice button', 'It was expected'));
+        ok('Settings identifies the Telegram to confirm', $('tgLinkStatus').textContent.includes('555'));
+        window.__routes['PATCH /v1/account/recovery-destination'] = { body: body => {
+          eq('confirms the displayed owner', body.owner, 'acct-made-up');
+          eq('confirms the displayed channel', body.kind, 'telegram');
+          eq('confirms the displayed ID', body.id, '555');
+          window.__override['/v1/account'].pendingRecovery = [];
+          return { confirmed: true };
+        } };
+        byText('#tgLinkStatus button', 'This is my Telegram').click();
+        await until(() => !$('tgLinkStatus').textContent.includes('This is my Telegram'));
       } finally {
         window.__answer = {};
         window.__override['/v1/account'] = account;
+        appConfig.authMode = mode;
+        delete window.__override['/v1/security/notices'];
+        delete window.__routes['POST /v1/security/notices/switch-report/seen'];
+        delete window.__routes['PATCH /v1/account/recovery-destination'];
+        clearSecurityNotice();
         $('recoveryLede').innerHTML = lede; $('famErr').textContent = ''; $('famPw').value = '';
         if (recoveryDlg.open) closeRecoveryCode();
         await loadMyAccount();
@@ -600,18 +656,19 @@
       }
     },
     stepUpEndsWithItsSession: async () => {
+      loginReply();
       // Review of HB-0491: a request waiting on a second-factor prompt belongs to the session and person it was asked for.
       // Neither another sign-in on the page nor another account read here sends it again.
       const account = await (await fetch('/v1/account')).json();
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       let sent = [], asks = 0;
-      const stepUp = () => { window.fetch = async (input, init = {}) => {
+      const stepUp = () => { window.__intercept('POST /v1/ai-profiles', async (input, init = {}) => {
         const url = String(typeof input === 'string' ? input : input.url);
-        if (!(url.startsWith('/v1/ai-profiles') && (init.method || 'GET') === 'POST')) return realFetch(input, init);
+
         if (++asks === 1) return new Response(JSON.stringify({ error: 'again', secondFactor: 'step-up' }), { status: 401, headers: { 'content-type': 'application/json' } });
         sent.push({ as: window.__override['/v1/account'].ownerId, body: init.body });
         return new Response(JSON.stringify({ ok: true, id: 'p9' }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }; };
+      }); };
       const save = () => api('/v1/ai-profiles', { method: 'POST', body: { kind: 'apikey', key: 'made-up-key-of-a' } }).then(() => 'saved', (e) => e.message);
       try {
         // The session ends with the prompt open; the next person signs in through their own prompt.
@@ -648,7 +705,7 @@
         ok('and the prompt closed', !sfDlg.open);
         eq('and nothing sent', sent, []);
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         window.__answer = {};
         window.__override['/v1/account'] = account;
         if (sfDlg.open) await sfCancel().catch(() => {});
@@ -661,15 +718,13 @@
     signInScreenOpensOnce: async () => {
       // HB-0951: two requests find the session gone while the sign-in screen is closed. It opens once, on one config
       // read; signed in, nothing puts it back. And a sign-in found while that read waits (another tab) opens nothing.
-      const realFetch = window.fetch, held = [];
+      const realFetch = window.__reply, held = [];
       let reads = 0;
       try {
-        window.fetch = (input, init = {}) => {
-          const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
-          if (path !== '/v1/config' || (init.method || 'GET').toUpperCase() !== 'GET') return realFetch(input, init);
+        window.__intercept('GET /v1/config', (input, init = {}) => {
           reads++;
-          return new Promise((r) => held.push(() => r(realFetch(input, init))));
-        };
+          return window.__heldReply((r) => held.push(() => r(realFetch(input, init))));
+        });
         showLogin(); showLogin();
         await sleep(50);
         eq('one config read for both', reads, 1);
@@ -687,7 +742,7 @@
         held.shift()(); await sleep(200);
         ok('a session found meanwhile: not opened', !loginDlg.open);
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         while (held.length) held.shift()();
         await sleep(50);
         if (loginDlg.open) loginDlg.close();
@@ -697,18 +752,19 @@
       }
     },
     lateCodesWaitBehindTheSignIn: async () => {
+      loginReply();
       // Review of HB-0500: codes that answer after the session ended do not open over the sign-in; they wait for their person.
       const account = await (await fetch('/v1/account')).json();
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       try {
         window.__override['/v1/account'] = { ...account, ownerId: 'person-a' };
         await loadMyAccount();
-        window.fetch = async (input, init = {}) => {
+        window.__intercept('POST /v1/second-factor/backup-codes', async (input, init = {}) => {
           const url = String(typeof input === 'string' ? input : input.url);
-          if (!url.startsWith('/v1/second-factor/backup-codes')) return realFetch(input, init);
+
           await sleep(400);
           return new Response(JSON.stringify({ backupCodes: ['LATE-CODE-ZZZZ'], ownerId: 'person-a' }), { status: 200, headers: { 'content-type': 'application/json' } });
-        };
+        });
         const making = sfNewBackupCodes(document.createElement('button'));
         await sleep(20);
         window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'auth required' } }] };
@@ -722,7 +778,7 @@
         ok('shown to their own person once signed in', backupDlg.open && /LATE-CODE-ZZZZ/.test($('backupCodes').textContent));
         closeBackupCodes(); await making;
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         window.__answer = {};
         window.__override['/v1/account'] = account;
         if (backupDlg.open) closeBackupCodes();
@@ -736,15 +792,15 @@
       // Final review of HB-0491: another tab or window signed in as someone else, and this page's request was asked for a
       // second factor. The factor given is the other session's: the request is answered "not given", never sent as them.
       const account = await (await fetch('/v1/account')).json();
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       let sent = [], asks = 0;
-      const ask = (kind) => { asks = 0; sent = []; window.fetch = async (input, init = {}) => {
+      const ask = (kind) => { asks = 0; sent = []; window.__intercept('POST /v1/ai-profiles', async (input, init = {}) => {
         const url = String(typeof input === 'string' ? input : input.url);
-        if (!(url.startsWith('/v1/ai-profiles') && (init.method || 'GET') === 'POST')) return realFetch(input, init);
+
         if (++asks === 1) return new Response(JSON.stringify({ error: 'second factor', secondFactor: kind }), { status: 401, headers: { 'content-type': 'application/json' } });
         sent.push({ as: window.__override['/v1/account'].ownerId, body: init.body });
         return new Response(JSON.stringify({ ok: true, id: 'p9' }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }; };
+      }); };
       const save = () => api('/v1/ai-profiles', { method: 'POST', body: { kind: 'apikey', key: 'made-up-key-of-a' } }).then(() => 'saved', (e) => e.message);
       try {
         for (const kind of ['required', 'step-up']) {
@@ -781,7 +837,7 @@
         eq('the same person: saved', await saving, 'saved');
         eq('as them', sent.map((x) => x.as), ['person-a']);
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         window.__answer = {};
         window.__override['/v1/account'] = account;
         if (sfDlg.open) await sfCancel().catch(() => {});
@@ -791,22 +847,23 @@
       }
     },
     lateCodesWaitThroughAFailedRead: async () => {
+      loginReply();
       // Final review of HB-0500: the last person's codes answer after the next person signed in, and that person's read
       // failed. Not shown to them; their own sign-in's recovery code still is.
       const account = await (await fetch('/v1/account')).json();
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       const lede = $('recoveryLede').innerHTML;
       let release = false, failRead = false;
       try {
         window.__override['/v1/account'] = { ...account, ownerId: 'person-a' };
         await loadMyAccount();
-        window.fetch = async (input, init = {}) => {
+        window.__intercept(['GET /v1/account', 'POST /v1/second-factor/backup-codes'], async (input, init = {}) => {
           const url = String(typeof input === 'string' ? input : input.url);
           if (failRead && url.split('?')[0] === '/v1/account') return new Response('{"error":"made up"}', { status: 500, headers: { 'content-type': 'application/json' } });
           if (!url.startsWith('/v1/second-factor/backup-codes')) return realFetch(input, init);
           await until(() => release, 20000);
           return new Response(JSON.stringify({ backupCodes: ['AAAA-LATE-ZZZZ'], ownerId: 'person-a' }), { status: 200, headers: { 'content-type': 'application/json' } });
-        };
+        });
         let let_go = false;
         sfNewBackupCodes(document.createElement('button')).then(() => { let_go = true; });
         await sleep(20);
@@ -836,7 +893,7 @@
         ok('the recovery code it brought is shown', recoveryDlg.open && $('recoveryCode').textContent === 'MADE-UP-NEW-CODE');
         failRead = false;
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         window.__answer = {};
         window.__override['/v1/account'] = account;
         $('recoveryLede').innerHTML = lede;
@@ -849,6 +906,7 @@
       }
     },
     ownerlessCodesAreNobodys: async () => {
+      loginReply();
       // Review of HB-0500: codes with no owner said are nobody's: a read never hands them to whoever is signed in by then.
       const account = await (await fetch('/v1/account')).json();
       try {
@@ -892,22 +950,22 @@
     signInSavesWhatItSent: async () => {
       // HB-1133: the password manager is offered the pair that was sent and answered, not what the fields hold when the answer comes.
       const account = await (await fetch('/v1/account')).json();
-      const realFetch = window.fetch, hadCred = window.PasswordCredential, hadStore = navigator.credentials.store;
+      const realFetch = window.__reply, hadCred = window.PasswordCredential, hadStore = navigator.credentials.store;
       const where = location.pathname + location.search + location.hash;
       const stored = [];
       let held = null, release = null;
       try {
         window.PasswordCredential = class { constructor(d) { Object.assign(this, d); } };
         navigator.credentials.store = async (c) => { stored.push([c.id, c.password]); };
-        window.fetch = async (input, init = {}) => {
+        window.__intercept(['POST /v1/login', 'POST /v1/local-accounts/claim', 'POST /v1/local-accounts/bootstrap', 'POST /v1/local-accounts/recover-with-code'], async (input, init = {}) => {
           const url = String(typeof input === 'string' ? input : input.url);
           if (held && (init.method || 'GET').toUpperCase() === 'POST' && url.split('?')[0] === held.path) {
             const { reply } = held; held = null;
-            await new Promise((r) => { release = r; });
+            await window.__heldReply((r) => { release = r; });
             return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } });
           }
           return realFetch(input, init);
-        };
+        });
         // Sent with one pair, the fields edited while the answer waits, then answered.
         const run = async (what, path, reply, start, fields, want) => {
           for (const [id, v] of Object.entries(fields)) $(id).value = v[0];
@@ -928,7 +986,7 @@
         await run('recovery code', '/v1/local-accounts/recover-with-code', { username: 'made-up-recovered', recoveryCode: 'MADE-UP-RECOVERY', ownerId: account.ownerId }, acctRecoverSubmit,
           { recUser: ['made-up-recovered', 'made-up-recovered'], recCode: ['MADE-UP-OLD', 'MADE-UP-OLD'], recPw: ['first-made-up-pw', 'second-made-up-pw'] }, ['made-up-recovered', 'first-made-up-pw']);
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         window.PasswordCredential = hadCred; navigator.credentials.store = hadStore;
         history.replaceState(null, '', where);
         for (const id of ['loginUser', 'loginAcctPw', 'claimPw', 'setupUser', 'setupPw', 'recUser', 'recCode', 'recPw']) $(id).value = '';

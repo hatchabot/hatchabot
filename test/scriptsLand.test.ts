@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ghProjection } from './helpers/ghProjection.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -54,20 +53,20 @@ type PrState = 'merge' | 'fail' | 'kitfail' | 'close' | 'green' | 'queued' | 'ru
   | 'changed-after-merge' | 'retargeted' | 'merged-elsewhere' | 'rebased';
 
 function world(prState: PrState = 'merge', required = true, gitleaks?: Gitleaks, gitleaksVersion = CI_GITLEAKS, omit = '') {
-  const root = mkdtempSync(join(tmpdir(), 'hb-land-')); dirs.push(root);
+  const root = readerHome('hb-land-'); dirs.push(root);
   const bin = join(root, 'bin'); mkdirSync(bin);
   // Each call logged with where it ran and GITLEAKS_CONFIG; the config it was
   // given is kept, and a dir scan lists its folder and the tree in it.
   const glLog = join(root, 'gitleaks.log');
   if (gitleaks) writeFileSync(join(bin, 'gitleaks'), `#!/bin/sh
 [ "$1" != version ] || { echo "${gitleaksVersion}"; exit 0; }
-echo "$1|\${GITLEAKS_CONFIG:-unset}|$*" >> "${glLog}"
+echo "$1|\${GITLEAKS_CONFIG:-unset}|$*" >> ${shellWord(glLog)}
 out=; prev=
 for a in "$@"; do
-  case "$prev" in --report-path) out="$a" ;; --config) cp "$a" "${root}/config-used" ;; esac
+  case "$prev" in --report-path) out="$a" ;; --config) cp "$a" ${shellWord(`${root}/config-used`)} ;; esac
   prev="$a"
 done
-[ "$1" != dir ] || { ls -A . > "${root}/dir-root"; ls -A tree > "${root}/dir-tree"; }
+[ "$1" != dir ] || { ls -A . > ${shellWord(`${root}/dir-root`)}; ls -A tree > ${shellWord(`${root}/dir-tree`)}; }
 case "${gitleaks}:$1" in
   broken:*) echo 'FTL unknown flag: --report-template' >&2; exit 1 ;;
   commit-hit:git) printf 'b.txt:1: generic-api-key (commit 0123456789ab)\n' > "$out"; exit 3 ;;
@@ -112,16 +111,16 @@ esac
   writeFileSync(join(root, 'status.json'), JSON.stringify({ statuses }));
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
 set -eu -o pipefail
-echo "$*" >> "${log}"
+echo "$*" >> ${shellWord(log)}
 ${ghProjection}
-remote() { git --git-dir="${origin}" "$@"; }
+remote() { git --git-dir=${shellWord(origin)} "$@"; }
 branch() { remote for-each-ref --format='%(refname)' 'refs/heads/land/*'; }
 advance() {
   ref=$(branch)
   old=$(remote rev-parse "$ref")
   new=$(echo Later | remote commit-tree "$old^{tree}" -p "$old")
   remote update-ref "$ref" "$new" "$old"
-  echo "$new" > "${root}/later"
+  echo "$new" > ${shellWord(`${root}/later`)}
 }
 case "$1 $2" in
   "pr create"|"pr view"|"pr merge"|"pr close"|"pr reopen")
@@ -137,72 +136,72 @@ case "$1 $2" in
 esac
 case "$1 $2" in
   "api "*/rules/branches/main) echo '${JSON.stringify(required ? [{ type: 'required_status_checks' }] : [])}' | project "$@" ;;
-  "api "*/actions/runs/11/jobs*) project "$@" < "${root}/11.json" ;;
-  "api "*/actions/runs/12/jobs*) project "$@" < "${root}/12.json" ;;
-  "api "*/actions/runs/9/jobs*) project "$@" < "${root}/9.json" ;;
+  "api "*/actions/runs/11/jobs*) project "$@" < ${shellWord(`${root}/11.json`)} ;;
+  "api "*/actions/runs/12/jobs*) project "$@" < ${shellWord(`${root}/12.json`)} ;;
+  "api "*/actions/runs/9/jobs*) project "$@" < ${shellWord(`${root}/9.json`)} ;;
   "api "*/status)
     [ "${prState}" != statusdown ] || exit 1
-    [[ "$2" == */commits/"$(cat "${root}/pushed")"/status ]] || exit 1
+    [[ "$2" == */commits/"$(cat ${shellWord(`${root}/pushed`)})"/status ]] || exit 1
     case "${prState}" in
       failchanged) advance ;;
-      retargeted) touch "${root}/release-base" ;;
+      retargeted) touch ${shellWord(`${root}/release-base`)} ;;
     esac
-    project "$@" < "${root}/status.json" ;;
+    project "$@" < ${shellWord(`${root}/status.json`)} ;;
   "api "*/actions/runs\?*)
     [ "${prState}" != runsdown ] || exit 1
     ref=$(branch)
     query="&\${2#*\\?}&"
-    [[ "$query" == *"&branch=\${ref#refs/heads/}&"* && "$query" == *"&head_sha=$(cat "${root}/pushed")&"* ]] || exit 1
-    project "$@" < "${root}/runs.json"
+    [[ "$query" == *"&branch=\${ref#refs/heads/}&"* && "$query" == *"&head_sha=$(cat ${shellWord(`${root}/pushed`)})&"* ]] || exit 1
+    project "$@" < ${shellWord(`${root}/runs.json`)}
     if [ "${prState}" = queued-green ]; then
-      jq '(.workflow_runs[] | select(.id == 11)).status = "completed"' "${root}/runs.json" > "${root}/next.json"
-      mv "${root}/next.json" "${root}/runs.json"
+      jq '(.workflow_runs[] | select(.id == 11)).status = "completed"' ${shellWord(`${root}/runs.json`)} > ${shellWord(`${root}/next.json`)}
+      mv ${shellWord(`${root}/next.json`)} ${shellWord(`${root}/runs.json`)}
     fi ;;
   "pr create")
-    remote rev-parse "$(branch)" > "${root}/pushed"
+    remote rev-parse "$(branch)" > ${shellWord(`${root}/pushed`)}
     echo "${url}" ;;
   "pr merge")
-    pushed=$(cat "${root}/pushed")
+    pushed=$(cat ${shellWord(`${root}/pushed`)})
     [[ " $* " == *" --match-head-commit $pushed "* ]] || exit 1
-    if [[ " $* " == *" --auto "* ]]; then touch "${root}/auto"; exit 0; fi
+    if [[ " $* " == *" --auto "* ]]; then touch ${shellWord(`${root}/auto`)}; exit 0; fi
     case "${prState}" in changed|approval) advance ;; esac
     [ "${prState}" != approval ] || { echo 'review required' >&2; exit 1; }
     [ "$(remote rev-parse "$(branch)")" = "$pushed" ] || { echo 'head changed' >&2; exit 1; }
     base=main
-    if [ -f "${root}/release-base" ] || [ "${prState}" = merged-elsewhere ]; then base=release; fi
+    if [ -f ${shellWord(`${root}/release-base`)} ] || [ "${prState}" = merged-elsewhere ]; then base=release; fi
     result=$pushed
     if [ "${prState}" = rebased ]; then
       result=$(echo Rebased | remote commit-tree "$pushed^{tree}" -p "$pushed^")
       tip=$(echo Next | remote commit-tree "$pushed^{tree}" -p "$result")
     else tip=$pushed; fi
     remote update-ref "refs/heads/$base" "$tip"
-    echo "$result" > "${merged}"
+    echo "$result" > ${shellWord(merged)}
     if [ "${prState}" = changed-after-merge ]; then advance; fi
     if [[ " $* " == *" --delete-branch "* ]]; then remote update-ref -d "$(branch)"; fi ;;
   "pr close")
     [ "${prState}" != stuck ] || exit 1
     if [ "${prState}" = changed-on-close ]; then advance; fi
     [[ " $* " == *" --delete-branch "* ]] && remote update-ref -d "$(branch)"
-    touch "${closed}" ;;
-  "pr reopen") rm "${closed}" ;;
+    touch ${shellWord(closed)} ;;
+  "pr reopen") rm ${shellWord(closed)} ;;
   "pr view")
     state=OPEN; auto=null
-    if [ -f "${root}/auto" ]; then
+    if [ -f ${shellWord(`${root}/auto`)} ]; then
       # Approval arrives after a new head. A queued auto-merge takes it.
       [ "${prState}" != approval ] || advance
       remote update-ref refs/heads/main "$(branch)"
-      touch "${merged}"; auto='{}'
+      touch ${shellWord(merged)}; auto='{}'
     fi
     [ "${prState}" != stuck ] || auto='{}'
-    if [ -f "${merged}" ]; then state=MERGED
-    elif [ -f "${closed}" ] || [ "${prState}" = close ]; then state=CLOSED; fi
-    base=main; [ ! -f "${root}/release-base" ] || base=release
+    if [ -f ${shellWord(merged)} ]; then state=MERGED
+    elif [ -f ${shellWord(closed)} ] || [ "${prState}" = close ]; then state=CLOSED; fi
+    base=main; [ ! -f ${shellWord(`${root}/release-base`)} ] || base=release
     ref=$(branch)
-    if [ -n "$ref" ]; then head=$(remote rev-parse "$ref"); else head=$(cat "${root}/pushed"); fi
+    if [ -n "$ref" ]; then head=$(remote rev-parse "$ref"); else head=$(cat ${shellWord(`${root}/pushed`)}); fi
     # GitHub keeps the PR's merged head even if the branch moves afterwards.
-    if [ "$state" = MERGED ]; then head=$(cat "${root}/pushed"); fi
+    if [ "$state" = MERGED ]; then head=$(cat ${shellWord(`${root}/pushed`)}); fi
     jq -n --arg state "$state" --arg base "$base" --arg head "$head" --argjson auto "$auto" \
-      --arg oid "$(cat "${merged}" 2>/dev/null || true)" \
+      --arg oid "$(cat ${shellWord(merged)} 2>/dev/null || true)" \
       '{state:$state, baseRefName:$base, headRefOid:$head, autoMergeRequest:$auto, mergeCommit:(if $oid == "" then null else {oid:$oid} end)}' | project "$@" ;;
   *) exit 1 ;;
 esac

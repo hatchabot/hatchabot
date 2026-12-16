@@ -1,3 +1,5 @@
+import { holdChatSecret } from '../src/store/chatSecrets.js';
+import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,6 +14,7 @@ import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { MigrateError } from '../src/orchestrator/transfer/migrate.js';
 import { peekFormat, TransferError } from '../src/orchestrator/transfer/transfer.js';
 import { createTransfers, type Transfers } from '../src/orchestrator/transfer/transfers.js';
+import { createAfterStart } from '../src/orchestrator/lifecycle/afterStart.js';
 import { createAgentRecords } from '../src/orchestrator/lifecycle/agentRecords.js';
 import { CORE_FILES_WAIT_MS, createCoreFileTurns, type CoreFileTurns } from '../src/orchestrator/files/coreFileTurns.js';
 import { ADOPT_PASS_TURN_WAIT_MS } from '../src/orchestrator/transfer/adopts.js';
@@ -64,9 +67,14 @@ interface World {
   /** The events traced, by name. */
   events: string[];
   peerCalls: string[];
+  receivedCopy?: Buffer;
   /** What the other server answers, by the end of its path. */
   peer: Record<string, { status: number; body: unknown }>;
   gone: Set<string>;
+  /** Each agent handed to what follows a start (afterStart), with its record as it was then. */
+  started: Array<{ id: string; state?: string; hostId?: string }>;
+  /** What follows a start in its place, when a test sets one (the after-start's own). */
+  afterStartHook?: (agentId: string) => void;
 }
 
 function world(): World {
@@ -79,7 +87,7 @@ function world(): World {
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertHost({ id: 'h2', ownerId: OWNER, kind: 'cloud', provider: 'mock', name: 'Runner', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'Claude', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now', shared: true } as never);
-  const w = { store, secrets, local, runner, kicked: [], forgotten: [], notes: [], events: [], peerCalls: [], peer: {}, gone: new Set() } as unknown as World;
+  const w = { store, secrets, local, runner, kicked: [], forgotten: [], notes: [], events: [], peerCalls: [], peer: {}, gone: new Set(), started: [] } as unknown as World;
   w.turns = createCoreFileTurns({ store, agentGone: (id) => w.gone.has(id) });
   w.svc = createTransfers({
     store, operations: quietOperations(store), secrets,
@@ -92,11 +100,14 @@ function world(): World {
     channel: { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false }, release: async () => {}, discardPending: () => {} } as never,
     embedder: () => undefined as never,
     isInFlight: () => false,
-    peerFetch: async (url: string) => {
+    peerFetch: async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/v1/agents/restore') && init?.body) w.receivedCopy = Buffer.from(init.body as Uint8Array);
       w.peerCalls.push(url);
-      const hit = Object.entries(w.peer).find(([end]) => url.endsWith(end));
+      const route = url.replace(/\/v1\/moves\/[^/]+$/, '/v1/moves/:id');
+      const hit = Object.entries(w.peer).find(([end]) => route.endsWith(end));
       if (!hit) throw new Error(`unexpected call ${url}`);
-      return new Response(JSON.stringify(hit[1].body), { status: hit[1].status, headers: { 'content-type': 'application/json' } });
+      const body = hit[0] === '/v1/moves/:id' ? { move: url.split('/').at(-1), ...(hit[1].body as object) } : hit[1].body;
+      return new Response(JSON.stringify(body), { status: hit[1].status, headers: { 'content-type': 'application/json' } });
     },
     agentGone: (id) => w.gone.has(id),
     kickProvision: (id) => { w.kicked.push(id); },
@@ -104,8 +115,37 @@ function world(): World {
     notify: (_ownerId, body) => { w.notes.push(body); },
     logError: () => {},
     withCoreFilesTurn: (id, fn, waitMs?: number) => w.turns.withCoreFilesTurn(id, fn, waitMs),
+    afterStart: (id) => {
+      if (w.afterStartHook) return w.afterStartHook(id);
+      const a = store.getAgent(id); w.started.push({ id, state: a?.state, hostId: a?.hostId });
+    },
   });
   return w;
+}
+
+/**
+ * The after-start's own startHooksFor on this world, whose limits check throws
+ * as it is called (a store that refuses), before anything is awaited; what it
+ * warns of, kept (HB-1756 review 1 #1).
+ */
+function throwingAfterStart(w: World): unknown[] {
+  const warned: unknown[] = [];
+  const after = createAfterStart({
+    store: w.store, secrets: w.secrets as never,
+    providerFor: (hostId) => (hostId === 'h2' ? w.runner : w.local),
+    trace: () => () => {},
+    browsersNow: async () => undefined,
+    limitsCheck: () => { throw new Error('database is locked (made up)'); },
+    syncConsoleWhenUp: async () => undefined,
+    connSyncDeps: () => { throw new Error('not reached (made up)'); },
+    syncDocsHeld: async () => {},
+    runWaitingApp: async () => {},
+    isInFlight: () => false,
+    stopped: new AbortController().signal,
+    warn: (detail, event) => { warned.push([event, detail]); },
+  });
+  w.afterStartHook = after.startHooksFor;
+  return warned;
 }
 
 async function seed(w: World, o: { id?: string; slug?: string; name?: string } = {}) {
@@ -161,6 +201,88 @@ describe('moves: to another machine', () => {
     expect(isBusy(id)).toBe(false);
   });
 
+  /** A move of the seeded agent to the runner, as the route makes it. */
+  const moveToRunner = (w: World, id: string) => w.svc.moves.moveToHost(w.store.getAgent(id)!, w.store.getHost('h2')!, {
+    dropPin: false, requestedBy: OWNER, onOperation: () => {}, preflightRefusal: () => undefined,
+  });
+
+  it('a move that ends with its agent running on the runner has what follows a start there, once (HB-1756)', async () => {
+    const w = world();
+    const id = await seed(w);
+    await moveToRunner(w, id);
+    expect(w.started).toEqual([{ id, state: 'RUNNING', hostId: 'h2' }]);
+  });
+
+  it('a move undone once the runner failed starts it here again, with what follows a start (HB-1756)', async () => {
+    const w = world();
+    const id = await seed(w);
+    w.runner.provision = async () => { throw new Error('made-up provision failure'); };
+    await expect(moveToRunner(w, id)).rejects.toThrow(/rolled back/);
+    expect(w.started).toEqual([{ id, state: 'RUNNING', hostId: 'h1' }]);
+  });
+
+  it('a move whose state could not be read starts it here again, with what follows a start (HB-1756)', async () => {
+    const w = world();
+    const id = await seed(w);
+    w.local.exportStateToFile = async () => { throw new Error('made-up read failure'); };
+    await expect(moveToRunner(w, id)).rejects.toThrow(/Couldn't read the agent's state/);
+    expect(w.started).toEqual([{ id, state: 'RUNNING', hostId: 'h1' }]);
+  });
+
+  it('a move that starts nothing has nothing of a start: one moved stopped, one refused before it stopped (HB-1756)', async () => {
+    const w = world();
+    const id = await seed(w);
+    await w.local.stop(w.store.getAgent(id)!.runtimeRef!);
+    w.store.setAgentState(id, 'STOPPED');
+    await moveToRunner(w, id);
+    expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h2', state: 'STOPPED' });
+    const other = world();
+    const running = await seed(other);
+    other.runner.daemonId = async () => 'daemon-here';
+    await expect(moveToRunner(other, running)).rejects.toThrow(/same Docker daemon/);
+    expect([...w.started, ...other.started]).toEqual([]);
+  });
+
+  it('a move undone whose agent did not start again here has nothing of a start: the runner failed, or its state could not be read (HB-1756 review 1 #3)', async () => {
+    for (const cut of ['the runner failed', 'its state could not be read']) {
+      const w = world();
+      const id = await seed(w);
+      if (cut === 'the runner failed') w.runner.provision = async () => { throw new Error('made-up provision failure'); };
+      else w.local.exportStateToFile = async () => { throw new Error('made-up read failure'); };
+      w.local.start = async () => { throw new Error('made-up start failure'); };
+      await expect(moveToRunner(w, id), cut).rejects.toThrow();
+      expect(w.store.getAgent(id), cut).toMatchObject({ hostId: 'h1' });
+      expect(w.store.getAgent(id)!.state, cut).not.toBe('RUNNING');
+      expect(w.started, cut).toEqual([]);
+    }
+  });
+
+  it('a move whose after-start cannot begin keeps what it did: finished on the runner, the failure warned of (HB-1756 review 1 #1)', async () => {
+    const w = world();
+    const id = await seed(w);
+    const warned = throwingAfterStart(w);
+    let moved: string | undefined;
+    await w.svc.moves.moveToHost(w.store.getAgent(id)!, w.store.getHost('h2')!, {
+      dropPin: false, requestedBy: OWNER, onOperation: (op) => { moved = op; }, preflightRefusal: () => undefined,
+    });
+    expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h2', state: 'RUNNING' });
+    expect(w.store.getOperation(moved!)?.status).toBe('succeeded');
+    expect(warned).toEqual([['after_start.failed', { agentId: id, error: 'database is locked (made up)' }]]);
+  });
+
+  it('an import whose after-start cannot begin keeps what it did: done and running, the failure warned of (HB-1756 review 1 #1)', async () => {
+    const source = world();
+    const { data } = await source.svc.copies.download(source.store.getAgent(await seed(source))!);
+    const there = world();
+    await there.secrets.put('ai/p1', 'made-up-key');
+    const warned = throwingAfterStart(there);
+    let imported: string | undefined;
+    const restored = await there.svc.copies.importCopy(there.store.getHost('h1')!, data, { ownerId: OWNER, onOperation: (op) => { imported = op; } });
+    expect(there.store.getAgent(restored.id)).toMatchObject({ state: 'RUNNING' });
+    expect(there.store.getOperation(imported!)?.status).toBe('succeeded');
+    expect(warned).toEqual([['after_start.failed', { agentId: restored.id, error: 'database is locked (made up)' }]]);
+  });
+
   it('a move refused under its lock (the source changed) leaves the agent where it was', async () => {
     const w = world();
     const id = await seed(w);
@@ -192,17 +314,40 @@ describe('moves: another Hatchabot', () => {
     expect(w.svc.moves.peers.list(OWNER)).toEqual([]);
   });
 
+  it('forgetting the last peer row leaves a farewell its held credential', async () => {
+    const w = world();
+    const { id } = await w.svc.moves.peers.add(OWNER, { name: 'Garden', url: 'https://garden.example.test', token: 'fixture' });
+    const ref = w.store.getPeer(OWNER, id)!.secretRef;
+    const hold = holdChatSecret(w.store.rawDb(), w.secrets, ref);
+    expect(await w.svc.moves.peers.remove(OWNER, id)).toBe(true);
+    expect(await w.secrets.get(ref)).toBe('fixture');
+    await hold.finish();
+    expect(w.secrets.map.has(ref)).toBe(false);
+  });
+
+  it('forgetting a peer keeps the credential its legacy pool row still names', async () => {
+    const w = world();
+    const peer = await w.svc.moves.peers.add(OWNER, { name: 'Garden', url: 'https://garden.example.test', token: 'made-up credential' });
+    const ref = w.store.getPeer(OWNER, peer.id)!.secretRef;
+    const pool = new TelegramPoolProvisioner(w.store.rawDb(), w.secrets);
+    w.store.rawDb().prepare('INSERT INTO telegram_pool (username, secret_ref) VALUES (?, ?)').run('gardenbot', ref);
+    expect(await w.svc.moves.peers.remove(OWNER, peer.id)).toBe(true);
+    expect(await w.secrets.get(ref)).toBe('made-up credential');
+    await pool.removeFromPool('gardenbot');
+    expect(w.secrets.map.has(ref)).toBe(false);
+  });
+
   it('a server whose token cannot be removed is kept, and the forget says so, to be tried again (HB-1024)', async () => {
     const w = world();
     w.peer['/v1/agents'] = { status: 200, body: [] };
     const kept = await w.svc.moves.peers.add(OWNER, { name: 'Desktop', url: 'http://desktop.example.test:8080', token: peerToken() });
-    const del = w.secrets.delete.bind(w.secrets);
-    w.secrets.delete = async () => { throw new Error('disk is read-only'); };
-    await expect(w.svc.moves.peers.remove(OWNER, kept.id)).rejects.toMatchObject({ name: 'TransferError', userMessage: expect.stringMatching(/Couldn't remove Desktop's token here \(disk is read-only\)\. It is still listed: forget it again\./) });
+    const del = w.secrets.deleteOn.bind(w.secrets);
+    w.secrets.deleteOn = () => { throw new Error('disk is read-only'); };
+    await expect(w.svc.moves.peers.remove(OWNER, kept.id)).rejects.toMatchObject({ name: 'TransferError', userMessage: expect.stringMatching(/Couldn't remove Desktop's token here\. It is still listed: forget it again\./) });
     expect(w.svc.moves.peers.list(OWNER).map((p) => p.id)).toEqual([kept.id]);
     expect([...w.secrets.map.keys()].filter((k) => k.startsWith('peer/'))).toHaveLength(1);
     // Tried again once the store takes it: gone, token and all.
-    w.secrets.delete = del;
+    w.secrets.deleteOn = del;
     expect(await w.svc.moves.peers.remove(OWNER, kept.id)).toBe(true);
     expect(w.svc.moves.peers.list(OWNER)).toEqual([]);
     expect([...w.secrets.map.keys()].filter((k) => k.startsWith('peer/'))).toEqual([]);
@@ -218,6 +363,7 @@ describe('moves: another Hatchabot', () => {
     expect(w.store.getAgent(id)!.state).toBe('RUNNING');
 
     w.peer['/v1/agents/preflight'] = { status: 200, body: { ok: true, reasons: [] } };
+    w.peer['/v1/moves/:id'] = { status: 200, body: { state: 'unknown' } };
     w.peer['/v1/agents/restore'] = { status: 201, body: { id: 'r1', name: 'Kitchen', slug: 'kitchen', state: 'RUNNING' } };
     w.peer['/v1/agents'] = { status: 200, body: [{ slug: 'kitchen', state: 'RUNNING' }] };
     await w.svc.moves.rehost(w.store.getAgent(id)!, peer, { requestedBy: OWNER });
@@ -225,16 +371,133 @@ describe('moves: another Hatchabot', () => {
     expect(w.peerCalls.some((u) => u.endsWith('/v1/agents/restore'))).toBe(true);
   });
 
+  it('rehost refused by the other server once its copy was sent starts it here again, with what follows a start; one refused at the preflight never stopped and has none (HB-1756)', async () => {
+    const w = world();
+    const id = await seed(w);
+    const kept = await w.svc.moves.peers.add(OWNER, { name: 'Desktop', url: 'http://desktop.example.test:8080', token: peerToken() });
+    const peer = w.store.getPeer(OWNER, kept.id)!;
+    w.peer['/v1/agents/preflight'] = { status: 200, body: { ok: false, reasons: ['Its bot is already wired to an agent here.'] } };
+    await expect(w.svc.moves.rehost(w.store.getAgent(id)!, peer, { requestedBy: OWNER })).rejects.toBeInstanceOf(MigrateError);
+    expect(w.started).toEqual([]);
+    w.peer['/v1/agents/preflight'] = { status: 200, body: { ok: true, reasons: [], ownerId: FRIEND } };
+    w.peer['/v1/agents/restore'] = { status: 409, body: { error: 'A made-up refusal.' } };
+    w.peer['/v1/moves/:id'] = { status: 200, body: { state: 'failed', ownerId: FRIEND, closedForMs: 86_400_000 } };
+    await expect(w.svc.moves.rehost(w.store.getAgent(id)!, peer, { requestedBy: OWNER })).rejects.toBeInstanceOf(MigrateError);
+    expect(w.store.getAgent(id)!.migratedTo).toBeFalsy();
+    expect(w.started).toEqual([{ id, state: 'RUNNING', hostId: 'h1' }]);
+  });
+
+  it('rehost refused once its copy was sent, of an agent stopped or asleep, puts it back as it was, with nothing of a start (HB-1756 review 1 #3)', async () => {
+    for (const asleep of [false, true]) {
+      const w = world();
+      const id = await seed(w);
+      await w.local.stop(w.store.getAgent(id)!.runtimeRef!);
+      w.store.setAgentState(id, 'STOPPED');
+      if (asleep) w.store.setHibernated(id, '2026-01-01T00:00:00.000Z');
+      const kept = await w.svc.moves.peers.add(OWNER, { name: 'Desktop', url: 'http://desktop.example.test:8080', token: peerToken() });
+      const peer = w.store.getPeer(OWNER, kept.id)!;
+      w.peer['/v1/agents/preflight'] = { status: 200, body: { ok: true, reasons: [], ownerId: FRIEND } };
+      w.peer['/v1/agents/restore'] = { status: 409, body: { error: 'A made-up refusal.' } };
+      w.peer['/v1/moves/:id'] = { status: 200, body: { state: 'failed', ownerId: FRIEND, closedForMs: 86_400_000 } };
+      await expect(w.svc.moves.rehost(w.store.getAgent(id)!, peer, { requestedBy: OWNER })).rejects.toBeInstanceOf(MigrateError);
+      expect(w.store.getAgent(id), `asleep: ${asleep}`).toMatchObject({ state: 'STOPPED', hostId: 'h1' });
+      expect(!!w.store.getAgent(id)!.hibernatedAt, `asleep: ${asleep}`).toBe(asleep);
+      expect(w.started, `asleep: ${asleep}`).toEqual([]);
+    }
+  });
+
+  it('preflights the retained pin and the fallback host selected by restore', async () => {
+    const w = world();
+    const tag = 'hatchabot-runtime:2026.9.8';
+    const ask = { slug: 'newname', accountId: 'otherbot', openclawVersion: '2026.9.8',
+      image: { tag }, imageChoice: 'build' as const };
+    for (const provider of [w.local, w.runner]) {
+      if (provider === w.runner) w.store.deleteHost('h1');
+      provider.tags[0]!.openclawVersion = '2026.7.1';
+      provider.tags.push({ tag, imageId: 'img-new', openclawVersion: '2026.9.8' });
+      expect((await w.svc.moves.answerPreflight(OWNER, ask)).ok).toBe(true);
+      const dropped = { ...ask, image: { tag: 'hatchabot-runtime:missing' }, imageChoice: 'drop' as const };
+      expect((await w.svc.moves.answerPreflight(OWNER, dropped)).reasons.join(' ')).toContain('older than');
+    }
+  });
+
+  it('names the retained image to update when the destination default is already current', async () => {
+    const w = world();
+    const tag = 'hatchabot-runtime:derived-media';
+    w.local.tags[0]!.openclawVersion = '2026.9.8';
+    w.local.tags.push({ tag, imageId: 'img-old', openclawVersion: '2026.7.1' });
+    const answer = await w.svc.moves.answerPreflight(OWNER, {
+      slug: 'newname', accountId: 'otherbot', openclawVersion: '2026.9.8', image: { tag }, imageChoice: 'build',
+    });
+    expect(answer.ok).toBe(false);
+    expect(answer.reasons.join(' ')).toContain('Update ' + tag);
+    expect(answer.reasons.join(' ')).not.toContain('hatchabot upgrade-image');
+  });
+
+  it('names the published build base when a recipe records its release under another tag', async () => {
+    const w = world();
+    w.local.tags[0]!.openclawVersion = '2026.9.8';
+    const answer = await w.svc.moves.answerPreflight(OWNER, {
+      slug: 'newname', accountId: 'otherbot', openclawVersion: '2026.9.8', imageChoice: 'build',
+      image: { tag: 'hatchabot-runtime:derived-media', recipe: { base: 'hatchabot-runtime:latest', packages: [], channels: [],
+        inputs: 'v1;openclaw=2026.7.1;engine=baked;packages=;node=node:22;channels=;channel-plugins=;plugins=;plugin-install=link;embed-plugin=;claude-code=;by-hand=;release=' } },
+    });
+    expect(answer.reasons.join(' ')).toContain('Update hatchabot-runtime:2026.7.1');
+  });
+
+  it('uses the destination image build inputs when its peer preflight label is unknown', async () => {
+    const w = world();
+    const image = w.local.tags[0]!;
+    image.openclawVersion = 'nightly';
+    const request = { slug: 'newname', accountId: 'otherbot', vendor: 'anthropic', openclawVersion: 'v2026.8.0' };
+    expect((await w.svc.moves.answerPreflight(OWNER, request)).ok).toBe(true);
+    image.buildInputs = 'v1;openclaw=2026.7.1;engine=baked;packages=;node=registry.example:5000/node:22;channels=;channel-plugins=;plugins=;plugin-install=link;embed-plugin=;claude-code=;by-hand=;release=';
+    const older = await w.svc.moves.answerPreflight(OWNER, request);
+    expect(older.ok).toBe(false);
+    expect(older.reasons.join(' ')).toContain("OpenClaw 2026.7.1, older than");
+    const source = world();
+    const agent = source.store.getAgent(await seed(source))!;
+    source.local.infoOverride.set(agent.runtimeRef!, { openclawVersion: '2026.8.0' });
+    const { data } = await source.svc.copies.download(agent);
+    await expect(w.svc.copies.importCopy(w.store.getHost('h1')!, data, { ownerId: OWNER, onOperation: () => {} })).rejects.toThrow(/2026.7.1.*cannot read/);
+  });
+
   it('answers another server\'s preflight, and a move it never sent is unknown', async () => {
     const w = world();
     await seed(w);
     const answer = await w.svc.moves.answerPreflight(OWNER, { slug: 'kitchen', accountId: 'kitchenbot' });
     expect(answer.ok).toBe(false);
-    expect(w.svc.moves.moveState('a-made-up-move', OWNER)).toBe('unknown');
+    expect(w.svc.moves.moveStatus('a-made-up-move', OWNER)).toEqual({ state: 'unknown' });
   });
 });
 
 describe('copies', () => {
+  it('refuses a standalone download from a running channel image on an older import host', async () => {
+    const src = world(), dst = world();
+    const agent = src.store.getAgent(await seed(src))!;
+    const imageId = 'sha256:' + 'b'.repeat(64);
+    src.local.infoOverride.set(agent.runtimeRef!, { openclawVersion: 'nightly', imageId });
+    src.local.currentImageInfo = async ref => ref === imageId
+      ? { openclawVersion: 'nightly', buildInputs: 'v1;openclaw=2026.8.0;engine=none;packages=;node=registry.example:5000/node:22;channels=;channel-plugins=;plugins=;plugin-install=link;embed-plugin=;claude-code=;by-hand=;release=' }
+      : { openclawVersion: '2026.7.1' };
+    dst.local.imageOpenclawVersion = '2026.7.1';
+    const { data } = await src.svc.copies.download(agent);
+    await expect(dst.svc.copies.importCopy(dst.store.getHost('h1')!, data, { ownerId: OWNER, onOperation: () => {} }))
+      .rejects.toThrow(/saved by OpenClaw 2026.8.0.*2026.7.1/);
+  });
+
+  it('imports its own export on the longest supported build release', async () => {
+    const source = world(), dest = world();
+    const agent = source.store.getAgent(await seed(source))!;
+    const release = '2026.100.999-' + 'a'.repeat(32);
+    source.local.infoOverride.set(agent.runtimeRef!, { openclawVersion: release });
+    const { data } = await source.svc.copies.download(agent);
+    dest.local.imageOpenclawVersion = release;
+    await dest.secrets.put('ai/p1', 'made-up-key');
+    const restored = await dest.svc.copies.importCopy(dest.store.getHost('h1')!, data, { ownerId: OWNER, onOperation: () => {} });
+    expect(restored.state).toBe('RUNNING');
+  });
+
   it('a template and its scan mention the same things; the scan makes no file', async () => {
     const w = world();
     const id = await seed(w);
@@ -244,6 +507,41 @@ describe('copies', () => {
     expect(await w.svc.copies.isTemplate(made.data)).toBe(true);
     const scan = await w.svc.copies.scan(agent, true);
     expect(scan).toEqual({ personal: made.personal, edited: made.edited });
+  });
+
+  it.each(['download', 'move'])('only the machine owner can include a house bot in a %s export', async action => {
+    for (const machineOwner of [false, true]) {
+      const w = world();
+      const id = await seed(w), agent = w.store.getAgent(id)!;
+      new TelegramPoolProvisioner(w.store.rawDb(), w.secrets);
+      const channel = w.store.getChannelForAgent(id)!;
+      w.store.rawDb().prepare('INSERT INTO telegram_pool (username, secret_ref, leased_to) VALUES (?, ?, ?)').run(channel.accountId, channel.secretRef, id);
+      w.store.insertAgentEnv({ id: 'legacy-ref', agentId: id, name: 'SHARED_VALUE', secretRef: channel.secretRef, createdAt: 'now' });
+      const token = await w.secrets.get(channel.secretRef);
+      const snapshot = vi.spyOn(w.local, 'exportState');
+      let copy;
+      if (action === 'download') {
+        const result = await w.svc.copies.download(agent, machineOwner);
+        expect(result.dropped.includes('telegram')).toBe(!machineOwner);
+        copy = result.data;
+      } else {
+        const { id: peerId } = await w.svc.moves.peers.add(OWNER, { name: 'Garden', url: 'https://garden.example.test', token: peerToken() });
+        w.peer['/v1/agents/preflight'] = { status: 200, body: { ok: true, reasons: [] } };
+        w.peer['/v1/moves/:id'] = { status: 200, body: { state: 'unknown' } };
+        w.peer['/v1/agents/restore'] = { status: 201, body: { id: 'copy', slug: agent.slug, state: 'RUNNING' } };
+        w.peer['/v1/agents'] = { status: 200, body: [{ slug: agent.slug, state: 'RUNNING' }] };
+        await w.svc.moves.rehost(agent, w.store.getPeer(OWNER, peerId)!, { requestedBy: OWNER, machineOwner });
+        copy = w.receivedCopy!;
+      }
+      const manifest = JSON.parse(zlib.gunzipSync(copy).toString());
+      if (machineOwner) expect(manifest.channel.botToken).toBe(token);
+      else {
+        expect(manifest.channel).toBeUndefined();
+        expect(JSON.stringify(manifest)).not.toContain(token);
+        expect(manifest.omitted.join(' ')).toMatch(/Telegram bot/);
+        expect(snapshot).toHaveBeenCalledWith(agent.runtimeRef, { omitBotConfig: true });
+      }
+    }
   });
 
   it('a download is a full copy, read under the busy flag, that another install restores as the same agent', async () => {
@@ -264,6 +562,9 @@ describe('copies', () => {
     // Its tasks came in its volume, unrecorded there: a folder adopted into it again is matched by look (HB-0985).
     expect(there.store.mayHoldUnrecordedCarriedTasks(restored.id)).toBe(true);
     expect(w.store.mayHoldUnrecordedCarriedTasks(id)).toBe(false);
+    // Imported and running: what follows a start, once (HB-1756). The download stopped nothing for good.
+    expect(there.started).toEqual([{ id: restored.id, state: 'RUNNING', hostId: 'h1' }]);
+    expect(w.started).toEqual([]);
   });
 
   it('a template imported is a fresh agent the importer owns, set up by the caller', async () => {
@@ -565,7 +866,7 @@ describe('a template read beside a change to its definition', () => {
     registerTransferRoutes(app, {
       deps: { authMode: 'identity' }, store: w.store, trace: () => () => {},
       ownedAgent: (_req: unknown, agentId: string) => w.store.getAgent(agentId),
-      movedAway: () => false, busyNow: () => false, capProblem: () => undefined, capRowMade: () => {},
+      movedAway: () => false, refuseAgentWork: () => false, capProblem: () => undefined, capRowMade: () => {},
       publicAgent: (a: { id: string }) => ({ id: a.id }), hostBeingRemoved: () => false,
       transfers: w.svc, files: { fileMaxBytes: 512 * 1024 * 1024 }, // how much an import or a restore reads (`takesAFile`)
     } as unknown as RouteContext);
@@ -654,9 +955,9 @@ describe('a template import storing its setup answers', () => {
     clearBusy(draftId);
     newBootForTests();
     markInterrupted(quietOperations(w.store));
-    await reconcileAgents(w.store, new Map([['mock', w.local]]), () => {});
+    await reconcileAgents(w.store, new Map([['mock', w.local]]), () => {}, { markedRunning: () => {} });
     const midway = w.store.getAgent(draftId)!.state;
-    await resumeOperations({ store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: {} as never, sleep: async () => {}, providerForHost: () => w.local });
+    await resumeOperations({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: {} as never, sleep: async () => {}, providerForHost: () => w.local });
     return midway;
   }
   const values = { api_key: 'made-up-one', second_key: 'made-up-two' };
@@ -929,6 +1230,19 @@ describe('adopts', () => {
     expect(adopted.crons).toEqual({ total: 1, carried: 1, failed: 0 });
     expect(w.local.execLog.find((a) => a[0] === 'cron' && a[1] === 'add')).toContain('--disabled');
     expect(w.store.listAdoptPending()).toEqual([]);
+  });
+
+  it('an adopt into a running agent starts it again with what follows a start; into a stopped one, none (HB-1756)', async () => {
+    const w = world();
+    const id = await seed(w);
+    await w.svc.adopts.adoptInto(w.store.getAgent(id)!, ws);
+    expect(w.started).toEqual([{ id, state: 'RUNNING', hostId: 'h1' }]);
+    const other = world();
+    const stopped = await seed(other);
+    await other.local.stop(other.store.getAgent(stopped)!.runtimeRef!);
+    other.store.setAgentState(stopped, 'STOPPED');
+    await other.svc.adopts.adoptInto(other.store.getAgent(stopped)!, ws);
+    expect(other.started).toEqual([]);
   });
 
   it('into a stopped agent, its tasks wait, and the quick pass carries them once it runs', async () => {

@@ -67,21 +67,32 @@ function rowToModelChange(r: ChangeRecord): ModelChangeRow {
  * The model-change ledger (orchestrator/usage/modelLedger.ts): every change of
  * an agent's model, its verdict and the quality guard's claim, on the Store's
  * own connection, so a change and its ledger row commit or roll back together.
- * It holds the model_changes table and nothing else: moving a guard's claim
- * to a card filed again (moveModelChangeGuard) and reading the confirmed
- * set_model cards (confirmedModelProposals) are the management cards' and
- * stay on Store.
+ * It holds the model_changes table and nothing else, with every write of a
+ * guard's claim: taken (claimModelChangeGuard), moved to a card filed again
+ * (moveModelChangeGuard, File it again's, in its transaction) and let go of
+ * at the start when its card is not there (releaseCardlessGuardClaims, whose
+ * one statement looks for the card in the management cards' table). The
+ * cards themselves, the confirmed set_model cards the backfill reads
+ * included, are MgmtCardStore's (mgmtCardStore.ts).
  */
 export class ModelLedgerStore {
   constructor(private readonly db: Database.Database) {}
 
-  /** False when a row with this id is already there (a backfill run twice). */
-  addModelChange(c: ModelChangeRow): boolean {
+  /**
+   * False when a row with this id is already there (a backfill run twice).
+   * `oncePerProposal` (the start-up backfill's, HB-1715): false too when any
+   * change from the same card is there, a live recording under an id of its
+   * own included, looked at in the insert's own statement, so one another
+   * connection records between a look and the insert is still seen.
+   */
+  addModelChange(c: ModelChangeRow, opts: { oncePerProposal?: boolean } = {}): boolean {
+    const once = opts.oncePerProposal === true && c.proposalId !== undefined;
     return this.db.prepare(
       `INSERT OR IGNORE INTO model_changes (id, agent_id, owner_id, from_model, to_model, profile_id, at, by, via, source, why, proposal_id, approx, before, outcome)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending'
+       ${once ? 'WHERE NOT EXISTS (SELECT 1 FROM model_changes WHERE proposal_id = ?)' : ''}`,
     ).run(c.id, c.agentId, c.ownerId, c.from ?? null, c.to, c.profileId ?? null, c.at, c.by, c.via, c.source, c.why ?? null, c.proposalId ?? null,
-      c.approx ? 1 : 0, c.before ? JSON.stringify(c.before) : null).changes === 1;
+      c.approx ? 1 : 0, c.before ? JSON.stringify(c.before) : null, ...(once ? [c.proposalId] : [])).changes === 1;
   }
   /**
    * One owner's changes (newest first), or every owner's with ownerId undefined.
@@ -117,9 +128,26 @@ export class ModelLedgerStore {
     const r = this.db.prepare(`SELECT * FROM model_changes WHERE proposal_id = ? ORDER BY at LIMIT 1`).get(proposalId) as ChangeRecord | undefined;
     return r ? rowToModelChange(r) : undefined;
   }
-  setModelChangeOutcome(id: string, outcome: string, after: unknown, reasons: string[], at: string): void {
-    this.db.prepare(`UPDATE model_changes SET outcome = ?, after = ?, reasons = ?, outcome_at = ? WHERE id = ?`)
-      .run(outcome, after === undefined ? null : JSON.stringify(after), JSON.stringify(reasons), at, id);
+  /**
+   * A change's verdict. `from`, the evaluator's (HB-1715): only while the row
+   * is as the verdict was decided from it (its verdict and when that was
+   * given, and the agent's next change, by id, or none), in the write's own
+   * statement, so a verdict another evaluator wrote first, or a change
+   * recorded meanwhile that ends this one's period, is not overwritten.
+   * False when it changed nothing.
+   */
+  setModelChangeOutcome(id: string, outcome: string, after: unknown, reasons: string[], at: string,
+    from?: { outcome: string; outcomeAt?: string; nextId?: string }): boolean {
+    const set = { id, outcome, after: after === undefined ? null : JSON.stringify(after), reasons: JSON.stringify(reasons), at };
+    if (!from) {
+      return this.db.prepare(`UPDATE model_changes SET outcome = @outcome, after = @after, reasons = @reasons, outcome_at = @at WHERE id = @id`).run(set).changes === 1;
+    }
+    return this.db.prepare(
+      `UPDATE model_changes SET outcome = @outcome, after = @after, reasons = @reasons, outcome_at = @at
+       WHERE id = @id AND outcome = @wasOutcome AND outcome_at IS @wasAt
+         AND (SELECT n.id FROM model_changes c JOIN model_changes n ON n.agent_id = c.agent_id AND (n.at > c.at OR (n.at = c.at AND n.rowid > c.rowid))
+              WHERE c.id = @id ORDER BY n.at, n.rowid LIMIT 1) IS @nextId`,
+    ).run({ ...set, wasOutcome: from.outcome, wasAt: from.outcomeAt ?? null, nextId: from.nextId ?? null }).changes === 1;
   }
   /** Better figures for the old model than a backfill could have (its hour buckets, read later). */
   setModelChangeBefore(id: string, before: unknown): void {
@@ -128,6 +156,26 @@ export class ModelLedgerStore {
   /** Once per change: false when a guard card was already filed for it. */
   claimModelChangeGuard(id: string, proposalId: string): boolean {
     return this.db.prepare(`UPDATE model_changes SET guard_proposal_id = ? WHERE id = ? AND guard_proposal_id IS NULL`).run(proposalId, id).changes === 1;
+  }
+  /** The guard's card for this change filed again (File it again, HB-1053): the ledger names the new card, only while it names the one filed again. True when it moved. */
+  moveModelChangeGuard(id: string, from: string, to: string): boolean {
+    return this.db.prepare(`UPDATE model_changes SET guard_proposal_id = ? WHERE id = ? AND guard_proposal_id = ?`).run(to, id, from).changes === 1;
+  }
+  /**
+   * At every start: before 2.191.0 the quality guard claimed a worse model
+   * change and wrote its card in two writes, and a process that ended between
+   * them left the change claimed for a card never written: no later pass
+   * filed it (HB-0956 made them one write). Such a claim is let go of, for the
+   * next pass to file, where its card cannot have been pruned: a card is
+   * written after the verdict and kept a week after it is answered, so the
+   * card of a verdict judged after `sinceIso` (a week ago) is still there if
+   * it was ever written. Checked at every start, not once: a rollback to an
+   * older release can leave one again (HB-1178). The claims let go of.
+   */
+  releaseCardlessGuardClaims(sinceIso: string): number {
+    return this.db.prepare(`UPDATE model_changes SET guard_proposal_id = NULL
+      WHERE outcome = 'worse' AND guard_proposal_id LIKE 'c\\_%' ESCAPE '\\' AND outcome_at > ?
+        AND NOT EXISTS (SELECT 1 FROM mgmt_proposals p WHERE p.id = model_changes.guard_proposal_id)`).run(sinceIso).changes;
   }
   /** Ledger rows older than about 13 months go: the savings view counts months, not years. */
   pruneModelChanges(beforeIso: string): number {

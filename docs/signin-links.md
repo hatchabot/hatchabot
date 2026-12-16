@@ -140,7 +140,10 @@ spent.
 
 The provisioner makes the owner with `hatchabot accounts create <email>
 --host-owner --cli-token`: an account with no password and a claim link,
-good for 48 hours, which `hc` prints. With sign-in links, the customer never
+good for 48 hours, which `hc` prints. If this account adopts a shared-password
+installation, its personal CLI tokens end. The printed CLI token belongs to
+the new owner. The owner sees the adoption notice after signing in, including by a provisioner link. Make additional tokens in **Settings → Security → Access tokens**.
+With sign-in links, the customer never
 needs that printed link:
 
 1. The welcome email links to the **provider's account page**, not to the

@@ -6,6 +6,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Backups and restore
 
+### “Delete set” wraps onto two lines on a phone
+- **Check:** open Settings → Backups as the machine owner on a 360 px wide phone. Under Sets, the Delete set button shows one word per line beside a dated backup.
+- **Cause:** the backup summary and button share a single flex row, which squeezes the button on a narrow screen.
+- **Fix:** turn the phone sideways on an affected release. With the fix, the summary takes the first line and the button sits below it.
+- **Fixed in:** — unreleased.
+- **Code:** `web/app/backups.js` — `loadBackups`; `scripts/ui/phone.js` — `phoneEveryScreenFits`
+
 ### `hatchabot backup --out <folder>` stopped the agent and saved nothing ("EISDIR")
 - **Check:** the `--out` given was an existing folder (or a path this account cannot write); the agent is STOPPED and no `.hatchabot` file was made.
 - **Cause:** only the folder around the destination was checked before the backup; the backup stops the agent to export it, and the destination itself failed only afterwards.
@@ -241,7 +248,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** before uploading, the page peeked inside every `.hatchabot` file to see whether it was a template that asks setup questions, by decompressing the whole file in the tab and parsing it as JSON. A full copy is a gzipped manifest with the agent's whole volume inlined (up to 256 MB), so the tab held up to about 340 MB of text plus the parsed copy before the upload began.
 - **Fix:** upgrade; the peek reads only the first bytes of the file (a template declares itself at the start) and stops within 4 MB, so a copy is uploaded as it is and the server's own bounded peek sorts it out. Before the upgrade: import the copy from a desktop browser and wait, or with the CLI (`hatchabot import <file>`), which does not peek.
 - **Fixed in:** `v2.166.0`
-- **Code:** `web/app/templates.js` — `peekImportTemplate`, `IMPORT_PEEK_BYTES`, `importAgentFile`; `src/orchestrator/transfer/transfer.ts` — `peekFormat`; `scripts/ui/pages-chat-skills-console.js` — `importPeekBounded`
+- **Code:** `web/app/templates.js` — `peekImportTemplate`, `IMPORT_PEEK_BYTES`, `importAgentFile`; `src/orchestrator/transfer/transfer.ts` — `peekFormat`; `scripts/ui/second-factor-and-import.js` — `importPeekBounded`
 
 ### Two backup runs wrote the same day's set after a killed run
 - **Check:** the backup log shows two runs that each said "an earlier run that was killed left its lock … taking it over" for the same set, or the set's record does not match its files.
@@ -399,7 +406,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/providers/localDockerProvider.ts` — `importStateFromFile`, `idFileFor`, `#settleOneShot`, `#inspectOneShot`; `src/orchestrator/backups/backupFiles.ts` — `restoreSteps`, `restartAfterRestore`; `src/providers/provider.ts` — `VolumeUntouchedError`
 
 ### A restore failed while its runner's link dropped, and the agent came back "left as it was" with odd or missing memory
-- **Check:** the restore's failure says `volume import failed (125)` (often `error waiting for container`) or `timed out`, the runner's link dropped or it slept around then, and `docker ps -a --filter label=hatchabot.oneshot` on that machine showed a one-shot still running after the restore ended. Since the fix, the agent is instead left FAILED with "the container that was unpacking it (…) could not be confirmed gone, so putting it back did not begin", and the safety copy is kept; a later restore says "an earlier copy into its memory may still be running" until that container is gone.
+- **Check:** the restore's failure says `volume import failed (125)` (often `error waiting for container`) or `timed out`, the runner's link dropped or it slept around then, and `docker ps -a --filter label=hatchabot.oneshot` on that machine showed a one-shot still running after the restore ended. Since the fix, the agent is instead left FAILED with "the container that was unpacking it (…) could not be confirmed gone, so putting it back did not begin", and the safety copy is kept; a later restore says "an earlier copy into its memory may still be running" until that container is gone. If Docker can list containers but cannot inspect their mounts after a lost reply, the restore names the containers it could not check. Restore the runner connection and retry so Docker can identify the writers.
 - **Cause:** when the unpacking failed, its one-shot was removed with `docker rm -f`, but a failed removal was ignored. If the link came back just after (or a sleeping runner woke and its `tar` went on), the rollback or the next restore unpacked alongside the first one-shot, so the volume could hold a mix of the two, and the safety copy was then deleted.
 - **Fix:** upgrade: a failed one-shot is now removed and confirmed gone, or seen finished, before anything else writes the volume; Docker is asked three times a few seconds apart, each time checking afresh that a runner answers. If it cannot be shown gone, the restore does not put the copy back: the agent stays stopped and FAILED and the copy is kept. Every later restore, Put back, Finish and import first looks for this install's one-shots still writing that volume and removes them, or does not begin and names the one left; read-only ones (the nightly backup, a Download) are left running. A restore, Put back or Finish also waits while a backup is being made: "A backup is being made right now … Try again once it finishes." Only a live run's lock on today's or yesterday's set of this install counts, and not one over 12 hours old. By hand: remove that container (`docker rm -f <name>`, as the failure says) before putting the copy back yourself.
 - **Fixed in:** `v2.174.0`
@@ -616,3 +623,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Update to the fixed release. Each new drill receives the service's current settings, including changes and clears made since startup.
 - **Fixed in:** — (unreleased, HB-1650).
 - **Code:** `src/orchestrator/backups/drills.ts` — `startDrill`, `src/config/liveSettings.ts` — `serviceEnvironment`.
+
+### Download copy proceeds after switching agents during second-factor confirmation
+
+- **Symptom:** the browser saves a copy of the agent previously shown in Advanced and that agent stops.
+- **Check:** Download copy was confirmed for the first agent and the sheet changed before the second-factor question was answered.
+- **Cause:** the earlier download could retry after the account's shared question completed.
+- **Fix:** on affected versions, cancel the second-factor question before switching agents. If a copy finished, its filename identifies the downloaded agent. Keep the private copy secure.
+- **Fixed in:** — awaiting release (HB-1671).
+- **Code:** `web/app/templates.js` — `downloadAgent`; `web/app/signin.js` — `sfFetch`.

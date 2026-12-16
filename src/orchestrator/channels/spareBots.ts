@@ -1,12 +1,14 @@
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
+import { TelegramParkConflict } from '../../channels/telegramSpare.js';
 import { ConnectorError } from '../../channels/connector.js';
 import { InvalidBotTokenError, verifyBotToken } from '../../channels/telegramManual.js';
 import { mayNameWearer, wearerViewer, wearerWords } from '../../domain/botWearer.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import { withSpareSecret } from '../../store/chatSecrets.js';
 import type { Store } from '../../store/store.js';
 import { telegramRefusedToken, telegramUnanswered, TOKEN_CHECK_THROTTLED, type ChangeAnswer, type ChangeCaller } from './botChanges.js';
 import type { ChatBots } from './chatBots.js';
-import { poolRef, publicDiscordBot, type DiscordBotRow, type PoolViewer } from './discordPool.js';
+import { removeParkedApp, poolRef, publicDiscordBot, restoreOnly, type DiscordBotRow, type PoolViewer } from './discordPool.js';
 
 /**
  * The spare pools (HB-1621): bots parked with their tokens, ready for the
@@ -126,25 +128,33 @@ export function createSpareBots(deps: SpareBotsDeps, bots: Pick<ChatBots, 'conne
       caller.refused();
       return refuse(400, err.userMessage);
     }
-    const using = store.findAgentUsingAccount(username);
-    if (using) {
-      // Named to whom may see that agent (its owner, its members, the machine owner): a token in hand does not buy other agents' names (wearerWords).
-      const who = wearerWords(using, wearerViewer(store, caller.me, caller.ownsMachine()), (name) => `agent "${name}"`);
-      return refuse(409, `@${username} is the live identity of ${who} — it can't also sit in the pool.`);
-    }
-    // Parked already by someone else, the house's or another person's: a token
-    // in hand does not make it the caller's. Parked again, the pool's upsert
-    // moved the row to them, out of everyone else's list and leases, and a
-    // house bot was then theirs to take out (HB-1746). The machine owner gives
-    // and takes house bots; your own bot parked again is the same park. The
-    // Discord park's words: a token holder learns nothing new (the attach
-    // already tells them a bot is a spare in the pool).
-    // Every match in any case: the pool's upsert writes the lower-case row, which may not be the one found first.
-    const twins = deps.channel.pool.list().filter((b) => b.username.toLowerCase() === username.toLowerCase());
-    if (twins.some((b) => b.ownerId !== caller.me) && !caller.ownsMachine()) return refuse(409, 'That bot is already parked.');
+    const checkPark = () => {
+      const using = store.findAgentUsingAccount(username);
+      if (using) {
+        // Named to whom may see that agent (its owner, its members, the machine owner): a token in hand does not buy other agents' names (wearerWords).
+        const who = wearerWords(using, wearerViewer(store, caller.me, caller.ownsMachine()), (name) => `agent "${name}"`);
+        throw new TelegramParkConflict(`@${username} is the live identity of ${who} — it can't also sit in the pool.`);
+      }
+      // Parked already by someone else, the house's or another person's: a token
+      // in hand does not make it the caller's. Parked again, the pool's upsert
+      // moved the row to them, out of everyone else's list and leases, and a
+      // house bot was then theirs to take out (HB-1746). The machine owner gives
+      // and takes house bots; your own bot parked again is the same park. The
+      // Discord park's words: a token holder learns nothing new (the attach
+      // already tells them a bot is a spare in the pool).
+      // Every match in any case: the pool's upsert writes the lower-case row, which may not be the one found first.
+      const twins = deps.channel.pool.list().filter((b) => b.username.toLowerCase() === username.toLowerCase());
+      if (twins.some((b) => b.ownerId !== caller.me) && !caller.ownsMachine()) throw new TelegramParkConflict('That bot is already parked.');
+    };
     // Yours by default — a token belongs to whoever minted it. `shared: true`
     // explicitly donates it as a house bot anyone here can lease.
-    await deps.channel.pool.addToPool(username, token, ask.shared ? null : caller.me);
+    try {
+      checkPark();
+      await deps.channel.pool.addToPool(username, token, ask.shared ? null : caller.me, { checkPark });
+    } catch (err) {
+      if (err instanceof TelegramParkConflict) return refuse(409, err.message);
+      throw err;
+    }
     return answer(201, { username, availableBots: telegramSpares(caller.me) });
   };
 
@@ -158,7 +168,7 @@ export function createSpareBots(deps: SpareBotsDeps, bots: Pick<ChatBots, 'conne
       return refuse(403, `@${row.username} is a house bot, shared with everyone here: only the account that set up this machine can remove it.`);
     }
     try {
-      await deps.channel.pool.removeFromPool(row.username);
+      await deps.channel.pool.removeFromPool(row.username, { authorized: row });
     } catch (err) {
       return refuse(409, String(err instanceof Error ? err.message : err));
     }
@@ -244,7 +254,8 @@ export function createSpareBots(deps: SpareBotsDeps, bots: Pick<ChatBots, 'conne
           agentId: a.id, agentName: a.name, mine: a.ownerId === me, shared: st.pooledShared === true,
         }];
       });
-    return { kind, bots: rows.map((b) => publicDiscordBot(b, viewerOf(kind, caller))), inUse, availableBots: store.listDiscordBots(me, kind).filter((b) => !b.archivedFor).length };
+    // One kept for its archived agent's restore alone (a copy may answer on it, HB-1766): `restoreOnly`, offered to nobody.
+    return { kind, bots: rows.map((b) => ({ ...publicDiscordBot(b, viewerOf(kind, caller)), ...(restoreOnly(store, b) ? { restoreOnly: true as const } : {}) })), inUse, availableBots: store.listDiscordBots(me, kind).filter((b) => !b.archivedFor).length };
   };
   /** A parked bot of this app the caller may see: their own, the house's, or anyone's to the machine owner. */
   const parkedFor = (caller: ChangeCaller, id: string, kind: SpareKind): DiscordBotRow | undefined => {
@@ -283,29 +294,19 @@ export function createSpareBots(deps: SpareBotsDeps, bots: Pick<ChatBots, 'conne
     if (taken) return taken;
     const st = verified.settings as Record<string, unknown>;
     const ref = poolRef(kind, accountId);
-    await secrets.put(ref, conn.secretValue(body));
-    // Asked again with nothing awaited before the write: while the token was
-    // stored, an agent connected this bot (a pasted token), or another holder
-    // of it parked it. Written anyway, the row was a spare of a bot an agent
-    // wears, which that agent's detach then parked as its own owner's over it
-    // (the HB-1747 move), or the other park's row was overwritten (HB-1751).
-    // The token just stored goes, unless a row now names it (the same key is
-    // the other park's) or an agent wears the bot: its detach parks it under
-    // this key, and that park may have put it there already (HB-1751 review
-    // 2). The key is then left; the detach's put overwrites it.
-    const takenMeanwhile = takenNow();
-    if (takenMeanwhile) {
-      if (!store.findAgentUsingAccount(accountId, kind) && store.getDiscordBot(accountId)?.secretRef !== ref) await secrets.delete(ref).catch(() => {});
-      return takenMeanwhile;
-    }
     const row: DiscordBotRow = {
       applicationId: verified.accountId, botUserId: typeof st.botUserId === 'string' ? st.botUserId : undefined, botName: typeof st.botName === 'string' ? st.botName : undefined,
       secretRef: ref, ownerId: shared ? null : caller.me,
       servers: Array.isArray(st.servers) ? (st.servers as DiscordBotRow['servers']) : [], warnings: verified.warnings,
       addToServerUrl: verified.addToServerUrl, checkedAt: new Date().toISOString(), addedAt: new Date().toISOString(), kind,
     };
-    store.upsertDiscordBot(row);
-    return answer(200, { bot: publicDiscordBot(row, viewerOf(kind, caller)), ...view(kind, caller) });
+    return withSpareSecret(store.rawDb(), secrets, ref, conn.secretValue(body), commit => {
+      // A paste or another park could have connected the bot while the platform checked the credential.
+      const takenMeanwhile = takenNow();
+      if (takenMeanwhile) return takenMeanwhile;
+      commit(ref => store.upsertDiscordBot({ ...row, secretRef: ref }));
+      return answer(200, { bot: publicDiscordBot(row, viewerOf(kind, caller)), ...view(kind, caller) });
+    });
   };
   /** Ask the platform again about a parked bot (rooms it joined, warnings cleared). */
   const recheck: SpareBots['recheck'] = async (kind, id, caller) => {
@@ -335,8 +336,7 @@ export function createSpareBots(deps: SpareBotsDeps, bots: Pick<ChatBots, 'conne
     const b = parkedFor(caller, id, kind);
     if (!b) return refuse(404, 'No such parked bot.');
     if (b.ownerId === null && !caller.ownsMachine()) return refuse(403, 'A shared bot is the machine owner\'s to delete.');
-    await secrets.delete(b.secretRef).catch(() => {});
-    store.deleteDiscordBot(b.applicationId);
+    await removeParkedApp(store, secrets, b);
     return answer(200, { deleted: b.applicationId, ...view(kind, caller) });
   };
 

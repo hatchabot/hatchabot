@@ -56,6 +56,13 @@ describe('updateClass reads the class edit as it was answered', () => {
     expect(reloads).toEqual(['classes']);
   });
 
+  it('shows the missing runner and the unanswered image check beside the affected members', async () => {
+    const { c, toasts } = page({ class: LIGHT, applied: 1, skipped: ['Garden: its machine is no longer known'], imageChecks: ['Pantry: The rebuild will check again.'] });
+    await c.updateClass('c1', 'model', 'claude-opus-5-5');
+    expect(toasts[0]).toContain('Garden: its machine is no longer known');
+    expect(toasts[0]).toContain('Pantry: The rebuild will check again.');
+  });
+
   it('an edit that reached every member still says how many it applied to', async () => {
     const { c, toasts } = page({ class: LIGHT, applied: 2, needRebuild: 0, skipped: [], modelPending: [] });
     await c.updateClass('c1', 'model', 'claude-haiku-4-5');

@@ -2,8 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: archiveAgent, choiceStart, inboxNext, inboxShares, inboxTotal, markArchiving, paramYes, refreshInboxBadge,
-   restoreAgent, saveFromServer, sendAgentId, sendOpening, updateInboxBadge */
+/* offers: archiveAgent, choiceStart, forgetAgentCopies, markArchiving, paramYes, restoreAgent, saveFromServer */
 
 // ---- setup-value form (template parameters) — importer side ----------------
 // One dialog, reused by file import and inbox accept. Returns a promise:
@@ -28,7 +27,7 @@ function choiceStart(options, v) {
   if (!want) return '';
   return options.find(o => o.trim() === want) ?? options.find(o => o.trim().toLowerCase() === want.toLowerCase()) ?? options[0] ?? '';
 }
-function collectParamValues(parameters, title) {
+function collectParamValues(parameters, title, signal) {
   if (paramFormResolve) {
     toast('Finish or cancel the setup already open, then start this import or copy again.', 9000);
     return Promise.resolve(null);
@@ -74,7 +73,9 @@ function collectParamValues(parameters, title) {
     return html`<label>${p.label || p.key}${star}</label>${help}${input}`;
   })}`;
   return new Promise((resolve) => {
-    paramFormResolve = resolve;
+    const cancel = () => cancelParamForm();
+    signal?.addEventListener('abort', cancel, { once: true });
+    paramFormResolve = values => { signal?.removeEventListener('abort', cancel); resolve(values); };
     $('paramFormDlg').showModal();
   });
 }
@@ -159,18 +160,24 @@ async function peekImportTemplate(file, cap = IMPORT_PEEK_BYTES) {
 // Import = open any .hatchabot file. The server sniffs it: a full backup is
 // restored as the SAME agent (its bot and members ride along); a shared
 // template stands up a FRESH agent that you give your own bot.
+let importLifetime = new AbortController();
 async function importAgentFile(file) {
   if (!file) return;
+  const session = openingRequest(importLifetime.signal);
   try {
+    await bindAccountWrite('/v1/agents/import', session);
+    if (!session.ok()) return;
+    const { signal } = session;
     // Peek inside first: a template that declares setup fields gets its form
     // BEFORE upload. Any peek failure (full backup, not gzip, old browser) is
     // fine — upload as-is and the server's own validation speaks.
     let body = file, type = 'application/octet-stream';
     let tpl = null;
     try { tpl = await peekImportTemplate(file); } catch { /* not a peekable template — the server sorts it out */ }
+    if (!session.ok()) return;
     if (['hatchabot-template', 'agentclaw-template'].includes(tpl?.format) && tpl.parameters?.length) {
-      const values = await collectParamValues(tpl.parameters, tpl.name || file.name);
-      if (values === null) return; // cancelled — don't upload
+      const values = await collectParamValues(tpl.parameters, tpl.name || file.name, signal);
+      if (values === null || !session.ok()) return; // cancelled — don't upload
       // The answers go ahead of the file in the body, so any number fits.
       body = new Blob([JSON.stringify({ values }) + '\n', file]);
       type = IMPORT_WITH_VALUES;
@@ -183,18 +190,24 @@ async function importAgentFile(file) {
       const res = await sfFetch(`/v1/agents/import${qs ? '?' + qs : ''}`, {
         method: 'POST',
         headers: { 'content-type': type },
-        body,
-      });
+        body, signal,
+      }, session);
       return [res, await res.json().catch(() => ({}))];
     };
     let [res, data] = await send('');
+    if (!session.ok()) return;
     if (res.status === 409 && data.code === 'image_decision') {
-      const choice = await imageDecision(data);
-      if (!choice) return;
+      const choice = await imageDecision(data, session, signal);
+      if (!choice || !session.ok()) return;
       if (choice === 'build') toast(`Building ${data.image}… this takes a few minutes`, 20000);
       [res, data] = await send(`image=${choice}`);
+      if (!session.ok()) return;
     }
     if (!res.ok) throw new Error(data.error || data.message || 'Import failed');
+    // Variables a full copy carried that it was taken in without (HB-1727), named in its answer (HB-1729).
+    const envLeft = (data.envNotImported || []).length
+      ? ` Its variables ${data.envNotImported.join(', ')} were left out: each has a line break, under a name the docker client that builds the agent would take as its own setting. Add them again under Advanced → Extra credentials, on one line or under another name.`
+      : '';
     if (data.kind === 'template') {
       const needs = [];
       for (const d of (data.needs?.dataSources ?? [])) needs.push(`${d.kind} “${d.mountName}”`);
@@ -204,35 +217,40 @@ async function importAgentFile(file) {
     } else if (data.operation?.id) {
       // A full copy goes on on the server (202, v2.156.0): its tile shows each step, a toast the end.
       v2FollowOp(data.operation);
-      toast(`Importing “${data.agent?.name || file.name}” — its tile shows each step; this page can close.`, 8000);
+      toast(`Importing “${data.agent?.name || file.name}” — its tile shows each step; this page can close.${envLeft}`, envLeft ? 45000 : 8000);
     } else {
-      toast(`${data.name} restored — booting`);
+      toast(`${data.name} restored — booting${envLeft && `.${envLeft}`}`, envLeft ? 45000 : undefined);
     }
     await refresh(true);
-  } catch (e) { toast(e.message, 30000); }
-  finally { $('importFile').value = ''; }
+  } catch (e) { if (session.ok()) toast(e.message, 30000); }
+  finally { if (session.ok()) $('importFile').value = ''; }
 }
 
 // A file pinned to an image this machine lacks: show what building it would
 // run, BEFORE anyone agrees to it. 'build' | 'drop' | null (cancelled).
-async function imageDecision(d) {
+async function imageDecision(d, session, signal) {
   const r = d.recipe;
   const what = r ? `\n\nFROM ${r.base}${r.packages?.length ? `\napt packages: ${r.packages.join(' ')}` : ''}${r.lines ? `\n${r.lines}` : ''}` : '';
-  if (d.mayBuild && await askConfirm(`${d.error}${what}\n\nBuild this image here? These lines run as root while it builds (a few minutes).`)) return 'build';
-  return await askConfirm(`Run it on the default image instead? Whatever the pinned image adds will be missing.${d.mayBuild ? '' : what}`) ? 'drop' : null;
+  if (d.mayBuild && await askConfirm(`${d.error}${what}\n\nBuild this image here? These lines run as root while it builds (a few minutes).`, { signal })) return 'build';
+  if (!session.ok()) return null;
+  return await askConfirm(`Run it on the default image instead? Whatever the pinned image adds will be missing.${d.mayBuild ? '' : what}`, { signal }) ? 'drop' : null;
 }
 
 // Share = a trained copy for someone else. It downloads a file (you send it);
 // the recipient's Import stands up a fresh agent with its own bot.
-let sendAgentId = null, sendOpening = null;
+let sendOpening = null;
 /** A copy is checked and sent for this opening and signed-in person only. */
 function sendCurrent(opening) {
   return !!opening && opening === sendOpening && $('sendAgentDlg').open && opening.epoch.ok() && opening.person === pagePerson
     && !pagePersonAway && !pageSignedOut && !!v2Find(opening.id) && v2Mine(v2Find(opening.id));
 }
+function endSendOpening() {
+  sendOpening?.lifetime.abort();
+  sendOpening = null;
+}
 function openSendAgent(id, name) {
-  sendAgentId = id;
-  const opening = sendOpening = { id, epoch: latest.now('sharing'), person: pagePerson };
+  endSendOpening();
+  const opening = sendOpening = { id, lifetime: new AbortController(), epoch: latest.now('sharing'), person: pagePerson };
   $('sendBtn').disabled = false;
   $('sendAgentName').textContent = name;
   $('sendToEmail').value = ''; $('sendMessage').value = ''; $('sendErr').textContent = '';
@@ -265,14 +283,14 @@ async function doSendAgent() {
   if (!toEmail) { $('sendErr').textContent = 'Enter a recipient email.'; return; }
   await withBusy($('sendBtn'), async () => {
     try {
-      await api(`/v1/agents/${opening.id}/send`, { method: 'POST', body: { toEmail, message: $('sendMessage').value.trim() || undefined } });
+      await api(`/v1/agents/${opening.id}/send`, { method: 'POST', body: { toEmail, message: $('sendMessage').value.trim() || undefined }, retrySignal: opening.lifetime.signal });
       if (!sendCurrent(opening)) return;
       $('sendAgentDlg').close();
       toast(`Sent to ${toEmail} — it's in their inbox.`);
     } catch (e) { if (sendCurrent(opening)) $('sendErr').textContent = e.message; }
   }, { current: () => sendCurrent(opening) });
 }
-$('sendAgentDlg').addEventListener('close', () => { if (!$('sendAgentDlg').open) sendOpening = null; });
+$('sendAgentDlg').addEventListener('close', () => { if (!$('sendAgentDlg').open) endSendOpening(); });
 
 // ---- inbox: agents others sent me ------------------------------------------
 async function openInbox() { $('inboxDlg').showModal(); loadInbox(); }
@@ -282,6 +300,16 @@ let inboxShares = []; // last-loaded shares — acceptShare needs their .paramet
  * it), and how many wait in all, as the last page read said.
  */
 let inboxNext = null, inboxTotal = 0;
+function forgetAgentCopies() {
+  importLifetime.abort(); importLifetime = new AbortController();
+  $('importFile').value = '';
+  if (paramFormResolve) cancelParamForm();
+  endSendOpening();
+  inboxShares = []; inboxNext = null; inboxTotal = 0; updateInboxBadge(0);
+  for (const id of ['sendScan', 'accountEmails', 'inboxBody']) $(id).textContent = '';
+  for (const id of ['sendToEmail', 'sendMessage']) $(id).value = '';
+  for (const dlg of [$('sendAgentDlg'), $('inboxDlg')]) if (dlg.open) dlg.close();
+}
 function inboxSession() {
   const epoch = latest.now('sharing'), person = pagePerson;
   return () => epoch.ok() && person === pagePerson && !pagePersonAway && !pageSignedOut;
@@ -349,7 +377,7 @@ async function acceptShare(id, name) {
   const current = inboxSession();
   if (!current()) return;
   const cn = await askText(`Import "${name}" as — name it (it becomes a fresh agent you own, with a spare bot from your pool if there is one):`, { value: name });
-  if (cn === null) return;
+  if (cn === null || !current()) return;
   const body = { name: cn };
   // Templates with setup fields ask for their values before the accept.
   const share = inboxShares.find(s => s.id === id);
@@ -362,7 +390,7 @@ async function acceptShare(id, name) {
     const r = await api(`/v1/inbox/${id}/accept`, { method: 'POST', body });
     if (!current()) return;
     toast(`Imported as "${r.name}" — it takes a spare bot from your pool; with none free it starts in the web app and you attach one later.`, 30000);
-    await loadInbox(inboxShares.length); await refresh(true);
+    await loadInbox(inboxShares.length); if (current()) await refresh(true);
   } catch (e) { if (current()) toast(e.message, 20000); }
 }
 async function dismissShare(id) {
@@ -382,12 +410,13 @@ async function refreshInboxBadge() {
 }
 
 async function shareTemplate(id, name) {
+  const signal = sheetSession?.id === id ? sheetSession.lifetime.signal : undefined;
   // Only MEMORY.md travels: its daily notes (memory/) never do (2026-09-30).
   const pick = await askChoice(`Share a copy${name ? ` of ${name}` : ''}`,
     'Its instructions and scheduled tasks, without its bot, members or conversations.\n\nMEMORY.md (its summary notes) may contain personal facts.',
-    [['memory', 'Also MEMORY.md'], ['plain', 'Instructions and tasks only']]);
-  if (!pick) return;
-  return saveFromServer(`/v1/agents/${id}/export${pick === 'memory' ? '' : '?excludeMemory=1'}`, 'agent-template.json', personalCheck);
+    [['memory', 'Also MEMORY.md'], ['plain', 'Instructions and tasks only']], signal);
+  if (!pick || signal?.aborted) return;
+  return saveFromServer(`/v1/agents/${id}/export${pick === 'memory' ? '' : '?excludeMemory=1'}`, 'agent-template.json', personalCheck, signal);
 }
 
 // What a shared copy mentions about real people, as the server found it
@@ -419,7 +448,7 @@ function editedNote(p) {
     'putting {{field}} back wherever a copy should give its own answer.';
 }
 /** Ask before saving a copy that mentions people, or leaves out edits. False = don't save. */
-async function personalCheck(res) {
+async function personalCheck(res, signal) {
   let p = null;
   try { p = JSON.parse(decodeURIComponent(res.headers.get('x-hatchabot-personal') || '')); } catch { p = null; }
   const what = personalSummary(p), edits = editedNote(p);
@@ -428,7 +457,7 @@ async function personalCheck(res) {
     what ? `This copy mentions ${what} — read it before you send it.\n\n` +
       `Where (fix them in its Personality or Files, then share again):\n• ${personalWhere(p).join('\n• ')}` : '',
     edits,
-  ].filter(Boolean).join('\n\n') + "\n\nOK — save the file anyway. Cancel — don't save it.");
+  ].filter(Boolean).join('\n\n') + "\n\nOK — save the file anyway. Cancel — don't save it.", { signal });
 }
 
 /**
@@ -436,38 +465,50 @@ async function personalCheck(res) {
  * not exportable) is then a message, not a page of raw JSON in place of the app.
  * `check(res)` may still refuse once the answer is in (false = don't save).
  */
-async function saveFromServer(url, fallbackName, check) {
+async function saveFromServer(url, fallbackName, check, signal) {
   try {
-    const res = await sfFetch(url);
-    if (!res.ok) { const j = await res.json().catch(() => ({})); toast(j.error || `The download failed (${res.status}).`, 10000); return; }
-    if (check && !await check(res)) { toast('Not saved.'); return; }
+    const res = await sfFetch(url, { signal });
+    signal?.throwIfAborted();
+    if (!res.ok) { const j = await res.json().catch(() => ({})); signal?.throwIfAborted(); toast(j.error || `The download failed (${res.status}).`, 10000); return; }
+    if (check && !await check(res, signal)) { if (!signal?.aborted) toast('Not saved.'); return; }
+    signal?.throwIfAborted();
     const blob = await res.blob();
+    signal?.throwIfAborted();
     const file = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '')?.[1] || fallbackName;
     const href = URL.createObjectURL(blob);
     const link = Object.assign(document.createElement('a'), { href, download: file });
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(href), 30000);
     toast(`Saved ${file}.`);
-  } catch (e) { toast(e.message, 8000); }
+  } catch (e) { if (!signal?.aborted) toast(e.message, 8000); }
 }
 
 async function downloadAgent(id, name) {
-  if (!await askConfirm(`Download "${name}"?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt's a complete private copy — it includes the agent's bot token and members, so treat the file like a password (don't share it). The agent is STOPPED here afterwards, so the copy you Restore elsewhere is the only one talking to Telegram.`)) return;
-  // Fetched, not navigated to: a refusal (busy, not exportable) is a message,
-  // not a page of raw JSON in place of the app.
-  toast('Preparing the copy…', 20000);
-  try {
-    const res = await sfFetch(`/v1/agents/${id}/backup`);
-    if (!res.ok) { const j = await res.json().catch(() => ({})); toast(j.error || `The download failed (${res.status}).`, 10000); return; }
-    const blob = await res.blob();
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
+  let requested = false;
+  await session.run('backup', async signal => {
+    requested = true;
+    toast('Preparing the copy…', 20000);
+    const res = await sfFetch(`/v1/agents/${id}/backup`, { signal });
+    signal.throwIfAborted();
+    if (!res.ok) {
+      const reason = await res.json().catch(() => ({}));
+      throw new Error(reason.error || `The download failed (${res.status}).`);
+    }
+    return { res, blob: await res.blob() };
+  }, ({ res, blob }) => {
     const file = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '')?.[1] || 'agent.hatchabot';
     const url = URL.createObjectURL(blob);
     const link = Object.assign(document.createElement('a'), { href: url, download: file });
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
     toast(`Saved ${file}. "${name}" is stopped here now — keep it stopped once it runs elsewhere.`, 8000);
-  } catch (e) { toast(e.message, 8000); }
-  finally { setTimeout(() => refresh(false), 500); }
+  }, {
+    question: signal => askConfirm(`Download "${name}"?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt's a complete private copy — it includes the agent's bot token and members, so treat the file like a password (don't share it). The agent is STOPPED here afterwards, so the copy you Restore elsewhere is the only one talking to Telegram.`, { signal }),
+    failed: e => toast(e.message, 8000),
+  });
+  if (requested) setTimeout(() => refresh(false), 500);
 }
 
 // Clone = a faithful local copy (MEMORY.md, its daily notes and USER.md — you own both), with its own
@@ -533,10 +574,11 @@ function archiveBotWords(a, state) {
   if (!a?.botUsername) return '';
   const restore = 'When you restore it, it gets a DIFFERENT bot with a new link to send to members; the current link stops working.';
   // Held while Hatchabot's Docker had none of this machine's agents (HB-1733): the server leaves its bot out of the pool.
-  if (a.dockerHold) return `Its container may still run on the other Docker, so its Telegram bot @${a.botUsername} is NOT put back in the pool: that container may still answer on it. Stop it there first (docker --context <it> stop <its container>). ${restore}`;
+  // Not once "Rebuild here, empty" was chosen: the server parks its bot then (HB-1741).
+  if (v2DockerHeld(a)) return `Its container may still run on the other Docker, so its Telegram bot @${a.botUsername} is NOT put back in the pool: that container may still answer on it. Stop it there first (docker --context <it> stop <its container>). ${restore}`;
   return archiveBotLeftToCopy(a, state)
     ? `A copy of it was downloaded, so its Telegram bot @${a.botUsername} is NOT put back in the pool: it is left to the copy, which may be talking on it. ${restore}`
-    : `Its Telegram bot goes back in the pool for another agent to use, and members are told in the chat. ${restore}`;
+    : `Its Telegram bot goes back in the pool for another agent to use, and members are told in the chat.${v2EmptyHereStop(a)} ${restore}`;
 }
 function archiveAgent(id, name, state) {
   archivePending = { id, name };
@@ -568,7 +610,7 @@ async function confirmArchive() {
     : b.outcome === 'left-to-other-docker' ? ` — bot @${b.username} was not put back in the pool: its container may still answer on it from the other Docker; stop it there (docker --context <it> stop <its container>) before giving the bot to another agent`
     : b.outcome === 'not-parked' ? ` — its bot @${b.username} could not be put back in the pool; to use it again, paste its token into an agent` : ' — its bot is back in the pool';
   // What the server says happened to the bot (HB-0476); a server too old to say: what should have.
-  const predicted = !was?.botUsername ? '' : botLeft({ username: was.botUsername, outcome: was.dockerHold ? 'left-to-other-docker' : archiveBotLeftToCopy(was, was.state) ? 'left-to-copy' : 'pool' });
+  const predicted = !was?.botUsername ? '' : botLeft({ username: was.botUsername, outcome: v2DockerHeld(was) ? 'left-to-other-docker' : archiveBotLeftToCopy(was, was.state) ? 'left-to-copy' : 'pool' });
   const checkpoint = $('archiveCheckpointRow').style.display !== 'none' && $('archiveCheckpoint').checked;
   // Closed at once: the tile carries the progress from here.
   archivePending = null;
@@ -584,7 +626,7 @@ async function confirmArchive() {
     // the next click can't land on the Restore that replaces Chat there
     // (2026-10-07: an agent was restored 12 minutes after being archived that way).
     if (consoleTabs.some(t => t.id === id)) closeConsoleTab(id);
-    if (v2AgentId === id) v2Close();
+    closeSheetFor(id);
     const botDone = r && 'botReturn' in r ? botLeft(r.botReturn) : predicted;
     if (r.checkpointWarning) toast(`"${name}" archived${botDone}. ⚠ ${r.checkpointWarning}`, 12000);
     else toast(`"${name}" archived${botDone}.`, botDone ? (r?.botReturn?.outcome === 'not-parked' ? 12000 : 8000) : undefined);
@@ -789,7 +831,11 @@ async function resolveProposal(pid, action, push) {
     const r = await api(`/v1/agents/${forId}/proposals/${encodeURIComponent(pid)}/resolve`, { method: 'POST', body: { action, push } });
     toast(action === 'dismiss' ? 'Dismissed.' : `Merged into the master's AGENTS.md${push ? ` — pushed to ${r.pushed} child(ren)` : ''}.`, 8000);
     await loadMasterProposals();
-  } catch (e) { toast(e.message, 10000); }
+  } catch (e) {
+    toast(e.message, 10000);
+    // A merge or a dismissal elsewhere took it first (409), or it is gone (404): the list shows what is waiting now (HB-1719).
+    if (e?.status === 409 || e?.status === 404) await loadMasterProposals();
+  }
 }
 
 async function pushDefinition(id, masterName) {
@@ -806,3 +852,14 @@ async function pushDefinition(id, masterName) {
     toast(`Pushed to ${r.pushed}/${r.results.length} children${bad.length ? ` — skipped: ${bad.map(b => `${b.name} (${b.error})`).join(', ')}` : ''}.`, 10000);
   } catch (e) { toast(e.message, 10000); }
 }
+
+registerPageHooks('templates', {
+  refreshStarted() { void refreshInboxBadge(); },
+});
+
+registerActions({
+  acceptShare, archiveAgent, cancelParamForm, cloneAgent, confirmArchive, createFromScratch, deriveChild,
+  dismissShare, distillToMaster, doSendAgent, downloadAgent, importAgentFile, loadInbox, loadInspectFile,
+  openGallery, openInbox, openInspect, openProposals, openSendAgent, pushDefinition, resolveProposal,
+  restoreAgent, shareTemplate, showInspTab, showMoreInbox, submitParamForm,
+});

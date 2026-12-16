@@ -75,6 +75,13 @@
     },
     // Budgets (budgets.ts): a paused agent, an 80% line, the Usage tab's row and Settings → Budgets (made-up figures).
     budgets: async () => {
+      scenarioReply('PUT /v1/budgets/machine', ({ usd, atLimit = 'warn' }) => ({
+        spent: 240, lastMonth: 310, ...(usd === null ? {} : { budget: { scope: 'machine', usd, atLimit, month, spent: 240,
+          pct: Math.round(24000 / usd), level: 240 >= usd ? 100 : 240 >= usd * 0.8 ? 80 : 0, resetsOn: 'next 1st' } }),
+        message: 'Machine budget saved.',
+      }));
+      budgetReply('a4');
+      spendAlertReply('a4');
       const month = new Date().toISOString().slice(0, 7);
       try {
         await withAgents((a) => a.name === 'Stock Watcher' ? { ...a, state: 'STOPPED', budget: { scope: a.id, usd: 20, atLimit: 'pause', month, spent: 23.5, pct: 118, level: 100, resetsOn: 'next 1st', paused: { at: new Date().toISOString() }, line: 'Paused: it used its $20 budget for this month ($23.50). It starts again on the 1st — or raise the budget, or start it now' } }
@@ -254,12 +261,14 @@
       const before = moved();
       try {
         await withAgents((a) => a.id === 'a1' ? { ...a, budgetSwitch: { to: 'anthropic/claude-haiku-4-5', own: 'claude-opus-4-8', scope: 'agent' } } : undefined);
+        openV2Agent('a1', 'advanced');
         await downloadAgent('a1', 'Homework Helper');
         ok('the download asks, saying so: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes('\n\n' + NOTE + '\n\n'));
         await rehostAgent('a1', 'Homework Helper');
         ok('the move asks, saying so: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes('\n\n' + NOTE + '\n\n'));
         eq('answering no moves nothing and downloads nothing', moved(), before);
         await withAgents((a) => a.id === 'a1' ? { ...a, budgetSwitch: { to: 'claude-haiku-4-5', own: 'claude-sonnet-5', scope: 'machine' } } : undefined);
+        openV2Agent('a1', 'advanced');
         await downloadAgent('a1', 'Homework Helper');
         ok("the machine's budget is named as this Hatchabot's", window.__confirms.at(-1).includes("This Hatchabot's budget had switched it to claude-haiku-4-5; on the other machine it runs on your own model (claude-sonnet-5) if the AI source there offers it, else its default, until you set a budget on that machine."));
         // No model of its own: the copy runs the default of its source there, which is not named.
@@ -267,12 +276,14 @@
         await rehostAgent('a1', 'Homework Helper');
         ok('no model of its own: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes("Its budget had switched it to claude-haiku-4-5; on the other machine it runs on the default model of its AI source there until you set a budget on that machine."));
         await withAgents((a) => a.id === 'a1' ? { ...a, budgetSwitch: undefined } : undefined);
+        openV2Agent('a1', 'advanced');
         await downloadAgent('a1', 'Homework Helper');
         ok('none without a switch', !window.__confirms.at(-1).includes('had switched it'));
       } finally { window.__confirmAnswer = true; window.__promptAnswer = null; delete window.__override['/v1/peers']; await agentsCleanup(); }
     },
     // Its own browser (docs/browser.md): off by default, switched on from Advanced, which rebuilds it.
     agentBrowserSwitch: async () => {
+      patchReply('a1');
       const a1 = agents.find((a) => a.id === 'a1');
       const was = a1.browser;
       window.__override['/v1/agents/a1/browser'] = { on: false, running: false };
@@ -303,6 +314,7 @@
     },
     // Adopting without Telegram (2.149): the console is how it is talked to. Made-up workspace.
     adoptWithoutTelegram: async () => {
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       window.__answer = window.__answer || {};
       const WS = '/home/tester/.openclaw/workspace-garden-helper';
       window.__override['/v1/openclaw/agents'] = { agents: [{ id: 'garden', name: 'Garden Helper', workspace: WS, bot: null }] };
@@ -340,6 +352,7 @@
     // HB-1475: an adopt into an agent that is not running (or busy just then) puts its scheduled tasks off until it
     // runs, and its answer says how many (crons.deferred): the toast and the batch row said nothing of them.
     adoptSaysTasksPutOff: async () => {
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       window.__answer = window.__answer || {};
       const WS = '/home/tester/.openclaw/workspace-garden-helper';
       window.__override['/v1/openclaw/agents'] = { agents: [{ id: 'garden', name: 'Garden Helper', workspace: WS, bot: null }] };
@@ -395,6 +408,7 @@
     // they were, and its answer says how many (crons.changed): the toast and the batch row say so. The answer's
     // carried counts those too; they are said apart, not as carried as well (review).
     adoptSaysTasksChanged: async () => {
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       window.__answer = window.__answer || {};
       const WS = '/home/tester/.openclaw/workspace-garden-helper';
       window.__override['/v1/openclaw/agents'] = { agents: [{ id: 'garden', name: 'Garden Helper', workspace: WS, bot: null }] };
@@ -666,6 +680,7 @@
     // and an agent still setting up then is left to finish, not removed
     // (eighth review). Made-up workspace and bot.
     adoptWaitsForSlowSetup: async () => {
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       window.__answer = window.__answer || {};
       const WS = '/home/tester/.openclaw/workspace-porch-helper';
       const bot = { accountId: 'made_up_porch_bot', sourceAgentId: 'porch', enabledInSource: false, polling: 'idle', allowFrom: [] };
@@ -763,6 +778,7 @@
     // Adopt hands the bot over again when Telegram did not answer (502–504),
     // with the same body, as the CLI does (ninth review). Made-up workspace and bot.
     adoptRetriesWhenTelegramDoesNotAnswer: async () => {
+      scenarioReply('POST /v1/workspaces/scan-paths', { candidates: [] });
       window.__answer = window.__answer || {};
       const WS = '/home/tester/.openclaw/workspace-shed-helper';
       const bot = { accountId: 'made_up_shed_bot', sourceAgentId: 'shed', enabledInSource: false, polling: 'idle', allowFrom: [] };
@@ -855,6 +871,7 @@
     },
     // A runner's own memory search (2.147) and an old image on it (Settings → Hosts). Made-up machines.
     runnerMemorySearch: async () => {
+      scenarioReply('POST /v1/embedder/start', { embedder: 'running', door: 'running', enabled: true, modelPresent: true });
       window.__override['/v1/hosts'] = [{ id: 'h1', name: 'This machine', kind: 'local', agentCount: 12 },
         { id: 'r1', name: 'Laptop runner', kind: 'cloud', settings: { dockerHost: 'ssh://laptop.example.org' }, agentCount: 1 }];
       window.__override['/v1/embedder'] = { embedder: 'absent', door: 'absent', enabled: false, modelPresent: true };
@@ -968,7 +985,7 @@
       try {
         openV2Icon('a1');
         window.__answer = { 'POST /v1/agents/a1/icons/suggest': [{ body: { ideas: [{ icon: '🌿', color: '#779977' }], via: 'ai' } }] };
-        h.once(/^\/v1\/agents\/a1\/icons\/suggest$/, 'POST');
+        h.once('/v1/agents/a1/icons/suggest', 'POST');
         old = v2IconAskIdeas($('v2IconAutoBtn')); await until(() => h.held.length === 1);
         v2IconDlg.close(); openV2Icon('a1');
         ok('a reopened picker can request its own ideas', !$('v2IconAutoBtn').disabled);
@@ -979,6 +996,7 @@
       } finally { await h.free(); await old; window.__answer = {}; if (v2IconDlg.open) v2IconDlg.close(); }
     },
     iconIdeas: async () => {
+      patchReply('a1');
       const ideaBtns = () => [...document.querySelectorAll('#v2IconIdeas [data-emoji]')];
       const askStart = calls('POST', /^\/v1\/agents\/a1\/icons\/suggest$/).length;
       const asks = () => calls('POST', /^\/v1\/agents\/a1\/icons\/suggest$/).slice(askStart);
@@ -1120,12 +1138,12 @@
     // Audit 2026-10-23, B20: the attach picker is emptied before the accounts are read, so a failed
     // read cannot leave the previous agent's accounts selectable.
     attachPickerNotStale: async () => {
-      const was = editAgentId;
       try {
+        openV2Agent('a1', 'knowledge');
         const pick = document.getElementById('connAttachPick');
         pick.innerHTML = '<option value="old">someone@example.org</option>';
         document.getElementById('connAttachBtn').disabled = false;
-        editAgentId = 'a1';
+        openV2Agent('a1', 'knowledge');
         window.__answer = window.__answer || {};
         window.__answer['GET /v1/connections'] = [{ status: 500, body: { error: 'Something failed.' } }];
         await renderConnections();
@@ -1133,7 +1151,7 @@
         ok('the old list is gone', !pick.textContent.includes('someone@example.org') && pick.value === '');
         ok('Attach is off', document.getElementById('connAttachBtn').disabled);
       } finally {
-        editAgentId = was;
+        v2Close();
         if (window.__answer) delete window.__answer['GET /v1/connections'];
       }
     },
@@ -1169,6 +1187,9 @@
       }
     },
     appFromRepo: async () => {
+      scenarioReply('DELETE /v1/agents/newapp2', { id: 'newapp2', name: 'Demo App', state: 'DELETED' });
+      scenarioReply('POST /v1/agents/newapp2/connections/attach', { attached: true, live: false });
+      scenarioReply('POST /v1/agents/newapp1/connections/attach', { attached: true, live: false });
       const MAN = { app: 'demoapp', name: 'Demo App', description: 'A made-up app.', model: 'claude-haiku-4-5', chat: 'Run the demo commands.',
         tasks: [{ name: 'tick', every: '1m', command: ['python3', '-m', 'demo', 'tick'] }], test: ['python3', '-m', 'unittest'],
         config: { fields: [] }, connections: [{ kind: 'google', purpose: 'its mailbox', field: 'mailbox' }] };
@@ -1326,6 +1347,7 @@
     // A removed account whose access Google has not confirmed ended is listed under the
     // connections, and one Hatchabot gave up on says to remove it by hand until marked done (HB-1336).
     connectionsStillEnding: async () => {
+      scenarioReply('DELETE /v1/connections/ending/e1bb1bb1bb1bb1bb', { dismissed: true });
       const pending = { id: 'e0aa0aa0aa0aa0aa', email: 'old@example.org', since: '2026-11-20T08:00:00Z', tries: 3, lastTriedAt: '2026-11-20T08:20:00Z', lastAnswer: 'Google did not revoke it: Google answered 503', givenUpAt: null };
       const given = { id: 'e1bb1bb1bb1bb1bb', email: 'gone@example.org', since: '2026-11-01T08:00:00Z', tries: 144, lastTriedAt: '2026-11-09T08:00:00Z', lastAnswer: 'Google did not revoke it: no answer from Google: connect ETIMEDOUT', givenUpAt: '2026-11-09T08:00:00Z' };
       try {
@@ -1376,10 +1398,9 @@
     // An agent's Disconnect goes to the server, which detaches a platform account (it used to
     // pick the raw remove when /v1/connections failed, and the next rebuild imported it again).
     disconnectGoogleAccount: async () => {
-      const prev = editAgentId;
       const key = 'DELETE /v1/agents/a1/connections/mara%40example.org';
       try {
-        editAgentId = 'a1';
+        openV2Agent('a1', 'knowledge');
         window.__override['/v1/agents/a1/connections'] = { accounts: [] };
         window.__answer = window.__answer || {};
         window.__answer[key] = [{ status: 200, body: { removed: false, detached: true } }];
@@ -1390,18 +1411,17 @@
         eq('one request: the server decides', sent, [key]);
         ok('a deferred removal is said: ' + document.getElementById('toastBox').textContent, document.getElementById('toastBox').textContent.includes('retried at its next start'));
       } finally {
-        editAgentId = prev;
+        v2Close();
         if (window.__answer) delete window.__answer[key];
         delete window.__override['/v1/agents/a1/connections'];
       }
     },
     // Removing a repo source says to delete its deploy key on the repo's host too, and when the key is still on the agent.
     removeRepoSource: async () => {
-      const prev = editAgentId, prevData = editData;
       const key = 'DELETE /v1/agents/a1/data-sources/ds1';
       try {
-        editAgentId = 'a1';
-        editData = [{ id: 'ds1', kind: 'git', mountName: 'recipes', access: 'ro', repoUrl: 'git@example.org:example-owner/recipes.git' }];
+        openV2Agent('a1', 'knowledge');
+        sheetSession.editData = [{ id: 'ds1', kind: 'git', mountName: 'recipes', access: 'ro', repoUrl: 'git@example.org:example-owner/recipes.git' }];
         window.__answer = window.__answer || {};
         const gone = { repo: 'git@example.org:example-owner/recipes.git', scrubbed: false };
         window.__answer[key] = [{ status: 200, body: { dataSources: [], removedRepo: gone, removedKey: gone } }];
@@ -1414,7 +1434,7 @@
         ok('it says to delete the key on the host: ' + said, said.includes('Deploy keys'));
         ok('and that taking it off the agent is retried', said.includes('at its next start'));
         // A public repo: no key to mention, and it went at once.
-        editData = [{ id: 'ds1', kind: 'git', mountName: 'recipes', access: 'ro', repoUrl: 'https://example.org/example-owner/recipes.git' }];
+        sheetSession.editData = [{ id: 'ds1', kind: 'git', mountName: 'recipes', access: 'ro', repoUrl: 'https://example.org/example-owner/recipes.git' }];
         window.__answer[key] = [{ status: 200, body: { dataSources: [], removedRepo: { repo: 'https://example.org/example-owner/recipes.git', scrubbed: true } } }];
         const asked2 = window.__confirms.length;
         await removeDataSource('ds1');
@@ -1422,14 +1442,15 @@
         ok('a public repo: the copy goes, no deploy key named: ' + q2, q2.includes('is deleted') && !q2.includes('deploy key'));
         const said2 = document.getElementById('toastBox').textContent;
         // No sheet open here, so the agent is named (agentPrefix).
-        ok('and no rebuild asked for: ' + said2, said2.startsWith('Homework Helper: Removed, with its copy') && !said2.includes('Rebuild'));
+        ok('and no rebuild asked for: ' + said2, said2.startsWith('Removed, with its copy') && !said2.includes('Rebuild'));
       } finally {
-        editAgentId = prev; editData = prevData;
+        v2Close();
         if (window.__answer) delete window.__answer[key];
       }
     },
     // A manifest field marked secret (an app password) was a plain text box (2026-10-10).
     appSecretField: async () => {
+      demoAppInstall();
       const MAN = { app: 'demoapp', name: 'Demo App', tasks: [], config: { fields: [] }, connections: [] };
       const inspect = () => [{ status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest: MAN, connections: [],
         ask: [{ key: 'mailbox', type: 'email', required: true }, { key: 'app_password', label: 'the mailbox app password', required: true, secret: true, default: 'made-up-default' }] } }];

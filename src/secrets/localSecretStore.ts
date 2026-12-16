@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { envSettings } from '../config/envCatalog.js';
-import { SecretNotFoundError, type SecretStore } from './secretStore.js';
+import { ChatCredentialError, SecretNotFoundError, type SecretStore } from './secretStore.js';
 
 const ALGO = 'aes-256-gcm';
 
@@ -56,6 +56,22 @@ export class LocalSecretStore implements SecretStore {
     this.putSync(ref, value);
   }
 
+  putWithRow(db: Database.Database, ref: string, value: string, save: () => void): void {
+    if (db !== this.db || !db.inTransaction) throw new Error('The credential needs its row transaction.');
+    this.putSync(ref, value);
+    save();
+  }
+
+  deleteOn(db: Database.Database, ref: string): void {
+    if (db !== this.db) throw new Error('The credential must share its row database connection.');
+    db.prepare('DELETE FROM secrets WHERE ref = ?').run(ref);
+  }
+
+  /** The synchronous writer is atomic with a row only on this connection. */
+  writerOn(db: Database.Database): ((ref: string, value: string) => void) | undefined {
+    return db === this.db ? this.putSync.bind(this) : undefined;
+  }
+
   /** Include a local credential in a transaction on the shared SQLite connection. */
   putSync(ref: string, value: string): void {
     const iv = randomBytes(12);
@@ -71,7 +87,7 @@ export class LocalSecretStore implements SecretStore {
       .run(ref, iv, tag, ciphertext);
   }
 
-  async get(ref: string): Promise<string> {
+  private read(ref: string): string {
     const row = this.db.prepare(`SELECT iv, tag, ciphertext FROM secrets WHERE ref = ?`).get(ref) as
       | { iv: Buffer; tag: Buffer; ciphertext: Buffer }
       | undefined;
@@ -79,6 +95,22 @@ export class LocalSecretStore implements SecretStore {
     const decipher = createDecipheriv(ALGO, this.#key, row.iv, { authTagLength: 16 });
     decipher.setAuthTag(row.tag);
     return Buffer.concat([decipher.update(row.ciphertext), decipher.final()]).toString('utf8');
+  }
+
+  async get(ref: string): Promise<string> {
+    try { return this.read(ref); }
+    catch (error) {
+      if (error instanceof SecretNotFoundError) throw error;
+      throw new ChatCredentialError('CHAT_READ_FAILED', 'Could not read a stored credential.');
+    }
+  }
+
+  async deleteIfValue(ref: string, expected: string): Promise<void> {
+    this.db.transaction(() => {
+      try {
+        if (this.read(ref) === expected) this.db.prepare('DELETE FROM secrets WHERE ref = ?').run(ref);
+      } catch (error) { if (!(error instanceof SecretNotFoundError)) throw error; }
+    }).immediate();
   }
 
   async delete(ref: string): Promise<void> {

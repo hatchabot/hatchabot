@@ -20,10 +20,12 @@ const TRANSITIONS: Record<AgentState, readonly AgentState[]> = {
   STOPPED: ['RUNNING', 'ARCHIVED', 'REBUILDING', 'DELETING', 'FAILED'],
   // Restoring re-enters provisioning to lease a bot; deleting skips that.
   ARCHIVED: ['PROVISIONING', 'DELETING'],
-  REBUILDING: ['RUNNING', 'FAILED', 'DELETING'],
+  // STOPPED: a budget's resume that queued the rebuild, no longer in force
+  // at its end, stops the new container again (rebuild.ts keepRunning, HB-1763).
+  REBUILDING: ['RUNNING', 'STOPPED', 'FAILED', 'DELETING'],
   DELETING: ['DELETED', 'FAILED'],
   DELETED: [],
-  FAILED: ['PROVISIONING', 'ARCHIVED', 'DELETING'],
+  FAILED: ['PROVISIONING', 'REBUILDING', 'ARCHIVED', 'DELETING'],
 };
 
 export function canTransition(from: AgentState, to: AgentState): boolean {

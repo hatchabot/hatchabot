@@ -1,4 +1,5 @@
-import { stopEach } from '../../util/appShutdown.js';
+import type { FactoryStartup } from '../../util/startPhases.js';
+import { stopEach, type AppShutdown } from '../../util/appShutdown.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { UP_TRIES, sleepUnref, upEveryMs, type UpWait } from '../coordination/afterRestart.js';
@@ -64,6 +65,8 @@ export interface AgentSettings {
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
 export interface AgentSettingsDeps {
+  factoryStartup?: FactoryStartup;
+  shutdown?: AppShutdown;
   store: Store;
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
@@ -98,7 +101,7 @@ export function createAgentSettings(deps: AgentSettingsDeps, wait = createSettin
   const { upWait } = wait;
   const models = createModelRuntime({ store, providerFor, trace, inFlight, upWait, ...(deps.owedRefused ? { owedRefused: deps.owedRefused } : {}) });
   const limits = builtLimits ?? createMemoryLimits({ store, providerFor, trace, inFlight, withAgentsMdTurn, upWait });
-  const classes = createClassChanges({ store, trace, inFlight, agentGone: deps.agentGone, models, limits });
+  const classes = createClassChanges({ factoryStartup: deps.factoryStartup, shutdown: deps.shutdown, store, trace, inFlight, agentGone: deps.agentGone, models, limits, providerFor });
   const sourceHolds = createSourceHolds();
   return {
     models, limits, classes, sourceHolds,
@@ -116,6 +119,6 @@ export function createAgentSettings(deps: AgentSettingsDeps, wait = createSettin
         deps.warn({ err: String((err as Error)?.message ?? err).slice(0, 300) }, 'settings.resume_failed');
       }
     },
-    stop: () => { wait.stop(); stopEach(() => models.stop(), () => limits.stop()); },
+    stop: () => { wait.stop(); stopEach(() => classes.stop(), () => models.stop(), () => limits.stop()); },
   };
 }

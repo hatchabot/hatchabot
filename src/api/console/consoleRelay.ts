@@ -1,5 +1,6 @@
+import { redactConsoleIdentities, redactConsoleJsonText } from '../../domain/consoleIdentityShape.js';
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
-import { brotliDecompress, gunzip } from 'node:zlib';
+import { brotliDecompress, gunzip, inflate } from 'node:zlib';
 import { promisify } from 'node:util';
 import { consoleImageFile } from './controlUiDocument.js';
 import { consoleBootstrapConfig, guestHttpPath } from './consoleProxy.js';
@@ -58,6 +59,38 @@ const SETTINGS_LIMIT = 1024 * 1024;
 const unzipSettings = promisify(gunzip);
 const unbrotliSettings = promisify(brotliDecompress);
 
+const inflateBody = promisify(inflate);
+type GatewayResponse = { status: number; headers: IncomingHttpHeaders; body: Buffer };
+
+/** Inspect textual responses and diagnostics even when a media request fails
+ * without a MIME type. Leave successful binary representations intact. */
+export async function consoleRelayBody(up: GatewayResponse): Promise<GatewayResponse> {
+  const mime = up.headers['content-type']?.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (up.status < 400 && mime && !mime.startsWith('text/') && !/[+/](?:json|xml|sdp|javascript)$/.test(mime)) return up;
+  const encoding = up.headers['content-encoding']?.trim().toLowerCase();
+  const options = { maxOutputLength: 32 * 1024 * 1024 };
+  let body = up.body;
+  try {
+    if (encoding === 'br') body = await unbrotliSettings(body, options);
+    else if (encoding === 'gzip') body = await unzipSettings(body, options);
+    else if (encoding === 'deflate') body = await inflateBody(body, options);
+    else if (encoding && encoding !== 'identity') throw new Error('unknown content encoding');
+    // JSON is UTF-8 and can escape characters within an address. For other
+    // media the one-byte mapping preserves every byte outside the ASCII match.
+    const json = /[+/]json$/.test(mime);
+    const charset = json ? 'utf8' : 'latin1';
+    const text = body.toString(charset);
+    const safe = json ? redactConsoleJsonText(text) : redactConsoleIdentities(text);
+    if (safe === text) return up;
+    body = Buffer.from(safe, charset);
+  } catch {
+    body = Buffer.alloc(0);
+  }
+  const headers = { ...up.headers };
+  for (const field of ['content-length', 'content-encoding', 'content-range', 'accept-ranges']) delete headers[field];
+  return { ...up, headers, body };
+}
+
 /** Bound the encoded response and the decompressor's output before parsing. */
 export async function decodeConsoleSettings(bytes: Buffer, encoding: string | undefined, guest: boolean) {
   if (bytes.length > SETTINGS_LIMIT) return undefined;
@@ -84,7 +117,7 @@ export async function readConsoleSettings(reply: FastifyReply, addr: { host: str
 export function readConsoleGateway(
   reply: FastifyReply, addr: { host: string; port: number }, path: string, method: string,
   headers: OutgoingHttpHeaders, body?: Buffer, limit = Infinity,
-): Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }> {
+): Promise<GatewayResponse> {
   return new Promise((resolve, reject) => {
     const timeout = Number(process.env.HATCHABOT_CONSOLE_TIMEOUT_MS) || 60_000;
     let ended = false;

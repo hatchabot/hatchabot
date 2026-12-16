@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Hatchabot (@NAME@) — written by scripts/link-cli.sh
+exec "@CHECKOUT@/.node/bin/node" "@CHECKOUT@/bin/hatchabot.mjs" "$@"

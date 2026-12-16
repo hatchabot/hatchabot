@@ -30,8 +30,9 @@
       const asked = () => calls('GET', /\/v1\/usage\/spend$/).length;
       const poll = async () => { const n = asked(); aiChartsAt = Date.now() - 61000; await loadSourceUsage(); await sleep(150); return asked() - n; };
       try {
-        openAiDlg('ai');
-        const box = await until(() => document.querySelector('#aiList details.srcspend[open] .spendchart svg') && document.querySelector('#aiList details.srcspend[open]'));
+        // Opening Settings replaces the source rows once its model catalogs arrive.
+        await openAiDlg('ai');
+        const box = await until(() => document.querySelector('#aiList details.srcspend[open] .spendchart svg')?.closest('details.srcspend'));
         const chart = box.querySelector('.spendchart'), shown = () => document.querySelectorAll('#aiList details.srcspend[open] .spendchart').length;
         box.scrollIntoView({ block: 'center' });
         await sleep(100);
@@ -68,6 +69,7 @@
       } finally { window.__answer = {}; delete window.__override['/v1/usage/spend']; if (aiDlg.open) aiDlg.close(); }
     },
     inviteSharesOnlyWhenNeeded: async () => {
+      aiProfileReply('pB');
       // HB-0408: the tick is met by a source already shared, and it says what it did.
       const was = profiles;
       const key = { vendor: 'anthropic', kind: 'api_key', credential: 'api-key', mine: true, model: 'claude-sonnet-5', models: [], inUse: { mine: 0, others: 0 } };
@@ -115,6 +117,7 @@
     aiSourceEditsSurviveThePoll: async () => {
       // HB-0410: the poll's usage figures no longer rebuild the rows; any other redraw keeps an unsaved edit.
       const p = profiles.find((x) => x.mine !== false);
+      aiProfileReply(p.id);
       const saved = { avail: availableModels[p.id], model: p.model, models: p.models };
       availableModels[p.id] = ['claude-sonnet-5', 'claude-opus-4-8', 'claude-haiku-4-5'];
       p.model = 'claude-sonnet-5'; p.models = [];
@@ -196,12 +199,13 @@
         const n = boxes().length;
         boxes().slice(0, 3).forEach((cb) => { cb.checked = true; });
         const [moved, a, b] = boxes().slice(0, 3).map((cb) => list.find((x) => x.id === cb.dataset.id));
-        window.__answer = { 'POST /v1/ai-profiles/pOther/adopt-agents': [{ body: { switched: 1, rebuilding: 0, skipped: [{ name: a.name, reason: 'busy, for the test' }, { name: b.name, reason: 'too new, for the test' }] } }] };
+        window.__answer = { 'POST /v1/ai-profiles/pOther/adopt-agents': [{ body: { switched: 1, rebuilding: 0, imageChecks: [{ name: moved.name, reason: 'The rebuild will check again.' }], skipped: [{ name: a.name, reason: 'busy, for the test' }, { name: b.name, reason: 'too new, for the test' }] } }] };
         window.__override['/v1/agents'] = list.map((x) => x.id === moved.id ? { ...x, aiProfileId: 'pOther' } : x);
         await moveAgentsApply(false);
         ok('the dialog stays open', moveSourceDlg.open);
         const said = $('moveSourceErr').textContent;
         ok('the summary and both skips are there: ' + said, said.includes('1 switched') && said.includes(a.name + ': busy, for the test') && said.includes(b.name + ': too new, for the test'));
+        ok('the moved agent has its own unanswered image check', said.includes(moved.name + ': The rebuild will check again.'));
         eq('what moved has left the list', boxes().length, n - 1);
         // With nothing skipped it closes, as before.
         boxes()[0].checked = true;
@@ -217,6 +221,7 @@
     aiSourceEditKeepsOnlyWhatChanged: async () => {
       // Review of HB-0410: an unsaved edit holds the field the person changed; the other follows the server, and Save does not write it back.
       const p = profiles.find((x) => x.mine !== false);
+      aiProfileReply(p.id);
       const path = '/v1/ai-profiles/' + p.id;
       const base = await (await fetch('/v1/ai-profiles')).json();
       const server = (model, models) => { window.__override['/v1/ai-profiles'] = base.map((x) => x.id === p.id ? { ...x, model, models } : x); };
@@ -264,6 +269,269 @@
         aiRowsDrawn = {}; await refresh(true); renderAiList();
       }
     },
+    applyDialogSendsTheListItOpenedOn: async () => {
+      // HB-1713 (finding 8): the Apply dialog sends the source's list its edit was made on. Another window adds a
+      // model while it is open, and the page redraws under it: the dialog still sends the list it opened on, which
+      // the server merges from, so the other window's addition is kept (not the list the page has now).
+      const p = profiles.find((x) => x.mine !== false);
+      const path = '/v1/ai-profiles/' + p.id;
+      const base = await (await fetch('/v1/ai-profiles')).json();
+      const list = await (await fetch('/v1/agents')).json();
+      const server = (model, models) => { window.__override['/v1/ai-profiles'] = base.map((x) => x.id === p.id ? { ...x, model, models } : x); };
+      const dflt = () => $('aiModel-' + p.id);
+      try {
+        window.__override[path + '/available-models'] = { models: ['m-default', 'm-other', 'm-old'], source: 'curated' };
+        // One agent of its owner on it, so a new default opens the Apply dialog.
+        window.__override['/v1/agents'] = list.map((x, i) => i === 0 ? { ...x, aiProfileId: p.id, role: 'owner' } : x);
+        server('m-default', ['m-default', 'm-other', 'm-old']);
+        await refresh(true);
+        await openAiDlg('ai');
+        await until(() => dflt().tagName === 'SELECT');
+        dflt().value = 'm-other'; dflt().dispatchEvent(new Event('change', { bubbles: true }));
+        await saveAiProfile(p.id);
+        await until(() => applyModelDlg.open);
+        // Another window adds a model while the dialog is open; the page reads the list again and redraws.
+        server('m-default', ['m-default', 'm-other', 'm-old', 'm-new']);
+        await refresh(true); renderAiList();
+        ok('the page shows the other window\'s model: ' + $('aiModels-' + p.id).value, $('aiModels-' + p.id).value.includes('m-new'));
+        window.__answer = { ['POST ' + path + '/apply-default-model']: [{ body: { applied: 1, live: 1, staged: 0 } }] };
+        $('applyModelBtn').click();
+        const c = await until(() => calls('POST', new RegExp(path + '/apply-default-model$')).pop());
+        eq('it sends the list its edit was made on', c.body.modelsWas, ['m-default', 'm-other', 'm-old']);
+        eq('with the new default first', c.body.model, 'm-other');
+        ok('and its edit of that list, without the model added since: ' + c.body.models.join(','), c.body.models[0] === 'm-other' && c.body.models.includes('m-old') && !c.body.models.includes('m-new'));
+        await until(() => !applyModelDlg.open);
+      } finally {
+        if (applyModelDlg.open) applyModelDlg.close();
+        if (aiDlg.open) aiDlg.close();
+        window.__answer = {};
+        delete window.__override['/v1/ai-profiles']; delete window.__override['/v1/agents']; delete window.__override[path + '/available-models'];
+        delete availableModels[p.id]; delete staleModels[p.id];
+        aiRowsDrawn = {}; await refresh(true); renderAiList();
+      }
+    },
+    applySaysARuntimeChangedDuringTheCheck: async () => {
+      // HB-1763 (4): an agent held because its runtime changed while the new default was checked (remade, or its
+      // image moved) is said so, in its own words, never "too old"; other accounts' agents held so are counted apart.
+      const onProfile = [
+        { id: 'a1', name: 'Homework Helper', aiProfileId: 'p1', model: null, modelOverride: null, state: 'RUNNING' },
+        { id: 'a2', name: 'Garden Planner', aiProfileId: 'p1', model: null, modelOverride: null, state: 'RUNNING' },
+      ];
+      const toastText = () => document.getElementById('toastBox').textContent;
+      const answer = async (body) => {
+        document.getElementById('toastBox').textContent = '';
+        openApplyModel('p1', 'claude-opus-5-5', [], onProfile, 'Claude token');
+        await until(() => applyModelDlg.open);
+        window.__answer = { 'POST /v1/ai-profiles/p1/apply-default-model': [{ body }] };
+        document.getElementById('applyModelBtn').click();
+        await until(() => !applyModelDlg.open && toastText().includes('Default is now'));
+        return toastText();
+      };
+      try {
+        const mixed = await answer({ applied: 0, held: 2, live: 0, staged: 0, othersHeld: 2, othersRechecked: 1, notSwitched: [
+          { id: 'a1', name: 'Homework Helper', reason: 'its runtime changed while the new model was being checked', why: 'recheck' },
+          { id: 'a2', name: 'Garden Planner', reason: 'the waiting rebuild lands on the fleet default image, which runs 2026.9.6', why: 'runtime' },
+        ] });
+        ok('the remade one in its own words: ' + mixed, mixed.includes('not switched: Homework Helper (its runtime changed while the new model was being checked)'));
+        ok('and not told its runtime is too old', !/Homework Helper[^)]*too old/.test(mixed));
+        ok('the agent whose rebuild image is too old', mixed.includes('not switched: Garden Planner (the waiting rebuild lands on the fleet default image, which runs 2026.9.6)'));
+        ok("other accounts' agents: too old and changed during the check, apart: " + mixed, mixed.includes('2 agents of other accounts that follow this source were kept on their model: 1 with a runtime too old for claude-opus-5-5 on a Claude plan, 1 whose runtime changed while claude-opus-5-5 was being checked.'));
+        const two = await answer({ applied: 0, held: 2, live: 0, staged: 0, othersHeld: 1, othersRechecked: 1, notSwitched: [
+          { id: 'a1', name: 'Homework Helper', reason: 'its runtime changed while the new model was being checked', why: 'recheck' },
+          { id: 'a2', name: 'Garden Planner', reason: 'its runtime changed while the new model was being checked', why: 'recheck' },
+        ] });
+        ok('two remade ones together: ' + two, ['Homework Helper', 'Garden Planner'].every(name => two.includes(`not switched: ${name} (its runtime changed while the new model was being checked)`)));
+        ok('another account\'s one alone: ' + two, two.includes('1 agent of other accounts that follow this source was kept on its model: its runtime changed while claude-opus-5-5 was being checked.'));
+        ok('nothing said too old', !two.includes('too old'));
+      } finally { window.__answer = {}; if (applyModelDlg.open) applyModelDlg.close(); }
+    },
+    saveSendsTheListItOpenedOn: async () => {
+      // HB-1763 (3): a plain Save (the list changed, no Apply) sends the source's list its edit was made on, as the
+      // Apply dialog does, so the server keeps what another window added or took off since. Redrawn meanwhile, the
+      // edit is on the list the page read last, and that is the one it sends.
+      const p = profiles.find((x) => x.mine !== false);
+      const path = '/v1/ai-profiles/' + p.id;
+      const base = await (await fetch('/v1/ai-profiles')).json();
+      const server = (model, models) => { window.__override['/v1/ai-profiles'] = base.map((x) => x.id === p.id ? { ...x, model, models } : x); };
+      const dflt = () => $('aiModel-' + p.id), extras = () => $('aiModels-' + p.id).value;
+      const saved = async () => {
+        const n = calls('PATCH', new RegExp(path + '$')).length;
+        window.__answer = { ['PATCH ' + path]: [{ body: { ...p } }] };
+        await saveAiProfile(p.id);
+        ok('Save is a plain one, no Apply dialog', !applyModelDlg.open);
+        return calls('PATCH', new RegExp(path + '$')).slice(n).pop()?.body;
+      };
+      try {
+        window.__override[path + '/available-models'] = { models: ['m-default', 'm-other', 'm-old'], source: 'curated' };
+        server('m-default', ['m-default', 'm-other', 'm-old']);
+        await refresh(true);
+        await openAiDlg('ai');
+        await until(() => dflt().tagName === 'SELECT');
+        // This page takes a model off the list; another window adds one on the server, and the page is not redrawn.
+        byText('#aiExtras-' + p.id + ' button', '×').click();
+        const kept = extras();
+        ok('one bubble removed: ' + kept, kept.split(',').length === 1);
+        server('m-default', ['m-default', 'm-other', 'm-old', 'm-new']);
+        const first = await saved();
+        eq('it sends the list its edit was made on', first?.modelsWas, ['m-default', 'm-other', 'm-old']);
+        eq('and its edit of that list', first?.models, ['m-default', kept]);
+        // Redrawn after the other window's change: the edit is made on that list, and it is the one sent.
+        aiRowsDrawn = {};
+        server('m-default', ['m-default', 'm-other', 'm-old', 'm-new']);
+        await refresh(true); renderAiList();
+        await until(() => extras().includes('m-new'));
+        byText('#aiExtras-' + p.id + ' button', '×').click();
+        const second = await saved();
+        eq('redrawn: the list it read last', second?.modelsWas, ['m-default', 'm-other', 'm-old', 'm-new']);
+        ok('with its edit of that one: ' + second?.models?.join(','), second?.models?.[0] === 'm-default' && second.models.length === 3);
+      } finally {
+        if (applyModelDlg.open) applyModelDlg.close();
+        if (aiDlg.open) aiDlg.close();
+        window.__answer = {};
+        delete window.__override['/v1/ai-profiles']; delete window.__override[path + '/available-models'];
+        delete availableModels[p.id]; delete staleModels[p.id];
+        aiRowsDrawn = {}; await refresh(true); renderAiList();
+      }
+    },
+    saveSendsTheDefaultItOpenedOn: async () => {
+      // HB-1776: a plain Save of only the list sends the default as the row was drawn (`modelWas`) with the one it
+      // wants, so the server keeps a default another window applied since, and its followers on it. Before, it sent
+      // only the drawn default, which the server wrote back. Redrawn meanwhile, the default drawn is the new one.
+      const p = profiles.find((x) => x.mine !== false);
+      const path = '/v1/ai-profiles/' + p.id;
+      const base = await (await fetch('/v1/ai-profiles')).json();
+      const server = (model, models) => { window.__override['/v1/ai-profiles'] = base.map((x) => x.id === p.id ? { ...x, model, models } : x); };
+      const dflt = () => $('aiModel-' + p.id);
+      const saved = async () => {
+        const n = calls('PATCH', new RegExp(path + '$')).length;
+        window.__answer = { ['PATCH ' + path]: [{ body: { ...p } }] };
+        await saveAiProfile(p.id);
+        ok('Save is a plain one, no Apply dialog', !applyModelDlg.open);
+        return calls('PATCH', new RegExp(path + '$')).slice(n).pop()?.body;
+      };
+      try {
+        window.__override[path + '/available-models'] = { models: ['m-default', 'm-other', 'm-old'], source: 'curated' };
+        server('m-default', ['m-default', 'm-other', 'm-old']);
+        await refresh(true);
+        await openAiDlg('ai');
+        await until(() => dflt().tagName === 'SELECT');
+        // Another window applies m-other as the default; this page, not redrawn, takes a model off the list and saves.
+        server('m-other', ['m-other', 'm-default', 'm-old']);
+        byText('#aiExtras-' + p.id + ' button', '×').click();
+        const first = await saved();
+        eq('it sends the default as it wants it, unchanged', first?.model, 'm-default');
+        eq('and the default as the row was drawn', first?.modelWas, 'm-default');
+        // Redrawn after the other window's change: the default drawn is that one, and it is the one sent.
+        aiRowsDrawn = {};
+        await refresh(true); renderAiList();
+        await until(() => dflt().value === 'm-other');
+        byText('#aiExtras-' + p.id + ' button', '×').click();
+        const second = await saved();
+        eq('redrawn: the default it drew last', second?.modelWas, 'm-other');
+        eq('sent as it is', second?.model, 'm-other');
+      } finally {
+        if (applyModelDlg.open) applyModelDlg.close();
+        if (aiDlg.open) aiDlg.close();
+        window.__answer = {};
+        delete window.__override['/v1/ai-profiles']; delete window.__override[path + '/available-models'];
+        delete availableModels[p.id]; delete staleModels[p.id];
+        aiRowsDrawn = {}; await refresh(true); renderAiList();
+      }
+    },
+    syncAndCleanSendTheListTheyRead: async () => {
+      // HB-1763 review 1: ⟳ Sync models and the AI dialog's clean-up of models no longer served write the source's
+      // list too. Each sends the list it was worked out from, as Save does, so the server keeps what another window
+      // added or took off since. Before, each wrote its list back whole.
+      const p = profiles.find((x) => x.mine !== false);
+      const path = '/v1/ai-profiles/' + p.id;
+      const base = await (await fetch('/v1/ai-profiles')).json();
+      const server = (model, models) => { window.__override['/v1/ai-profiles'] = base.map((x) => x.id === p.id ? { ...x, model, models } : x); };
+      const patches = () => calls('PATCH', new RegExp(path + '$'));
+      try {
+        // Sync models: the runtime serves one more model than the source lists.
+        window.__override[path + '/available-models'] = { models: ['m-default', 'm-other', 'm-new'], source: 'runtime', stale: [] };
+        server('m-default', ['m-default', 'm-other']);
+        await refresh(true);
+        let n = patches().length;
+        window.__answer = { ['PATCH ' + path]: [{ body: { ...p } }] };
+        await syncModels(p.id, p.name);
+        const synced = patches().slice(n).pop()?.body;
+        eq('Sync adds the model served', synced?.models, ['m-default', 'm-other', 'm-new']);
+        eq('and sends the list it worked that out from', synced?.modelsWas, ['m-default', 'm-other']);
+        // Refused (409): merged with what another window added since, the list would hold too many (HB-1763 review 2).
+        // The page reads the source's list again, so the next Sync works from it, not from the same stale list.
+        window.__override[path + '/available-models'] = { models: ['m-default', 'm-other', 'm-new'], source: 'runtime', stale: [] };
+        server('m-default', ['m-default', 'm-other', 'm-win']); // another window's addition, not read yet
+        document.getElementById('toastBox').textContent = '';
+        n = patches().length;
+        window.__answer = { ['PATCH ' + path]: [{ status: 409, body: { error: 'With the models added in another window since this list was opened, it would hold 17, more than the 16 a source holds: nothing was saved. Take some off and try again.' } }] };
+        await syncModels(p.id, p.name);
+        eq('the refused Sync sent the list it had', patches().slice(n).pop()?.body?.modelsWas, ['m-default', 'm-other']);
+        ok('the refusal is said: ' + document.getElementById('toastBox').textContent, document.getElementById('toastBox').textContent.includes('nothing was saved'));
+        n = patches().length;
+        window.__answer = { ['PATCH ' + path]: [{ body: { ...p } }] };
+        await syncModels(p.id, p.name);
+        const again = patches().slice(n).pop()?.body;
+        eq('Sync again works from the list read after the refusal', again?.modelsWas, ['m-default', 'm-other', 'm-win']);
+        eq('with the other window\'s model in it', again?.models, ['m-default', 'm-other', 'm-win', 'm-new']);
+        // The dialog's clean-up: the runtime no longer serves one the source lists.
+        window.__override[path + '/available-models'] = { models: ['m-default', 'm-other'], source: 'runtime', stale: ['m-old'] };
+        server('m-default', ['m-default', 'm-other', 'm-old']);
+        await refresh(true);
+        n = patches().length;
+        window.__answer = { ['PATCH ' + path]: [{ body: { ...p } }] };
+        await openAiDlg('ai');
+        const cleaned = await until(() => patches().slice(n).pop()?.body);
+        eq('the clean-up drops the model no longer served', cleaned?.models, ['m-default', 'm-other']);
+        eq('and sends the list it worked that out from', cleaned?.modelsWas, ['m-default', 'm-other', 'm-old']);
+      } finally {
+        if (aiDlg.open) aiDlg.close();
+        window.__answer = {};
+        delete window.__override['/v1/ai-profiles']; delete window.__override[path + '/available-models'];
+        delete availableModels[p.id]; delete staleModels[p.id];
+        aiRowsDrawn = {}; await refresh(true); renderAiList();
+      }
+    },
+    saveRefusedAsFullRedrawsKeepingTheEdit: async () => {
+      // HB-1763 review 1: a Save refused because, merged with another window's additions, the list would hold more
+      // than a source does (409) redraws the row on the server's list as it is, the edit kept, so the models to take
+      // off are in sight; Save again then sends that list as the one its edit was made on.
+      const p = profiles.find((x) => x.mine !== false);
+      const path = '/v1/ai-profiles/' + p.id;
+      const base = await (await fetch('/v1/ai-profiles')).json();
+      const server = (model, models) => { window.__override['/v1/ai-profiles'] = base.map((x) => x.id === p.id ? { ...x, model, models } : x); };
+      const dflt = () => $('aiModel-' + p.id), extras = () => $('aiModels-' + p.id).value;
+      const refusal = 'With the models added in another window since this list was opened, it would hold 17, more than the 16 a source holds: nothing was saved. Take some off and try again.';
+      try {
+        window.__override[path + '/available-models'] = { models: ['m-default', 'm-other', 'm-mine', 'm-new'], source: 'curated' };
+        server('m-default', ['m-default', 'm-other']);
+        await refresh(true);
+        await openAiDlg('ai');
+        await until(() => dflt().tagName === 'SELECT');
+        // This page adds a model; another window adds one meanwhile; the server refuses the merge as too many.
+        $('aiModels-' + p.id).value = extras() + ',m-mine';
+        renderExtras(p.id);
+        server('m-default', ['m-default', 'm-other', 'm-new']);
+        window.__answer = { ['PATCH ' + path]: [{ status: 409, body: { error: refusal } }] };
+        await saveAiProfile(p.id);
+        await until(() => $('aiRowErr-' + p.id)?.textContent.includes('nothing was saved'));
+        ok('the other window\'s model is in sight now: ' + extras(), extras().split(',').includes('m-new'));
+        ok('and this page\'s edit is kept: ' + extras(), extras().split(',').includes('m-mine'));
+        eq('the row is drawn on the server\'s list as it is', aiRowsDrawn[p.id]?.list, ['m-default', 'm-other', 'm-new']);
+        // Save again: the edit is made on that list, and it is the one sent.
+        const n = calls('PATCH', new RegExp(path + '$')).length;
+        window.__answer = { ['PATCH ' + path]: [{ body: { ...p } }] };
+        await saveAiProfile(p.id);
+        const again = calls('PATCH', new RegExp(path + '$')).slice(n).pop()?.body;
+        eq('Save again sends the list it was redrawn on', again?.modelsWas, ['m-default', 'm-other', 'm-new']);
+      } finally {
+        if (aiDlg.open) aiDlg.close();
+        window.__answer = {};
+        delete window.__override['/v1/ai-profiles']; delete window.__override[path + '/available-models'];
+        delete availableModels[p.id]; delete staleModels[p.id];
+        aiRowsDrawn = {}; await refresh(true); renderAiList();
+      }
+    },
     switchToSourceSaysRecoveryDidNotRun: async () => {
       // Review of HB-0411: "Recover context" does not reach an agent left down, and every surface says so and where the button is.
       const tax = agents.find((a) => a.name === 'Tax Filing');
@@ -306,11 +574,12 @@
     aiExtrasEditIsWhatChanged: async () => {
       // Review of HB-0410: an edit to the list is what was added and removed, applied to the server's list as it is now.
       const p = profiles.find((x) => x.mine !== false);
+      aiProfileReply(p.id);
       const path = '/v1/ai-profiles/' + p.id;
       const base = await (await fetch('/v1/ai-profiles')).json();
       const server = (models) => { window.__override['/v1/ai-profiles'] = base.map((x) => x.id === p.id ? { ...x, model: 'm-default', models } : x); };
       const extras = () => $('aiModels-' + p.id).value;
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       const remove = (m) => $('aiExtras-' + p.id).querySelector('[data-remove="' + m + '"]').click();
       try {
         window.__override[path + '/available-models'] = { models: ['m-default', 'm-x', 'm-y'], source: 'curated' };
@@ -351,11 +620,10 @@
         await refresh(true);
         aiRowsDrawn = {};
         let release;
-        window.fetch = (input, init = {}) => {
-          if ((init.method || 'GET') !== 'GET' || !String(input).endsWith(path + '/available-models')) return realFetch(input, init);
-          window.fetch = realFetch;
-          return new Promise((r) => { release = () => r(realFetch(input, init)); });
-        };
+        window.__intercept(`GET ${path}/available-models`, (input, init = {}) => {
+          window.__reply = realFetch;
+          return window.__heldReply((r) => { release = () => r(realFetch(input, init)); });
+        });
         const opening = openAiDlg('ai');
         await until(() => release && $('aiExtras-' + p.id)?.querySelector('[data-remove="m-x"]'));
         remove('m-x');
@@ -364,7 +632,7 @@
         await opening;
         eq('the clean stands and so does the removal', extras(), 'm-y');
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         if (applyModelDlg.open) applyModelDlg.close();
         if (aiDlg.open) aiDlg.close();
         delete window.__override['/v1/ai-profiles']; delete window.__override[path + '/available-models'];
@@ -375,6 +643,7 @@
     aiExtrasOnePerModelAndFull: async () => {
       // HB-0669: the add menu offers one id per model and says when the list is full; Sync adds only what fits.
       const p = profiles.find((x) => x.mine !== false);
+      aiProfileReply(p.id);
       const path = '/v1/ai-profiles/' + p.id;
       const base = await (await fetch('/v1/ai-profiles')).json();
       const server = (models) => { window.__override['/v1/ai-profiles'] = base.map((x) => x.id === p.id ? { ...x, model: 'claude-sonnet-5', models } : x); };
@@ -421,14 +690,13 @@
       profiles = [...profiles, { ...profiles[0], id: 'pOther', name: 'Spare key', shared: true, defaultSource: false }, { ...profiles[0], id: 'pThird', name: 'Third key', shared: true, defaultSource: false }];
       window.__override['/v1/ai-profiles'] = profiles;
       const boxes = () => [...document.querySelectorAll('.moveSourceCb')];
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       const hold = (path, answer) => {
         let release;
-        window.fetch = (input, init = {}) => {
-          if ((init.method || 'GET') !== 'POST' || !String(input).endsWith(path)) return realFetch(input, init);
-          window.fetch = realFetch;
-          return new Promise((r) => { release = () => r(answer()); });
-        };
+        window.__intercept(`POST ${path}`, () => {
+          window.__reply = realFetch;
+          return window.__heldReply((r) => { release = () => r(answer()); });
+        });
         return () => release();
       };
       const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
@@ -465,7 +733,7 @@
         eq('and the tick stays', boxes().filter((c) => c.checked).map((c) => c.dataset.id), [otherId]);
         ok('the button still works', !$('moveSourceBtn').disabled);
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         if (moveSourceDlg.open) moveSourceDlg.close();
         delete window.__override['/v1/agents']; delete window.__override['/v1/ai-profiles'];
         profiles = was; await refresh(true); renderAiList();
@@ -537,19 +805,19 @@
         // answer was in before Cancel, so the dialog was drawn again and nothing was toasted.
         boxes()[0].checked = true; refreshMoveCount();
         window.__answer = { [adopt]: [{ body: { switched: 0, rebuilding: 0, skipped: [{ name: skipped.name, reason: 'busy, for the test' }] } }] };
-        const realFetch = window.fetch; let letGo = () => {}; const gate = new Promise((r) => { letGo = r; }); let refreshing = false;
-        window.fetch = async (input, init = {}) => {
+        const realFetch = window.__reply; let letGo = () => {}; const gate = window.__heldReply((r) => { letGo = r; }); let refreshing = false;
+        window.__intercept('GET /v1/agents', async (input, init = {}) => {
           const path = String(typeof input === 'string' ? input : input.url).split('?')[0];
           if ((init.method || 'GET').toUpperCase() === 'GET' && path === '/v1/agents') { refreshing = true; await gate; }
           return realFetch(input, init);
-        };
+        });
         try {
           const run = moveAgentsApply(true);
           await until(() => refreshing);
           moveSourceDlg.close();
           letGo();
           await run;
-        } finally { window.fetch = realFetch; letGo(); }
+        } finally { window.__reply = realFetch; letGo(); }
         ok('Cancel is not undone', !moveSourceDlg.open);
         ok('the skip is told: ' + $('toastBox').textContent, $('toastBox').textContent.includes('busy, for the test'));
       } finally {

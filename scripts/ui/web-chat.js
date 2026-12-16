@@ -1,37 +1,38 @@
   // Web chat (made-up data): what is sent, refused and kept, the log read back, a guest's chat.
   Object.assign(T, {
     webChatDeliveryIgnoresRunnerClock: async () => {
+      seenReply('a1');
       const a = agents.find((x) => !x.ops && x.state === 'RUNNING'), chat = '/v1/agents/' + a.id + '/chat';
-      const clockWas = serverAheadMs, fetchWas = window.fetch;
+      const clockWas = serverAheadMs, fetchWas = window.__reply;
       let release;
       try {
         serverAheadMs = 0;
-        window.fetch = async (input, init = {}) => {
-          if (String(input) === chat && (!init.method || init.method === 'GET')) return new Promise((r) => { release = () => r(new Response(JSON.stringify({ messages: [] }), { status: 200 })); });
+        window.__intercept(`GET ${chat}`, async (input, init = {}) => {
+          if (String(input) === chat && (!init.method || init.method === 'GET')) return window.__heldReply((r) => { release = () => r(new Response(JSON.stringify({ messages: [] }), { status: 200 })); });
           return fetchWas(input, init);
-        };
+        });
         const opening = openWebChatPanel(a.id);
         await until(() => !!release);
         window.__answer = { ['POST ' + chat]: [{ status: 504, body: { error: 'No answer in time.' } }] };
         $('wchatText').value = 'ok'; await webChatSend();
-        const messageId = calls('POST', new RegExp(chat + '$')).at(-1).body.messageId;
-        release(); await opening; window.fetch = fetchWas;
+        const messageId = calls('POST', chat).at(-1).body.messageId;
+        release(); await opening; window.__reply = fetchWas;
         window.__override[chat] = { messages: [{ role: 'user', text: 'ok', at: new Date(Date.now() - 3600000).toISOString(), messageId }], delivery: { checked: [messageId], received: [messageId] } };
         webChatDlg.close(); await openWebChatPanel(a.id);
         eq('a delivered message on a slow runner is not offered for duplicate send', [$('wchatText').value, $('wchatErr').textContent], ['', '']);
         ok('the send has a random correlation id', /^[a-f0-9-]{36}$/.test(messageId));
         window.__answer = { ['POST ' + chat]: [{ status: 504, body: { error: 'No answer in time.' } }] };
         $('wchatText').value = 'ok'; await webChatSend();
-        const missingId = calls('POST', new RegExp(chat + '$')).at(-1).body.messageId;
+        const missingId = calls('POST', chat).at(-1).body.messageId;
         ok('repeated words get another id', missingId !== messageId);
         window.__override[chat] = { messages: [{ role: 'user', text: 'ok', at: new Date(Date.now() + 3600000).toISOString(), messageId }], delivery: { checked: [missingId], received: [] } };
         webChatDlg.close(); await openWebChatPanel(a.id);
         eq('an earlier identical message on a fast runner does not hide a missing send', $('wchatText').value, 'ok');
-        eq('the receipt lookup names the pending send', calls('GET', new RegExp(chat + '$')).at(-1).headers['x-hatchabot-message-ids'], missingId);
+        eq('the receipt lookup names the pending send', calls('GET', chat).at(-1).headers['x-hatchabot-message-ids'], missingId);
         for (const partial of [false, true]) {
           window.__answer = { ['POST ' + chat]: [{ status: 504, body: { error: 'No answer in time.' } }] };
           $('wchatText').value = 'another'; await webChatSend();
-          const id = calls('POST', new RegExp(chat + '$')).at(-1).body.messageId;
+          const id = calls('POST', chat).at(-1).body.messageId;
           window.__override[chat] = { messages: [], delivery: { checked: partial ? [] : [id], received: partial ? [] : [id] } };
           webChatDlg.close(); await openWebChatPanel(a.id);
           eq(partial ? 'an incomplete history never offers a duplicate' : 'a receipt beyond the displayed history confirms arrival', $('wchatText').value, '');
@@ -43,11 +44,12 @@
           }
         }
       } finally {
-        release?.(); window.fetch = fetchWas; serverAheadMs = clockWas; window.__answer = {}; delete window.__override[chat];
+        release?.(); window.__reply = fetchWas; serverAheadMs = clockWas; window.__answer = {}; delete window.__override[chat];
         webChatUnsure.clear(); $('wchatText').value = ''; if (webChatDlg.open) webChatDlg.close();
       }
     },
     webChatCountsAfterTheRead: async () => {
+      seenReply('a2');
       // HB-0495: the log comes back as its last 100 messages. A message of the same words cut from its start no longer hides that the new one arrived.
       const list = await (await fetch('/v1/agents')).json();
       const a = list[1];
@@ -92,16 +94,16 @@
         // as after a read that failed); when the log comes, the message and its answer stay after it.
         box.value = ''; $('wchatErr').textContent = ''; webChatUnsure.clear();
         const h = auditHold();
-        h.once(new RegExp(chat + '$'), 'GET');
+        h.once(chat, 'GET');
         webChatDlg.close();
         window.__override[chat] = { messages: [...pair(1), ...pair(2), ...pair(3)] };
         const opening = openWebChatPanel(a.id);
         await until(() => h.held.length === 1);
-        const posts = calls('POST', new RegExp(chat + '$')).length;
+        const posts = calls('POST', chat).length;
         ok('while it loads, Send is on', !$('wchatSend').disabled);
         window.__answer = { ['POST ' + chat]: [{ body: { reply: 'Noted early.' } }] };
         box.value = 'ok early'; await webChatSend(); window.__answer = {};
-        eq('sent at once, with no read before it', [calls('POST', new RegExp(chat + '$')).length - posts, box.value, (webChatUnsure.get(a.id) || []).map((s) => !!s.sentAt)], [1, '', [true]]);
+        eq('sent at once, with no read before it', [calls('POST', chat).length - posts, box.value, (webChatUnsure.get(a.id) || []).map((s) => !!s.sentAt)], [1, '', [true]]);
         await h.free(); await opening;
         eq('the log came: the message and its answer stay after it', [...$('wchatLog').querySelectorAll('.wchat-msg:not([data-log])')].map((el) => el.textContent), ['ok early', 'Noted early.']);
         ok('the log drawn above them', $('wchatLog').querySelectorAll('.wchat-msg[data-log]').length === 6 && !$('wchatEmpty'));
@@ -129,7 +131,7 @@
         window.__answer = { ['POST ' + chat]: [{ body: { reply: 'Noted.' } }] };
         box.value = 'ok'; await webChatSend();
         const w = auditHold();
-        w.once(new RegExp(chat + '$'), 'POST');
+        w.once(chat, 'POST');
         box.value = 'ok'; const waiting = webChatSend();
         await until(() => w.held.length === 1);
         window.__override[chat] = { messages: [...pair(1), ...pair(2), ...pair(3), ...pair(4), ...pair(5), ...pair(6), ...pair(7)] }; // the first one's copy
@@ -165,6 +167,7 @@
       }
     },
     webChatEarlySendCountedOnce: async () => {
+      seenReply('a2');
       // Eleventh review: "ok" sent while the conversation loads, and answered; its copy is in the read. Then "ok" again,
       // a 504 though it arrived. Counted against the read, the first was counted twice (in the read, and by its bubble),
       // and the second came back on reopen. Counted together by time, it does not; one that did not arrive still does.
@@ -180,7 +183,7 @@
         box.value = ''; $('wchatErr').textContent = ''; webChatUnsure.clear();
         if (webChatDlg.open) webChatDlg.close();
         const h = auditHold();
-        h.once(new RegExp(chat + '$'), 'GET');
+        h.once(chat, 'GET');
         const opening = openWebChatPanel(a.id);
         await until(() => h.held.length === 1);
         window.__answer = { ['POST ' + chat]: [{ body: { reply: 'Noted.' } }] };
@@ -207,13 +210,14 @@
       }
     },
     webChatSentBeforeTheReadShowsOnce: async () => {
+      seenReply('a2');
       // HB-1041: sent while the conversation loads, and the read holds it already (by its message id, with its answer):
       // one bubble each, whether the answer comes before the read or after it.
       const list = await (await fetch('/v1/agents')).json();
       const a = list[1];
       const chat = '/v1/agents/' + a.id + '/chat';
       const box = $('wchatText');
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       const older = [{ role: 'user', text: 'hello', at: new Date(Date.now() - 30 * 60000).toISOString() }, { role: 'assistant', text: 'Hello again.', at: new Date(Date.now() - 30 * 60000).toISOString() }];
       const count = (sel, text) => [...$('wchatLog').querySelectorAll(sel)].filter((el) => el.textContent === text).length;
       try {
@@ -222,12 +226,12 @@
           box.value = ''; $('wchatErr').textContent = ''; webChatUnsure.clear();
           if (webChatDlg.open) webChatDlg.close();
           let readGate = null, sendGate = null, sent = null;
-          window.fetch = async (input, init = {}) => {
+          window.__intercept([`GET ${chat}`, `POST ${chat}`], async (input, init = {}) => {
             const path = String(typeof input === 'string' ? input : input.url).split('?')[0], method = (init.method || 'GET').toUpperCase();
-            if (path === chat && method === 'GET' && !readGate) await new Promise((r) => { readGate = r; });
-            else if (path === chat && method === 'POST' && !sendGate) { sent = JSON.parse(init.body); await new Promise((r) => { sendGate = r; }); }
+            if (path === chat && method === 'GET' && !readGate) await window.__heldReply((r) => { readGate = r; });
+            else if (path === chat && method === 'POST' && !sendGate) { sent = JSON.parse(init.body); await window.__heldReply((r) => { sendGate = r; }); }
             return realFetch(input, init);
-          };
+          });
           const opening = openWebChatPanel(a.id);
           await until(() => readGate);
           box.value = 'hello';
@@ -242,31 +246,32 @@
           eq(how + ': the older "hello" and this one, each once', count('.wchat-msg.me', 'hello'), 2);
           eq(how + ': its answer once', count('.wchat-msg:not(.me)', 'Hi there.'), 1);
           ok(how + ': nothing still thinking', !$('wchatLog').querySelector('.wchat-msg.wait'));
-          window.fetch = realFetch; window.__answer = {};
+          window.__reply = realFetch; window.__answer = {};
         }
       } finally {
-        window.fetch = realFetch;
+        window.__reply = realFetch;
         window.__answer = {}; delete window.__override[chat];
         webChatUnsure.clear(); box.value = ''; $('wchatErr').textContent = '';
         if (webChatDlg.open) webChatDlg.close();
       }
     },
     webChatRefusedTextIsNotLost: async () => {
+      seenReply('a2');
+      seenReply('a3');
       // Review of HB-0446, and HB-0477: a refusal returns the text to its own agent's box, ahead of anything typed since, and takes out only its own bubble.
       const list = await (await fetch('/v1/agents')).json();
       const a = list[1], b = list[2];
       const chat = '/v1/agents/' + a.id + '/chat', chatB = '/v1/agents/' + b.id + '/chat';
       const log = $('wchatLog'), box = $('wchatText');
       const mine = () => [...log.querySelectorAll('.wchat-msg.me')].map((m) => m.textContent);
-      const realFetch = window.fetch;
+      const realFetch = window.__reply;
       // The send waits here, so the person can type, close and switch meanwhile.
       const hold = (status, error) => {
         let release;
-        window.fetch = (input, init = {}) => {
-          if ((init.method || 'GET') !== 'POST' || !String(input).endsWith(chat)) return realFetch(input, init);
-          window.fetch = realFetch;
-          return new Promise((r) => { release = () => r(new Response(JSON.stringify({ error }), { status })); });
-        };
+        window.__intercept(`POST ${chat}`, () => {
+          window.__reply = realFetch;
+          return window.__heldReply((r) => { release = () => r(new Response(JSON.stringify({ error }), { status })); });
+        });
         return () => release();
       };
       window.__override[chat] = { messages: [{ role: 'user', text: 'older delivered' }, { role: 'assistant', text: 'older reply' }] };
@@ -350,7 +355,7 @@
         }
         eq('two bubbles more', mine().length, before + 2);
       } finally {
-        window.fetch = realFetch; window.__answer = {};
+        window.__reply = realFetch; window.__answer = {};
         delete window.__override[chat]; delete window.__override[chatB];
         webChatUnsure.clear();
         box.value = '';
@@ -359,14 +364,16 @@
     },
 
     webChatEndsWithTheSession: async () => {
+      seenReply('w1');
+      loginReply();
       // Review of HB-0446: a 401 and a sign-in do not reload the page. Nothing of one person's chat reaches the next, and the same person gets their words back.
       const list = await (await fetch('/v1/agents')).json();
       const base = list.find((a) => a.id === 'a1');
       const account = await (await fetch('/v1/account')).json();
       const chat = '/v1/agents/w1/chat';
       const box = $('wchatText'), log = $('wchatLog');
-      const posts = () => calls('POST', new RegExp(chat + '$')).length;
-      const realFetch = window.fetch;
+      const posts = () => calls('POST', chat).length;
+      const realFetch = window.__reply;
       const expire = async () => {
         window.__answer = { 'GET /v1/agents': [{ status: 401, body: { error: 'auth required' } }] };
         await refresh(false);
@@ -390,6 +397,7 @@
         await expire();
         await signIn('someone-else');
         await openWebChatPanel('w1');
+        ok("the next account can open its own chat", webChatDlg.open);
         eq('the next account has an empty box', box.value, '');
         webChatDlg.close();
         // Chat open when the session ends: it closes, with what it showed; Enter sends nothing.
@@ -419,16 +427,17 @@
         // Signed in, and who it is cannot be read yet: nothing of the last person's opens.
         box.value = 'Waits for a name';
         await expire();
-        window.__answer = { 'GET /v1/account': Array.from({ length: 6 }, () => ({ status: 500, body: { error: 'made up' } })) };
+        scenarioReply('GET /v1/account', { error: 'made up' }, 500);
         $('loginUser').value = 'next-person'; $('loginAcctPw').value = 'made-up';
         await acctSignIn();
-        webChatDlg.close();
+        ok('the old fleet has left the home screen', !document.querySelector('#v2groups [data-v2id]'));
+        const reads = calls('GET', chat).length;
         await openWebChatPanel('w1');
-        ok('it does not open: ' + $('toastBox').textContent, !webChatDlg.open && /Could not check/.test($('toastBox').textContent));
-        eq('and the box stays empty', box.value, '');
-        window.__answer = {};
+        eq('no chat opens or reads until the account is known', [webChatDlg.open, box.value, calls('GET', chat).length], [false, '', reads]);
+        delete window.__routes['GET /v1/account'];
+        await refresh(false);
         await openWebChatPanel('w1');
-        eq('once read, it is theirs again', box.value, 'Waits for a name');
+        eq('the verified returning owner can reopen their draft', [webChatDlg.open, box.value], [true, 'Waits for a name']);
         box.value = '';
         // A send on an ended session never arrived: it goes back, and only to whoever wrote it.
         window.__answer = { ['POST ' + chat]: [{ status: 401, body: { error: 'auth required' } }] };
@@ -452,11 +461,10 @@
         eq('it does not go to another account', box.value, '');
         // Still waiting when the next person signs in: its refusal lands nowhere they can see.
         let release;
-        window.fetch = (input, init = {}) => {
-          if ((init.method || 'GET') !== 'POST' || !String(input).endsWith(chat)) return realFetch(input, init);
-          window.fetch = realFetch;
-          return new Promise((r) => { release = () => r(new Response(JSON.stringify({ error: 'Too many this hour.' }), { status: 429 })); });
-        };
+        window.__intercept(`POST ${chat}`, () => {
+          window.__reply = realFetch;
+          return window.__heldReply((r) => { release = () => r(new Response(JSON.stringify({ error: 'Too many this hour.' }), { status: 429 })); });
+        });
         box.value = 'Waiting while the session ended';
         const sending = webChatSend();
         await sleep(0);
@@ -499,8 +507,9 @@
         eq('nothing kept', [moveSourceState, reportCur, applyModelState, migrateState, aiRowsDrawn], [null, null, null, null, {}]);
         eq('the report boxes are empty', ['reportWhat', 'reportTitle', 'reportBody', 'reportRTitle'].map((id) => $(id).value), ['', '', '', '']);
       } finally {
-        window.fetch = realFetch; window.__answer = {};
+        window.__reply = realFetch; window.__answer = {};
         delete window.__override[chat]; delete window.__override['/v1/agents']; delete window.__override['/v1/account'];
+        delete window.__routes['GET /v1/account'];
         box.value = '';
         if (webChatDlg.open) webChatDlg.close();
         if (moveSourceDlg.open) moveSourceDlg.close();
@@ -509,12 +518,13 @@
       }
     },
     webChatMaybeDeliveredComesBack: async () => {
+      seenReply('a2');
       // Review of HB-0446: a message kept as sent is not lost when the log is redrawn from the server, and is never sent again by itself.
       const list = await (await fetch('/v1/agents')).json();
       const a = list[1];
       const chat = '/v1/agents/' + a.id + '/chat';
       const box = $('wchatText');
-      const posts = () => calls('POST', new RegExp(chat + '$')).length;
+      const posts = () => calls('POST', chat).length;
       const fail = async (text, answer) => {
         window.__answer = { ['POST ' + chat]: [answer] };
         box.value = text;
@@ -586,6 +596,7 @@
       // HB-0446: a message refused before delivery goes back in the box; only one that may have got through stays as sent.
       const list = await (await fetch('/v1/agents')).json();
       const a = list[1];
+      seenReply(a.id);
       window.__override['/v1/agents/' + a.id + '/chat'] = { messages: [] };
       const path = 'POST /v1/agents/' + a.id + '/chat';
       try {
@@ -613,6 +624,8 @@
       }
     },
     guestChatOpensTheNewestChoice: async () => {
+      seenReply('w1');
+      seenReply('w2');
       // HB-0991: 💬 Chat for A, then B while A's access is read; B answers first, then A: B's chat stays.
       const h = auditHold();
       const keys = ['/v1/agents', '/v1/agents/w1/console/access', '/v1/agents/w2/console/access'];
@@ -624,7 +637,7 @@
         window.__override['/v1/agents/w1/console/access'] = { role: 'guest', console: 'identity', session: 'agent:book-club:guest:0123456789abcdef' };
         window.__override['/v1/agents/w2/console/access'] = { role: 'guest', console: 'identity', session: 'agent:garden-club:guest:fedcba9876543210' };
         await refresh(false);
-        h.once(/\/v1\/agents\/w1\/console\/access$/);
+        h.once('/v1/agents/w1/console/access');
         const first = openWebChat('w1');
         await until(() => h.held.length === 1);
         await openWebChat('w2');

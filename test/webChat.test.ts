@@ -30,8 +30,9 @@ const SAM = 'user-sam';       // a member with web chat
 const PAT = 'user-pat';       // a member without it
 const as = (who: string) => ({ 'x-hatchabot-owner': who });
 
-async function world(opts: { authMode?: 'password' | 'accounts' | 'identity' } = {}) {
+async function world(opts: { authMode?: 'password' | 'accounts' | 'identity'; answer?: MockProvider['webChatReply'] } = {}) {
   const { store, provider, f, register } = testWorld();
+  if (opts.answer) provider.webChatReply = opts.answer;
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   const { runtimeRef } = await provider.provision({ agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as any);
@@ -85,9 +86,20 @@ describe('who may chat on the web', () => {
     await w.f.close();
   });
 
+  it('withholds an owner turn that finishes after handover, even with a remaining web-chat seat', async () => {
+    const w = await world({ answer: async () => {
+      w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(SAM, 'a1');
+      return reply('Fixture owner answer');
+    } });
+    w.store.members.setMembershipWebChat('a1', OWNER, true);
+    const former = await w.chat(OWNER, 'Hello');
+    expect([former.statusCode, former.json()]).toEqual([404, { error: 'Not found' }]);
+    expect((await w.chat(SAM, 'Hello')).json()).toEqual({ reply: 'Fixture owner answer' });
+    await w.f.close();
+  });
+
   it('the owner and a web-chat member may; a plain member, a stranger and a removed member may not', async () => {
-    const w = await world();
-    w.provider.webChatReply = reply('Pasta tonight.\n');
+    const w = await world({ answer: reply('Pasta tonight.\n') });
     const owner = await w.chat(OWNER, 'What is for dinner?');
     expect(owner.statusCode, owner.body).toBe(200);
     expect(owner.json()).toEqual({ reply: 'Pasta tonight.' });
@@ -126,14 +138,13 @@ describe('who may chat on the web', () => {
   });
 
   it('refuses an empty or too-long message, and a second turn while the first runs', async () => {
-    const w = await world();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const w = await world({ answer: async () => { await gate; return reply('done'); } });
     expect((await w.chat(SAM, '   ')).statusCode).toBe(400);
     expect((await w.chat(SAM, 'x'.repeat(8001))).statusCode).toBe(413);
     expect(turns(w.provider)).toHaveLength(0);
     // Hold the first turn open, then try again as the same person, and as another.
-    let release!: () => void;
-    const gate = new Promise<void>((r) => { release = r; });
-    w.provider.webChatReply = async () => { await gate; return reply('done'); };
     const first = w.chat(SAM, 'long question');
     await new Promise((r) => setTimeout(r, 20));
     const second = await w.chat(SAM, 'hello?');
@@ -146,11 +157,10 @@ describe('who may chat on the web', () => {
   });
 
   it('409 while the agent is busy or stopped; a failed or slow turn says so without its detail', async () => {
-    const w = await world();
+    const w = await world({ answer: { code: 1, stdout: '', stderr: 'gateway said no, with config detail' } });
     const { markBusy, clearBusy } = await import('../src/orchestrator/coordination/busy.js');
     markBusy('a1');
     try { expect((await w.chat(SAM, 'hi')).statusCode).toBe(409); } finally { clearBusy('a1'); }
-    w.provider.webChatReply = { code: 1, stdout: '', stderr: 'gateway said no, with config detail' };
     const bad = await w.chat(SAM, 'hi');
     expect(bad.statusCode).toBe(502);
     expect(bad.body).not.toContain('config detail');
@@ -216,11 +226,10 @@ describe('who may chat on the web', () => {
   });
 
   it('wakes a sleeping agent first, as a chat-app message would', async () => {
-    const w = await world();
+    const w = await world({ answer: reply('Awake now.') });
     await w.provider.stop(w.runtimeRef);
     w.store.setAgentState('a1', 'STOPPED');
     w.store.setHibernated('a1', new Date().toISOString());
-    w.provider.webChatReply = reply('Awake now.');
     const res = await w.chat(SAM, 'wake up');
     expect(res.statusCode, res.body).toBe(200);
     expect(res.json().reply).toBe('Awake now.');
@@ -276,10 +285,9 @@ describe("a guest has a member's rights, never the owner's", () => {
   });
 
   it("an agent whose gateway can't prove the limit refuses the guest — rebuild it — and never falls back to the owner's rights", async () => {
-    const w = await world();
-    w.provider.webChatReply = (req) => req.rights === 'member'
+    const w = await world({ answer: (req) => req.rights === 'member'
       ? { code: 21, stdout: '', stderr: 'the gateway did not limit this connection (granted: null)' }
-      : reply('owner answer');
+      : reply('owner answer') });
     const res = await w.chat(SAM, 'hello');
     expect(res.statusCode).toBe(409);
     expect(res.json()).toMatchObject({ code: 'needs-rebuild' });
@@ -295,8 +303,7 @@ describe("a guest has a member's rights, never the owner's", () => {
   });
 
   it('an owner-only command from a guest (/reset, /config set) is refused plainly', async () => {
-    const w = await world();
-    w.provider.webChatReply = { code: 23, stdout: '', stderr: 'owner-only: {"code":"FORBIDDEN","message":"missing scope: operator.admin"}' };
+    const w = await world({ answer: { code: 23, stdout: '', stderr: 'owner-only: {"code":"FORBIDDEN","message":"missing scope: operator.admin"}' } });
     const res = await w.chat(SAM, '/reset');
     expect(res.statusCode).toBe(403);
     expect(res.json().error).toMatch(/Only its owner can do that/);

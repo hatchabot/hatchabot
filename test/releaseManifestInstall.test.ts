@@ -1,3 +1,5 @@
+import { buildRelease } from '../src/openclaw/releaseLabel.mjs';
+import { copyRuntimePins } from './helpers/runtimePinsFixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -36,7 +38,7 @@ const SCRIPT_TIMEOUT = 30_000;
 const TAG = 'v2.0.1';
 /** A release from v2.159.0 on, when every release has a manifest: one missing is refused, never legacy (B071). */
 const NEW_TAG = 'v2.159.0';
-const OPENCLAW = /ARG OPENCLAW_VERSION=(\S+)/.exec(read('docker/Dockerfile.runtime'))![1]!;
+const OPENCLAW = buildRelease(/ARG OPENCLAW_VERSION=(\S+)/.exec(read('docker/Dockerfile.runtime'))![1])!;
 const INDEX = `sha256:${'d'.repeat(64)}`;
 const DOWNLOADS = 'https://github.com/hatchabot/hatchabot/releases/download';
 
@@ -499,7 +501,7 @@ function imageWorld(label = OPENCLAW, tag = TAG) {
   const home = join(root, 'home'), bin = join(root, 'bin'), releases = join(root, 'releases'), app = join(root, 'app');
   for (const d of [home, bin, releases, join(app, 'scripts'), join(app, 'docker')]) mkdirSync(d, { recursive: true });
   for (const s of ['build-runtime-image.sh', 'release-manifest.sh']) writeFileSync(join(app, 'scripts', s), readFileSync(join('scripts', s)), { mode: 0o755 });
-  writeFileSync(join(app, 'scripts', 'runtime-pins.mjs'), readFileSync('scripts/runtime-pins.mjs'));
+  copyRuntimePins(app);
   writeFileSync(join(app, 'docker', 'Dockerfile.runtime'), readFileSync('docker/Dockerfile.runtime'));
   writeFileSync(join(app, 'package.json'), JSON.stringify({ name: 'hatchabot', version: tag.slice(1) }, null, 2) + '\n');
   symlinkSync(process.execPath, join(bin, 'node'));

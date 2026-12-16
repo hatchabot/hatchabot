@@ -173,6 +173,27 @@ on_exit() {
 trap on_exit EXIT
 
 say "1. Docker image tags"
+# On the Docker the agents run on, as the old service had it (HB-1734): the
+# daemon settings its .env names (its unit's EnvironmentFile; copied to the
+# new .env in step 4), never this shell's; else the docker context a
+# Hatchabot start wrote down beside the database (a re-run after the new
+# service has started; service_docker_context, scripts/service-env.sh), else
+# the docker CLI's current context, which the old service followed. It
+# followed this shell's settings and the current context: after Docker
+# Desktop opened on Linux, the tags were made on a Docker that has none of
+# the agents.
+DAEMON_SETTINGS="DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG"
+for v in $DAEMON_SETTINGS; do
+  unset "$v"; val="$(envval "$OLD/.env" "$v")"
+  [ -z "$val" ] || export "$v=$val"
+done
+if [ -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}" ] && [ -r "$(dirname "$0")/service-env.sh" ]; then
+  RECORD_DB="$OLD_DB"; [ ! "$OLD_DB" -ef "$DATA/hatchabot.sqlite" ] || RECORD_DB="$DATA/hatchabot.sqlite"
+  CTX="$( . "$(dirname "$0")/service-env.sh" >/dev/null && declare -F service_env_end >/dev/null || exit 0
+    service_docker_context "$RECORD_DB" || true
+    printf '%s' "${DOCKER_CONTEXT:-}" )" || CTX=""
+  [ -z "$CTX" ] || export DOCKER_CONTEXT="$CTX"
+fi
 for t in $(docker images --format '{{.Tag}}' agentclaw-runtime 2>/dev/null); do
   if docker image inspect "hatchabot-runtime:$t" >/dev/null 2>&1; then echo "   hatchabot-runtime:$t exists"; else docker tag "agentclaw-runtime:$t" "hatchabot-runtime:$t"; echo "   tagged hatchabot-runtime:$t"; fi
 done
@@ -250,7 +271,10 @@ OLD_STOPPED=0  # the new service runs now, on the moved database: starting the o
 
 say "7. CLI wrapper + config"
 mkdir -p "$HOME/.local/bin"
-printf '#!/usr/bin/env bash\ncd "%s" && exec node_modules/.bin/tsx src/cli.ts "$@"\n' "$NEW" > "$HOME/.local/bin/hatchabot"; chmod +x "$HOME/.local/bin/hatchabot"
+# The folder inside double quotes, its \ $ ` and " escaped as link-cli.sh writes its own (HB-1804):
+# literal when the launcher runs, and still the two lines link-cli.sh and uninstall.sh know it by.
+NEW_Q="$(printf '%s' "$NEW" | sed -e 's/[\\$`"]/\\&/g')"
+printf '#!/usr/bin/env bash\ncd "%s" && exec node_modules/.bin/tsx src/cli.ts "$@"\n' "$NEW_Q" > "$HOME/.local/bin/hatchabot"; chmod +x "$HOME/.local/bin/hatchabot"
 ln -sf "$HOME/.local/bin/hatchabot" "$HOME/.local/bin/agentclaw"
 if [ -f "$HOME/.config/agentclaw/env" ] && [ ! -f "$HOME/.config/hatchabot/env" ]; then
   mkdir -p "$HOME/.config/hatchabot"; ( umask 077; sed 's/^AGENTCLAW_/HATCHABOT_/' "$HOME/.config/agentclaw/env" > "$HOME/.config/hatchabot/env" ); chmod 600 "$HOME/.config/hatchabot/env"; echo "   ~/.config/hatchabot/env"

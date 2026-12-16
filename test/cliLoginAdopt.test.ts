@@ -917,6 +917,12 @@ describe('delete --no-recycle keeps the bot out of the Bot pool (HB-1419)', () =
     const held = run({ botUsername: 'made_up_pool_bot', botPooled: true, state: 'STOPPED', dockerHold: { context: 'desktop-linux' } });
     expect(held.stdout).toContain('note: bot @made_up_pool_bot is not parked for another agent: "Porch Helper"\'s container may still answer on it from the other Docker; stop that container there first (docker --context <it> stop <its container>).');
     expect(held.stdout).not.toContain('Bot pool');
+    // "Rebuild here, empty" chosen, no rebuild since: the server parks its bot, as for one not held (HB-1741), and the
+    // note asks that its container on the other Docker be stopped first, as another agent may lease it (S14 review 1 #3).
+    const here = run({ botUsername: 'made_up_pool_bot', botPooled: true, state: 'STOPPED', dockerHold: { context: 'desktop-linux', emptyHere: true } });
+    expect(here.stdout).toContain('note: bot @made_up_pool_bot goes back to the Bot pool it came from. If its container may still run on the other Docker, stop it there first (docker --context <it> stop <its container>): its bot goes to the pool for another agent.');
+    const hereParked = run({ botUsername: 'made_up_porch_bot', botPooled: false, state: 'STOPPED', dockerHold: { context: 'desktop-linux', emptyHere: true } });
+    expect(hereParked.stdout).toContain('note: bot @made_up_porch_bot is parked in your Bot pool for the next agent (--no-recycle forgets it instead). If its container may still run on the other Docker, stop it there first (docker --context <it> stop <its container>): its bot goes to the pool for another agent.');
     const none = run({ webOnly: true });
     expect(none.stdout).not.toContain('note:');
     expect(none.requests.some((x) => x.path.endsWith('/bot-token'))).toBe(false);

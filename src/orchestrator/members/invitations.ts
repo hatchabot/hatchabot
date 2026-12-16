@@ -10,7 +10,7 @@ import type { MemberData, MemberRefusal, MemberServiceDeps } from './memberServi
 
 export interface InvitationsDeps extends MemberServiceDeps {
   store: ClaimDeps['store'] & Parameters<typeof redeemInvite>[0] & MemberData<'insertInvite' | 'setInviteRedeemedVia',
-    'agentHolds' | 'identityOfUserAnywhere' | 'knownChannelUserId' | 'listAgents' | 'listChannelsForAgent' | 'replaceAgentHold'>;
+    'adoption' | 'agentHolds' | 'identityOfUserAnywhere' | 'knownChannelUserId' | 'listAgents' | 'listChannelsForAgent' | 'replaceAgentHold'>;
   /** The bots' tokens for looking up Telegram handles and messages waiting in the queue. */
   secrets: Pick<SecretStore, 'get'>;
   /** Forget the channels service's knock cache. */
@@ -577,7 +577,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
         // Removed meanwhile: nobody is waiting to be told about (HB-1223).
         // Let go by another process already (a deploy's overlap), it was
         // that one's to tell (HB-1520).
-        if (!bound && went && unlinkedMember(agent.id, join)) neverMessaged(agent, false, !!join.excludeIds?.length);
+        if (!bound && went) neverMessaged(agent.id, join, false, !!join.excludeIds?.length);
       },
       // Kept, if it was: the next start of Hatchabot watches for it again.
       (err) => logError({ err }, 'invitee claim failed'),
@@ -604,26 +604,30 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
    * still stored at the start, its agent failed meanwhile, so no watch saw
    * either; "never messaged" was not known to be true (HB-1523 review).
    */
-  const neverMessaged = (agent: Agent, whileDown = false, passedOver = false, failedUnwatched = false): void => {
-    void opsPush.waiting(
-      agent.ownerId,
-      failedUnwatched
-        ? `⏳ Someone opened your invite to "${agent.name}", but it was not watched while the agent had failed, so it was closed unused.`
-        : whileDown
-        ? `⏳ Someone opened your invite to "${agent.name}", but its time to message it ran out while Hatchabot was not watching for their message.`
-        : passedOver
-          // Its window passed over who had written to the bot before the join
-          // (HB-1221): that may have been the invitee, so "never messaged" may be untrue.
-          ? `⏳ Someone opened your invite to "${agent.name}", but no message from them was let in.`
-          : `⏳ Someone opened your invite to "${agent.name}" but never messaged it.`,
-      failedUnwatched
-        ? 'They may have written meanwhile; if so, their message was not let in. Once the agent runs again, open it → Sharing → Members, press "Let them in again" and ask them to write again.'
-        : whileDown
-        ? 'They may have written meanwhile; if so, their message was not let in. If it is waiting under "Alerts", let them in there; if not, open that agent → Sharing → Members, press "Let them in again" and ask them to write again.'
-        : passedOver
-          ? 'Anyone who had already written to its bot when the invite was opened was passed over, as they might have got in first. If that was the person you invited, open that agent → Sharing → Members, press "Let them in again" and ask them to write again. To be sure only they get in, invite them by their @handle.'
-          : 'Open that agent → Sharing → Members and press "Let them in again" when they are ready.',
-    );
+  const neverMessaged = (agentId: string, join: PendingJoin, whileDown = false, passedOver = false, failedUnwatched = false): void => {
+    void store.adoption.reader(async () => {
+      const agent = store.getAgent(agentId);
+      if (!agent || !unlinkedMember(agentId, join)) return;
+      await opsPush.waiting(
+        agent.ownerId,
+        failedUnwatched
+          ? `⏳ Someone opened your invite to "${agent.name}", but it was not watched while the agent had failed, so it was closed unused.`
+          : whileDown
+          ? `⏳ Someone opened your invite to "${agent.name}", but its time to message it ran out while Hatchabot was not watching for their message.`
+          : passedOver
+            // Its window passed over who had written to the bot before the join
+            // (HB-1221): that may have been the invitee, so "never messaged" may be untrue.
+            ? `⏳ Someone opened your invite to "${agent.name}", but no message from them was let in.`
+            : `⏳ Someone opened your invite to "${agent.name}" but never messaged it.`,
+        failedUnwatched
+          ? 'They may have written meanwhile; if so, their message was not let in. Once the agent runs again, open it → Sharing → Members, press "Let them in again" and ask them to write again.'
+          : whileDown
+          ? 'They may have written meanwhile; if so, their message was not let in. If it is waiting under "Alerts", let them in there; if not, open that agent → Sharing → Members, press "Let them in again" and ask them to write again.'
+          : passedOver
+            ? 'Anyone who had already written to its bot when the invite was opened was passed over, as they might have got in first. If that was the person you invited, open that agent → Sharing → Members, press "Let them in again" and ask them to write again. To be sure only they get in, invite them by their @handle.'
+            : 'Open that agent → Sharing → Members and press "Let them in again" when they are ready.',
+      );
+    }, true).catch(err => logError({ err, agentId }, 'unused invite notification failed'));
   };
 
   const wakeForJoin: Invitations['wakeForJoin'] = (agentId) => {
@@ -666,7 +670,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
             store.closePairingWindow(agentId, seat);
             trace(agentId)('claim.window_abandoned', { agentId, state: agent.state, afterRestart: true });
           }
-          if (went && agent?.state === 'FAILED' && channelRow && (own || (!!join.generation && !row)) && unlinkedMember(agentId, join)) neverMessaged(agent, false, passedOver, unwatched);
+          if (went && agent?.state === 'FAILED' && channelRow && (own || (!!join.generation && !row))) neverMessaged(agent.id, join, false, passedOver, unwatched);
           continue;
         }
         // Its seat's window another watch's since (the owner's Reopen, which
@@ -692,7 +696,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
         // have written then, and the owner is told so.
         if (left <= 0 || windowRanOut(join.at, !!join.expect)) {
           if (row) store.closePairingWindow(agentId, seat);
-          if (letJoinGo(agentId, join)) neverMessaged(agent, !!row, passedOver);
+          if (letJoinGo(agentId, join)) neverMessaged(agent.id, join, !!row, passedOver);
           continue;
         }
         // Closed with time still left, its person still to come: the live
@@ -703,7 +707,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
         // that let it go, so a later restart, or the other process in a
         // deploy's overlap, does not say it again (HB-1520). A member taken
         // off, or linked on that app since, is no longer waited for: let go above.
-        if (join.generation && !row) { if (letJoinGo(agentId, join)) neverMessaged(agent, false, passedOver); continue; }
+        if (join.generation && !row) { if (letJoinGo(agentId, join)) neverMessaged(agent.id, join, false, passedOver); continue; }
         watchJoin(agent, join, channelRow, left);
       }
     }

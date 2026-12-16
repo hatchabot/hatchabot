@@ -30,7 +30,14 @@ export function modelOverrideProblem(profile: AIProfile, model: string | null | 
 export const machineLoginOnly = (p: AIProfile): boolean => p.vendor !== 'local' && p.kind === 'subscription' && !p.secretRef;
 
 /** How a model reached a runtime (applyModelToRuntime). */
-export type ModelApplied = 'live' | 'staged' | 'none' | 'failed' | 'rebuild' | 'gone';
+export type ModelApplied = 'live' | 'staged' | 'none' | 'failed' | 'rebuild' | 'rebuild-image' | 'gone';
+
+/** Why a saved model waits for a rebuild, in the words shown to its owner. */
+export function modelRebuildReason(how: ModelApplied): string | undefined {
+  if (how === 'rebuild-image') return 'Its current container cannot apply this model. Rebuild to use it on the checked image.';
+  if (how === 'rebuild') return 'Its AI-source switch is waiting for a rebuild. The model applies with that switch.';
+  return undefined;
+}
 
 /** A Claude Max source on this machine's login cannot reach a runner: create's and PATCH's words. */
 export const MACHINE_LOGIN_NO_RUNNER = "This Claude Max profile uses this machine's login, which can't reach a runner. Run `claude setup-token` and add it as a setup-token AI source, or use an API-key profile.";

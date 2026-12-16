@@ -73,11 +73,11 @@ export interface AgentLifecycleDeps extends LifecycleParts, Omit<AgentListDeps, 
 
 export function createAgentLifecycle(deps: AgentLifecycleDeps): AgentLifecycle {
   const { queue, rebuilds, power, records, store, providerFor, channel, publicAgent, noteSelfRestart,
-    swapViewOf, defaultAliasesFor, lastActiveFor, lastActivityFor, unreadFor, botDisplayNameFor,
+    swapViewOf, defaultAliasesFor, conversations, botDisplayNameFor,
     warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView } = deps;
   const list = createAgentList({
     store, providerFor, channel: { get pool() { return channel.pool; } }, publicAgent, noteSelfRestart, swapViewOf, defaultAliasesFor,
-    lastActiveFor, lastActivityFor, unreadFor, botDisplayNameFor, warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView,
+    conversations, botDisplayNameFor, warmLocalModels, peakSinceClear, capHitsSince, machineBudgetView,
     rebuildNeedOf: rebuilds.rebuildNeedOf,
     isQueued: queue.isQueued,
     progressOf: records.progressOf,

@@ -172,7 +172,7 @@ describe('a swap whose agent cannot be confirmed stopped (HB-0997)', () => {
       expect(w.store.getChannelForAgent(id, 'discord')).toMatchObject({ id: 'old-row', accountId: OLD, secretRef: 'old-secret' });
       expect(w.secrets.map.get('old-secret')).toBe(`tok-${OLD}`);
       expect(w.store.getDiscordBot(B)).toBeDefined();
-      expect(w.secrets.map.get(`discord-pool/${B}`)).toBe(`tok-${B}`);
+      expect(w.secrets.map.get(w.store.getDiscordBot(B)!.secretRef)).toBe(`tok-${B}`);
       expect(w.store.getDiscordBot(OLD)).toBeUndefined();
       expect(w.secrets.map.has(`channel/${id}/discord/${B}`)).toBe(false);
       expect(w.dms).toEqual([]);
@@ -249,18 +249,18 @@ describe('a swap that fails part way (HB-0997 follow-up)', () => {
     return { w, id, runtimeRef };
   };
 
-  it('a new token the store will not take refuses the swap before anything stops', async () => {
-    const { w, id, runtimeRef } = await running();
+  it('refuses a spare withdrawn while the old runtime is stopping', async () => {
+    const { w, id } = await running();
     try {
-      const put = w.secrets.put.bind(w.secrets);
-      w.secrets.put = async (ref: string, v: string) => { if (ref.startsWith('channel/')) throw new Error('no space left on device'); return put(ref, v); };
-      const r = await w.inject('POST', `/v1/agents/${id}/channels/discord/swap`, { pooled: B });
-      expect(r.statusCode).toBe(500);
-      expect(w.store.getAgent(id)?.state).toBe('RUNNING');
-      expect((await w.provider.status(runtimeRef)).phase).toBe('running');
-      expect(w.store.getAgent(id)?.rebuildOnStart).toBeFalsy();
-      expect(w.store.getChannelForAgent(id, 'discord')).toMatchObject({ id: 'old-row', accountId: OLD, secretRef: 'old-secret' });
-      expect(w.store.getDiscordBot(B)).toBeDefined();
+      const stop = w.provider.stop.bind(w.provider);
+      w.provider.stop = async ref => {
+        expect((await w.inject('DELETE', `/v1/discord-bots/${B}`)).statusCode).toBe(200);
+        return stop(ref);
+      };
+      const result = await w.inject('POST', `/v1/agents/${id}/channels/discord/swap`, { pooled: B });
+      expect(result.statusCode).toBe(409);
+      expect(w.store.getChannelForAgent(id, 'discord')?.accountId).toBe(OLD);
+      expect(w.secrets.map.get('old-secret')).toBe(`tok-${OLD}`);
     } finally { await w.f.close(); }
   });
 
@@ -286,7 +286,7 @@ describe('a swap that fails part way (HB-0997 follow-up)', () => {
       const r = await w.inject('POST', `/v1/agents/${id}/channels/discord/swap`, { pooled: B });
       expect(r.statusCode, r.body).toBe(409);
       expect(w.secrets.map.has(`channel/${id}/discord/${B}`)).toBe(false);
-      expect([...w.secrets.map.keys()].sort()).toEqual([`discord-pool/${B}`, 'old-secret']);
+      expect([...w.secrets.map.keys()].sort()).toEqual([w.store.getDiscordBot(B)!.secretRef, 'old-secret']);
     } finally { await w.f.close(); }
   });
 });

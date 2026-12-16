@@ -70,7 +70,9 @@ HATCHABOT_PREFIX=t1
 HATCHABOT_MAX_AGENTS_TOTAL=10
 HATCHABOT_PUBLIC_URL=https://t1.example.com" \
   bash -c "$(curl -fsSL https://hatchabot.com/install.sh)"
+  systemctl --user stop hatchabot
   hbt accounts create owner --host-owner --cli-token --json
+  systemctl --user start hatchabot  # also run after a failed create
 ```
 
 ## One memory search service per host

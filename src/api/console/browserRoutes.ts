@@ -1,3 +1,4 @@
+import { ownerReplyFor } from '../ownerReplies.js';
 import { waitAtMost } from '../../util/appShutdown.js';
 import { PassThrough } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -222,6 +223,7 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext, l
     if (agent.state === 'ARCHIVED') return reply.code(409).send({ error: 'It is archived: restore it first.' });
     const keep = req.body.keep;
     if (keep === !!agent.browserLogins) return { keepsLogins: keep, done: true, message: keep ? 'It already keeps its logins.' : 'It keeps no logins.' };
+    ownerReplyFor(req, agent.id);
     store.setAgentBrowserLogins(agent.id, keep ? newBrowserLogins() : null);
     trace(agent.id)(keep ? 'browser.logins_kept' : 'browser.logins_forgotten', keep ? {} : { why: 'switched off' });
     return { keepsLogins: keep, ...(await applyLogins(agent, agent.browserLogins)) };
@@ -231,6 +233,7 @@ export function registerBrowserRoutes(app: FastifyInstance, ctx: RouteContext, l
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     if (!agent.browserLogins) return reply.code(409).send({ error: 'It keeps no logins: a restart already forgets what it signed in to.' });
+    ownerReplyFor(req, agent.id);
     store.setAgentBrowserLogins(agent.id, newBrowserLogins());
     trace(agent.id)('browser.logins_forgotten', { why: 'forget' });
     const r = await applyLogins(agent, agent.browserLogins);

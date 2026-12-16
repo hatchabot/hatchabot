@@ -1,3 +1,4 @@
+import { channelMediaLimitKey, configKeys } from '../../openclaw/compatibility.js';
 import { servicePass, type AppShutdown } from '../../util/appShutdown.js';
 import type { ChannelKindForFiles } from '../../domain/filesLimit.js';
 import type { Agent } from '../../domain/types.js';
@@ -5,7 +6,7 @@ import type { OpsPush } from '../../ops/push.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { CronMarkStore } from '../../store/cronMarkStore.js';
 import type { Store } from '../../store/store.js';
-import { isBusy } from '../coordination/busy.js';
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import type { Trace } from '../coordination/trace.js';
 import { CRON_QUICK_CHECK_MS, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type Cron, type CronTargetStore } from './crons.js';
 import { commandOwnersFor } from '../members/commandOwners.js';
@@ -78,7 +79,7 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
       try {
         const now = store.getAgent(a.id);
         return !!now && now.ownerId === a.ownerId && now.hostId === a.hostId && now.slug === a.slug
-          && now.runtimeRef === a.runtimeRef && now.state === 'RUNNING' && !isBusy(a.id)
+          && now.runtimeRef === a.runtimeRef && now.state === 'RUNNING' && !agentWorkRefusal(a.id)
           && hostKey() === host && providerFor(a.hostId) === provider;
       } catch { return false; }
     };
@@ -117,7 +118,7 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
     try { agents = store.listAllActiveAgents(); }
     catch (err) { warn({ err: String(err) }, 'cron.sweep_failed'); return; }
     for (const a of agents) {
-      if (a.state !== 'RUNNING' || !a.runtimeRef || isBusy(a.id)) continue;
+      if (a.state !== 'RUNNING' || !a.runtimeRef || agentWorkRefusal(a.id)) continue;
       let context: ReturnType<typeof cronReadContext>;
       try { context = cronReadContext(a); } catch { continue; }
       try {
@@ -129,11 +130,11 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
       // would have become the owner (2026-09-29).
       try {
         const read = await context.provider.execShell(a.runtimeRef,
-          `node -e 'const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));process.stdout.write(JSON.stringify((c.commands&&c.commands.ownerAllowFrom)||[]))'`);
+          `node -e 'const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));process.stdout.write(JSON.stringify(c?.${configKeys.commandOwners.replaceAll('.', '?.')}||[]))'`);
         if (!context.current()) continue;
         const want = JSON.stringify(commandOwnersFor(store, a));
         if (read.code === 0 && read.stdout.trim() !== want) {
-          const set = await context.provider.exec(a.runtimeRef, ['config', 'set', 'commands.ownerAllowFrom', want, '--strict-json']);
+          const set = await context.provider.exec(a.runtimeRef, ['config', 'set', configKeys.commandOwners, want, '--strict-json']);
           if (!context.current()) continue;
           trace(a.id)('owner.command_owner_set', { ok: set.code === 0, had: (JSON.parse(read.stdout || '[]') as unknown[]).length });
         }
@@ -143,11 +144,11 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
       try {
         if (!context.current()) continue;
         const read = await context.provider.execShell(a.runtimeRef,
-          `node -e 'const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));process.stdout.write(String(((c.agents||{}).defaults||{}).userTimezone||""))'`);
+          `node -e 'const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));process.stdout.write(String(c.${configKeys.timeZone.replaceAll('.', '?.')}||""))'`);
         if (!context.current()) continue;
         const want = agentTimeZone();
         if (read.code === 0 && read.stdout.trim() !== want) {
-          const set = await context.provider.exec(a.runtimeRef, ['config', 'set', 'agents.defaults.userTimezone', want]);
+          const set = await context.provider.exec(a.runtimeRef, ['config', 'set', configKeys.timeZone, want]);
           if (!context.current()) continue;
           trace(a.id)('timezone.set', { ok: set.code === 0, was: read.stdout.trim() || null, now: want });
         }
@@ -161,8 +162,17 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
         const kinds = [...new Set(store.listChannelsForAgent(a.id).map((c) => c.kind))]
           .filter((k): k is ChannelKindForFiles => k === 'telegram' || k === 'discord' || k === 'slack');
         if (kinds.length) {
+          const args = kinds.map(kind => `${channelMediaLimitKey(kind)} ${kind}`).join(' ');
           const read = await context.provider.execShell(a.runtimeRef,
-            `node -e 'const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8")).channels||{};process.stdout.write(JSON.stringify(process.argv.slice(1).filter(k=>c[k]&&typeof c[k]==="object"&&c[k].mediaMaxMb===undefined)))' ${kinds.join(' ')}`);
+            `node -e 'const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));
+              const missing = [];
+              for (let i = 1; i < process.argv.length; i += 2) {
+                const path = process.argv[i].split(".");
+                const field = path.pop();
+                const parent = path.reduce((value, key) => value?.[key], c);
+                if (parent && typeof parent === "object" && parent[field] === undefined) missing.push(process.argv[i + 1]);
+              }
+              process.stdout.write(JSON.stringify(missing))' ${args}`);
           if (!context.current()) continue;
           const missing = read.code === 0 ? (JSON.parse(read.stdout || '[]') as ChannelKindForFiles[]).filter((k) => kinds.includes(k)) : [];
           for (const kind of missing) {
@@ -239,7 +249,7 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
       try { agents = store.listAllActiveAgents(); noting = store.cronMarks.agentsWithCronNotes(); }
       catch (err) { warn({ err: String(err) }, 'cron.sweep_failed'); return; }
       for (const a of agents) {
-        if (a.state !== 'RUNNING' || !a.runtimeRef || isBusy(a.id)) { quickTried.delete(a.id); continue; }
+        if (a.state !== 'RUNNING' || !a.runtimeRef || agentWorkRefusal(a.id)) { quickTried.delete(a.id); continue; }
         try {
           // One read of its task store serves both: the runs to tell, and the tasks to re-point.
           const context = cronReadContext(a);

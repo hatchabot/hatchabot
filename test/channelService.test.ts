@@ -1,3 +1,4 @@
+import { holdChatSecret } from '../src/store/chatSecrets.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
@@ -386,12 +387,19 @@ describe('the chat bots', () => {
     // A name, not a literal beside "secretRef": gitleaks' generic rule reads that pair as a key (.gitleaks.toml).
     const orphanRef = ['telegram', 'bot', 'orphanbot'].join('/');
     await w.secrets.put(orphanRef, 'made-up');
+    await w.secrets.put('telegram/bot/attemptbot/private-version', 'waiting for a row');
+    const used = 'telegram/bot/peerbot', retiring = 'telegram/bot/retiredbot';
+    await w.secrets.put(used, 'peer credential');
+    await w.secrets.put(retiring, 'retired credential');
+    w.store.rawDb().prepare("INSERT INTO peers (id, owner_id, name, url, secret_ref, created_at) VALUES ('peer', ?, 'Peer', 'x', ?, 'now')").run(NEIGHBOUR, used);
+    const hold = holdChatSecret(w.store.rawDb(), w.secrets, retiring);
     const rows = w.channels.bots.botSecretRefs();
     expect([...rows.keys()]).toEqual(['agentbot', 'sparebot', 'lentbot', 'orphanbot']);
     expect(rows.get('agentbot')).toMatchObject({ where: 'agent', secretRef: 'channel/a1/telegram', agentName: 'Agent a1', ownerId: OWNER });
     expect(rows.get('sparebot')).toMatchObject({ where: 'pool-free', ownerId: null });
     expect(rows.get('lentbot')).toMatchObject({ where: 'pool-leased', ownerId: NEIGHBOUR });
     expect(rows.get('orphanbot')).toEqual({ secretRef: orphanRef, where: 'orphan-token' });
+    await hold.finish();
   });
 
   it('asks the pool whom a recycled bot wrote to', () => {
@@ -574,7 +582,7 @@ describe('knocks', () => {
     const app = Fastify();
     registerChannelRoutes(app, {
       store: w.store, secrets: w.secrets, deps: {}, trace: () => () => {},
-      providerFor: w.providerFor, busyNow: () => false,
+      providerFor: w.providerFor, refuseAgentWork: () => false,
       ownedAgent: (_req: unknown, id: string) => w.store.getAgent(id), ownsLocalHost: () => true, channels: w.channels,
     } as never);
     const { cachedKnocks } = w.channels.knocks;

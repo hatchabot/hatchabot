@@ -382,7 +382,7 @@ sets goes in that list; `test/coreLiveHelpers.test.ts` says when one is not.
 
 The gate also runs **one practice turn** (a second model turn,
 `scripts/practice-check.ts`). Practice runs on one OpenClaw release only,
-`PRACTICE_OPENCLAW` in `src/orchestrator/skills/skillTrials.ts`: the one where
+`PRACTICE_OPENCLAW` in `src/openclaw/releaseLabel.mjs`: the one where
 it was checked that a run keeps its transcript in its own state folder, where
 Practice reads what it spent, and not in the agent's own transcripts, which the
 usage sampler reads (counted once). The practice turn checks both on the

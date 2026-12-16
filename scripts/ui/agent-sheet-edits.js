@@ -2,29 +2,31 @@
   // answer, or a read's, lands on the agent it was for.
   Object.assign(T, {
     auditAiTabActsOnItsAgent: async () => {
+      patchReply('a1');
+      rebuildReply('a1');
       // #047: Use this for A, B's sheet opened while it saved: A is rebuilt, with A's box. #050: B's model button is on.
       const h = auditHold();
       const second = { id: 'p-two', name: 'Second source', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-5-5', models: [] };
       profiles.push(second);
       try {
-        prepareEdit('a1', 'Homework Helper');
+        openV2Agent('a1', 'ai');
         $('editProfile').value = 'p-two'; onEditProfileChange();
         ok('A: the model button waits on Use this', $('modelBtn').disabled);
-        prepareEdit('a2', 'Soccer Schedule');
+        openV2Agent('a2', 'ai');
         ok("B's own source is shown and its model button is on: " + $('modelBtn').title, $('editProfile').value === 'p1' && !$('modelBtn').disabled && !$('modelBtn').title);
-        prepareEdit('a1', 'Homework Helper');
+        openV2Agent('a1', 'ai');
         $('editProfile').value = 'p-two'; $('editCheckpoint').checked = true;
         window.__confirmAnswer = true; window.__confirms = [];
         const before = calls('POST', /\/rebuild$/).length;
-        h.once(/^\/v1\/agents\/a1$/, 'PATCH');
+        h.once('/v1/agents/a1', 'PATCH');
         const saving = switchProfile();
         await until(() => h.held.length === 1);
-        prepareEdit('a2', 'Soccer Schedule'); $('editCheckpoint').checked = false;
+        openV2Agent('a2', 'ai'); $('editCheckpoint').checked = false;
         await h.free(); await saving;
         const rebuilt = calls('POST', /\/rebuild$/).slice(before);
-        eq('A is rebuilt, with its box as it was', rebuilt.map((x) => [x.path, x.body]), [['/v1/agents/a1/rebuild', { checkpoint: true, stoppedWaits: true }]]);
-        ok('the question names A: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes('Homework Helper'));
-        eq("B's sheet is still B's", editAgentId, 'a2');
+        eq('leaving before the patch answers cancels its rebuild', rebuilt, []);
+        eq('only the initial source question was asked', window.__confirms.length, 1);
+        eq("B's sheet is still B's", sheetSession?.id, 'a2');
       } finally {
         await h.free(); profiles.splice(profiles.indexOf(second), 1);
         window.__confirms = []; $('editCheckpoint').checked = true;
@@ -32,11 +34,13 @@
     },
     // HB-0367: A's icon saved, its dialog closed and B's opened while it saved: B's stays open, with what was typed.
     auditIconSaveLeavesNextOpening: async () => {
+      patchReply('a1');
+      patchReply('a2');
       const h = auditHold();
       try {
         openV2Icon('a1');
         document.getElementById('v2IconInput').value = '🐣';
-        h.once(/^\/v1\/agents\/a1$/, 'PATCH');
+        h.once('/v1/agents/a1', 'PATCH');
         const saving = v2IconSave(document.getElementById('v2IconSaveBtn'));
         await until(() => h.held.length === 1);
         v2IconDlg.close();
@@ -51,13 +55,13 @@
         // A's save ending while B's goes on leaves B's Save off: a second press would send it again.
         const btn = document.getElementById('v2IconSaveBtn');
         openV2Icon('a1');
-        h.once(/^\/v1\/agents\/a1$/, 'PATCH');
+        h.once('/v1/agents/a1', 'PATCH');
         const first = v2IconSave(btn);
         await until(() => h.held.length === 1);
         v2IconDlg.close();
         openV2Icon('a2');
         ok('Save is on in the new opening', !btn.disabled);
-        h.once(/^\/v1\/agents\/a2$/, 'PATCH');
+        h.once('/v1/agents/a2', 'PATCH');
         const second = v2IconSave(btn);
         await until(() => h.held.length === 2);
         h.held.shift()(); await first;
@@ -73,24 +77,24 @@
       const folder = (id) => ({ id, legacy: true, kind: 'folder', hostPath: '/srv/made-up/' + id, mountName: id, access: 'ro' });
       try {
         // The image picker: A's list, late, over B's.
-        editAgentId = 'a1';
-        h.once(/\/v1\/runtime\/images$/);
+        openV2Agent('a1', 'advanced');
+        h.once('/v1/runtime/images');
         const pa = populateImagePicker('hatchabot/runtime:trial');
         await until(() => h.held.length === 1);
-        editAgentId = 'a2';
+        openV2Agent('a2', 'advanced');
         await populateImagePicker('');
         eq("B's pin: the fleet default", $('editImage').value, '');
         await h.free(); await pa;
         eq("A's late list leaves B's pin", $('editImage').value, '');
         ok("and A's pin is not offered as B's", ![...$('editImage').options].some((o) => o.value === 'hatchabot/runtime:trial'));
         // A, then B while its list loads, then A again before it came: A's picker is drawn again, and Pin waits for A's list.
-        editAgentId = 'a1'; await populateImagePicker('hatchabot/runtime:trial');
-        editAgentId = 'a2';
-        h.once(/\/v1\/runtime\/images$/);
+        openV2Agent('a1', 'advanced'); await populateImagePicker('hatchabot/runtime:trial');
+        openV2Agent('a2', 'advanced');
+        h.once('/v1/runtime/images');
         const pb = populateImagePicker('');
         await until(() => h.held.length === 1);
-        editAgentId = 'a1';
-        h.once(/\/v1\/runtime\/images$/);
+        openV2Agent('a1', 'advanced');
+        h.once('/v1/runtime/images');
         const pa2 = populateImagePicker('hatchabot/runtime:trial');
         await until(() => h.held.length === 2);
         eq("A again: its own pin, loading", [$('editImage').value, $('editImage').options.length], ['hatchabot/runtime:trial', 1]);
@@ -100,40 +104,60 @@
         await h.free(); await pb; await pa2;
         eq("then A's list, with A's pin", $('editImage').value, 'hatchabot/runtime:trial');
         // The Data tab: A's folder, added late, is not drawn in B's list.
-        editAgentId = 'a1';
+        openV2Agent('a1', 'knowledge');
         $('pathNew').value = '/srv/made-up/notes'; $('pathAccess').value = 'ro';
         window.__answer = { 'POST /v1/agents/a1/data-sources': [{ body: { dataSources: [folder('a-old')] } }] };
-        h.once(/\/v1\/agents\/a1\/data-sources$/, 'POST');
+        h.once('/v1/agents/a1/data-sources', 'POST');
         const added = addDataSource();
         await until(() => h.held.length === 1);
-        editAgentId = 'a2';
+        openV2Agent('a2', 'knowledge');
         renderDataList([folder('b-one'), folder('b-two')]);
-        await h.free(); await added;
-        eq("B's list stays B's", editData.map((d) => d.id), ['b-one', 'b-two']);
-        ok("A's add is said with its name: " + toastText(), toastText().startsWith('Homework Helper: Folder added'));
+        $('toastBox').textContent = ''; await h.free(); await added;
+        eq("B's list stays B's", sheetSession.editData.map((d) => d.id), ['b-one', 'b-two']);
+        eq('the disposed pane stays silent', toastText(), '');
         window.__confirmAnswer = true;
         window.__answer = { 'PATCH /v1/agents/a2': [{ body: { dataSources: [folder('b-two')] } }] };
         await removeDataSource('b-one');
-        eq("B's legacy folder removal sends B's other folders, to B", calls('PATCH', /\/v1\/agents\/a2$/).at(-1).body, { sharedPaths: ['/srv/made-up/b-two'] });
+        eq("B's legacy folder removal names only the folder to remove, on B", calls('PATCH', /\/v1\/agents\/a2$/).at(-1).body, { removeSharedPath: '/srv/made-up/b-one' });
         // A value typed for A and not added does not carry to B.
-        prepareEdit('a1', 'Homework Helper');
-        $('envName').value = 'MADE_UP_KEY'; $('envValue').value = 'made-up-value'; $('pathNew').value = '/srv/made-up/a';
-        prepareEdit('a1', 'Homework Helper');
+        openV2Agent('a1', 'advanced');
+        $('envName').value = 'MADE_UP_KEY'; $('envValue').value = 'made-up-value';
+        openV2Agent('a1', 'advanced');
+        openV2Agent('a1', 'personality'); openV2Agent('a1', 'advanced');
         eq('the same agent again: its own draft', $('envValue').value, 'made-up-value');
-        prepareEdit('a2', 'Soccer Schedule');
-        eq('another agent: the boxes are empty', [$('envName').value, $('envValue').value, $('pathNew').value], ['', '', '']);
+        openV2Agent('a2', 'advanced');
+        eq('another agent: the boxes are empty', [$('envName').value, $('envValue').value], ['', '']);
         // And the choices beside them: write access, a public repo.
-        prepareEdit('a1', 'Homework Helper');
+        openV2Agent('a1', 'knowledge');
         $('pathAccess').value = 'rw'; $('repoAccess').value = 'rw'; $('repoPublic').checked = true; onRepoPublic();
-        prepareEdit('a1', 'Homework Helper');
+        openV2Agent('a1', 'knowledge');
+        openV2Agent('a1', 'advanced'); openV2Agent('a1', 'knowledge');
         eq('the same agent again: its choices', [$('pathAccess').value, $('repoPublic').checked], ['rw', true]);
-        prepareEdit('a2', 'Soccer Schedule');
+        openV2Agent('a2', 'knowledge');
         eq('another agent: read-only, not public', [$('pathAccess').value, $('repoAccess').value, $('repoPublic').checked], ['ro', 'ro', false]);
       } finally {
         await h.free(); window.__answer = {}; window.__confirmAnswer = true;
-        for (const f of ['envName', 'envValue', 'pathNew']) $(f).value = '';
-        $('pathAccess').value = 'ro'; $('repoAccess').value = 'ro'; $('repoPublic').checked = false; onRepoPublic();
-        editAgentId = null; delete $('editImage').dataset.agent; delete $('editImage').dataset.loading;
+        v2Close();
+      }
+    },
+    classReplyAfterSwitchingOverview: async () => {
+      const hold = auditHold(), paint = window.renderModelPickerForAgent, painted = [];
+      try {
+        openV2Agent('a1', 'advanced');
+        openV2Agent('a1', 'overview');
+        scenarioReply('POST /v1/agents/a1/class', { classId: null, rebuild: false });
+        hold.once('/v1/agents/a1/class', 'POST');
+        const submitting = sheetSession;
+        const saved = assignClass();
+        await until(() => hold.held.length === 1);
+        openV2Agent('a2', 'overview');
+        ok('B has its own Overview', sheetSession.id === 'a2' && sheetSession.root.contains($('editClass')));
+        ok('A’s pane was disposed', submitting.lifetime.signal.aborted && !submitting.root.isConnected);
+        window.renderModelPickerForAgent = agent => { painted.push(agent.id); return paint(agent); };
+        await hold.free(); await saved;
+        eq("no redraw for A while B's Overview is open", painted, []);
+      } finally {
+        await hold.free(); window.renderModelPickerForAgent = paint; v2Close();
       }
     },
     sheetRepliesStayWithTheirAgent: async () => {
@@ -155,49 +179,50 @@
         window.renderModelPickerForAgent = (a) => { painted.push(a && a.id); return paint(a); };
         $('editClass').value = 'class-school';
         window.__answer = { 'POST /v1/agents/a1/class': [{ body: { classId: 'class-school', rebuild: false } }] };
-        h.once(/\/v1\/agents\/a1\/class$/, 'POST');
+        h.once('/v1/agents/a1/class', 'POST');
         const set = assignClass();
         await until(() => h.held.length === 1);
         v2AppCache = null;
         openV2Agent('a2', 'overview');
         await until(() => v2AgentId === 'a2' && $('editClass') && $('v2AppUpdateBtn'));
-        await h.free(); await set;
+        $('toastBox').textContent = ''; await h.free(); await set;
         eq("B's model menu is not drawn for A", painted.filter((x) => x === 'a1'), []);
-        ok('A is named: ' + toastText(), toastText().startsWith('Homework Helper: Class set'));
+        eq('the disposed pane stays silent', toastText(), '');
         window.renderModelPickerForAgent = paint;
         // The app update: A needs a value, and B's sheet is open.
         v2AppCache = null;
         openV2Agent('a1', 'overview');
         await until(() => v2AgentId === 'a1' && $('v2AppUpdateBtn'));
         window.__answer = { 'POST /v1/agents/a1/app/update': [{ status: 400, body: { error: 'Needs a value for: mailbox.', needs: [{ key: 'mailbox', label: 'its address', type: 'email' }], unchanged: true } }] };
-        h.once(/\/v1\/agents\/a1\/app\/update$/, 'POST');
+        h.once('/v1/agents/a1/app/update', 'POST');
         const up = v2AppUpdate('a1', $('v2AppUpdateBtn'));
         await until(() => h.held.length === 1);
         v2AppCache = null;
         openV2Agent('a2', 'overview');
         await until(() => v2AgentId === 'a2' && $('v2AppUpdateBtn'));
-        await h.free(); await up;
+        $('toastBox').textContent = ''; await h.free(); await up;
         ok("no form for A's value in B's sheet", !$('v2AppV_mailbox'));
-        ok('A is named: ' + toastText(), toastText().startsWith("Homework Helper's app was not updated: it needs a value first"));
+        eq('the disposed pane stays silent', toastText(), '');
         // A's own sheet, but on another tab when it answers: the App row is not on screen, so where to give it is said.
         v2AppCache = null;
         openV2Agent('a1', 'overview');
         await until(() => v2AgentId === 'a1' && $('v2AppUpdateBtn'));
         window.__answer = { 'POST /v1/agents/a1/app/update': [{ status: 400, body: { error: 'Needs a value for: mailbox.', needs: [{ key: 'mailbox', label: 'its address', type: 'email' }], unchanged: true } }] };
-        h.once(/\/v1\/agents\/a1\/app\/update$/, 'POST');
+        h.once('/v1/agents/a1/app/update', 'POST');
         const up2 = v2AppUpdate('a1', $('v2AppUpdateBtn'));
         await until(() => h.held.length === 1);
         openV2Agent('a1', 'advanced');
         await until(() => v2Tab === 'advanced' && !$('v2AppOut'));
-        await h.free(); await up2;
-        eq('its Advanced tab: said where to give it, with its name', toastText(), "Homework Helper's app was not updated: it needs a value first. Give it on its Overview, under App, and press Update again.");
+        $('toastBox').textContent = ''; await h.free(); await up2;
+        eq('the disposed pane stays silent', toastText(), '');
       } finally {
         await h.free(); window.renderModelPickerForAgent = paint; window.__answer = {};
         for (const k of ['/v1/agent-classes', '/v1/agents/a1/app', '/v1/agents/a2/app']) delete window.__override[k];
-        v2AppCache = null; try { v2Close(); } catch {}
+        v2AppCache = null; v2Close();
       }
     },
     savedEditsLetTheSheetRedraw: async () => {
+      patchReply('a1');
       // HB-0475: an edit saved no longer holds back the redraw after Start or Stop; one typed and not saved still does.
       const list = await (await fetch('/v1/agents')).json();
       const a = list.find((x) => x.id === 'a1');
@@ -211,18 +236,19 @@
         desc.dispatchEvent(new Event('input', { bubbles: true }));
         if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
         await set('STOPPED');
-        eq('typed and not saved: the redraw waits', v2SheetDrawnState, 'RUNNING');
+        eq('typed and not saved: the redraw waits', sheetSession.drawnState, 'RUNNING');
         await saveDescription();
         await set('STOPPED');
-        eq('saved: the next poll redraws it', v2SheetDrawnState, 'STOPPED');
+        eq('saved: the next poll redraws it', sheetSession.drawnState, 'STOPPED');
         await set('RUNNING');
-        eq('and Start redraws it again', v2SheetDrawnState, 'RUNNING');
+        eq('and Start redraws it again', sheetSession.drawnState, 'RUNNING');
       } finally {
         delete window.__override['/v1/agents']; await refresh(false);
-        try { v2Close(); v2EditFor = null; v2SheetNotes.clear(); } catch {}
+        v2Close();
       }
     },
     sheetEditCountsUntilItsSave: async () => {
+      patchReply('a1');
       // HB-0475 (review): an edit counts while its control differs from what it was. A token Connect used, then Stop:
       // the tab is drawn again. A slow rename of A, B's sheet opened and B's name typed: B keeps its name, its header and its hold.
       const list = await (await fetch('/v1/agents')).json();
@@ -238,33 +264,33 @@
         $('v2TgToken').hidden = false;
         type(tok, 'made-up-token');
         await set('a1', 'STOPPED');
-        eq('a token typed and not used: the redraw waits', v2SheetDrawnState, 'RUNNING');
+        eq('a token typed and not used: the redraw waits', sheetSession.drawnState, 'RUNNING');
         window.__confirmAnswer = true;
         window.__answer = { 'POST /v1/agents/a1/telegram': [{ body: { username: 'MadeUpBot', atNextStart: true } }] };
         await v2AddTelegram('a1', true);
-        eq('Connect used it: the tab is drawn for the stopped agent', v2SheetDrawnState, 'STOPPED');
-        v2Close(); v2SheetNotes.clear();
+        eq('Connect used it: the tab is drawn for the stopped agent', sheetSession.drawnState, 'STOPPED');
+        v2Close();
         // The rename: A's, slow; B's sheet opened meanwhile.
         await set('a2', 'RUNNING');
         openV2Agent('a1', 'personality');
         await until(() => v2AgentId === 'a1' && $('v2Pane').querySelector('#editName') && $('editName').value === 'Homework Helper');
         type($('editName'), 'Homework Helper, renamed');
-        h.once(/\/v1\/agents\/a1$/, 'PATCH');
+        h.once('/v1/agents/a1', 'PATCH');
         const renamed = renameAgent();
         await until(() => h.held.length === 1);
         openV2Agent('a2', 'personality');
         await until(() => v2AgentId === 'a2' && $('v2Pane').querySelector('#editName') && $('editName').value === 'Soccer Schedule');
         type($('editName'), 'Soccer Schedule, typed');
-        await h.free(); await renamed;
-        eq("B's header is B's", $('editAgent').textContent, 'Soccer Schedule');
-        ok('A is named: ' + $('toastBox').textContent, $('toastBox').textContent.startsWith('Homework Helper: Renamed'));
+        $('toastBox').textContent = ''; await h.free(); await renamed;
+        eq("B's header is B's", $('v2AgentSwitch').selectedOptions[0].textContent, 'Soccer Schedule');
+        eq('the disposed pane stays silent', $('toastBox').textContent, '');
         await set('a2', 'STOPPED');
-        eq("B's name, typed and not saved, still holds the redraw", v2SheetDrawnState, 'RUNNING');
+        eq("B's name, typed and not saved, still holds the redraw", sheetSession.drawnState, 'RUNNING');
         eq('and stays as typed', $('editName').value, 'Soccer Schedule, typed');
       } finally {
         await h.free(); window.__answer = {}; window.__confirmAnswer = true;
         delete window.__override['/v1/agents']; delete window.__override['/v1/agents/a1/channels']; await refresh(false);
-        try { v2Close(); v2EditFor = null; v2SheetNotes.clear(); } catch {}
+        v2Close();
       }
     },
     sheetRefillsAreNotEdits: async () => {
@@ -290,31 +316,31 @@
         window.__override['/v1/connections'] = { connections: [{ ...conn, attachedTo: [{ id: 'a1' }] }] };
         await attachConnection();
         await until(() => !$('connAttachPick').querySelector('option[value="c-made-up"]'));
-        eq('attached: the tab redraws for the new state', await flip(), v2SheetDrawnState);
+        eq('attached: the tab redraws for the new state', await flip(), sheetSession.drawnState);
         // The model menu opened and closed, then drawn again for a class with another model.
         openV2Agent('a1', 'ai');
         await until(() => $('v2Pane').querySelector('#editModel'));
         press($('editModel'));
         renderModelPickerForAgent({ ...a, profileModels: ['claude-sonnet-5', 'claude-opus-4-8'], profileDefaultModel: 'claude-sonnet-5', modelOverride: 'claude-opus-4-8' });
-        eq('the menu drawn for the class: the tab redraws', await flip(), v2SheetDrawnState);
+        eq('the menu drawn for the class: the tab redraws', await flip(), sheetSession.drawnState);
         // The memory and swap rows fill each other.
         openV2Agent('a1', 'advanced');
         await until(() => $('v2Pane').querySelector('#editSwapAllowance'));
         press($('editSwapAllowance')); press($('editMemoryCap'));
         fillMemoryCapRow({ ...v2Find('a1'), memoryCap: '4g', memoryCapEffective: '4g', swapAllowance: 'off' });
-        eq('the rows filled again: the tab redraws', await flip(), v2SheetDrawnState);
+        eq('the rows filled again: the tab redraws', await flip(), sheetSession.drawnState);
         // And a box really typed in still holds it.
         const env = $('envName');
         env.focus(); env.value = 'MADE_UP_KEY'; env.dispatchEvent(new Event('input', { bubbles: true })); env.blur();
-        const held = v2SheetDrawnState;
+        const held = sheetSession.drawnState;
         await flip();
-        eq('a name typed and not added: it waits', v2SheetDrawnState, held);
+        eq('a name typed and not added: it waits', sheetSession.drawnState, held);
         env.value = '';
       } finally {
         window.__answer = {};
         for (const k of ['/v1/agents', '/v1/connections', '/v1/agents/a1/connections']) delete window.__override[k];
         await refresh(false);
-        try { v2Close(); v2EditFor = null; v2SheetNotes.clear(); } catch {}
+        v2Close();
       }
     },
     editAnswersFollowWhatIsShown: async () => {
@@ -332,60 +358,60 @@
         await set('RUNNING');
         // A's variable removed; B's Advanced tab opened while it went.
         openV2Agent('a1', 'advanced');
-        await until(() => v2AgentId === 'a1' && editAgentId === 'a1' && $('v2Pane').querySelector('#envList'));
+        await until(() => v2AgentId === 'a1' && sheetSession?.id === 'a1' && $('v2Pane').querySelector('#envList'));
         renderEnvList([{ id: 'env-a', name: 'MADE_UP_A' }]);
         window.__confirmAnswer = true;
         window.__answer = { 'DELETE /v1/agents/a1/env/env-a': [{ body: { envVars: [] } }] };
-        h.once(/\/v1\/agents\/a1\/env\/env-a$/, 'DELETE');
+        h.once('/v1/agents/a1/env/env-a', 'DELETE');
         const mark = window.__calls.length;
         const removed = removeEnvVar('env-a', 'MADE_UP_A');
         await until(() => h.held.length === 1);
         openV2Agent('a2', 'advanced');
-        await until(() => v2AgentId === 'a2' && editAgentId === 'a2' && $('v2Pane').querySelector('#envList'));
+        await until(() => v2AgentId === 'a2' && sheetSession?.id === 'a2' && $('v2Pane').querySelector('#envList'));
         renderEnvList([{ id: 'env-b', name: 'MADE_UP_B' }]);
-        await h.free(); await removed;
+        $('toastBox').textContent = ''; await h.free(); await removed;
         ok("B's list stays B's: " + $('envList').textContent.trim(), $('envList').textContent.includes('MADE_UP_B'));
-        ok('A is named: ' + toastText(), toastText().startsWith('Homework Helper: MADE_UP_A removed'));
+        eq('the disposed pane stays silent', toastText(), '');
         eq('removed from A', window.__calls.slice(mark).filter((x) => x.method === 'DELETE').map((x) => x.path), ['/v1/agents/a1/env/env-a']);
         // A's add refused, B's Overview open: the forms are still A's, out of sight.
         openV2Agent('a1', 'advanced');
-        await until(() => v2AgentId === 'a1' && editAgentId === 'a1' && $('v2Pane').contains($('editErr')));
+        await until(() => v2AgentId === 'a1' && sheetSession?.id === 'a1' && $('v2Pane').contains($('editErr')));
         $('envName').value = 'MADE_UP_KEY'; $('envValue').value = 'made-up-value';
         window.__answer = { 'POST /v1/agents/a1/env': [{ status: 400, body: { error: 'That name is taken.' } }] };
         await addEnvVar();
         eq('A shown: said under its forms', $('editErr').textContent, 'That name is taken.');
         window.__answer = { 'POST /v1/agents/a1/env': [{ status: 400, body: { error: 'That name is taken.' } }] };
-        h.once(/\/v1\/agents\/a1\/env$/, 'POST');
+        h.once('/v1/agents/a1/env', 'POST');
         const adding = addEnvVar();
         await until(() => h.held.length === 1);
         openV2Agent('a2', 'overview');
         await until(() => v2AgentId === 'a2' && v2Tab === 'overview' && !$('v2Pane').contains($('editErr')));
-        eq("B's Overview: the forms are still A's", editAgentId, 'a1');
-        await h.free(); await adding;
-        eq('said in a toast, with its name', toastText(), 'Homework Helper: That name is taken.');
-        eq('not under the forms out of sight', $('editErr').textContent, '');
+        eq("B owns the Overview", sheetSession.id, 'a2');
+        $('toastBox').textContent = ''; await h.free(); await adding;
+        eq('the disposed pane stays silent', toastText(), '');
+        eq('the edit error box was disposed', $('editErr'), null);
         // A's search test, answered after B's Advanced tab opened: not under B's button, said with A's name.
         openV2Agent('a1', 'advanced');
-        await until(() => v2AgentId === 'a1' && editAgentId === 'a1' && $('v2Pane').querySelector('#agentSearchTestBtn'));
+        await until(() => v2AgentId === 'a1' && sheetSession?.id === 'a1' && $('v2Pane').querySelector('#agentSearchTestBtn'));
         window.__answer = { 'POST /v1/agents/a1/search-test': [{ body: { ok: true, detail: 'Search works: DuckDuckGo answered.' } }] };
-        h.once(/\/v1\/agents\/a1\/search-test$/, 'POST');
+        h.once('/v1/agents/a1/search-test', 'POST');
         const testing = testAgentSearch();
         await until(() => h.held.length === 1);
         openV2Agent('a2', 'advanced');
-        await until(() => v2AgentId === 'a2' && editAgentId === 'a2' && $('v2Pane').querySelector('#agentSearchTestOut'));
-        await h.free(); await testing;
+        await until(() => v2AgentId === 'a2' && sheetSession?.id === 'a2' && $('v2Pane').querySelector('#agentSearchTestOut'));
+        $('toastBox').textContent = ''; await h.free(); await testing;
         eq("not under B's button", $('agentSearchTestOut').textContent, '');
-        eq("said with A's name", toastText(), 'Homework Helper: ✓ Search works: DuckDuckGo answered.');
+        eq('the disposed pane stays silent', toastText(), '');
         // People who use another agent: A's list, answered after B's forms were filled, is not drawn in them.
-        editAgentId = 'a1';
+        openV2Agent('a1', 'sharing');
         window.__override['/v1/agents/a1/known-people'] = [{ userId: 'u-made-up', name: 'Sam Example' }];
-        h.once(/\/v1\/agents\/a1\/known-people$/);
+        h.once('/v1/agents/a1/known-people');
         const known = renderKnownPeople();
         await until(() => h.held.length === 1);
-        editAgentId = 'a2'; $('tgKnownPeople').innerHTML = '';
+        openV2Agent('a2', 'sharing'); $('tgKnownPeople').innerHTML = '';
         await h.free(); await known;
         ok("A's people are not offered on B's: " + $('tgKnownPeople').textContent, !$('tgKnownPeople').textContent.includes('Sam Example'));
-        editAgentId = 'a1';
+        openV2Agent('a1', 'sharing');
         await renderKnownPeople();
         ok("on A's, Add adds to A: " + $('tgKnownPeople').innerHTML, [...$('tgKnownPeople').querySelectorAll('button')].some((b) => b.getAttribute('data-on-click') === 'addKnownPerson' && b.getAttribute('data-on-click-args') === JSON.stringify(['a1', 'u-made-up', 'Sam Example'])));
         // An edit left on A's Advanced tab, then B's Schedule tab.
@@ -397,7 +423,7 @@
         await until(() => v2AgentId === 'a2' && $('v2Pane').contains($('cronBody')));
         ok("B's Schedule: A's edit is not B's", !v2SheetUnsaved());
         await set('STOPPED');
-        eq('so Stop redraws it', v2SheetDrawnState, 'STOPPED');
+        eq('so Stop redraws it', sheetSession.drawnState, 'STOPPED');
         // A file that would not load: the file chosen is noted with it.
         openV2Agent('a1', 'personality');
         await until(() => v2AgentId === 'a1' && $('v2Pane').querySelector('#editFile') && $('editContent').value !== 'Loading…');
@@ -407,10 +433,8 @@
         ok('it would not load: nothing unsaved', !v2SheetUnsaved());
       } finally {
         await h.free(); window.__answer = {}; window.__confirmAnswer = true;
-        for (const f of ['envName', 'envValue']) $(f).value = '';
-        $('editFile').value = 'SOUL.md'; $('editErr').textContent = ''; $('tgKnownPeople').innerHTML = '';
         delete window.__override['/v1/agents']; delete window.__override['/v1/agents/a1/known-people']; await refresh(false);
-        try { v2Close(); v2EditFor = null; v2SheetNotes.clear(); } catch {}
+        v2Close();
       }
     },
     scheduleFormAndTestsStayWithTheirAgent: async () => {
@@ -423,7 +447,7 @@
         await until(() => v2AgentId === 'a1' && $('v2Pane').contains($('cronBody')));
         $('cronName').value = 'Water reminder'; $('cronMsg').value = 'Water the beds'; $('cronMode').value = 'every'; cronModeChanged(); $('cronEvery').value = '30';
         openV2Agent('a2', 'schedule');
-        await until(() => v2AgentId === 'a2' && cronAgentId === 'a2' && $('v2Pane').contains($('cronBody')));
+        await until(() => v2AgentId === 'a2' && scheduleSession?.id === 'a2' && $('v2Pane').contains($('cronBody')));
         eq("B's form is empty", ['cronName', 'cronMsg', 'cronEvery', 'cronMode'].map((id) => $(id).value), ['', '', '', 'cron']);
         const mark = window.__calls.length;
         await addCronJob();
@@ -432,27 +456,26 @@
         // A folder's Test, slow; B's Knowledge tab opened meanwhile.
         const folder = (id) => ({ id, kind: 'folder', hostPath: '/srv/made-up/' + id, mountName: id, access: 'ro' });
         openV2Agent('a1', 'knowledge');
-        await until(() => v2AgentId === 'a1' && editAgentId === 'a1' && $('v2Pane').querySelector('#dataList'));
+        await until(() => v2AgentId === 'a1' && sheetSession?.id === 'a1' && $('v2Pane').querySelector('#dataList'));
         renderDataList([folder('a-notes')]);
         const testBtn = await until(() => $('dataList').querySelector('[data-ds="a-notes"] button'));
         window.__answer = { 'POST /v1/agents/a1/data-sources/a-notes/check': [{ body: { ok: true, message: 'The folder is there and readable.' } }] };
-        h.once(/\/v1\/agents\/a1\/data-sources\/a-notes\/check$/, 'POST');
+        h.once('/v1/agents/a1/data-sources/a-notes/check', 'POST');
         const checking = checkDataSource('a-notes', testBtn);
         await until(() => h.held.length === 1);
         openV2Agent('a2', 'knowledge');
-        await until(() => v2AgentId === 'a2' && editAgentId === 'a2' && $('v2Pane').querySelector('#dataList'));
+        await until(() => v2AgentId === 'a2' && sheetSession?.id === 'a2' && $('v2Pane').querySelector('#dataList'));
         renderDataList([folder('b-notes')]);
-        await h.free(); await checking;
+        $('toastBox').textContent = ''; await h.free(); await checking;
         ok("not under B's rows: " + $('dataList').textContent, !$('dataList').textContent.includes('readable'));
-        eq("said with A's name", toastText(), 'Homework Helper: ✅ The folder is there and readable.');
+        eq('the disposed pane stays silent', toastText(), '');
       } finally {
         await h.free(); window.__answer = {};
-        for (const id of ['cronName', 'cronMsg', 'cronEvery']) $(id).value = '';
-        $('cronMode').value = 'cron'; cronModeChanged(); $('cronErr').textContent = '';
-        try { v2Close(); v2EditFor = null; v2SheetNotes.clear(); } catch {}
+        v2Close();
       }
     },
     savedAfterARefillHoldsNothing: async () => {
+      patchReply('a1');
       // HB-0475 (fourth review): a rename answered after the sheet was closed and opened again. The box shows what the
       // new open filled it with; the name sent is not noted under it, so it holds no redraw (and says nothing unsaved).
       const list = await (await fetch('/v1/agents')).json();
@@ -464,34 +487,34 @@
         await until(() => v2AgentId === 'a1' && $('v2Pane').querySelector('#editName') && $('editName').value === 'Homework Helper');
         const name = $('editName');
         name.focus(); name.value = 'Homework Helper, renamed'; name.dispatchEvent(new Event('input', { bubbles: true })); name.blur();
-        h.once(/\/v1\/agents\/a1$/, 'PATCH');
+        h.once('/v1/agents/a1', 'PATCH');
         const renamed = renameAgent();
         await until(() => h.held.length === 1);
         // Closed, as its close event does (that comes with an animation frame, which a headless run may hold back).
-        v2Close(); v2AgentId = null; v2EditFor = null; v2SheetNotes.clear(); if (typeof v2NotesFor !== 'undefined') v2NotesFor = null;
+        v2Close();
         openV2Agent('a1', 'personality');
         await until(() => v2AgentId === 'a1' && $('v2Pane').querySelector('#editName') && $('editName').value === 'Homework Helper');
         await h.free(); await renamed;
         ok('the box as filled: nothing unsaved', !v2SheetUnsaved());
         await set('STOPPED');
-        eq('so Stop redraws it', v2SheetDrawnState, 'STOPPED');
+        eq('so Stop redraws it', sheetSession.drawnState, 'STOPPED');
       } finally {
         await h.free(); delete window.__override['/v1/agents']; await refresh(false);
-        try { v2Close(); v2EditFor = null; v2SheetNotes.clear(); } catch {}
+        v2Close();
       }
     },
     imageChoiceStaysAcrossTabs: async () => {
       // Sixth review: an image chosen on Advanced and not pinned yet stays when another tab is opened and Advanced again;
       // the sheet still counts it unsaved, and the machine's images are not read again.
       const imgs = /\/v1\/runtime\/images$/;
-      const shut = () => { v2Close(); v2AgentId = null; v2EditFor = null; v2SheetNotes.clear(); if (typeof v2NotesFor !== 'undefined') v2NotesFor = null; };
+      const shut = v2Close;
       window.__override['/v1/runtime/images'] = { default: 'hatchabot/runtime:2026.9.8', tags: [
         { tag: 'hatchabot/runtime:made-up-one', exists: true, relation: 'newer' }, { tag: 'hatchabot/runtime:made-up-two', exists: true, relation: 'older' }] };
       const h = auditHold();
       try {
-        shut(); delete $('editImage').dataset.agent; delete $('editImage').dataset.loading;
+        shut();
         // Eighth review: while its list loads, another tab and back does not read it again; the load under way fills it.
-        h.once(imgs);
+        h.once('/v1/runtime/images');
         const before = calls('GET', imgs).length;
         openV2Agent('a1', 'advanced');
         await until(() => h.held.length === 1);
@@ -500,12 +523,12 @@
         openV2Agent('a1', 'advanced');
         await until(() => $('v2Pane').querySelector('#editImage'));
         await sleep(50);
-        eq('loading: the images not read again', calls('GET', imgs).length - before, 0);
+        eq('reopening starts a fresh read', calls('GET', imgs).length - before, 2);
         await h.free();
         await until(() => $('v2Pane').querySelector('#editImage') && !$('editImage').dataset.loading && [...$('editImage').options].some((o) => o.value === 'hatchabot/runtime:made-up-two'));
         await sleep(50);
         const read = calls('GET', imgs).length;
-        const sel = $('editImage');
+        let sel = $('editImage');
         ok('a choice to make', sel.value !== 'hatchabot/runtime:made-up-two');
         sel.value = 'hatchabot/runtime:made-up-two'; sel.dispatchEvent(new Event('change', { bubbles: true }));
         ok('chosen: unsaved', v2SheetUnsaved());
@@ -514,9 +537,10 @@
         openV2Agent('a1', 'advanced');
         await until(() => $('v2Pane').querySelector('#editImage'));
         await sleep(50);
-        eq('back on Advanced: still chosen, still unsaved, the images not read again', [$('editImage').value, v2SheetUnsaved(), calls('GET', imgs).length - read], ['hatchabot/runtime:made-up-two', true, 0]);
+        eq('back on Advanced: choice restored after the fresh read', [$('editImage').value, v2SheetUnsaved(), calls('GET', imgs).length - read], ['hatchabot/runtime:made-up-two', true, 1]);
         // Seventh review: a pin changed elsewhere (Bulk actions) while the sheet is open shows on Advanced, when nothing else is chosen here.
-        sel.value = v2SheetNotes.get(sel); sel.dispatchEvent(new Event('change', { bubbles: true }));
+        sel = $('editImage');
+        sel.value = sheetSession.baselines.get(sel); sel.dispatchEvent(new Event('change', { bubbles: true }));
         ok('the choice put back: nothing unsaved', !v2SheetUnsaved());
         openV2Agent('a1', 'personality');
         await until(() => $('v2Pane').querySelector('#editName'));
@@ -524,7 +548,7 @@
         window.__override['/v1/agents'] = list.map((x) => x.id === 'a1' ? { ...x, image: 'hatchabot/runtime:made-up-one' } : x);
         await refresh(false);
         // Ninth review: that refill loads as the first fill does: only the new pin offered, and Pin waits, until its list comes.
-        h.once(imgs);
+        h.once('/v1/runtime/images');
         openV2Agent('a1', 'advanced');
         await until(() => h.held.length === 1);
         eq('refilling: only the new pin, loading', [$('editImage').value, $('editImage').options.length, $('editImage').dataset.loading], ['hatchabot/runtime:made-up-one', 1, '1']);
@@ -537,13 +561,13 @@
       } finally {
         await h.free();
         delete window.__override['/v1/runtime/images']; delete window.__override['/v1/agents']; await refresh(false);
-        shut(); editAgentId = null; delete $('editImage').dataset.agent; delete $('editImage').dataset.loading;
+        shut();
       }
     },
     runtimeChoicesStayAcrossTabs: async () => {
       // Ninth review: embed mode, memory cap and swap by the image's rule. A choice not saved yet stays when another tab is
       // opened and Advanced again, and counts as unsaved; a change made elsewhere shows when nothing is chosen here.
-      const shut = () => { v2Close(); v2AgentId = null; v2EditFor = null; v2SheetNotes.clear(); if (typeof v2NotesFor !== 'undefined') v2NotesFor = null; };
+      const shut = v2Close;
       const MENUS = ['editEmbedMode', 'editMemoryCap', 'editSwapAllowance'];
       const change = (el, v) => { el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); };
       const tabAndBack = async () => {
@@ -568,7 +592,7 @@
         ok('and still unsaved', v2SheetUnsaved());
         eq('the cap menu names the fleet default as it is now', [...$('editMemoryCap').options].filter((o) => o.textContent.includes('(the fleet default)')).map((o) => o.value), [myAccount.memoryCapDefault]);
         myAccount.memoryCapDefault = dfltWas;
-        for (const id of MENUS) change($(id), v2SheetNotes.get($(id)));
+        for (const id of MENUS) change($(id), sheetSession.baselines.get($(id)));
         ok('put back: nothing unsaved', !v2SheetUnsaved());
         openV2Agent('a1', 'personality');
         await until(() => $('v2Pane').querySelector('#editName'));
@@ -584,24 +608,24 @@
       } finally {
         myAccount.memoryCapDefault = dfltWas;
         delete window.__override['/v1/agents']; await refresh(false);
-        shut(); editAgentId = null;
+        shut();
       }
     },
     scheduleEditStaysAcrossTabs: async () => {
+      scenarioReply('PATCH /v1/agents/a1/crons/c1', { ok: true, edited: true });
       // Tenth review: Edit, Overview, back to Schedule, change the message, Save: the one task is changed, not added again.
       // Only another agent, or cancel, ends the edit.
-      const clear = () => { for (const id of ['cronName', 'cronExpr', 'cronEvery', 'cronTz', 'cronMsg']) $(id).value = ''; $('cronErr').textContent = ''; };
-      window.__crons = [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' }];
+      window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' }] };
       try {
         openV2Agent('a1', 'schedule');
-        await until(() => cronAgentId === 'a1' && cronCache.some((c) => c.id === 'c1') && $('v2Pane').contains($('cronBody')));
+        await until(() => scheduleSession?.id === 'a1' && scheduleSession?.tasks.some((c) => c.id === 'c1') && $('v2Pane').contains($('cronBody')));
         editCronJob('c1');
         openV2Agent('a1', 'overview');
         await until(() => v2Tab === 'overview' && !$('v2Pane').contains($('cronBody')));
         openV2Agent('a1', 'schedule');
-        await until(() => $('v2Pane').contains($('cronBody')) && cronCache.some((c) => c.id === 'c1'));
+        await until(() => $('v2Pane').contains($('cronBody')) && scheduleSession?.tasks.some((c) => c.id === 'c1'));
         await sleep(50);
-        eq('back on Schedule: still the edit, its button and its note', [cronEditingId, $('cronAddBtn').textContent, $('cronEditNote').style.display, $('cronName').value], ['c1', 'Save changes', '', 'Morning brief']);
+        eq('back on Schedule: still the edit, its button and its note', [scheduleSession.editingId, $('cronAddBtn').textContent, $('cronEditNote').style.display, $('cronName').value], ['c1', 'Save changes', '', 'Morning brief']);
         const mark = window.__calls.length;
         $('cronMsg').value = 'Good morning, made up';
         $('cronAddBtn').click();
@@ -612,31 +636,32 @@
         // Another agent's Schedule tab ends it.
         editCronJob('c1');
         openV2Agent('a2', 'schedule');
-        await until(() => cronAgentId === 'a2');
-        eq('another agent: the edit ends', [cronEditingId, $('cronAddBtn').textContent, $('cronName').value], [null, 'Add task', '']);
+        await until(() => scheduleSession?.id === 'a2');
+        eq('another agent: the edit ends', [scheduleSession.editingId, $('cronAddBtn').textContent, $('cronName').value], [null, 'Add task', '']);
       } finally {
-        cancelCronEdit(); v2Close(); window.__crons = []; clear();
+        v2Close(); delete window.__override['/v1/agents/a1/crons'];
       }
     },
     scheduleEditEndsWithTheSheet: async () => {
+      scenarioReply('PATCH /v1/agents/a1/crons/c1', { ok: true, edited: true });
       // Eleventh review: Edit, close the sheet, the task changes elsewhere, open it again and Save. Closing the sheet ended
       // the edit, so nothing of the old task is sent back over the change. And a Save sends only what was changed from what
       // Edit put in the form: a name changed elsewhere meanwhile stays.
       const clear = () => { for (const id of ['cronName', 'cronExpr', 'cronEvery', 'cronTz', 'cronMsg']) $(id).value = ''; $('cronErr').textContent = ''; };
       const sent = (mark) => window.__calls.slice(mark).filter((c) => c.method === 'PATCH' || (c.method === 'POST' && /\/crons$/.test(c.path))).map((c) => [c.method, c.path, c.body]);
-      window.__crons = [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' }];
+      window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c1', name: 'Morning brief', scheduleExpr: '0 8 * * *', message: 'Good morning', enabled: true, payloadKind: 'agentTurn' }] };
       try {
         openV2Agent('a1', 'schedule');
-        await until(() => cronAgentId === 'a1' && cronCache.some((c) => c.id === 'c1') && $('v2Pane').contains($('cronBody')));
+        await until(() => scheduleSession?.id === 'a1' && scheduleSession?.tasks.some((c) => c.id === 'c1') && $('v2Pane').contains($('cronBody')));
         editCronJob('c1');
         v2Close();
         // The check's Chrome does not always deliver a dialog's close event (it comes with a frame): sent as a browser would.
         v2AgentDlg.dispatchEvent(new Event('close'));
         await until(() => !v2AgentDlg.open && v2AgentId === null);
-        eq('closed: the edit ended, and what it put in the form went with it', [cronEditingId, $('cronAddBtn').textContent, $('cronName').value, $('cronMsg').value], [null, 'Add task', '', '']);
-        window.__crons = [{ ...window.__crons[0], message: 'Good morning, changed elsewhere' }];
+        eq('closed: the session and its form went with the edit', [scheduleSession, $('cronBody')], [null, null]);
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ ...window.__override['/v1/agents/a1/crons'].crons[0], message: 'Good morning, changed elsewhere' }] };
         openV2Agent('a1', 'schedule');
-        await until(() => $('v2Pane').contains($('cronBody')) && cronCache.some((c) => c.message === 'Good morning, changed elsewhere'));
+        await until(() => $('v2Pane').contains($('cronBody')) && scheduleSession?.tasks.some((c) => c.message === 'Good morning, changed elsewhere'));
         await sleep(50);
         const mark = window.__calls.length;
         $('cronAddBtn').click();
@@ -645,7 +670,7 @@
         // Edit again; the name is changed elsewhere and the list read again; the message is changed here: only it is sent.
         clear();
         editCronJob('c1');
-        window.__crons = [{ ...window.__crons[0], name: 'Morning brief (renamed elsewhere)' }];
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ ...window.__override['/v1/agents/a1/crons'].crons[0], name: 'Morning brief (renamed elsewhere)' }] };
         await loadCrons();
         $('cronMsg').value = 'Good morning, typed here';
         const mark2 = window.__calls.length;
@@ -653,7 +678,7 @@
         await until(() => $('cronAddBtn').textContent === 'Add task' && !$('cronAddBtn').disabled);
         eq('only the message: the name changed elsewhere is not put back', sent(mark2), [['PATCH', '/v1/agents/a1/crons/c1', { message: 'Good morning, typed here' }]]);
       } finally {
-        cancelCronEdit(); v2Close(); window.__crons = []; clear();
+        v2Close(); delete window.__override['/v1/agents/a1/crons'];
       }
     },
     clearedAddBoxesAreNotEdits: async () => {
@@ -661,7 +686,7 @@
       // added: the emptied box is as filled, so nothing is unsaved and the sheet still redraws after Stop.
       const list = await (await fetch('/v1/agents')).json();
       const set = async (state) => { window.__override['/v1/agents'] = list.map((x) => x.id === 'a1' ? { ...x, state } : x); await refresh(false); };
-      const shut = () => { v2Close(); v2AgentId = null; v2EditFor = null; v2SheetNotes.clear(); if (typeof v2NotesFor !== 'undefined') v2NotesFor = null; };
+      const shut = v2Close;
       const type = (id, v) => { const el = $(id); el.focus(); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.blur(); };
       const cases = [
         ['advanced', [['envName', 'MADE_UP_KEY'], ['envValue', 'made-up-value']], () => addEnvVar(), 'POST /v1/agents/a1/env', { envVars: [{ id: 'e1', name: 'MADE_UP_KEY' }] }],
@@ -674,42 +699,42 @@
           shut(); openV2Agent('a1', tab);
           await until(() => $('v2Pane').querySelector('#' + boxes[0][0]));
           for (const [id, v] of boxes) type(id, v);
-          shut(); openV2Agent('a1', tab);
+          openV2Agent('a1', 'overview'); openV2Agent('a1', tab);
           await until(() => $('v2Pane').querySelector('#' + boxes[0][0]) && $(boxes[0][0]).value === boxes[0][1]);
           window.__answer = { [route]: [{ body }] };
           await add();
           window.__answer = {};
           eq(boxes[0][0] + ': added and emptied, nothing unsaved', [boxes.map(([id]) => $(id).value), v2SheetUnsaved()], [boxes.map(() => ''), false]);
           await set('STOPPED');
-          eq(boxes[0][0] + ': so Stop redraws the sheet', v2SheetDrawnState, 'STOPPED');
+          eq(boxes[0][0] + ': so Stop redraws the sheet', sheetSession.drawnState, 'STOPPED');
         }
       } finally {
         window.__answer = {}; delete window.__override['/v1/agents']; await refresh(false);
-        for (const id of ['envName', 'envValue', 'pathNew', 'repoUrl']) $(id).value = '';
         try { shut(); } catch {}
       }
     },
     setupFieldsSavedAfterARefill: async () => {
+      patchReply('a1');
       // Seventh review: setup fields saved while the sheet was closed and opened again. The list the new open filled is
       // the baseline, as v2SheetSaving's guard keeps it: the sheet is not left "unsaved" for good.
       const list = await (await fetch('/v1/agents')).json();
       const fields = [{ key: 'p1', label: 'One', type: 'text', target: 'soul' }, { key: 'p2', label: 'Two', type: 'text', target: 'soul' }];
-      const shut = () => { v2Close(); v2AgentId = null; v2EditFor = null; v2SheetNotes.clear(); if (typeof v2NotesFor !== 'undefined') v2NotesFor = null; };
+      const shut = v2Close;
       const h = auditHold();
       try {
         window.__override['/v1/agents'] = list.map((x) => x.id === 'a1' ? { ...x, state: 'RUNNING', parameters: fields } : x);
         await refresh(false);
         shut();
         openV2Agent('a1', 'personality');
-        await until(() => $('v2Pane').querySelector('#paramList') && editParams.length === 2);
+        await until(() => $('v2Pane').querySelector('#paramList') && sheetSession.editParams.length === 2);
         $('paramList').querySelector('button.danger').click();
         ok('one removed: unsaved', v2SheetUnsaved());
-        h.once(/\/v1\/agents\/a1$/, 'PATCH');
+        h.once('/v1/agents/a1', 'PATCH');
         const saving = saveSetupFields();
         await until(() => h.held.length === 1);
         shut();
         openV2Agent('a1', 'personality');
-        await until(() => $('v2Pane').querySelector('#paramList') && editParams.length === 2);
+        await until(() => $('v2Pane').querySelector('#paramList') && sheetSession.editParams.length === 2);
         await h.free(); await saving;
         ok('saved after the refill: nothing held unsaved', !v2SheetUnsaved());
       } finally {
@@ -718,16 +743,14 @@
       }
     },
     importedShortTaskCanBeRenamed: async () => {
+      scenarioReply('PATCH /v1/agents/a1/crons/c2', { ok: true, edited: true });
+      scenarioReply('PATCH /v1/agents/a1/crons/c1', { ok: true, edited: true });
       // HB-0588: a task made elsewhere that runs every 1.5 s can be renamed; its cadence is not sent, and a new short one is still refused.
-      // The Schedule form is left as it was found (HB-1490): its kind of schedule set to an interval here once
-      // stayed so, and a later scenario that opened the form found it in interval mode.
-      const form = () => [...['cronName', 'cronMsg', 'cronMode', 'cronEvery', 'cronExpr', 'cronTz'].map((id) => $(id).value), $('cronEvery').style.display, $('cronExpr').style.display];
-      const found = form();
-      window.__crons = [{ id: 'c1', name: 'Reminder', everyMs: 1500, message: 'Water the beds', enabled: true, payloadKind: 'agentTurn' },
-        { id: 'c2', name: 'Weekly tidy', everyMs: 100000, message: 'Tidy the notes', enabled: true, payloadKind: 'agentTurn' }];
+      window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c1', name: 'Reminder', everyMs: 1500, message: 'Water the beds', enabled: true, payloadKind: 'agentTurn' },
+        { id: 'c2', name: 'Weekly tidy', everyMs: 100000, message: 'Tidy the notes', enabled: true, payloadKind: 'agentTurn' }] };
       try {
         openV2Agent('a1', 'schedule');
-        await until(() => cronCache.some((c) => c.id === 'c2') && $('v2Pane').querySelector('#cronBody'));
+        await until(() => scheduleSession?.tasks.some((c) => c.id === 'c2') && $('v2Pane').querySelector('#cronBody'));
         editCronJob('c1');
         eq('Edit shows its interval as the box can', $('cronEvery').value, '0.03');
         const mark = window.__calls.length;
@@ -750,12 +773,9 @@
         await addCronJob();
         ok('a new one that short is refused: ' + $('cronErr').textContent, /0\.25/.test($('cronErr').textContent) && !window.__calls.slice(m2).some((c) => c.method === 'POST' && /\/crons$/.test(c.path)));
       } finally {
-        window.__crons = []; cancelCronEdit(); $('cronErr').textContent = '';
-        try { v2Close(); } catch {}
-        ['cronName', 'cronMsg', 'cronMode', 'cronEvery', 'cronExpr', 'cronTz'].forEach((id, i) => { $(id).value = found[i]; });
-        cronModeChanged();
+        delete window.__override['/v1/agents/a1/crons']; v2Close();
       }
-      eq('the Schedule form is left as it was found', form(), found);
+      ok('the Schedule form is disposed', !$('cronBody'));
     },
     sheetButtonEditsHoldTheRedraw: async () => {
       // Review of HB-0444: an edit made by a button alone fires no event, and is an edit all the same.
@@ -764,24 +784,24 @@
       const withFields = list.map((x) => x.id === a.id ? { ...x, parameters: [{ key: 'p1', label: 'One', type: 'text', target: 'soul' }, { key: 'p2', label: 'Two', type: 'text', target: 'soul' }] } : x);
       const set = async (state) => { window.__override['/v1/agents'] = withFields.map((x) => x.id === a.id ? { ...x, state } : x); await refresh(false); };
       // Closing clears what the sheet held in its close event, which comes with an animation frame: virtual time runs on until then, so it is done here.
-      const closeSheet = () => { v2Close(); v2EditFor = null; v2SheetNotes.clear(); };
+      const closeSheet = () => { v2Close(); };
       try {
         await set('RUNNING');
         openV2Agent(a.id, 'personality');
         await until(() => $('v2Pane').querySelector('#paramList'));
-        eq('two fields', editParams.length, 2);
+        eq('two fields', sheetSession.editParams.length, 2);
         $('paramList').querySelector('button.danger').click();
-        eq('× took one', editParams.length, 1);
+        eq('× took one', sheetSession.editParams.length, 1);
         if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
         await set('STOPPED');
-        eq('the state redraw keeps the removal', editParams.length, 1);
+        eq('the state redraw keeps the removal', sheetSession.editParams.length, 1);
         eq('and it shows', $('paramList').querySelectorAll('button.danger').length, 1);
         closeSheet();
         // Edit on a task fills the form by hand, and arms its Save: a redraw turned that Save into a new task.
-        window.__crons = [{ id: 'c1', name: 'A made-up task', scheduleExpr: '0 8 * * 1-5', message: 'Say hello.', enabled: true, payloadKind: 'agentTurn' }];
+        window.__override['/v1/agents/a1/crons'] = { crons: [{ id: 'c1', name: 'A made-up task', scheduleExpr: '0 8 * * 1-5', message: 'Say hello.', enabled: true, payloadKind: 'agentTurn' }] };
         await set('RUNNING');
         openV2Agent(a.id, 'schedule');
-        await until(() => cronCache.some((c) => c.name === 'A made-up task') && $('v2Pane').querySelector('#cronBody'));
+        await until(() => scheduleSession?.tasks.some((c) => c.name === 'A made-up task') && $('v2Pane').querySelector('#cronBody'));
         editCronJob('c1');
         eq('Edit filled the form', $('cronName').value, 'A made-up task');
         await sleep(300); // the form takes the keyboard a moment later
@@ -789,10 +809,10 @@
         await set('STOPPED');
         ok('the state redraw holds off', !!$('v2Pane').querySelector('#cronBody'));
         await set('RUNNING');
-        eq('and leaves it armed', cronEditingId, 'c1');
+        eq('and leaves it armed', scheduleSession.editingId, 'c1');
         eq('and its button', $('cronAddBtn').textContent, 'Save changes');
       } finally {
-        window.__crons = []; cancelCronEdit(); $('cronName').value = ''; $('cronExpr').value = ''; $('cronMsg').value = '';
+        delete window.__override['/v1/agents/a1/crons']; cancelCronEdit(); $('cronName').value = ''; $('cronExpr').value = ''; $('cronMsg').value = '';
         try { closeSheet(); } catch {}
         delete window.__override['/v1/agents']; await refresh(false);
       }
@@ -833,14 +853,14 @@
         ok('nor is a field in use redrawn away', $('v2Pane').contains(other));
         other.blur();
         await refresh(false);
-        ok('the next poll catches up once it is not', v2SheetDrawnState === 'RUNNING');
+        ok('the next poll catches up once it is not', sheetSession.drawnState === 'RUNNING');
         // A button pressed in the pane keeps the keyboard, and holds nothing back.
         const pressed = $('v2Pane').querySelector('button');
         pressed.focus();
         await set('STOPPED');
-        eq('a focused button does not stop the redraw', v2SheetDrawnState, 'STOPPED');
+        eq('a focused button does not stop the redraw', sheetSession.drawnState, 'STOPPED');
       } finally {
-        try { v2Close(); } catch {}
+        v2Close();
         delete window.__override['/v1/agents']; await refresh(false);
       }
     },

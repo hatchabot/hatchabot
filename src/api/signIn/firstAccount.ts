@@ -1,4 +1,8 @@
+import { adoptionNotice, type OwnerAdoption } from '../../domain/localOwner.js';
+import { AdoptionBusyError, type AdoptionBarrier } from '../../util/adoptionBarrier.js';
 import { LOCAL_OWNER, type Principal } from '../principal.js';
+
+export type OnAuthenticated = (principal: Principal) => void | Promise<void>;
 
 /** The wait after the first failed adoption; it doubles after each failure. */
 export const ADOPTION_RETRY_MS = 30_000;
@@ -29,7 +33,8 @@ export const RELEASE_PIN = 'sqlite3 data/hatchabot.sqlite "DELETE FROM first_acc
  */
 export function firstAccountAdoption(
   store: {
-    adoptLocalOwnerData(ownerId: string, localOwner?: string, opts?: { pinned?: boolean }): number;
+    adoption: Pick<AdoptionBarrier, 'exclusive' | 'busy'>;
+    adoptLocalOwnerData(ownerId: string, localOwner?: string, opts?: { pinned?: boolean }): OwnerAdoption;
     pinFirstAccount(ownerId: string, localOwner?: string, opts?: { designated?: boolean }): { ownerId: string; done: boolean } | undefined;
     localOwnerHasData(): boolean;
     localOwnerHasAnything(): boolean;
@@ -39,7 +44,7 @@ export function firstAccountAdoption(
   log: { warn(detail: object, msg: string): void; error(detail: object, msg: string): void },
   now: () => number = Date.now,
   options: { identityOwner?: () => string | undefined } = {},
-): (principal: Pick<Principal, 'ownerId' | 'email'>) => void {
+): (principal: Pick<Principal, 'ownerId' | 'email'>) => void | Promise<void> {
   let done = false;
   // Only ever what the store holds: set from its answer, never ahead of it.
   let pinned: string | undefined;
@@ -66,6 +71,29 @@ export function firstAccountAdoption(
     log.warn({ ownerId, heldFor: pinned }, gone === undefined ? held : !gone ? `${held} That account takes it at its next sign-in.`
       : `${held} That account no longer exists; to hand the data to the next account that signs in: ${RELEASE_PIN}`);
   };
+  const inspectLeft = (ownerId: string) => {
+    // In the try: a busy database here is asked again on the next request,
+    // not a failed request after a hand-over that went through.
+    const left = store.localOwnerHasData();
+    done = true;
+    if (left) {
+      log.warn({ ownerId }, 'some of this installation\'s agents stayed with the old owner, because you have agents with the same names. '
+        + 'An AI source, machine or Google connection only they use stays with them too. Rename or delete yours, then restart Hatchabot to take them over');
+    }
+  };
+  const failed = (err: unknown) => {
+    if (adopted) return; // only the look at what stayed failed: again on the next request
+    failures++;
+    const wait = Math.min(ADOPTION_RETRY_MS * 2 ** (failures - 1), ADOPTION_RETRY_MAX_MS);
+    retryAt = now() + wait;
+    const detail = { ownerId: pinned, err: String(err), failures, retryInSeconds: wait / 1000 };
+    const msg = (options.identityOwner ? 'could not hand this installation\'s data to its designated account. '
+      : 'could not hand this installation\'s data to the first signed-in account. ')
+      + 'It is tried again on that account\'s next request after the wait. '
+      + 'If it keeps failing, check that the disk has room (df -h), read the error here, then restart Hatchabot';
+    if (failures === 1) log.error(detail, msg);
+    else log.warn(detail, msg);
+  };
   return (principal) => {
     if (done) return;
     // Only a REAL account can adopt. A leftover dev-owner CLI token
@@ -74,6 +102,10 @@ export function firstAccountAdoption(
     // sign-in facing an empty fleet.
     if (principal.ownerId === LOCAL_OWNER) return;
     if (refused.has(principal.ownerId)) return;
+    if (store.adoption.busy) {
+      if (pinned === undefined || pinned === principal.ownerId) throw new AdoptionBusyError();
+      return;
+    }
     if (now() < retryAt) return;
     try {
       // In identity mode the operator explicitly names the owner, or an
@@ -112,34 +144,21 @@ export function firstAccountAdoption(
           pinned = pin.ownerId;
           if (principal.ownerId !== pinned) return skip(principal.ownerId);
         }
-        const rows = store.adoptLocalOwnerData(principal.ownerId, LOCAL_OWNER, { pinned: true });
-        adopted = true;
-        if (rows > 0) {
-          log.warn({ ownerId: principal.ownerId, email: principal.email, rows }, options.identityOwner
-            ? 'adopted this installation\'s data into its designated account'
-            : 'adopted this installation\'s data into the first signed-in account');
-        }
+        const change = () => {
+          const result = store.adoptLocalOwnerData(principal.ownerId, LOCAL_OWNER, { pinned: true });
+          adopted = true;
+          if (result.adopted || result.revokedCliTokens) {
+            log.warn({ ownerId: principal.ownerId, email: principal.email, rows: result.adopted, revokedCliTokens: result.revokedCliTokens, notice: adoptionNotice(result) }, options.identityOwner
+              ? 'adopted this installation\'s data into its designated account'
+              : 'adopted this installation\'s data into the first signed-in account');
+          }
+          try { inspectLeft(principal.ownerId); } catch { /* retry the inspection on the next request */ }
+        };
+        const result = store.adoption.exclusive(change);
+        if (result instanceof Promise) return result.catch(failed);
+        return result;
       }
-      // In the try: a busy database here is asked again on the next request,
-      // not a failed request after a hand-over that went through.
-      const left = store.localOwnerHasData();
-      done = true;
-      if (left) {
-        log.warn({ ownerId: principal.ownerId }, 'some of this installation\'s agents stayed with the old owner, because you have agents with the same names. '
-          + 'An AI source, machine or Google connection only they use stays with them too. Rename or delete yours, then restart Hatchabot to take them over');
-      }
-    } catch (err) {
-      if (adopted) return; // only the look at what stayed failed: again on the next request
-      failures++;
-      const wait = Math.min(ADOPTION_RETRY_MS * 2 ** (failures - 1), ADOPTION_RETRY_MAX_MS);
-      retryAt = now() + wait;
-      const detail = { ownerId: pinned, err: String(err), failures, retryInSeconds: wait / 1000 };
-      const msg = (options.identityOwner ? 'could not hand this installation\'s data to its designated account. '
-        : 'could not hand this installation\'s data to the first signed-in account. ')
-        + 'It is tried again on that account\'s next request after the wait. '
-        + 'If it keeps failing, check that the disk has room (df -h), read the error here, then restart Hatchabot';
-      if (failures === 1) log.error(detail, msg);
-      else log.warn(detail, msg);
-    }
+      inspectLeft(principal.ownerId);
+    } catch (err) { failed(err); }
   };
 }

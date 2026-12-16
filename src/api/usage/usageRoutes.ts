@@ -1,3 +1,4 @@
+import { ownerReplyFor } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { COST_BANDS, COST_PERIODS, costBadgesOn, costsFor, DEFAULT_COST_PERIOD, isCostPeriod, isSpendRange, modelsWithoutPricesFor, spendSeries, SPEND_RANGES, windowPricing } from '../../orchestrator/usage/agentCosts.js';
@@ -106,6 +107,7 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (!agent) return reply;
     // Strict: a failed read answered zeros, and the page said "nothing used"
     // for an agent it simply could not read (review, 2026-09-29).
+    ownerReplyFor(req, agent.id);
     let u;
     try { u = await agentUsage(providerFor(agent.hostId), agent.runtimeRef!, agent.slug, { strict: true }); }
     catch (err) { return reply.code(502).send({ error: `Couldn't read ${agent.name}'s usage: ${String((err as Error).message ?? err).slice(0, 200)}` }); }
@@ -235,6 +237,7 @@ export function registerUsageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (!parsed.success) return reply.code(400).send({ error: `usd: a number from ${MIN_BUDGET} to ${MAX_BUDGET} (US dollars a month), or null to remove it; atLimit: "warn", "pause" or "cheaper".` });
     const meta = ledgerMeta(req, 'budget');
     // An action left out is the one stored, read with the write (HB-1709).
+    ownerReplyFor(req, agent.id);
     const set = await ctx.usage.budgets.setAgentBudget(agent, { usd: parsed.data.usd, ...(parsed.data.atLimit ? { atLimit: parsed.data.atLimit } : {}), ...(parsed.data.why !== undefined ? { why: parsed.data.why } : {}) }, meta);
     if (set.refused) return reply.code(400).send({ error: 'Your Hatchabot agent is never paused or moved to another model by a budget (it is how you manage the others): its budget can only warn.' });
     const { budget: b, view, now } = set;

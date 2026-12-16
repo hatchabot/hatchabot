@@ -42,10 +42,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/api/data/appRoutes.ts` — `'/v1/agents/:id/data-sources'`; `src/orchestrator/apps/dataSources.ts` — `runs on another machine`; `src/orchestrator/transfer/moves.ts` — `folders_stay_here`; `src/orchestrator/lifecycle/agentEdits.ts` — `folder-runner`; `src/api/agents/lifecycleRoutes.ts` — the `'/v1/agents/:id'` patch route; `src/providers/localDockerProvider.ts` — the `hostMounts` skip for a remote daemon
 
 ### After Revert on a snapshot, the editor still shows the old text, and Save puts it back
-- **Check:** an agent's Personality tab; Revert on a snapshot; the file shown is unchanged, and after Save the revert is gone (the snapshot list has a new "pre-edit" entry holding the reverted text).
-- **Cause:** since `v2.156.0` the revert runs in the background and answers before it has written anything; the page read the file straight away and never read it again, so Save wrote the old text back.
-- **Fix:** upgrade. Until then, close and reopen the agent after a revert before editing; to undo an accidental Save, revert to the newest "pre-edit" snapshot.
-- **Fixed in:** `v2.164.2`
+- **Check:** an agent's Personality tab; Revert on a snapshot; the file shown is unchanged, and after Save the revert is gone (the snapshot list has a new "pre-edit" entry holding the reverted text). If the browser reported a network error, check Activity for a restore that continued on the machine.
+- **Cause:** since `v2.156.0` the revert runs in the background and answers before it has written anything; the page read the file straight away and never read it again, so Save wrote the old text back. A later version followed the operation on receipt of its acknowledgement. Losing that response left Save enabled while the server could still be restoring the file.
+- **Fix:** upgrade. Until then, wait for Activity to show that the restore has finished, then reopen the agent before editing; to undo an accidental Save, revert to the newest "pre-edit" snapshot.
+- **Fixed in:** `v2.164.2` for an acknowledged restore. HB-1671 also locks Save before dispatch and checks the current operation after a lost acknowledgement (awaiting release).
 - **Code:** `web/app/connections.js` — `revertSnapshot`; `web/app/operations.js` — `v2FollowOp`, `v2OpEnded`
 
 ### Sharing a folder that holds a custom backup folder was allowed
@@ -156,7 +156,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A folder removed from an agent comes back, or the Data tab shows an older list
 - **Symptom:** two quick × presses on an agent's older shared folders (ones with no Make writable button), and the folder the first one removed is back; or after two quick changes on the Data or Advanced tab, the list shows one of them undone, until the sheet is opened again.
 - **Check:** open the agent's sheet again: the list as the machine has it is drawn then.
-- **Cause:** each change answers with the agent's whole list, and the answers were drawn as they came, an older one over a newer; and a legacy folder's × sends the whole list of those left, worked out from the list drawn, which the first press had not yet redrawn.
+- **Cause:** each change answers with the agent's whole list, and the answers were drawn as they came, an older one over a newer; and the older Data tab sent the whole list of legacy folders left, based on what the page last drew.
 - **Fix:** press × again on the folder that came back, once nothing is being saved. After upgrading, the newest answer is the one drawn, and a legacy folder's × pressed while another change to its folders is out says `Wait for the last change to its folders to be saved, then press × again.`
-- **Fixed in:** `v2.193.0` (HB-1485).
-- **Code:** `web/app/connections.js` — `removeDataSource`; `web/app/sheetstate.js` — `sheetSave`
+- **Fixed in:** `v2.193.0` (HB-1485) for overlapping presses in one view. On the HB-1671 branch, removal names one path and the server removes it from the current list inside the write transaction. A concurrent replacement that would grant a removed folder again returns a conflict. Read the current list before retrying.
+- **Code:** `web/app/connections.js` — `removeDataSource`; `web/app/sheetstate.js` — `sheetSave`; `src/orchestrator/lifecycle/agentEdits.ts` — `createAgentEdits`

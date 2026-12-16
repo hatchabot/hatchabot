@@ -3,7 +3,8 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { claudePlanAllowed, CLAUDE_PLAN_HOSTED } from '../../config/claudePlan.js';
 import { claudeAuthDir } from '../../orchestrator/provisioning/runtimeSpec.js';
-import { checkLocalServer, CURATED_ANTHROPIC_MODELS, isPrivateModelUrl, limitsSaid, SOURCE_MODELS_MAX, usesSource, type KeptLine } from '../../orchestrator/sources/aiSources.js';
+import { checkLocalServer, CURATED_ANTHROPIC_MODELS, isPrivateModelUrl, emptySwitchTally, SOURCE_MODELS_MAX, usesSource, type KeptLine, type SwitchTally } from '../../orchestrator/sources/aiSources.js';
+import { SourceListFull } from '../../orchestrator/sources/sourceChanges.js';
 import { usableForMgmt } from '../ops/mgmtLlm.js';
 import { ownerIdOf } from '../principal.js';
 import { MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
@@ -80,7 +81,7 @@ const MigrateAgents = z.object({
 export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { store, secrets, trace, ownsLocalHost, holdOnce, ledgered } = ctx;
   const { sourceHeld } = ctx.settings.sourceHolds;
-  const { switchAgentToSource, applyDefaultModel, availableModels, changes } = ctx.sources;
+  const { withMigrationSource, switchAgentToSource, switchReport, applyDefaultModel, availableModels, changes } = ctx.sources;
 
   app.get('/v1/ai-profiles', async (req) => {
     // `mine` tells the app which rows the caller may edit/share/delete —
@@ -256,7 +257,13 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
       const parsed = z
         .object({
           model: z.string().trim().min(1).optional(),
+          /** The default as the page's row was drawn: sent unchanged while another window
+           *  applied another since, the stored default stays (HB-1776). */
+          modelWas: z.string().trim().min(1).optional(),
           models: z.array(z.string().min(1)).max(SOURCE_MODELS_MAX).optional(),
+          /** The list `models` was edited from, as the page read it: merged with the
+           *  list as it is now, so another window's change since stays (HB-1763). */
+          modelsWas: z.array(z.string().min(1)).max(SOURCE_MODELS_MAX).optional(),
           /** Owner opt-in: every account on this installation may use this
            *  source for their agents. Shared spend, so explicit only. */
           shared: z.boolean().optional(),
@@ -302,9 +309,19 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
       // agents that follow it in the ledger, stale pins of yours dropped, the
       // menu pushed off the request), shared, the management assistant's
       // source, the household default. `models` sent (an empty list
-      // included) replaces the list (HB-0814).
-      const updated = changes.edit(profile, parsed.data, ownerIdOf(req), (source, before) =>
-        ctx.modelChanges.recordSinceOrThrow(before, ctx.ledgerMeta(req, source)));
+      // included) replaces the list (HB-0814); sent with `modelsWas`, the
+      // list it was edited from, it is merged with the list as it is now,
+      // and one merged past SOURCE_MODELS_MAX is refused, 409 (HB-1763).
+      // `model` sent as `modelWas`, the default as the page drew it, while
+      // the stored one has moved since, is not written (HB-1776).
+      let updated: ReturnType<typeof changes.edit>;
+      try {
+        updated = changes.edit(profile, parsed.data, ownerIdOf(req), (source, before) =>
+          ctx.modelChanges.recordSinceOrThrow(before, ctx.ledgerMeta(req, source)));
+      } catch (err) {
+        if (err instanceof SourceListFull) return reply.code(409).send({ error: err.userMessage });
+        throw err;
+      }
       const { secretRef: _s, ...safe } = updated;
       return safe;
     },
@@ -319,9 +336,13 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
   app.post<{ Params: { id: string }; Body: { toProfileId?: string; rebuild?: boolean; checkpoint?: boolean; recoverAfter?: boolean } }>(
     '/v1/ai-profiles/:id/migrate-agents',
     async (req, reply) => {
-      if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
-      const from = store.getAIProfile(req.params.id);
-      if (!from || from.ownerId !== ownerIdOf(req)) return reply.code(404).send({ error: 'Not found' });
+      const owner = ownerIdOf(req);
+      const denied = (why: 'machine' | 'source') => why === 'machine'
+        ? reply.code(403).send({ error: MACHINE_OWNER_ONLY })
+        : reply.code(404).send({ error: 'Not found' });
+      const admission = withMigrationSource(owner, req.params.id, source => source);
+      if ('denied' in admission) return denied(admission.denied);
+      const from = admission.value;
       const parsedBody = MigrateAgents.safeParse(req.body ?? {});
       if (!parsedBody.success) return reply.code(400).send({ error: zodMessage(parsedBody.error) });
       const b = parsedBody.data;
@@ -332,7 +353,7 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
       if (!target.shared && onIt.some((a) => a.ownerId !== target.ownerId)) {
         return reply.code(400).send({ error: 'The target must be a shared source — agents from other accounts are on this one.' });
       }
-      const tally = { switched: 0, rebuilding: 0, atNextStart: 0, notRecovered: 0, classDetached: 0, skipped: [] as Array<{ name: string; reason: string }> };
+      const tally = emptySwitchTally();
       // Recover context is its owner's alone (runningAgent): the caller cannot press it for
       // another account's agent, so those are counted apart, for the answer to say so.
       let notRecoveredOthers = 0;
@@ -340,13 +361,16 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
       await ledgered(req, 'source-switch', onIt.map((a) => a.id), async () => {
         for (const a of onIt) {
           const before = tally.notRecovered;
-          await switchAgentToSource(a, target, b, tally, limits);
+          await switchAgentToSource(a, target, { ...b, requesterId: ownerIdOf(req) }, tally, limits);
           if (tally.notRecovered > before && a.ownerId !== ownerIdOf(req)) notRecoveredOthers++;
         }
       });
-      Object.assign(tally, await limitsSaid(limits));
-      trace('admin')('source.migrated', { from: from.id, to: target.id, ...tally, notRecoveredOthers, skipped: tally.skipped.length });
-      return { ...tally, notRecoveredOthers, agents: onIt.length, otherAccounts: new Set(onIt.filter((a) => a.ownerId !== ownerIdOf(req)).map((a) => a.ownerId)).size };
+      const lines = await Promise.all(limits);
+      const result = withMigrationSource(owner, from.id, () => switchReport(owner, tally, lines));
+      if ('denied' in result) return denied(result.denied);
+      const report = result.value;
+      trace('admin')('source.migrated', { from: from.id, to: target.id, ...report, notRecoveredOthers, skipped: report.skipped.length });
+      return { ...report, notRecoveredOthers, agents: onIt.length, otherAccounts: new Set(onIt.filter((a) => a.ownerId !== ownerIdOf(req)).map((a) => a.ownerId)).size };
     },
   );
 
@@ -365,8 +389,11 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
     '/v1/ai-profiles/:id/adopt-agents',
     async (req, reply) => {
       const ownerId = ownerIdOf(req);
-      const target = store.getAIProfile(req.params.id);
-      if (!target || (target.ownerId !== ownerId && !target.shared)) {
+      const readTarget = () => store.getAIProfile(req.params.id);
+      const visible = (source: ReturnType<typeof readTarget>) => source?.shared || source?.ownerId === ownerId ? source : undefined;
+      const visibleTarget = () => visible(readTarget());
+      const target = visibleTarget();
+      if (!target) {
         return reply.code(404).send({ error: 'Not found' });
       }
       const parsed = z
@@ -394,10 +421,20 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
         ? mine.filter((a) => parsed.data.apply!.includes(a.id))
         : mine.filter((a) => a.aiProfileId !== target.id); // "all" = everything not already here
 
-      const tally = { switched: 0, rebuilding: 0, atNextStart: 0, notRecovered: 0, classDetached: 0, skipped: [] as Array<{ name: string; reason: string }> };
+      const steps = new Map<string, SwitchTally>();
       const limits: Array<Promise<KeptLine | undefined>> = [];
-      await ledgered(req, 'source-switch', requested.map((a) => a.id), async () => { for (const a of requested) await switchAgentToSource(a, target, parsed.data, tally, limits); });
-      return { ...tally, ...(await limitsSaid(limits)) };
+      await ledgered(req, 'source-switch', requested.map(a => a.id), async () => {
+        for (const a of requested) {
+          const step = emptySwitchTally();
+          await switchAgentToSource(a, target, parsed.data, step, limits);
+          steps.set(a.id, step);
+        }
+      });
+      const lines = await Promise.all(limits);
+      // Deleted meanwhile, it still gets its report (each skip says so); no longer shared with the caller, it does not.
+      const now = readTarget();
+      if (now && !visible(now)) return reply.code(404).send({ error: 'Not found' });
+      return switchReport(ownerId, steps, lines);
     },
   );
 
@@ -422,6 +459,9 @@ export function registerAiSourceRoutes(app: FastifyInstance, ctx: RouteContext):
           /** The owner's "also switchable" extras; the final menu adds held
            *  models on top so their pins stay valid. */
           models: z.array(z.string().min(1)).max(SOURCE_MODELS_MAX).optional(),
+          /** The source's list as the editor read it, before this edit: what
+           *  another window changed in it since is kept (HB-1713). */
+          modelsWas: z.array(z.string().min(1)).max(SOURCE_MODELS_MAX).optional(),
           /** Agent ids that should switch TO the new default. Everything else
            *  of yours on this source is held on its current model. */
           apply: z.array(z.string()).max(500).optional(),

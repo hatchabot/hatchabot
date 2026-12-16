@@ -13,6 +13,8 @@ function heldLabel(what: 'setup' | 'rebuild', why: unknown): string {
  * Unknown events fall back to their name, so nothing is ever hidden.
  */
 const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> = {
+  'capability.missing': (d) => String(d.piece),
+  'capability.fixed': (d) => `Cleared alert: ${d.piece}`,
   'runtime.seeding': (d) => d.migrating
     ? 'writing its settings and running OpenClaw\'s upgrade migrations (minutes on an agent with a long history)'
     : 'writing its settings into the volume',
@@ -104,7 +106,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
     : `${String(d.kind ?? 'telegram')} bot rename refused${d.note || d.error ? ` — ${String(d.note ?? d.error)}` : ''}`,
   'channel.detached': (d) => `${String(d.kind ?? 'a channel')} removed${Number(d.told) ? ` — ${d.told} told` : ''}`,
   'channel.swapped': (d) => `${String(d.kind ?? 'telegram')} bot changed: ${String(d.from ?? '?')} → ${String(d.to ?? '?')}${Number(d.told) ? ` — ${d.told} told where to find it` : ''}`,
-  'channel.park_failed': (d) => `${String(d.kind ?? 'discord')} bot could not be parked; its token was discarded`,
+  'channel.park_failed': (d) => `${String(d.kind ?? 'discord')} bot could not be parked`,
   'channel.spare_left': (d) => `its ${String(d.kind ?? 'discord')} bot is also parked as someone else's spare: that spare was left in the pool as it was`,
   'channel.recycle_failed': 'the bot could not be parked in the pool; its token was discarded',
   'channel.allowlist_scrubbed': (d) => `${String(d.kind ?? 'channel')}: everyone it had admitted was forgotten${Number(d.removed) ? ` (${d.removed})` : ''}`,
@@ -147,6 +149,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'telegram.skipped': (d) => d.auto
     ? 'no Telegram bot was free, so it carried on without one (web app only) — attach a bot from its settings'
     : 'continuing without Telegram',
+  'console.pending_unreadable': (d) => `could not read which browsers are waiting for approval: ${String(d.error ?? 'OpenClaw did not answer.')}`,
   'console.device_approved': (d) => {
     const approved = Number(d.approved) || 0, failed = Number(d.failed) || 0;
     const devices = (n: number) => (n === 1 ? 'console device' : `${n} console devices`);
@@ -173,6 +176,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'bot.not_parked': (d) => d.why === 'held'
     ? "its bot was not parked in the pool, nor freed for the next agent: Hatchabot held the agent while its Docker had none of this machine's agents, so its container may still answer on that bot from the other Docker"
     : 'its bot was left to the downloaded copy: not parked in the pool, nor freed for the next agent',
+  'bot.kept_for_restore': (d) => `its ${d.kind === 'slack' ? 'Slack app' : 'Discord bot'} was kept for its restore alone, and nobody was told it no longer answers there: ${d.why === 'held' ? "Hatchabot held the agent while its Docker had none of this machine's agents, so its container may still answer on it from the other Docker" : 'a downloaded copy may answer on it'}`,
   'bot.retire_failed': (d) => `its bot ${d.accountId ? `@${String(d.accountId)} ` : ''}could not be taken out of the pool, so it stays held: ${String(d.error ?? '')}`.trim(),
   'import.folders_not_here': (d) => `imported without ${Array.isArray(d.folders) ? d.folders.length : 'its'} folder(s) this machine does not have`,
   'import.repos_refused': (d) => `imported without ${Array.isArray(d.names) ? d.names.length : 'its'} repo(s) whose folder name or address is not allowed`,
@@ -373,7 +377,9 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   },
   'model.apply_failed': (d) => `its class's model ${String(d.model ?? '')} did not go on: the rebuild it waited for did not put it on, nor did a try after it — Rebuild it to apply`,
   // Another account changed the default of a source this agent uses, and it could not follow (HB-1577).
-  'model.held_on_default_change': (d) => `kept on ${String(d.kept ?? 'its model').replace(/^.*\//, '')}: ${d.why === 'late' ? `it joined its AI source too late to be checked for the source's new default ${String(d.to ?? '').replace(/^.*\//, '')}` : `its runtime is too old for its AI source's new default ${String(d.to ?? '').replace(/^.*\//, '')}`}`,
+  'model.held_on_default_change': (d) => `kept on ${String(d.kept ?? 'its model').replace(/^.*\//, '')}: ${d.why === 'late' ? `it joined its AI source too late to be checked for the source's new default ${String(d.to ?? '').replace(/^.*\//, '')}`
+    : d.why === 'recheck' ? `its runtime changed while its AI source's new default ${String(d.to ?? '').replace(/^.*\//, '')} was being checked for it`
+    : `its runtime is too old for its AI source's new default ${String(d.to ?? '').replace(/^.*\//, '')}`}`,
   'model.changed': (d) => `model changed: ${String(d.from ?? 'unknown')} → ${String(d.to ?? '')}`,
   'model.guard_proposed': (d) => `Hatchabot suggests switching back to ${String(d.to ?? 'the previous model')}: it did worse on ${String(d.from ?? 'the new one')}`,
   'model.ledger_backfilled': 'earlier model changes recorded in the ledger',
@@ -398,6 +404,9 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'budget.pause_disowned': () => "stopped by hand while its budget's pause was still open — the end of that pause will not start it",
   'budget.paused': (d) => `paused: ${d.scope === 'machine' ? "the machine's" : 'its'} monthly budget is used up${d.spent ? ` ($${d.spent} of $${d.usd})` : ''}`,
   'budget.resumed': (d) => `started again: ${d.why === 'new-month' ? 'a new month' : 'its budget was raised'}`,
+  'budget.resume_called_off': (d) => d.stopped === false
+    ? `its budget's start was called off as ${d.rebuilt ? 'its rebuild ended' : 'it started'} (its budget pause is in force again), but it could not be stopped again: its budget's next check stops it`
+    : `its budget's start was called off as ${d.rebuilt ? 'its rebuild ended' : 'it started'}, and it was stopped again: its budget pause is in force again`,
   'budget.pause_closed': (d) => `its budget's pause record closed, with no start (it was stopped by hand, or asleep): ${d.why === 'new-month' ? 'a new month' : 'its budget was raised'}`,
   'budget.downgraded': (d) => `moved to ${String(d.to ?? 'a cheaper model').replace(/^.*\//, '')}: its monthly budget is used up (until the 1st)`,
   'budget.model_restored': (d) => `back on its own model: ${d.why === 'new-month' ? 'a new month' : d.why === 'archived' ? 'it was archived' : d.why === 'budget-changed' ? 'its budget was changed' : 'its budget was raised'}`,
@@ -430,6 +439,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'peer_tools.failed': 'its peer tool did not install',
   'proposal.created': (d) => `proposal “${String(d.title ?? d.name ?? '')}” created`.replace(' “”', ''),
   'proposal.merged': 'proposal merged',
+  'proposal.merge_unsettled': (d) => `a proposal${d.from ? ` from ${String(d.from)}` : ''} was put back to waiting while it merged: its text is in, merge it again to settle it`,
   'proposal.merges_reopened': (d) => `${String(d.count ?? '')} proposal merge(s) cut off by a restart put back to wait`.trim(),
   'rebuild.concurrency_set': (d) => `rebuild at once set to ${String(d.value ?? d.concurrency ?? '')}`.trim(),
   'rebuild.on_start': 'rebuilt at start-up',
@@ -437,12 +447,16 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'rebuild.policy_set': (d) => `automatic rebuilds: ${String(d.policy ?? d.mode ?? 'changed')}`,
   'backup.drill_schedule_set': (d) => `automatic restore drills: ${String(d.every ?? 'changed')}`,
   'backup.drill_finished': (d) => `restore drill ${d.status === 'ok' ? 'passed' : 'failed'}${d.set ? ` on the ${String(d.set)} backup` : ''}`,
+  'rebuild_hook.interrupted': 'the rebuild hook’s outcome is unknown. Recovery skipped the hook. Check its effects before choosing Rebuild again.',
   'rebuild_hook.error': 'its rebuild hook failed',
   'rebuild_hook.failed': 'its rebuild hook failed',
   'rebuild_hook.ran': 'its rebuild hook ran',
   'reconcile.docker_held': (d) => `held: Hatchabot's Docker${d.context ? ` (the docker context "${String(d.context)}")` : ''} has none of this machine's ${String(d.agents ?? '')} agents, neither container nor volume, so they are likely on another Docker. Retry, Start and Rebuild wait, so that no empty volume is made under its name; set DOCKER_CONTEXT=<the context that has them> in .env, then restart Hatchabot`,
   'docker.empty_here': "its owner chose \"Rebuild here, empty\": its next setup or rebuild makes a new, empty volume on Hatchabot's Docker, where it had none",
   'reconcile.volume_held': (d) => `held: its volume is not on Hatchabot's Docker${d.context ? ` (the docker context "${String(d.context)}")` : ''}, while ${String(d.there ?? 'other')} of this machine's agents' volumes are, so a Retry would start it empty. Retry, Start and Rebuild wait until its volume is there; its reason says the move, and "Rebuild here, empty" for one whose data is gone on purpose`,
+  'reconcile.hold_kept': (d) => (Array.isArray(d.others)
+    ? `still held: its volume is on Hatchabot's Docker now, but a container that is not Hatchabot's (${d.others.map(String).join(', ')}) can still write into it (running, paused or not started yet, mounted read-write), so a copy into it may not have finished; it is let go once that container has stopped (stop it, if it is no copy)`
+    : `still held: its volume is on Hatchabot's Docker now, but Docker did not say which containers can write into it, so a copy into it may not have finished; asked again at the next check`),
   'reconcile.docker_released': (d) => d.why === 'not on this machine'
     ? "no longer held: it is not one of this machine's agents now (moved to a runner, or deleted)"
     : 'its volume is on Hatchabot\'s Docker again: no longer held',
@@ -547,6 +561,12 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
     ? `the manager's message was sent${d.via === 'discord' ? ' on Discord' : ''}`
     : `the manager's message was not sent${d.error ? ` — ${String(d.error)}` : ''}`,
   'pool.farewell': (d) => `the people of its old bot told it no longer answers there: ${Number(d.sent) || 0} told${Number(d.failed) ? `, ${d.failed} not reached` : ''}${d.outOfTime ? ' (out of time)' : ''}`,
+  'pool.left_lease_retired': 'the Telegram bot it had left to its copy (or its other Docker) was taken out of the pool, so it leases another, or comes back web-only',
+  'pool.left_lease_kept': (d) => `the Telegram bot it had left to its copy (or its other Docker) could not be taken out of the pool: it is kept out of use, and this agent leases another, or comes back web-only${d.error ? ` — ${String(d.error)}` : ''}`,
+  'pool.unused_leases_returned': (d) => `returned ${Number(d.count) || 0} unused Telegram pool lease${Number(d.count) === 1 ? '' : 's'} at startup`,
+  'pool.unused_leases_unsettled': () => 'could not return unused Telegram pool leases at startup',
+  'pool.archived_leases_marked': (d) => `${Number(d.count) || 0} pool bot${Number(d.count) === 1 ? '' : 's'} marked as left to a copy. The next Add or restore takes a different bot`,
+  'pool.archived_leases_unmarked': () => 'the pool bots could not be marked as left to their copies. The next start tries again.',
   'pool.release_skipped': 'a bot was not put back in the pool: another agent runs on it now',
   'pool.updates_dropped': "a pooled bot's waiting messages were cleared",
   'pool.updates_not_dropped': (d) => `a pooled bot's waiting messages could not be cleared${d.error ? ` — ${String(d.error)}` : ''}`,

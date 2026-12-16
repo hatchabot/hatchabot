@@ -1,3 +1,4 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -51,7 +52,8 @@ const DetachConnection = z.object({ connectionId: z.string().nullish() }).nullis
  * its single-use state is the credential.
  */
 export function registerGoogleRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { deps, store, providerFor, trace, ownedAgent, movedAway, ownsLocalHost } = ctx;
+  const { deps, store, providerFor, trace, movedAway, ownsLocalHost } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
   const { client: oauth, vault, access } = ctx.google;
 
   // ---- connections (gog: Google accounts the agent is signed into) --------
@@ -314,6 +316,7 @@ export function registerGoogleRoutes(app: FastifyInstance, ctx: RouteContext): v
     const agent = accessAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     const out = await access.verify(agent);
+    if (!accessAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
     if (out === 'busy') return reply.code(409).send({ error: 'This agent\'s access is being verified already — wait for it.' });
     return out;
   });

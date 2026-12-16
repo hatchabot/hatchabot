@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
+import { privateConfigBatch } from '../../openclaw/configWriter.js';
 import {
   CONSOLE_USER_HEADER, OWNER_ROLE, NO_PROXY_YET, consoleIdentity, guestConsoleSessionKey, isConsoleIdentity,
 } from '../../openclaw/consoleIdentity.js';
@@ -98,6 +99,11 @@ export function consoleSyncBatch(state: ConsoleState, want: string[]): Array<{ p
 
 type Gateway = { host: string; port: number };
 
+// OpenClaw creates UUID profiles plus its canonical gateway-owner profile.
+function isGatewayProfileId(value: unknown): value is string {
+  return typeof value === 'string' && (value === 'gateway-owner' || /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value));
+}
+
 /**
  * One connection to an agent's gateway as a named person, from here — the
  * trusted proxy — with a handful of calls. Node's WebSocket (undici) takes
@@ -133,7 +139,7 @@ export async function gatewayCallAs(
       fn();
     };
     ws.onerror = () => done(() => reject(new Error('could not reach the gateway')));
-    ws.onclose = (e: { code?: number; reason?: string }) => done(() => reject(new Error(`the gateway closed the connection (${e?.code ?? ''} ${e?.reason ?? ''})`)));
+    ws.onclose = () => done(() => reject(new Error('the gateway closed the connection')));
     ws.onmessage = async (ev: { data: unknown }) => {
       try {
         let f: any; try { f = JSON.parse(String(ev.data)); } catch { return; }
@@ -147,7 +153,7 @@ export async function gatewayCallAs(
             client: { id: 'gateway-client', version: 'hatchabot', platform: process.platform, mode: 'backend', displayName: 'Hatchabot' },
             role: 'operator', scopes: [], caps: [],
           });
-          if (!hello.ok) { ws.onclose = null; done(() => reject(new Error(`refused: ${hello.error?.message ?? hello.error?.code ?? 'unknown'}`))); return; }
+          if (!hello.ok) { ws.onclose = null; done(() => reject(new Error('the gateway refused the console handshake'))); return; }
           const scopes: string[] = Array.isArray(hello.payload?.auth?.scopes) ? hello.payload.auth.scopes : [];
           const results: Array<{ ok: boolean; payload?: any; error?: any }> = [];
           for (const [m, p] of calls) {
@@ -401,10 +407,15 @@ export class ConsoleAccess {
     // Names the gateway does not admit yet: the reload must have landed before they connect.
     const added = want.filter((u) => !state.allowUsers.includes(u));
     if (batch) {
-      const res = await provider.exec(agent.runtimeRef!, ['config', 'set', '--batch-json', JSON.stringify(batch), '--replace'], { timeoutMs: 60_000 });
+      let res;
+      try {
+        res = await provider.execShell(agent.runtimeRef!, privateConfigBatch(JSON.stringify(batch)), { secret: true, imageShell: true, timeoutMs: 60_000 });
+      } finally {
+        // Even a stale or failed write may have reached the gateway before the next sync.
+        this.invalidate(agent.id);
+      }
       if (!current()) return changed();
       trace?.('console.names_synced', { ok: res.code === 0, names: want.length, paths: batch.map((b) => b.path), why });
-      this.#state.delete(agent.id);
       if (res.code !== 0) return { mode: 'unavailable', reason: 'its gateway would not take the list of people', identity: true };
     }
     const gw = await this.#deps.gatewayAddr(agent);
@@ -469,13 +480,15 @@ export class ConsoleAccess {
     if (!current() || list.code !== 0) return false;
     let profiles: Array<{ id?: string; emails?: string[]; role?: string | null }> = [];
     try { profiles = (JSON.parse(list.stdout) as { profiles?: typeof profiles }).profiles ?? []; } catch { return false; }
-    const mine = profiles.find((p) => (p.emails ?? []).some((e) => e.toLowerCase() === owner.toLowerCase()));
-    if (!mine?.id) return false;
-    for (const p of profiles) {
-      if (p.id && p.id !== mine.id && p.role === OWNER_ROLE) {
-        const removed = await provider.exec(runtimeRef, ['gateway', 'call', 'users.setRole', '--params', JSON.stringify({ profileId: p.id, role: null }), '--json'], { timeoutMs: 30_000 });
-        if (!current() || removed.code !== 0 || removed.timedOut || removed.unreachable || removed.signalled || removed.volumeMissing) return false;
-      }
+    if (!Array.isArray(profiles)) return false;
+    const mine = profiles.find(p => Array.isArray(p?.emails) && p.emails.some(e => typeof e === 'string' && e.toLowerCase() === owner.toLowerCase()));
+    if (!mine) return false;
+    const formerOwners = profiles.filter(p => p?.role === OWNER_ROLE && p.id !== mine.id);
+    // Check the whole repair before the first write. A failed demotion must also stop the grant.
+    if (![mine, ...formerOwners].every(p => isGatewayProfileId(p.id))) return false;
+    for (const p of formerOwners) {
+      const removed = await provider.exec(runtimeRef, ['gateway', 'call', 'users.setRole', '--params', JSON.stringify({ profileId: p.id, role: null }), '--json'], { timeoutMs: 30_000 });
+      if (!current() || removed.code !== 0 || removed.timedOut || removed.unreachable || removed.signalled || removed.volumeMissing) return false;
     }
     if (mine.role === OWNER_ROLE) return true;
     const set = await provider.exec(runtimeRef, ['gateway', 'call', 'users.setRole', '--params', JSON.stringify({ profileId: mine.id, role: OWNER_ROLE }), '--json'], { timeoutMs: 30_000 });

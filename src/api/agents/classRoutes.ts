@@ -1,12 +1,16 @@
+import { ownerReplyLookup } from '../ownerReplies.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import type { Agent, AgentClass } from '../../domain/types.js';
 import { defaultMemoryCap, effectiveMemoryCap, formatMemoryCap, parseMemoryCap } from '../../domain/memoryCap.js';
 import { formatSwapAllowance, parseSwapAllowance } from '../../domain/swap.js';
-import { classChangedThrice, classKey, type ClassCheck, type ClassEdit, type ClassStep } from '../../orchestrator/lifecycle/classChanges.js';
+import { classChangedThrice, classKey, editableClassMembers, type ClassCheck, type ClassEdit, type ClassStep } from '../../orchestrator/lifecycle/classChanges.js';
 import { keptSaid, memoryCapProblem, swapAllowanceProblem } from '../../orchestrator/lifecycle/memoryLimits.js';
 import { modelOverrideProblem } from '../../domain/sourceRules.js';
 import { sixAtATime } from '../../util/queues.js';
+import { ownedAgentClass } from '../../store/classMembership.js';
+import { agentWorkState } from '../../store/agentWorkState.js';
 import { ownerIdOf } from '../principal.js';
 import { IMAGE_TAG_RE, MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
 
@@ -42,10 +46,17 @@ const JoinClass = z.object({
  * their state lives.
  */
 export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  const { store, ownedAgent, ownsLocalHost, recordLedger } = ctx;
-  const { inClassQueue, classEditBegun, classEditEnded, checkClassFor, applyClassToAgent, checkEditMembers, writeClassEdit, asItsClassWroteIt, createClass, deleteClass, leaveClass } = ctx.settings.classes;
+  const { store, ownsLocalHost, recordLedger } = ctx;
+  const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
+  const { inClassQueue, classEditBegun, classEditEnded, checkClassFor, imageReadAgain, applyClassToAgent, checkEditMembers, writeClassEdit, asItsClassWroteIt, createClass, deleteClass, leaveClass } = ctx.settings.classes;
   const { limitsTold, capMovedFrom } = ctx.settings.limits;
   const { withSourceHold } = ctx.settings.sourceHolds;
+
+  function membershipCheck(agent: Agent, destination: AgentClass | undefined) {
+    const source = agent.classId ? store.getAgentClass(agent.classId) : undefined;
+    const refusal = ctx.settings.classes.classEditRefusal(source?.ownerId === agent.ownerId ? source : undefined, destination);
+    return { source, refusal };
+  }
 
   /** A class change's turn, answered: its refusal sent, or its work after the queue run (ClassStep). */
   const classStep = (reply: FastifyReply, step: ClassStep): Promise<unknown> | FastifyReply =>
@@ -97,7 +108,10 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
     // checks again, three times at most; past that it answers 409 with
     // nothing written (classChangedThrice). Checking again asks the machines
     // of only the members whose check no longer fits, and of new ones
-    // (checkEditMembers, HB-0642). Nothing in the queue asks a machine.
+    // (checkEditMembers, HB-0642), but each try reads again, on its machine,
+    // the image of every member whose source switches, a kept check's too
+    // (imageReadAgain, HB-1772): a tag rebuilt between two tries is seen.
+    // Nothing in the queue asks a machine.
     async (req, reply) => {
       // Under way until its records are written (classEditsUnderWay), the checks included.
       classEditBegun(req.params.id);
@@ -112,7 +126,7 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
           // are written (withSourceHold): its delete is refused meanwhile
           // (HB-0570). Members all on it already hold nothing, and the
           // delete says it is in use.
-          const moves = seen.aiProfileId && store.listAgentsInClass(seen.cls.id).some((a) => a.state !== 'ARCHIVED' && a.aiProfileId !== seen.aiProfileId) ? seen.aiProfileId : undefined;
+          const moves = seen.aiProfileId && editableClassMembers(store, seen.cls).some(a => a.aiProfileId !== seen.aiProfileId) ? seen.aiProfileId : undefined;
           const turn = await withSourceHold(moves, async () => {
             const checks = await checkEditMembers(seen, checked);
             checked = checks;
@@ -130,7 +144,9 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
       } finally {
         classEditEnded(req.params.id);
       }
-      return classStep(reply, step);
+      if ('status' in step) return reply.code(step.status).send(step.body);
+      const edited = await step.later();
+      return edited ?? reply.code(404).send({ error: 'Not found' });
     },
   );
   /**
@@ -142,6 +158,8 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
   const classEditPlan = (req: FastifyRequest<{ Params: { id: string } }>): { status: number; body: unknown } | ClassEdit => {
     const cls = store.getAgentClass(req.params.id);
     if (!cls || cls.ownerId !== ownerIdOf(req)) return { status: 404, body: { error: 'Not found' } };
+    const refusal = ctx.settings.classes.classEditRefusal(cls);
+    if (refusal) return refusal;
     const parsed = ClassEditBody.safeParse(req.body ?? {});
     if (!parsed.success) return { status: 400, body: { error: zodMessage(parsed.error) } };
     const b = parsed.data;
@@ -186,23 +204,31 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
 
   // In the class's queue: an edit still writing finishes first (HB-0560).
   // Its members' containers are changed once the queue is let go, as an edit's are.
-  app.delete<{ Params: { id: string } }>('/v1/agent-classes/:id', async (req, reply) => classStep(reply, await inClassQueue([req.params.id], async (): Promise<ClassStep> => {
-    const cls = store.getAgentClass(req.params.id);
-    if (!cls || cls.ownerId !== ownerIdOf(req)) return { status: 404, body: { error: 'Not found' } };
-    const members = store.listAgentsInClass(cls.id);
-    deleteClass(cls.id); // also clears class_id on its agents (their models are left as-is)
-    return { later: async () => {
-      // Members without a cap (or swap allowance) of their own ran on the
-      // class's: their containers get the limits that now apply, as a class
-      // edit does, rather than keep the deleted class's until a rebuild (#148).
-      // Six at a time, each in its agent's own turn; said in member order.
-      const skipped = cls.memoryCap || cls.swapAllowance ? await sixAtATime(members, async (m) => {
-        const out = await limitsTold(m.id, { when: 'its class was deleted', tellIf: capMovedFrom(effectiveMemoryCap(m, cls)) });
-        return out.why ? [`${(store.getAgent(m.id) ?? m).name}: ${out.why}`] : [];
-      }) : [];
-      return { removed: true, skipped: skipped.flat() };
-    } };
-  })));
+  app.delete<{ Params: { id: string } }>('/v1/agent-classes/:id', async (req, reply) => {
+    const { id } = req.params;
+    const ownerId = ownerIdOf(req);
+    const readOwnedClass = () => ownedAgentClass(store, ownerId, id);
+    if (!readOwnedClass()) return reply.code(404).send({ error: 'Not found' });
+    return classStep(reply, await inClassQueue([id], async (): Promise<ClassStep> => {
+      const cls = readOwnedClass();
+      if (!cls) return { status: 404, body: { error: 'Not found' } };
+      const refusal = ctx.settings.classes.classEditRefusal(cls);
+      if (refusal) return refusal;
+      const members = store.listAgentsInClass(cls.id);
+      deleteClass(cls.id); // also clears class_id on its agents (their models are left as-is)
+      return { later: async () => {
+        // Members without a cap (or swap allowance) of their own ran on the
+        // class's: their containers get the limits that now apply, as a class
+        // edit does, rather than keep the deleted class's until a rebuild (#148).
+        // Six at a time, each in its agent's own turn; said in member order.
+        const skipped = cls.memoryCap || cls.swapAllowance ? await sixAtATime(members, async (m) => {
+          const out = await limitsTold(m.id, { when: 'its class was deleted', tellIf: capMovedFrom(effectiveMemoryCap(m, cls)) });
+          return out.why ? [`${(store.getAgent(m.id) ?? m).name}: ${out.why}`] : [];
+        }) : [];
+        return { removed: true, skipped: skipped.flatMap((lines, i) => lines.length && agentWorkState(store, members[i]!.id)?.ownerId === cls.ownerId ? lines : []) };
+      } };
+    }));
+  });
 
   /**
    * Assign (or clear, with classId=null) an agent's class, applying its model/source.
@@ -233,20 +259,28 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const changed: ClassStep = { status: 409, body: { error: 'Its class, model or source was changed while this applied. Nothing was changed; ask again.' } };
     for (let attempt = 1; ; attempt++) {
       const last = attempt >= 3;
-      const seen = store.getAgent(owned.id);
+      const seen = ownedAgent(req, owned.id);
       if (!seen) return reply.code(404).send({ error: 'Not found' });
       const queued = seen.classId ?? null;
-      const seenCls = classId ? store.getAgentClass(classId) : undefined;
+      const seenCls = classId === null ? undefined : ownedAgentClass(store, ownerIdOf(req), classId);
+      if (classId !== null && !seenCls) return reply.code(404).send({ error: 'No such class.' });
+      const { refusal } = membershipCheck(seen, seenCls);
+      if (refusal) return classStep(reply, refusal);
       // The source a class moves it to held from this look until it is
       // written (withSourceHold): its delete is refused meanwhile (HB-0570).
       // One already on it holds nothing, and the delete says it is in use.
       const moves = seenCls?.aiProfileId && seenCls.aiProfileId !== seen.aiProfileId ? seenCls.aiProfileId : undefined;
       const step = await withSourceHold(moves, async () => {
-        const check = seenCls && seenCls.ownerId === ownerIdOf(req) ? await checkClassFor(seen, seenCls) : undefined;
+        // A source switch's image read again last, before the queues (HB-1772).
+        const check = seenCls ? await imageReadAgain(seen.id, await checkClassFor(seen, seenCls)) : undefined;
         return inClassQueue([queued, classId], async (): Promise<ClassStep | { again: true }> => {
-          const agent = store.getAgent(owned.id);
+          const agent = ownedAgent(req, owned.id);
           if (!agent) return { status: 404, body: { error: 'Not found' } };
           const from = agent.classId ?? null;
+          const cls = classId === null ? undefined : store.getAgentClass(classId);
+          if (classId !== null && (!cls || cls.ownerId !== ownerIdOf(req))) return { status: 404, body: { error: 'No such class.' } };
+          const { source, refusal } = membershipCheck(agent, cls);
+          if (refusal) return refusal;
           if (from !== queued && from !== null && from !== classId) return changed;
           // The class's memory cap governs an agent with none of its own: applied
           // to the container now, as a class edit does, not at some later rebuild
@@ -254,14 +288,12 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
           // A container that could not take it keeps its old limits until it is
           // rebuilt: said in memoryPending, not swallowed as applied (#138).
           // The cap it ran on before, to tell it a new budget (HB-0599).
-          const capBefore = effectiveMemoryCap(agent, agent.classId ? store.getAgentClass(agent.classId) : undefined);
+          const capBefore = effectiveMemoryCap(agent, source);
           const applyCap = async (when: string) => keptSaid(agent.name, await limitsTold(agent.id, { when, tellIf: capMovedFrom(capBefore) }));
-          if (classId === null) {
+          if (!cls) {
             if (!leaveClass(agent.id, from)) return changed;
             return { later: async () => ({ classId: null, rebuild: false, ...(await applyCap('it left its class')) }) };
           }
-          const cls = store.getAgentClass(classId);
-          if (!cls || cls.ownerId !== ownerIdOf(req)) return { status: 404, body: { error: 'No such class.' } };
           if (reviewed) {
             const shown = reviewed;
             // The swap allowance too: it changes the container's memory as the cap does (HB-0558).
@@ -291,11 +323,12 @@ export function registerClassRoutes(app: FastifyInstance, ctx: RouteContext): vo
             if (asItsClassWroteIt(agent.id)) return last ? classChangedThrice : { again: true };
             return changed;
           }
-          if (r.error) return { status: 400, body: { error: r.error } };
+          // 409: its image moved during its check (imageReadAgain), as PATCH answers it.
+          if (r.error) return { status: r.status ?? 400, body: { error: r.error } };
           return {
             later: async () => {
               const done = r.finish ? await r.finish() : { rebuild: r.rebuild, modelPending: undefined };
-              return { classId: cls.id, rebuild: done.rebuild, ...(done.modelPending ? { modelPending: `It joined the class, but ${done.modelPending}.` } : {}), ...(await applyCap('it joined a class')) };
+              return { classId: cls.id, rebuild: done.rebuild, ...(done.rebuild && { rebuildReason: done.rebuildReason ?? 'Its class changed the source or image. Rebuild to apply it.' }), ...('imageCheck' in check && { imageCheck: check.imageCheck }), ...(done.modelPending ? { modelPending: `It joined the class, but ${done.modelPending}.` } : {}), ...(await applyCap('it joined a class')) };
             },
           };
         });

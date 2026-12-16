@@ -1,3 +1,5 @@
+import { stageChatSecret, retireChatSecrets } from '../../store/chatSecrets.js';
+import { checkCapabilities } from '../health/capabilities.js';
 /**
  * A new agent: its record, then the resumable setup steps (§11.1) that
  * give it a channel and its first container, rolled back on a hard
@@ -8,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { SourceGoneError, type Store } from '../../store/store.js';
 import { embedDefault } from '../../embedder/embedder.js';
 import { needsPortHeal } from '../../openclaw/configWriter.js';
+import { telegramPoolAllowsSetup } from '../../channels/telegramSpare.js';
 import { type ProvisionedChannel, ChannelSetupRequired } from '../../channels/channel.js';
 import { whileBusy, type Reservation } from '../coordination/busy.js';
 import { noteFilesReplacing } from '../coordination/operations.js';
@@ -148,6 +151,8 @@ async function provisionChannelOrGoWebOnly(
       slug: agent.slug,
       ownerId: agent.ownerId,
       skipPool,
+      keepPasteUntilCommit: true,
+      stageSecret: (base, value) => stageChatSecret(deps.store.rawDb(), deps.secrets, base, value),
       ownBotsOnly: deps.store.ownerPrefs(agent.ownerId).ownBotsOnly,
     });
   } catch (err) {
@@ -234,6 +239,7 @@ async function runProvisionStepsInner(
 
   try {
     // Step 3: messaging identity.
+    let tookManual = false;
     let provisioned = store.getChannelForAgent(agentId);
     if (!provisioned && agent.webOnly) {
       // No Telegram: reached only through Hatchabot. Nothing to lease. A
@@ -248,54 +254,79 @@ async function runProvisionStepsInner(
         // No bot was free: it goes on without Telegram (provisionChannelOrGoWebOnly).
         agent = store.getAgent(agentId) ?? agent;
       } else {
-        // A Telegram bot token may only ever be polled by ONE runtime: two
-        // copies flip-flop every message between them. The API checks this when
-        // a token is pasted, but a rejected token can still be sitting in the
-        // provisioner's pending map, so a later Retry would arrive here holding
-        // an identity that belongs to somebody else. This is the last gate
-        // before it becomes a real channel row, so check it here too.
-        const clash = store.findAgentUsingAccount(result.accountId);
-        if (clash && clash.id !== agentId) {
-          // Deliberately NOT released: release() deletes the stored token for
-          // this account, and that token is the OTHER agent's credential.
-          // A pool bot's lease is undone, which touches no token: kept, it
-          // stayed this agent's for good (a Retry found the same lease and
-          // the same clash, and a Delete frees only its row's bot).
-          const pool = (channel as { pool?: { owns(u: string): boolean; returnUnused?(u: string, agentId: string): void } }).pool;
-          if (pool?.returnUnused && pool.owns(result.accountId)) pool.returnUnused(result.accountId, agentId);
-          throw new ChannelConflictError(
-            // Shown to the agent's owner, whose setup it is: an agent they may not see is not named (wearerWords).
-            `@${result.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, agent.ownerId, false))}. Each agent needs its ` +
-              `own bot — create another with @BotFather and paste that token instead.`,
-          );
-        }
-        rollback.push(async () => {
-          // Not a farewell: it can be retried, and memory is intact on a restore (HB-0412).
-          await channel.release(result.accountId, { reason: 'setup-failed', agentId });
-          store.deleteChannelForAgent(agentId);
-        });
-        provisioned = {
-          id: randomUUID(),
-          agentId,
-          kind: channel.kind,
-          accountId: result.accountId,
-          secretRef: result.secretRef,
-          deepLink: result.deepLink,
-          createdAt: new Date().toISOString(),
-        };
-        const made = provisioned;
-        // Any parked human step is done: setup took the token. The step is
-        // cleared here, not when the token is pasted, so an agent is never
-        // left setting up with no step and no setup running (HB-0542).
-        // With its bot's row, and "skip the pool" let go with them: it has
-        // its bot, and a mark left behind would send a later setup of this
-        // agent (a restore from the archive) past the pool too.
-        store.transact(() => {
-          store.insertChannel(made);
-          store.setAgentPendingAction(agentId, null);
-          store.clearAgentHold(agentId, SKIP_POOL);
-        });
-        log('channel.provisioned', { agentId, accountId: provisioned.accountId });
+        try {
+          // A Telegram bot token may only ever be polled by ONE runtime: two
+          // copies flip-flop every message between them. The API checks this when
+          // a token is pasted, but a rejected token can still be sitting in the
+          // provisioner's pending map, so a later Retry would arrive here holding
+          // an identity that belongs to somebody else. This is the last gate
+          // before it becomes a real channel row, so check it here too.
+          const clash = store.findAgentUsingAccount(result.accountId);
+          if (clash && clash.id !== agentId) {
+            // Deliberately NOT released: release() deletes the stored token for
+            // this account, and that token is the OTHER agent's credential.
+            // A pool bot's lease is undone, which touches no token: kept, it
+            // stayed this agent's for good (a Retry found the same lease and
+            // the same clash, and a Delete frees only its row's bot).
+            const pool = (channel as { pool?: { owns(u: string): boolean; returnUnused?(u: string, agentId: string, ref?: string): void } }).pool;
+            if (pool?.returnUnused && pool.owns(result.accountId)) pool.returnUnused(result.accountId, agentId, result.secretRef);
+            await result.manualWrite?.consume();
+            throw new ChannelConflictError(
+              // Shown to the agent's owner, whose setup it is: an agent they may not see is not named (wearerWords).
+              `@${result.accountId} already belongs to ${wearerWords(clash, wearerViewer(store, agent.ownerId, false))}. Each agent needs its ` +
+                `own bot — create another with @BotFather and paste that token instead.`,
+            );
+          }
+          provisioned = {
+            id: randomUUID(),
+            agentId,
+            kind: channel.kind,
+            accountId: result.accountId,
+            secretRef: result.secretRef,
+            ...(result.manualWrite && { settings: { setupSubmission: result.manualWrite.submission } }),
+            deepLink: result.deepLink,
+            createdAt: new Date().toISOString(),
+          };
+          const made = provisioned;
+          // Any parked human step is done: setup took the token. The step is
+          // cleared here, not when the token is pasted, so an agent is never
+          // left setting up with no step and no setup running (HB-0542).
+          // With its bot's row, and "skip the pool" let go with them: it has
+          // its bot, and a mark left behind would send a later setup of this
+          // agent (a restore from the archive) past the pool too.
+          if (result.manualWrite) {
+            const manual = result.manualWrite;
+            rollback.push(async () => {
+              await manual.holdForRetry();
+              retireChatSecrets(store.rawDb(), deps.secrets, () => {
+                if (store.getChannelForAgent(agentId)?.id === made.id) store.deleteChannelForAgent(agentId);
+                return [made.secretRef];
+              });
+            });
+          }
+          store.transact(() => {
+            if (!telegramPoolAllowsSetup(store.rawDb(), made.accountId, agentId, made.secretRef, result.poolLease)) {
+              throw new ChannelConflictError(`@${made.accountId} is already in the Telegram pool. Choose another bot or retry with a pool bot.`);
+            }
+            if (!result.manualWrite) {
+              rollback.push(async () => {
+                await channel.release(result.accountId, { reason: 'setup-failed', agentId, rowSecretRef: made.secretRef });
+                retireChatSecrets(store.rawDb(), deps.secrets, () => {
+                  if (store.getChannelForAgent(agentId)?.id === made.id) store.deleteChannelForAgent(agentId);
+                  return [made.secretRef];
+                });
+              });
+            }
+            store.insertChannel(made);
+            store.setAgentPendingAction(agentId, null);
+            store.clearAgentHold(agentId, SKIP_POOL);
+          }, 'immediate');
+          if (result.manualWrite) {
+            tookManual = true;
+            await result.manualWrite.consume();
+          }
+        } finally { await result.manualWrite?.finish(); }
+        log('channel.provisioned', { agentId, accountId: result.accountId });
       }
     } else {
       // Already has its identity — but the rename at lease time is best-effort
@@ -308,7 +339,11 @@ async function runProvisionStepsInner(
     // It has its bot (one it had, or a pool bot leased as a token came in): a
     // token still held is not that bot's (the manual path takes its own), and
     // held, it would win over the pool at the next attach (composite.ts).
-    if (provisioned && await channel.waitingFor?.(agentId).catch(() => false)) channel.discardPending?.(agentId);
+    if (!tookManual && provisioned) {
+      const accepted = provisioned.settings?.setupSubmission;
+      if (typeof accepted === 'string') await channel.consumeSubmission?.(agentId, accepted);
+      else if (await channel.waitingFor?.(agentId).catch(() => false)) await channel.discardPending?.(agentId);
+    }
 
     // Step 5: render config + workspace.
     const spec = await buildRuntimeSpec(deps, agentId);
@@ -419,6 +454,7 @@ async function runProvisionStepsInner(
 
     // Step 8: live.
     const live = store.setAgentState(agentId, 'RUNNING');
+    void checkCapabilities(store, deps.secrets, provider, live).catch(() => {});
     return { agent: live, deepLink: provisioned?.deepLink };
   } catch (err) {
     // A channel that needs a human step is not a failure — the agent parks in

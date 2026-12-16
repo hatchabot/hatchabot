@@ -1,3 +1,5 @@
+import { redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
+import { ownerReplyFor } from '../ownerReplies.js';
 import type { FastifyInstance } from 'fastify';
 import { ownerIdOf } from '../principal.js';
 import { queryLimit, type RouteContext } from '../routeContext.js';
@@ -45,20 +47,22 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: RouteContext): v
     async (req, reply) => {
       const agent = ownedAgent(req, req.params.id);
       if (!agent?.runtimeRef) return reply.code(404).send({ error: 'Not found' });
+      ownerReplyFor(req, agent.id);
       // Clamp both ends: a negative `?lines` slipped through Math.min into
       // `docker logs --tail -5`, which means "everything".
       const lines = Math.min(Math.max(Math.floor(Number(req.query.lines ?? 80)) || 80, 1), 500);
       const text = await providerFor(agent.hostId).logs(agent.runtimeRef, lines);
-      return { text };
+      return { text: redactConsoleIdentities(text) };
     },
   );
 
   // Live health probe of the agent's own gateway, with when its AI source last
   // answered (the health service's `check`). Running agents only.
-  app.get<{ Params: { id: string }; Querystring: { doctor?: string } }>('/v1/agents/:id/health', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { doctor?: string; capabilities?: string } }>('/v1/agents/:id/health', async (req, reply) => {
     const agent = ctx.runningAgent(req, req.params.id, reply, 'check its health');
     if (!agent) return reply;
-    return health.check(agent, req.query.doctor === '1');
+    ownerReplyFor(req, agent.id);
+    return health.check(agent, req.query.doctor === '1', req.query.capabilities === '1');
   });
 
   /** Recent activity across every agent the caller can see. */

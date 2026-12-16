@@ -74,7 +74,7 @@ export const PUBLIC_RULES: readonly PublicRule[] = [
   r('*', /^\/app-qr\.svg$/, 'never', 'The private address as a QR code'),
   r('*', /^\/v1\/tailscale(\/.*)?$/, 'never', 'Tailscale set-up (private address, HTTPS, links)'),
   r('*', /^\/v1\/public-access\/on$/, 'never', 'Turning public access on'),
-  r('*', /^\/v1\/(agents\/preflight|agents\/restore|moves\/:id)$/, 'never', 'Another Hatchabot moving an agent here (token calls; tokens are refused at the public address)'),
+  r('*', /^\/v1\/(agents\/preflight|agents\/restore|moves\/:id)$/, 'never', 'Another Hatchabot moving an agent here, including checking or cancelling its move receipt on the private address'),
   r('*', /^\/v1\/peers(\/.*)?$/, 'never', 'Linking another Hatchabot'),
   r('*', /^\/v1\/second-factor\/reset\/:id$/, 'never', 'Resetting someone\'s second factor'),
 
@@ -116,6 +116,7 @@ export const PUBLIC_RULES: readonly PublicRule[] = [
   r(READ, /^\/v1\/security\/log$/, 'step-up', 'The security record'),
 
   // ---- step-up: credentials ------------------------------------------------
+  r(['PATCH'], /^\/v1\/account\/recovery-destination$/, 'step-up', 'Confirming a password recovery destination'),
   r(['POST'], /^\/v1\/cli-tokens$/, 'step-up', 'Minting a command-line token'),
   r(READ, /^\/v1\/ai-profiles\/:id\/credential$/, 'step-up', 'Revealing a stored credential (AI source, bot token, search and media keys)'),
   r(READ, /^\/v1\/agents\/:id\/bot-token$/, 'step-up', 'Revealing a stored credential (AI source, bot token, search and media keys)'),

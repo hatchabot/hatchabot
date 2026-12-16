@@ -1,14 +1,16 @@
+import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { recordOwnerStart, type OwnerStartIntent } from '../usage/budgets.js';
 import type { Agent } from '../../domain/types.js';
 import { rebuildPolicy } from '../../domain/rebuildPolicy.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import type { Store } from '../../store/store.js';
-import { AgentBusyError, freedWithin, heldFor, isBusy, whileBusy, type Purpose } from '../coordination/busy.js';
+import type { BudgetPauseRow, Store } from '../../store/store.js';
+import { AgentBusyError, BUSY_MESSAGE, freedWithin, heldFor, whileBusy, type Purpose, type Reservation } from '../coordination/busy.js';
 import { hibernateAgent, hibernateBlocker, wakeAgent, type HibernateDeps } from './hibernate.js';
 import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
-import { operationRefusal, settleStartsOwedOn } from '../coordination/operations.js';
-import { allowEmptyHere, dockerHoldRefusal } from '../coordination/dockerHold.js';
+import { settleStartsOwedOn } from '../coordination/operations.js';
+import { allowEmptyHere } from '../coordination/dockerHold.js';
 import { renderRefusedRecently } from '../coordination/renderRefusals.js';
+import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
 import type { AutoRebuilds } from './autoRebuilds.js';
 
 /**
@@ -21,15 +23,17 @@ import type { AutoRebuilds } from './autoRebuilds.js';
  * (src/api/agents/lifecycleRoutes.ts).
  */
 export interface Power {
-  /** Why this agent may not be started now, or undefined when it may. `holdingLock`: the caller holds its busy flag. */
-  startRefusal(a: Agent | undefined, holdingLock?: boolean): string | undefined;
+  /** Why this agent may not be started now, or undefined when it may. `reservation`: the caller's own hold. */
+  startRefusal(a: Agent | undefined, reservation?: Reservation): string | undefined;
   /**
    * Start a STOPPED agent, or rebuild it when a rebuild is owed or required; `ownerAsked`: the Start button.
    * `stillOwed`: a start an operation owes (operationsResume.ts), judged again once its checks are done, under
    * the agent's lock, and when it is refused, once a Start, Stop or budget pause that held the agent lets go;
    * one no longer owed is not made (`notOwed`), and nothing is said of it.
    * `authorized`: a budget's resume (budgets.ts resumeStillAuthorized), judged under the write lock in the
-   * transaction that queues its rebuild, or right before its runtime starts; false starts nothing (HB-1709).
+   * transaction that queues its rebuild, again at the rebuild's turn and at its end (`'rebuilt'`), or right before
+   * its runtime starts and again once it answered; false starts nothing, or stops again what it started
+   * (HB-1709, HB-1717, HB-1763).
    */
   startStopped(agent: Agent, opts?: StartOptions): Promise<StartResult>;
   /**
@@ -71,7 +75,7 @@ const TAKES_OVER: ReadonlySet<Purpose> = new Set<Purpose>(['start', 'stop', 'bud
  * deferred by a cut-off budget pause or shutdown while waiting for a holder: still owed, for the next boot, as a death leaves it.
  */
 export interface StartResult { ok: boolean; rebuilding?: boolean; agent?: Agent; error?: string; notOwed?: true; leftOwed?: true }
-export interface StartOptions { ownerAsked?: boolean; stillOwed?: () => boolean; authorized?: () => boolean }
+export interface StartOptions { ownerAsked?: boolean; stillOwed?: () => boolean; authorized?: (at?: 'rebuilt') => boolean; pause?: BudgetPauseRow }
 const NO_LONGER_AUTHORIZED = 'Its budget pause is in force again.';
 
 /** What it needs from the process it runs in. Functions only, so a test hands it fakes. */
@@ -81,8 +85,12 @@ export interface PowerDeps {
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
   trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
-  /** The queue's: rebuild in the background (false when it would not). */
-  kickRebuild: (agentId: string, acceptStart: () => boolean) => boolean;
+  /**
+   * The queue's: rebuild in the background (false when it would not).
+   * `acceptStart` in the transaction that queues it; `atTurn`, a budget's
+   * resume, judged again when its turn comes (HB-1717) and at its end (HB-1763).
+   */
+  kickRebuild: (agentId: string, opts: { acceptStart: () => boolean; atTurn?: (at?: 'rebuilt') => boolean; pause?: BudgetPauseRow }) => boolean;
   /** The queue's: a setup or rebuild in flight for the agent, waiting its turn included. */
   isInFlight: (agentId: string) => boolean;
   /** The auto rebuilds': why it needs a rebuild, if it does. */
@@ -112,26 +120,8 @@ export function createPower(deps: PowerDeps): Power {
    * Start a STOPPED agent: the Start button, and a budget pause ending
    * (budgets.ts). One that needs a REQUIRED rebuild comes up rebuilt.
    */
-  const BUSY_MSG = 'Another operation is already running on this agent.';
-  /** Why this agent may not be started now, or undefined when it may. */
-  const startRefusal = (a: Agent | undefined, holdingLock = false): string | undefined => {
-    if (!a || !a.runtimeRef) return 'Not found';
-    if (a.migratedTo) return `It moved to ${a.migratedTo}.`;
-    // A move or import interrupted by a restart, or held for the owner's
-    // choice: starting it could put two copies on one bot (operations.ts).
-    { const onDisk = operationRefusal(store, a.id); if (onDisk) return onDisk; }
-    // Held while this machine's Docker has none of its agents: a start that
-    // rebuilt it would make an empty volume under its name (HB-1733).
-    { const held = dockerHoldRefusal(store, a.id); if (held) return held; }
-    if ((!holdingLock && isBusy(a.id)) || isArchiving(a.id)) return BUSY_MSG;
-    // A rebuild in flight or waiting its turn (one follows every bot
-    // handover): the container still holds the bot it gave back, and
-    // starting it as it is polled a bot another agent may lease
-    // (concurrency review, 2026-10-09). The rebuild starts it.
-    if (isInFlight(a.id)) return 'It is being rebuilt; it starts by itself when that is done.';
-    if (a.state !== 'STOPPED') return `Cannot start while ${a.state}`;
-    return undefined;
-  };
+  const startRefusal = (agent: Agent | undefined, reservation?: Reservation, requesterId = agent?.ownerId): string | undefined =>
+    agent?.runtimeRef ? agentWorkRefusal(agent.id, { start: agent, store, requesterId, reservation, isArchiving, isInFlight })?.message : 'Not found';
   /** Does its container run another image than its pin? Unread is not "another" (rebuildNeedOf leaves pinned agents out). */
   const pinNotRunYet = async (a: Agent): Promise<boolean> => {
     if (!a.image || !a.runtimeRef) return false;
@@ -181,7 +171,7 @@ export function createPower(deps: PowerDeps): Power {
       return { ok: false, error: why };
     };
     if (pausePending()) return { ok: false, leftOwed: true };
-    { const why = startRefusal(agent); if (why) return refused(why, why === BUSY_MSG ? heldFor(agent.id) : undefined); }
+    { const why = startRefusal(agent); if (why) return refused(why, why === BUSY_MESSAGE ? heldFor(agent.id) : undefined); }
     // A stopped agent is never rebuilt on the machine's own initiative (a
     // rebuild starts it). Starting it is the moment: one that needs a
     // REQUIRED rebuild comes up rebuilt instead of as it was, and so does one
@@ -202,17 +192,17 @@ export function createPower(deps: PowerDeps): Power {
       if (pausePending()) return { ok: false, leftOwed: true };
       if (notOwed()) return { ok: false, notOwed: true };
       // Judged again after that wait: an Archive or a Delete may have begun.
-      const why = startRefusal(store.getAgent(agent.id));
-      if (why) return refused(why, why === BUSY_MSG ? heldFor(agent.id) : undefined);
+      const why = startRefusal(store.getAgent(agent.id), undefined, agent.ownerId);
+      if (why) return refused(why, why === BUSY_MESSAGE ? heldFor(agent.id) : undefined);
       let endedPause = false;
       let unauthorized = false;
-      const queued = kickRebuild(agent.id, () => {
+      const queued = kickRebuild(agent.id, { acceptStart: () => {
         if (pausePending() || notOwed()) return false;
         if (opts.authorized && !opts.authorized()) { unauthorized = true; return false; }
         // In the transaction that queues its rebuild: a crash before the reply still leaves this month's pause ended.
         if (opts.ownerAsked && !opts.stillOwed) endedPause = recordOwnerStart(store, agent.id, new Date().toISOString());
         return true;
-      });
+      }, atTurn: opts.authorized, pause: opts.pause });
       if (queued) {
         if (endedPause) trace(agent.id)('budget.started_by_hand', {});
         trace(agent.id)('rebuild.on_start', { reasons });
@@ -223,8 +213,27 @@ export function createPower(deps: PowerDeps): Power {
       if (unauthorized) return { ok: false, error: NO_LONGER_AUTHORIZED };
       // Never its old container in place of a rebuild that was owed: that may
       // still hold a bot it gave back (rebuildAfterHandover).
-      if (store.getAgent(agent.id)?.rebuildOnStart) return { ok: false, error: BUSY_MSG };
+      if (store.getAgent(agent.id)?.rebuildOnStart) return { ok: false, error: BUSY_MESSAGE };
     }
+    const markRunning = () => {
+      store.setHibernated(agent.id, null);
+      return store.setAgentState(agent.id, 'RUNNING');
+    };
+    // A budget's resume no longer authorized once its runtime answered the
+    // start (HB-1717): its container is stopped again, under the Start's lock,
+    // and the record never says RUNNING. Before, it ran over its budget until
+    // the next pass stopped it. One that cannot be confirmed stopped is
+    // recorded as running, as it may be, so that pass stops it as it stops any
+    // running agent over its budget. Never counted as a resume.
+    const calledOff = async (provider: RuntimeProvider, ref: string): Promise<StartResult> => {
+      const stopped = await stopAndConfirm(provider, ref).then(() => true, (err: unknown) => {
+        if (err instanceof UnconfirmedStop) return false;
+        throw err;
+      });
+      if (!stopped) store.transact(markRunning, 'immediate');
+      trace(agent.id)('budget.resume_called_off', { stopped });
+      return { ok: false, error: NO_LONGER_AUTHORIZED };
+    };
     // Under the agent's lifecycle lock, as Archive, Rebuild and Move are, and
     // judged again once it is held. Without it an Archive could take the lock
     // during the docker start, stop the container, give the bot back and mark
@@ -232,10 +241,10 @@ export function createPower(deps: PowerDeps): Power {
     // the token of a bot another agent might lease next (#10).
     let r: StartResult;
     try {
-      r = await whileBusy(agent.id, 'start', async (): Promise<StartResult> => {
+      r = await whileBusy(agent.id, 'start', async (reservation): Promise<StartResult> => {
         if (notOwed()) return { ok: false, notOwed: true };
         const now = store.getAgent(agent.id);
-        const why = startRefusal(now, true);
+        const why = startRefusal(now, reservation, agent.ownerId);
         if (why) return { ok: false, error: why };
         // A change saved for its next start during the checks above.
         if (now?.rebuildOnStart) return { ok: false, error: 'A change was just saved for it. Press Start again.' };
@@ -257,15 +266,18 @@ export function createPower(deps: PowerDeps): Power {
         if (ownerStart) store.setAgentHold(agent.id, 'owner-start', ownerStart);
         await provider.start(now!.runtimeRef!);
         // Recorded with the Start, in the transaction that says RUNNING: a crash before the reply still leaves this month's pause ended.
-        const { started, endedPause } = store.transact(() => {
-          store.setHibernated(agent.id, null);
-          const started = store.setAgentState(agent.id, 'RUNNING');
+        // A budget's resume is judged again there, now that its runtime answered: a budget lowered, or
+        // a pause put in this one's place, while the container started (HB-1717).
+        const recorded = store.transact(() => {
+          if (opts.authorized && !opts.authorized()) return undefined;
+          const started = markRunning();
           const endedPause = !!ownerStart && recordOwnerStart(store, agent.id, askedAt);
           if (ownerStart) store.clearAgentHold(agent.id, 'owner-start', ownerStart);
           return { started, endedPause };
         }, 'immediate');
-        if (endedPause) trace(agent.id)('budget.started_by_hand', {});
-        return { ok: true, agent: started };
+        if (!recorded) return calledOff(provider, now!.runtimeRef!);
+        if (recorded.endedPause) trace(agent.id)('budget.started_by_hand', {});
+        return { ok: true, agent: recorded.started };
       });
     } catch (err) {
       // Held by another since the checks: was "Another operation is already

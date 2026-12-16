@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { gonePid } from './helpers/busyStart.js';
+import { fixtureBin, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 /**
  * scripts/service-env.sh is the one copy of how the service reads .env, its
@@ -17,17 +17,17 @@ import { scriptEnv } from './helpers/scriptEnv.js';
 vi.setConfig({ testTimeout: 30_000 });
 
 const dirs: string[] = [];
-afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllEnvs(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 function sandbox(script: string) {
-  const root = mkdtempSync(join(tmpdir(), 'hb-svcenv-')); dirs.push(root);
-  const app = join(root, 'app'), bin = join(root, 'bin'), home = join(root, 'home'), log = join(root, 'calls.log');
-  for (const d of [join(app, 'scripts'), join(app, 'data'), bin, home]) mkdirSync(d, { recursive: true });
+  const root = readerHome('hb-svcenv-'); dirs.push(root);
+  const app = join(root, 'app'), bin = fixtureBin(root, dirs), home = join(root, 'home'), log = join(root, 'calls.log');
+  for (const d of [join(app, 'scripts'), join(app, 'data'), home]) mkdirSync(d, { recursive: true });
   writeFileSync(join(app, 'scripts', script), readFileSync(join('scripts', script)), { mode: 0o755 });
   // Made-up settings, which nothing must get to read.
   writeFileSync(join(app, '.env'), 'PORT=9137\nHATCHABOT_DB=data/made-up.sqlite\n');
   for (const c of ['systemctl', 'launchctl', 'docker', 'podman', 'ssh', 'npm', 'openclaw', 'curl']) {
-    writeFileSync(join(bin, c), `#!/usr/bin/env bash\necho "${c} $*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(join(bin, c), `#!/usr/bin/env bash\necho "${c} $*" >> ${shellWord(log)}\nexit 0\n`, { mode: 0o755 });
   }
   writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\n[ "${1:-}" = -s ] && echo Linux || /bin/uname "$@"\n', { mode: 0o755 });
   symlinkSync(process.execPath, join(bin, 'node'));
@@ -35,10 +35,21 @@ function sandbox(script: string) {
     cwd: app, encoding: 'utf8', input: '', env: { ...scriptEnv(home, `${bin}:/usr/bin:/bin`), ...extra }, timeout: 20_000,
   });
   const calls = () => { try { return readFileSync(log, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
-  return { app, run, calls };
+  return { app, bin, run, calls };
 }
 
 describe('a script whose scripts/service-env.sh is missing (HB-1634)', () => {
+  it('records an unexpected shim call in the fixture', () => {
+    const parent = readerHome('hb-service:temp-'); dirs.push(parent);
+    vi.stubEnv('TMPDIR', parent);
+    const s = sandbox('restart.sh');
+    expect(s.bin).not.toContain(':');
+    expect(realpathSync(s.bin)).toBe(realpathSync(join(s.app, '..', 'bin')));
+    writeFileSync(join(s.app, 'scripts', 'restart.sh'), 'docker fixture-probe\n');
+    expect(s.run().status).toBe(0);
+    expect(s.calls()).toEqual(['docker fixture-probe']);
+  });
+
   it.each([
     ['restart.sh', [], 'nothing was restarted'],
     ['setup-host.sh', [], 'nothing was set up'],
@@ -73,7 +84,7 @@ describe('a script whose scripts/service-env.sh is missing (HB-1634)', () => {
 describe('schema_work_going: a start busy with its database, by its markers (HB-1634)', () => {
   /** Runs schema_work_going on a database with these files beside it (name after `<db>.`; `old`: written in 2000, before this machine started); 0 busy, 1 not. */
   function going(files: { name: string; old?: boolean }[]): number | null {
-    const root = mkdtempSync(join(tmpdir(), 'hb-svcenv-work-')); dirs.push(root);
+    const root = readerHome('hb-svcenv-work-'); dirs.push(root);
     const db = join(root, 'hatchabot.sqlite');
     for (const f of files) {
       const p = `${db}.${f.name}`;
@@ -86,18 +97,17 @@ describe('schema_work_going: a start busy with its database, by its markers (HB-
     expect(r.stdout + r.stderr).toBe('');   // nothing it reads prints
     return r.status;
   }
-  const gone = () => spawnSync(process.execPath, ['-e', '0']).pid!;
 
   it('busy while a marker\'s process lives: this one, and one of another user\'s that kill -0 cannot signal (EPERM; pid 1, unless the tests run as root)', () => {
     expect(going([{ name: `schema-work.${process.pid}` }])).toBe(0);
     expect(going([{ name: 'schema-work.1' }])).toBe(0);
     // One process gone and another at it (a CLI command beside the service): busy.
-    expect(going([{ name: `schema-work.${gone()}` }, { name: `schema-work.${process.ppid}` }])).toBe(0);
+    expect(going([{ name: `schema-work.${gonePid()}` }, { name: `schema-work.${process.ppid}` }])).toBe(0);
   });
 
   it('not busy: no marker, a process that is gone, a marker written before the machine started (a power cut mid-copy: its pid is another process\'s since), or a name that is no marker', () => {
     expect(going([])).toBe(1);
-    expect(going([{ name: `schema-work.${gone()}` }])).toBe(1);
+    expect(going([{ name: `schema-work.${gonePid()}` }])).toBe(1);
     expect(going([{ name: `schema-work.${process.pid}`, old: true }])).toBe(1);
     expect(going([{ name: 'schema-work.0' }])).toBe(1);   // kill -0 0 is the whole process group
     expect(going([{ name: `schema-work.${process.pid}.tmp` }])).toBe(1);

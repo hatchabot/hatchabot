@@ -530,6 +530,10 @@ export class UsageStore {
   forgetOwnerIncidents(ownerId: string): number {
     return this.db.prepare(`DELETE FROM token_incidents WHERE owner_id = ?`).run(ownerId).changes;
   }
+  /** A deleted account's spike warnings, its deleted agents' among them (they stay with a deleted agent: AGENT_CLEANUP). */
+  forgetOwnerAlerts(ownerId: string): number {
+    return this.db.prepare(`DELETE FROM usage_alerts WHERE owner_id = ?`).run(ownerId).changes;
+  }
   addUsageAlert(a: { agentId: string; ownerId: string; at: string; tokens: number; usual: number; told: boolean; covered?: string }): void {
     this.db.prepare(`INSERT OR REPLACE INTO usage_alerts (agent_id, owner_id, at, tokens, usual, told, covered) VALUES (?, ?, ?, ?, ?, ?, ?)`)
       .run(a.agentId, a.ownerId, a.at, Math.round(a.tokens), Math.round(a.usual), a.told ? 1 : 0, a.covered ?? null);

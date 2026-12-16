@@ -136,14 +136,14 @@ describe('adopting carries the people already allowed to talk', () => {
       method: 'POST', url: '/v1/agents', headers: as,
       payload: {
         name: 'Garden Advisor', aiProfileId: 'p1', hostId: 'h1',
-        seedMembers: ['1000000001'],
+        seedMembers: ['10001'],
       },
     });
     expect(res.statusCode).toBe(202);
     const id = res.json().id;
     // This list becomes allowFrom in the rendered config. Without it the owner
     // has to approve themselves to talk to their own adopted agent.
-    expect(store.listAllowedChannelUserIds(id)).toEqual(['1000000001']);
+    expect(store.listAllowedChannelUserIds(id)).toEqual(['10001']);
   });
 
   it('rejects anything that is not a Telegram user id', async () => {
@@ -163,7 +163,7 @@ describe('adopting carries the people already allowed to talk', () => {
       method: 'POST', url: '/v1/agents', headers: as,
       payload: { name: 'First', aiProfileId: 'p1', hostId: 'h1' },
     });
-    store.bindMembershipChannelUser(first.json().id, OWNER, '1000000001');
+    store.bindMembershipChannelUser(first.json().id, OWNER, '10001');
 
     // Adopt-style create: the source allowFrom carries the owner's own id AND
     // a real other member. Only the other member should become a member row.
@@ -171,19 +171,19 @@ describe('adopting carries the people already allowed to talk', () => {
       method: 'POST', url: '/v1/agents', headers: as,
       payload: {
         name: 'Stock Watcher', aiProfileId: 'p1', hostId: 'h1',
-        seedMembers: ['1000000001', '222333'],
+        seedMembers: ['10001', '222333'],
       },
     });
     expect(res.statusCode).toBe(202);
     const id = res.json().id;
     const members = store.listMemberships(id);
     // Owner appears exactly once, as the owner — never also as a 'user'.
-    expect(members.filter((m) => m.channelUserId === '1000000001').map((m) => m.role))
+    expect(members.filter((m) => m.channelUserId === '10001').map((m) => m.role))
       .toEqual(['owner']);
     // The genuine other member is still seeded.
     expect(members.some((m) => m.role === 'user' && m.channelUserId === '222333')).toBe(true);
     // Access is intact: both ids reach the allowlist (deduped).
-    expect(store.listAllowedChannelUserIds(id).sort()).toEqual(['1000000001', '222333']);
+    expect(store.listAllowedChannelUserIds(id).sort()).toEqual(['10001', '222333']);
   });
 
   it('dedupes repeated ids within seedMembers', async () => {

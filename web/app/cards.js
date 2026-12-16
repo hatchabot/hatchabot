@@ -2,7 +2,8 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: loadProposals, pairingsDrop, pairTick, refresh, renderV2Joins */
+/* offers: agents, agentsLoaded, archivedAgents, liveAgents, loadProposals, pairings, refresh, renderV2Joins,
+   requestPairingRefresh */
 
 // ---- the cards your Hatchabot agent files ----------------------------------
 // It can only propose; each change arrives here with its full content and
@@ -270,7 +271,7 @@ async function approve(id, code, asSelf, kind = 'telegram', who = '', asMember =
         ? `${res.member.displayName} is already a member — access restored`
         : `${res.member?.displayName ?? 'Guest'} is in — now a member`);
     }
-    pairTick = 0; // refetch members on next poll
+    requestPairingRefresh();
     await refresh(false);
   } catch (e) { toast(e.message); }
 }
@@ -282,10 +283,18 @@ async function denyPair(id, code, who, kind = 'telegram') {
     const r = await api(`/v1/agents/${id}/pairing/deny`, { method: 'POST', body: { code, kind } });
     pairingsDrop(id, code, kind); // turned away, or no longer there: either way not to be answered again
     toast(r.denied ? `${who}'s request was turned away` : 'That request is no longer pending');
-    pairTick = 0; // refetch pairing on the next poll so the card/badge clears
+    requestPairingRefresh();
     await refresh(false);
   } catch (e) { toast(e.message); }
 }
+
+let agents = [], pairings = {};
+/** False until the first agent list arrives — the screen must not guess before then. */
+let agentsLoaded = false;
+
+/** The fleet you're actually running, and the ones parked. */
+function liveAgents() { return agents.filter(a => a.state !== 'ARCHIVED'); }
+function archivedAgents() { return agents.filter(a => a.state === 'ARCHIVED'); }
 
 // ---- polling ------------------------------------------------------------------
 let mgmtTick = 0; // counts polls, so the heavier meta reads run every 4th
@@ -312,59 +321,66 @@ function pairingsDrop(id, code, kind) {
   const left = (pairings[id] ?? []).filter(p => !(p.code === code && (p.kind || 'telegram') === kind));
   if (left.length) pairings[id] = left; else delete pairings[id];
 }
-function refresh(withMeta) {
+function requestPairingRefresh() { pairTick = 0; }
+function refresh(withMeta, replacement = false) {
   const turn = latest('refresh');
-  return (refreshLatest = refreshNow(withMeta, turn));
+  return (refreshLatest = refreshNow(withMeta, turn, replacement));
 }
-async function refreshNow(withMeta, turn) {
-  void refreshInboxBadge(); // keep the inbox count live without opening it
+/** The cheap poll reads full account details only when the session has changed.
+ * Return the session that actually passed the check, including a switch this poll discovered. */
+async function fleetIdentity(metaPass, request, turn) {
+  let who;
+  if (!metaPass) {
+    who = await api('/v1/account', { requestSession: request });
+    if (!turn.ok() || !request.ok() || !who?.ownerId || $('loginDlg').open) return;
+    if (who.ownerId === pagePerson && !pagePersonAway) return request;
+  }
+  const account = await loadMyAccount(turn.ok, true, request);
+  if (account?.ownerId && account.ownerId === pagePerson && !pagePersonAway && (!who || account.ownerId === who.ownerId)) return pageRequest();
+}
+async function refreshNow(withMeta, turn, replacement = false) {
+  runPageHooks('refreshStarted');
   try {
-    const metaPass = withMeta || !profiles.length || !hosts.length;
-    if (metaPass) {
-      const metaMine = latest('meta');
-      const meta = await Promise.all([api('/v1/ai-profiles'), api('/v1/hosts')]);
-      if (metaMine.ok()) [profiles, hosts] = meta;
+    let metaPass = withMeta || !profiles.length || !hosts.length;
+    // Only PATCHes confirmed during this list read take precedence over its trigger snapshot.
+    let request = pageRequest();
+    turn.confirmedTriggers = new Map();
+    let identity = replacement ? verifyListIdentity() : fleetIdentity(metaPass, request, turn);
+    // A fresh page first learns whose lists to ask for. An established page
+    // overlaps the identity and list reads on every ordinary poll.
+    let batch = pagePerson && !pagePersonAway ? readBatch(metaPass) : null;
+    const verified = await identity;
+    if (!turn.ok()) { await refreshLatest; return; }
+    if (!verified?.ok()) throw new Error('Could not read who is signed in; the list waits for the next poll.');
+    runPageHooks('fleetReadStarting');
+    if (!batch || !request.ok()) {
+      request = verified;
+      turn.confirmedTriggers.clear();
+      identity = verifyListIdentity();
+      metaPass = true;
+      batch = readBatch(metaPass);
     }
-    // The pool count is refreshed on EVERY poll, not just a withMeta one: it
-    // changes from plenty of places that don't go through this tab — deleting
-    // an agent parks its bot back, creating one leases a bot, and the CLI, the
-    // Hatchabot agent, or another account can move stock at any time. It's a
-    // COUNT plus a tiny roster, so the cost is noise next to /v1/agents. Discord's and Slack's parked bots are read
-    // where they are shown (Settings → Messaging): the poll read both and nothing used them (HB-1141).
-    api('/v1/pool').then(p => { poolAvail = p.availableBots; }).catch(() => {});
-    // Who the session is, read with the list: another window signed in as someone else, and this one, in view all along,
-    // had no visibility change and no meta pass to notice, so it showed the last person's account and settings over the
-    // next one's agents (HB-0954). A meta pass reads it in full (loadMyAccount: email and linked Telegram, for the "That's
-    // me" button and Settings → You), and the list waits for it: it was drawn first, as the last person's. The others
-    // read who it is (a cheap read), and someone else's page is theirs first (loadMyAccount), then the list.
-    const [list, who] = await Promise.all([api('/v1/agents'), metaPass ? loadMyAccount().then(() => null) : api('/v1/account').catch(() => null)]);
-    if (!turn.ok()) { await refreshLatest; return; } // a newer refresh has it, and polls on
-    if (who?.ownerId && (who.ownerId !== pagePerson || pagePersonAway) && !$('loginDlg').open) {
-      await loadMyAccount();
-      if (!turn.ok()) { await refreshLatest; return; }
-      // Their own read failed: the list is someone else's and the page is still the last person's. What is drawn stays,
-      // and the next poll asks again.
-      if (pagePerson !== who.ownerId || pagePersonAway) throw new Error('Could not read who is signed in; the list waits for the next poll.');
+    const [list, , checked] = await batch;
+    if (!turn.ok()) { await refreshLatest; return; }
+    if (!request.ok() || !checked?.ok()) throw new Error('The account changed; the list waits for the next poll.');
+    function readBatch(meta) {
+      const rows = Promise.all([api('/v1/agents', { requestSession: request }), meta && readFleetMeta(identity), identity]);
+      // A switch starts the replacement immediately. The abandoned requests can
+      // finish or fail on their own, including before the identity GET settles.
+      rows.catch(() => {});
+      return rows;
+    }
+    if (turn.confirmedTriggers.size) {
+      for (const row of list) {
+        if (turn.confirmedTriggers.has(row.id)) row.cronTriggers = turn.confirmedTriggers.get(row.id);
+      }
     }
     agents = list;
     markArchiving(agents); // an archive this page started, before the server's list shows it
     agentsLoaded = true;
-    retireMadeTodos(); // a planned agent that now exists leaves Planned
-    v2WatchOps(); // a move, import or restore under way: followed every 2 s, its end said in a toast
-    if ($('consoleDlg')?.open && !consoleGuest) renderConsoleTabs(); // the new-reply dots
-    if (location.hash.includes('report=')) reportFromHash();
-    if (location.hash.includes('console=') && !consoleHashTried) { consoleHashTried = true; consoleFromHash(); }
-    void v2LoadRecent(); // each agent's last line, for its tooltip (at most every 30 s)
-    void v2LoadCosts(); // the cost badges (at most every 5 minutes)
-    $('offlineBanner').hidden = true; // reached the server: any earlier warning is stale
-    // Activity, at the foot of the home screen, with the machine line.
-    void v2LoadActivity(); void v2LoadMachine();
-    void v2LoadReadinessPaint(); // each agent's recovery readiness (its Alerts), at most once a minute
-    // The sources' use, the agent's cards, the backup's age, the keys and the security notices: 30 s staleness is
-    // fine, so they are read on the meta pass and every 4th poll.
-    if (withMeta || mgmtTick++ % 4 === 0) { void loadSourceUsage(); void loadProposals(); void loadBackupAge(); loadFleetKeys(); void loadSecurityNotices(); }
-    // Tailscale set-up is the private address's business (the public one refuses it).
-    if (withMeta && tailnet === null && !appConfig.publicAddress) void loadTailnet();
+    runPageHooks('fleetReceived', metaPass ? hosts : undefined);
+    $('offlineBanner').hidden = true;
+    if (withMeta || mgmtTick++ % 4 === 0) runPageHooks('fleetMetaRefresh', withMeta);
     // Pairing checks hit docker exec — do them on a slower cadence. Every knock on this account's running agents
     // in one read (/v1/pending: the server's half-minute cache, six agents at a time), kept by agent as the per-agent
     // read gave them. The page read each agent's at once, beside the bounded read that was there (HB-1142).
@@ -389,10 +405,11 @@ async function refreshNow(withMeta, turn) {
         .catch(() => false);
       // Members are read when an agent's sheet opens (renderEditMembers).
     }
-    renderSetup(); renderV2(); // renderV2 itself waits out a drag
+    runPageHooks('fleetDrawing', false);
     // The knocks drawn as they land, when they changed: on the home screen, their agents' tiles and an open sheet.
-    if (knocks && await knocks) renderV2();
+    if (knocks && await knocks) runPageHooks('fleetDrawing', true);
   } catch (e) {
+    if (!turn.ok()) { await refreshLatest; return; }
     console.error(e);
     // A failed refresh with a stale shell showing is silent and misleading (the
     // old cached page has no way to know it's old). Say it, name the usual cause.
@@ -400,7 +417,7 @@ async function refreshNow(withMeta, turn) {
     // The first list never arrived: say so where the spinner is, rather than
     // spin forever over a 500 or a proxy page (27th audit).
     if (!agentsLoaded) for (const el of document.querySelectorAll('.hb-loading')) el.textContent = `Couldn't load your agents: ${e.message || e}. Retrying…`;
-  }
+  } finally { delete turn.confirmedTriggers; }
   const busy = agents.some(a => a.busy || a.archiving || v2OpGoing(a) || a.state === 'PROVISIONING' || a.state === 'REBUILDING' || a.state === 'DELETING');
   clearTimeout(pollTimer);
   // A tab nobody is looking at does not poll: it catches up the moment it is
@@ -413,5 +430,20 @@ async function refreshNow(withMeta, turn) {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && pollPaused) { pollPaused = false; void refresh(false); }
   // Another tab may have signed in as someone else meanwhile: read who it is now, not at the next meta refresh (HB-0491).
-  if (!document.hidden && !$('loginDlg').open) void loadMyAccount().catch(() => {});
+  if (!document.hidden && pagePerson && !$('loginDlg').open) void loadMyAccount().catch(() => {});
+});
+
+registerPageHooks('cards', {
+  fleetMetaRefresh() { void loadProposals(); },
+  accountLeaving(changingAccount) {
+    if (changingAccount) { agents = []; pairingsDrop(); }
+  },
+  accountChanged(needsFleet) {
+    runPageHooks('fleetDrawing', false);
+    if (needsFleet) return refresh(true, true);
+  },
+});
+
+registerActions({
+  approve, denyPair,
 });

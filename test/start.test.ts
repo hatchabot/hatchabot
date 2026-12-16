@@ -1,18 +1,21 @@
+import { stubCapabilityProbe } from './helpers/capabilityContainer.js';
 import { bindLiveSettings, readSetting, serviceEnvironment } from '../src/config/liveSettings.js';
 import inject from 'light-my-request';
-import { connect, type Socket } from 'node:net';
+import { connect, Server, type Socket } from 'node:net';
 import { channel } from 'node:diagnostics_channel';
 import { EventEmitter, once } from 'node:events';
 import { get as httpGet, type IncomingMessage } from 'node:http';
 import { text } from 'node:stream/consumers';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { tmpdir, uptime } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastify';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi, type MockInstance } from 'vitest';
 import type { StartDeps, StartedApp } from '../src/index.js';
+import type { RuntimeProvider } from '../src/providers/provider.js';
 import * as publicGate from '../src/api/publicAccess.js';
 import * as proxy from '../src/api/proxyListener.js';
 import * as security from '../src/orchestrator/accounts/security.js';
@@ -24,22 +27,33 @@ import * as databaseShutdown from '../src/api/databaseShutdown.js';
 import * as publicSettings from '../src/ops/publicSettings.js';
 import * as tailnet from '../src/ops/tailnet.js';
 import * as moves from '../src/orchestrator/transfer/moves.js';
-import { AppShutdown } from '../src/util/appShutdown.js';
+import { AppShutdown, currentShutdown, trackedWork } from '../src/util/appShutdown.js';
 import { installAppShutdown } from '../src/api/appShutdown.js';
 import * as embedder from '../src/embedder/embedder.js';
 import * as snapshots from '../src/orchestrator/backups/agentSnapshots.js';
-import { LOCAL_OWNER } from '../src/api/principal.js';
+import { LOCAL_OWNER, internalHeaders } from '../src/api/principal.js';
 import { opsToolsFingerprint } from '../src/ops/opsTools.js';
 import * as ledger from '../src/orchestrator/usage/modelLedger.js';
 import { seedRunningAgent } from './support/world.js';
 import * as memory from '../src/orchestrator/memory/agentMemory.js';
 import * as lifecycle from '../src/orchestrator/lifecycle/agentLifecycle.js';
 import * as consoles from '../src/orchestrator/console/consoles.js';
+import * as appReleases from '../src/orchestrator/apps/apps.js';
+import { recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
+import * as toolsRefresh from '../src/orchestrator/ops/opsToolsRefresh.js';
 import * as agentApps from '../src/orchestrator/apps/appsAndSources.js';
 import * as backupFiles from '../src/orchestrator/backups/backupFiles.js';
 import * as operations from '../src/orchestrator/coordination/operations.js';
 import * as hostProviders from '../src/orchestrator/machines/hostProviders.js';
 import * as schema from '../src/store/schemaVersion.js';
+import { createMachines } from '../src/orchestrator/machines/machines.js';
+import * as bootFactories from '../src/api/bootFactories.js';
+import { managerRefreshPhases } from '../src/api/bootManagement.js';
+import { googleStartup } from '../src/orchestrator/google/connectionVault.js';
+import { imageStartup } from '../src/orchestrator/machines/runtimeImages.js';
+import { classStartup } from '../src/orchestrator/lifecycle/classChanges.js';
+import * as phaseRunner from '../src/util/startPhases.js';
+import * as recovery from '../src/orchestrator/lifecycle/bootRecovery.js';
 import * as reconcile from '../src/orchestrator/lifecycle/reconcile.js';
 import * as dockerHold from '../src/orchestrator/coordination/dockerHold.js';
 import { LocalDockerProvider, resetVolumeWritersForTests, type VolumeEventSink } from '../src/providers/localDockerProvider.js';
@@ -54,12 +68,15 @@ import * as rollback from '../src/store/rollbackMark.js';
 import * as schemaCopy from '../src/store/schemaCopy.js';
 import { SCHEMA_VERSION, SchemaTooNewError } from '../src/store/schemaVersion.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
+import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { createSourceChanges } from '../src/orchestrator/sources/sourceChanges.js';
 import { Store } from '../src/store/store.js';
+import { busyWaiters, heldFor, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { testWorld } from './helpers/testWorld.js';
 import { publicAccessFacts, publicAccessLines } from '../src/doctor.js';
 import { PublicCleanupStore } from '../src/store/publicCleanupStore.js';
-import { activeValues } from '../src/config/envFile.js';
+import * as envFile from '../src/config/envFile.js';
+import { activeValues, syncEnvText } from '../src/config/envFile.js';
 
 let start: typeof import('../src/index.js').start;
 let prepareHttp: (app: FastifyInstance) => void;
@@ -70,6 +87,16 @@ vi.mock('node:fs', async (original) => {
   return { ...fs, openSync: (...args: Parameters<typeof fs.openSync>) => {
     if (args[0] === intentReadFault.path) throw Object.assign(new Error('EACCES: fixture marker read denied'), { code: 'EACCES' });
     return fs.openSync(...args);
+  } };
+});
+
+// Hold the start's tidy of the settings file once its copy is written, before that copy goes over the file (HB-1753).
+const stagedCopy = vi.hoisted(() => ({ hold: undefined as undefined | ((copy: string) => Promise<void>) }));
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>();
+  return { ...fs, writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
+    await fs.writeFile(...args);
+    if (stagedCopy.hold && typeof args[0] === 'string') await stagedCopy.hold(args[0]);
   } };
 });
 
@@ -131,6 +158,7 @@ afterEach(async () => {
   try { await running?.stop(); }
   finally {
     intentReadFault.path = '';
+    stagedCopy.hold = undefined;
     running = undefined;
     // Spies first: one made on a faked timer (vi.spyOn(globalThis, 'setInterval')
     // under vi.useFakeTimers) puts that fake back when restored, and no later
@@ -170,6 +198,61 @@ it('sweeps orphaned AI keys on startup even when another secret cleanup fails', 
     expect(reopened.prepare("SELECT 1 FROM secrets WHERE ref = 'agent-env/failed-delete'").pluck().get()).toBe(1);
     await expect(new LocalSecretStore(reopened, key).get(live.secretRef!)).resolves.toBe('in use');
     expect(warn).toHaveBeenCalledWith({ count: 2 }, 'deleted orphaned AI source keys');
+  } finally { reopened.close(); }
+});
+
+it('a pool bot a failed retire left leased to a deleted agent is taken out of the pool with its token at the start where a copy or a move may answer on it, and any other is kept as it is and counted, never freed (HB-1767)', async () => {
+  const db = new Database(dbPath);
+  const store = new Store(db);
+  const secrets = new LocalSecretStore(db, LocalSecretStore.keyFromEnv(deps.env));
+  const pool = new TelegramPoolProvisioner(db, secrets);
+  for (const [id, state] of [['tombstone', 'DELETED'], ['copied', 'DELETED'], ['moved', 'DELETED'], ['living', 'RUNNING']] as const) {
+    store.insertAgent({ id, ownerId: LOCAL_OWNER, name: id, slug: id, state, aiProfileId: 'profile', hostId: 'host-local-default', persona: '',
+      sharedMemory: false, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
+    await pool.addToPool(`${id}bot`, `made-up-token-${id}`, LOCAL_OWNER);
+    db.prepare('UPDATE telegram_pool SET leased_to = ?, leased_at = ? WHERE username = ?').run(id, 'now', `${id}bot`);
+  }
+  // This living agent's old channel still names its bot. Two unfinished adds/swaps left
+  // other leases with no channel. Startup returns both, with one count in the journal.
+  const livingRef = pool.list().find((b) => b.username === 'livingbot')!.secretRef;
+  store.insertChannel({ id: 'current', agentId: 'living', kind: 'telegram', accountId: 'LivingBot', secretRef: livingRef, deepLink: 'x', createdAt: 'now' });
+  for (const bot of ['pantrybot', 'gardenbot']) {
+    await pool.addToPool(bot, 'made-up-spare', LOCAL_OWNER);
+    db.prepare("UPDATE telegram_pool SET leased_to = 'living', leased_at = 'now' WHERE username = ?").run(bot);
+  }
+  store.setAgentExportedAt('copied', '2026-12-01T08:00:00.000Z');
+  db.prepare('UPDATE agents SET migrated_to = ? WHERE id = ?').run('Cabin (made up), 2026-12-01', 'moved');
+  const retired = 'telegram/bot/gardenbot/abandoned';
+  await secrets.put(retired, 'previous credential');
+  db.close();
+
+  const setup = prepareHttp;
+  let availableAtListen: unknown;
+  prepareHttp = app => {
+    setup(app);
+    vi.mocked(app.listen).mockImplementation(async () => {
+      const reader = new Database(dbPath, { readonly: true });
+      try { availableAtListen = reader.prepare('SELECT username FROM telegram_pool WHERE leased_to IS NULL ORDER BY username').pluck().all(); }
+      finally { reader.close(); }
+      return '';
+    });
+  };
+  running = await start(deps);
+  expect(availableAtListen).toEqual(['gardenbot', 'pantrybot']);
+  const reopened = new Database(dbPath);
+  try {
+    expect(reopened.prepare('SELECT 1 FROM secrets WHERE ref = ?').get(retired)).toBeUndefined();
+    expect(reopened.prepare('SELECT username, leased_to, desired_name FROM telegram_pool ORDER BY username').all()).toEqual([
+      { username: 'gardenbot', leased_to: null, desired_name: TelegramPoolProvisioner.IDLE_NAME },
+      { username: 'livingbot', leased_to: 'living', desired_name: null },
+      { username: 'pantrybot', leased_to: null, desired_name: TelegramPoolProvisioner.IDLE_NAME },
+      { username: 'tombstonebot', leased_to: 'tombstone', desired_name: null },
+    ]);
+    expect(reopened.prepare("SELECT ref FROM secrets WHERE ref LIKE 'telegram/bot/%' ORDER BY ref").pluck().all()).toEqual(['telegram/bot/gardenbot', 'telegram/bot/livingbot', 'telegram/bot/pantrybot', 'telegram/bot/tombstonebot']);
+    expect(info).toHaveBeenCalledWith({ username: 'copiedbot', agentId: 'copied', outcome: 'retired' }, 'pool.deleted_lease_settled');
+    expect(info).toHaveBeenCalledWith({ username: 'movedbot', agentId: 'moved', outcome: 'retired' }, 'pool.deleted_lease_settled');
+    expect(info).toHaveBeenCalledWith({ count: 2 }, 'pool.unused_leases_returned');
+    expect(warn).toHaveBeenCalledWith({ count: 1, some: [{ username: 'tombstonebot', agentId: 'tombstone' }] }, 'pool.deleted_leases_kept');
   } finally { reopened.close(); }
 });
 
@@ -221,14 +304,67 @@ it('a held guest write released after the replacement starts belongs to the stop
   });
   running = await start(deps);
   const old = running;
-  const write = old.app.inject({ method: 'POST', url: '/v1/public-access/guests', payload: { on: true, confirm: true } }).then(res => res.statusCode);
+  const write = old.app.inject({ method: 'POST', url: '/v1/public-access/guests', payload: { on: true, confirm: true } }).then(res => res.statusCode, (err: NodeJS.ErrnoException) => err.code);
   try {
     await Promise.race([entered.wait, write.then(code => { throw new Error('Guest save answered early with ' + code); })]);
     await old.stop();
     running = await start(deps);
     expect(running.publicAccess.config().guestsWithoutSecondFactor).toBe(false);
-  } finally { finish.release(); await write; }
+  } finally { finish.release(); }
+  expect(await write).toBe('ABORT_ERR');
+  await vi.waitFor(() => expect(old.publicAccess.config().guestsWithoutSecondFactor).toBe(true));
   expect(running.publicAccess.config().guestsWithoutSecondFactor).toBe(false);
+});
+
+it('a failed SQLite close still permits restart and fences the old connection after the iterator returns', async () => {
+  const registration = vi.mocked(databaseShutdown.registerDatabaseShutdown);
+  running = await start(deps);
+  const [owner, db] = registration.mock.calls[0]!;
+  Object.defineProperty(owner, 'deadlineMs', { value: 30 });
+  const finish = latch(), entered = latch();
+  const late = owner.run(async () => {
+    const rows = db.prepare('SELECT name FROM sqlite_schema').iterate();
+    rows.next();
+    entered.release();
+    try { await finish.wait; } finally { rows.return?.(); }
+    db.exec('CREATE TABLE late_write (value TEXT)');
+  });
+  try {
+    await entered.wait;
+    await running.stop();
+    expect(db.open).toBe(true);
+    running = await start(deps);
+    finish.release();
+    await expect(late).rejects.toMatchObject({ name: 'AbortError' });
+    const replacement = registration.mock.calls[1]![1];
+    expect(replacement.prepare("SELECT name FROM sqlite_schema WHERE name = 'late_write'").get()).toBeUndefined();
+  } finally { finish.release(); await late.catch(() => {}); if (db.open) db.close(); }
+});
+
+it('a guest setting staged before the deadline cannot replace the settings file after restart', async () => {
+  const settings = deps.env!.HATCHABOT_ENV_FILE!;
+  const original = 'HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR=0\n';
+  writeFileSync(settings, original);
+  vi.spyOn(envFile, 'syncEnvFile').mockResolvedValue({ changed: false });
+  vi.mocked(tailnet.writeEnvVar).mockRestore();
+  const save = vi.spyOn(tailnet, 'writeEnvVar');
+  vi.spyOn(databaseShutdown, 'registerDatabaseShutdown').mockImplementation((owner, db) => {
+    Object.defineProperty(owner, 'deadlineMs', { value: 50 });
+    registerDatabaseShutdown(owner, db, async () => {});
+  });
+  running = await start(deps);
+  const copy = holdTidyCopy(settings);
+  const write = running.app.inject({ method: 'POST', url: '/v1/public-access/guests', payload: { on: true, confirm: true } })
+    .then(res => res.statusCode, (err: NodeJS.ErrnoException) => err.code);
+  try {
+    await Promise.race([copy.held, write.then(result => { throw new Error('Guest save answered early with ' + result); })]);
+    await running.stop();
+    running = await start(deps);
+  } finally { copy.release(); }
+  expect(await write).toBe('ABORT_ERR');
+  await expect(save.mock.results[0]!.value).rejects.toMatchObject({ name: 'AbortError' });
+  expect(readFileSync(settings, 'utf8')).toBe(original);
+  expect(copiesBeside(settings)).toEqual([]);
 });
 
 it('refuses the retired providers option before acquiring the install or contacting Docker', async () => {
@@ -830,6 +966,19 @@ function errorLog() {
   return logged;
 }
 const offUnkept = [expect.anything(), expect.stringMatching(/^public\.off_unkept: /)] as const;
+/** The marks of an Off nothing could keep beside the fixture's database (HB-1726). */
+const offMarks = () => readdirSync(dir).filter((f) => f.startsWith('fixture.sqlite.public-off-unkept.'));
+/**
+ * The stop's deadline from the next start on: a stop that waits on the real
+ * settings write and readback is decided by their answer, not by how loaded
+ * the machine is (HB-1750).
+ */
+function stopDeadline(ms: number) {
+  vi.spyOn(databaseShutdown, 'registerDatabaseShutdown').mockImplementation((owner, db) => {
+    Object.defineProperty(owner, 'deadlineMs', { value: ms });
+    registerDatabaseShutdown(owner, db, async () => {});
+  });
+}
 /**
  * A service whose settings say funnel, to be started: its public listener opens at each start (`opens`), and
  * Funnel publishes Hatchabot's own forward 8443 → that listener, whose removal fails when `funnelFails`.
@@ -858,7 +1007,13 @@ async function offOnAFullDisk(funnelFails: boolean) {
   vi.spyOn(intent, 'writePublicIntent').mockImplementation(fullDisk);
   const store = vi.spyOn(PublicCleanupStore.prototype, 'keepPublicCleanup').mockImplementation(fullDisk);
   vi.mocked(tailnet.unsetEnvVar).mockResolvedValue({ ok: false, code: 'ENOSPC' });
+  const tidy = vi.spyOn(envFile, 'syncEnvFile');
   running = await start(deps);
+  // The start puts the settings file in order in the background (syncEnvFile): read
+  // before a test's edit by hand and written after, it put funnel back under the edit,
+  // and the stop rightly said a restart could reopen (HB-1750). Done before the test goes on.
+  expect(tidy).toHaveBeenCalledOnce();
+  await tidy.mock.results[0]!.value;
   expect(serving.opens).toHaveBeenCalledTimes(1);
   const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
   expect(off.statusCode).toBe(409);
@@ -895,6 +1050,8 @@ it.each([
   // Kept, with the mark of what was verified gone: the stop says nothing of a restart reopening.
   expect(heldCleanup()).toBe(record);
   expect(logged).not.toHaveBeenCalledWith(...offUnkept);
+  // Nor does the doctor until the next start: the stop took the mark away with the Off it kept (HB-1726 review 1).
+  expect(offMarks()).toEqual([]);
   remove.mockClear();
   running = await start(deps);
   // The saved setting still says funnel: the start found the record, tried the cleanup again and kept the listener closed.
@@ -910,13 +1067,17 @@ it.each([
 
 it('an Off nothing could keep clears the saved settings at the stop when only they have room, and the restart reads public access off (HB-1722)', async () => {
   const logged = errorLog();
+  stopDeadline(10 * 60_000);
   const { settings, saved, opens, enable } = await offOnAFullDisk(true);
   // The database still refuses; the settings folder has room again.
   vi.mocked(tailnet.unsetEnvVar).mockRestore();
+  expect(offMarks()).toHaveLength(1);
   await running!.stop();
   running = undefined;
   expect(heldCleanup()).toBeNull();
   expect(logged).not.toHaveBeenCalledWith(...offUnkept);
+  // The settings it cleared hold the Off: its mark went at the stop (HB-1726 review 1).
+  expect(offMarks()).toEqual([]);
   // The service manager loads what the settings file says now.
   const now = activeValues(readFileSync(settings, 'utf8'));
   for (const key of Object.keys(saved)) {
@@ -948,6 +1109,7 @@ it('an Off nothing could keep stays unkept at the stop when the settings edit sa
 
 it('an Off nothing could keep is let go at the stop once the saved settings say public access is off, though their write still fails (HB-1722 review 1)', async () => {
   const logged = errorLog();
+  stopDeadline(10 * 60_000);
   const { settings, saved, opens, enable } = await offOnAFullDisk(true);
   // The owner empties the settings file by hand; the database and the settings write still refuse.
   writeFileSync(settings, '');
@@ -964,6 +1126,102 @@ it('an Off nothing could keep is let go at the stop once the saved settings say 
   expect(opens).toHaveBeenCalledTimes(1);
   expect(running.publicAccess.status()).toMatchObject({ on: false, listening: false });
   expect(enable).not.toHaveBeenCalled();
+});
+
+/**
+ * Hold the start's tidy once it has read the settings file and written its copy
+ * beside it, before the copy goes over the file, until released (HB-1753). Once
+ * let go, the tidy says whether it is work of the drain by the drain's own rule:
+ * it belongs to a shutdown (`owned`), and work it starts is admitted after the
+ * stop began (`admitted`), which `AppShutdown.during` allows only while the work
+ * it comes from is still in the drain.
+ */
+function holdTidyCopy(settings: string) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let holding = false;
+  const after: { owned?: boolean; admitted?: boolean } = {};
+  const held = new Promise<string>((resolve) => {
+    stagedCopy.hold = async (copy) => {
+      if (!copy.startsWith(`${settings}.tmp-`)) return;
+      stagedCopy.hold = undefined;
+      holding = true;
+      resolve(copy);
+      await released;
+      after.owned = currentShutdown() !== undefined;
+      after.admitted = await trackedWork(async () => true).catch(() => false);
+      holding = false;
+    };
+  });
+  return { held, release, holding: () => holding, after };
+}
+const copiesBeside = (settings: string) => readdirSync(dirname(settings)).filter((n) => n.includes('.tmp-'));
+
+it('a setting changed by hand while the start tidies the settings file stays as changed: the tidy puts in order what it finds then (HB-1753)', async () => {
+  const settings = deps.env!.HATCHABOT_ENV_FILE!;
+  writeFileSync(settings, 'HATCHABOT_PUBLIC_ACCESS=funnel\nHATCHABOT_HIBERNATE_AFTER=36h\n', { mode: 0o600 });
+  const copy = holdTidyCopy(settings);
+  const tidy = vi.spyOn(envFile, 'syncEnvFile');
+  running = await start(deps);
+  // The tidy has read the file and written its copy; meanwhile the owner empties
+  // public access by hand (the edit HB-1750's test makes).
+  expect(existsSync(await copy.held)).toBe(true);
+  writeFileSync(settings, 'HATCHABOT_HIBERNATE_AFTER=36h\n');
+  copy.release();
+  expect(tidy).toHaveBeenCalledOnce();
+  expect(await tidy.mock.results[0]!.value).toMatchObject({ changed: true });
+  const text = readFileSync(settings, 'utf8');
+  expect(activeValues(text)).toEqual(new Map([['HATCHABOT_HIBERNATE_AFTER', '36h']]));
+  expect(syncEnvText(text)).toEqual({ ok: true, changed: false });
+  expect(copiesBeside(settings)).toEqual([]);
+});
+
+it('an expired startup tidy deletes its own backup and staged copy', async () => {
+  const settings = deps.env!.HATCHABOT_ENV_FILE!;
+  const original = 'HATCHABOT_HIBERNATE_AFTER=36h\n';
+  writeFileSync(settings, original);
+  const prior = settings + '.bak-prior';
+  writeFileSync(prior, 'prior fixture', { mode: 0o600 });
+  const copy = holdTidyCopy(settings);
+  const tidy = vi.spyOn(envFile, 'syncEnvFile');
+  vi.spyOn(databaseShutdown, 'registerDatabaseShutdown').mockImplementation((owner, db) => {
+    Object.defineProperty(owner, 'deadlineMs', { value: 30 });
+    registerDatabaseShutdown(owner, db, async () => {});
+  });
+  running = await start(deps);
+  await copy.held;
+  try { await running.stop(); } finally { copy.release(); }
+  expect(await tidy.mock.results[0]!.value).toMatchObject({ changed: false, error: expect.any(String) });
+  expect(readFileSync(settings, 'utf8')).toBe(original);
+  expect(copiesBeside(settings)).toEqual([]);
+  expect(readdirSync(dirname(settings)).filter(n => n.startsWith(basename(settings) + '.bak-'))).toEqual([basename(prior)]);
+  expect(readFileSync(prior, 'utf8')).toBe('prior fixture');
+});
+
+it('a stop while the start tidies the settings file waits for the tidy, and leaves no copy of the file beside it (HB-1753)', async () => {
+  const settings = deps.env!.HATCHABOT_ENV_FILE!;
+  writeFileSync(settings, 'HATCHABOT_HIBERNATE_AFTER=36h\n', { mode: 0o600 });
+  const copy = holdTidyCopy(settings);
+  // What the stop's last steps find (the checkpoint comes after the drain): the tidy still held, a copy beside the file.
+  let atCheckpoint: { holding: boolean; copies: string[] } | undefined;
+  vi.spyOn(databaseShutdown, 'registerDatabaseShutdown').mockImplementation((owner, db) =>
+    registerDatabaseShutdown(owner, db, async () => {
+      atCheckpoint ??= { holding: copy.holding(), copies: copiesBeside(settings) };
+      copy.release();
+    }));
+  running = await start(deps);
+  await copy.held;
+  // Let go as soon as the stop has begun: the tidy goes on inside the stop.
+  const stopped = running.stop();
+  running = undefined;
+  copy.release();
+  await stopped;
+  // Work of the drain: what it starts is still admitted, and the stop's checkpoint came after it.
+  expect(copy.after).toEqual({ owned: true, admitted: true });
+  expect(atCheckpoint).toEqual({ holding: false, copies: [] });
+  const text = readFileSync(settings, 'utf8');
+  expect(activeValues(text)).toEqual(new Map([['HATCHABOT_HIBERNATE_AFTER', '36h']]));
+  expect(syncEnvText(text)).toEqual({ ok: true, changed: false });
 });
 
 it('an Off with no public setting saved, on a full disk, holds nothing: its answer says nothing of a restart reopening, and On is judged on its safeguards (HB-1722 review 1)', async () => {
@@ -1100,6 +1358,93 @@ it('an Off nothing could keep, with nothing freed: On is refused, a look and the
   expect(enable).not.toHaveBeenCalled();
 });
 
+/**
+ * The doctor reads the saved settings, the database and Tailscale: an Off
+ * the service holds in memory because nothing could keep it was "Public
+ * access is ON" to it, with `hatchabot reach on` for advice, which the
+ * service refuses meanwhile (HB-1726). Its mark beside the database says so.
+ */
+/** What `hatchabot doctor` says of public access on this fixture's install, its settings saved on. */
+async function doctorOnPublicAccess() {
+  return publicAccessLines(await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS: 'funnel', HATCHABOT_PUBLIC_ACCESS_URL: 'https://house.example:8443' }, dbPath, 8080,
+    { autoUpgrade: async () => ({ ok: true }), funnel: async () => ({ readable: true, entries: [] }), envPath: deps.env!.HATCHABOT_ENV_FILE }));
+}
+
+it('the doctor says an Off nothing could keep is held by the running Hatchabot, and stops saying so once it is kept (HB-1726)', async () => {
+  const { store, app } = await offOnAFullDisk(true);
+  expect(offMarks()).toEqual([`fixture.sqlite.public-off-unkept.${process.pid}`]);
+  let lines = await doctorOnPublicAccess();
+  expect(lines.filter((l) => l.level === 'fail')).toEqual([{
+    level: 'fail', text: expect.stringMatching(new RegExp(`^Turning public access off is held only in the memory of the running Hatchabot \\(process ${process.pid}\\): nothing could keep the decision .* a restart now turns public access back on$`)),
+    fix: expect.stringMatching(/^Free space, then run hatchabot reach off .*Do not restart Hatchabot before then, unless HATCHABOT_PUBLIC_ACCESS and HATCHABOT_PUBLIC_ACCESS_URL are first commented out in \.env \(a # before each\)\.$/),
+  }]);
+  // Not "on", and never the advice to turn it on, which the service refuses while it holds the Off.
+  expect(lines.filter((l) => /Public access is on|Public access is ON/.test(l.text) || l.fix?.includes('hatchabot reach on'))).toEqual([]);
+  // A look that still keeps nothing leaves the mark as it is.
+  await app.inject('/v1/public-access');
+  expect(offMarks()).toHaveLength(1);
+  // The database has room again: the next look keeps the Off there, and the mark goes with the hold.
+  store.mockRestore();
+  expect((await app.inject('/v1/public-access')).json().recovered.warning).not.toMatch(/Nothing could keep/);
+  expect(offMarks()).toEqual([]);
+  lines = await doctorOnPublicAccess();
+  expect(lines.filter((l) => /held only in the memory|stopped while it held/.test(l.text))).toEqual([]);
+  expect(lines.filter((l) => /^Turning public access off has not finished/.test(l.text))).toHaveLength(1);
+});
+
+it('an Off the stop could not keep leaves its mark for the doctor, and the next start clears it, saying so (HB-1726)', async () => {
+  const logged = errorLog();
+  await offOnAFullDisk(true);
+  await running!.stop();
+  running = undefined;
+  expect(logged).toHaveBeenCalledWith(...offUnkept);
+  expect(offMarks()).toEqual([`fixture.sqlite.public-off-unkept.${process.pid}`]);
+  warn.mockClear();
+  running = await start(deps);
+  expect(offMarks()).toEqual([]);
+  expect(warn).toHaveBeenCalledWith({ pids: [process.pid] }, expect.stringMatching(/^public\.off_unkept_lost: /));
+  expect((await doctorOnPublicAccess()).filter((l) => /held only in the memory|stopped while it held/.test(l.text))).toEqual([]);
+});
+
+it('the doctor says an Off nothing could keep went with a Hatchabot that stopped holding it (HB-1726)', async () => {
+  const gone = spawnSync(process.execPath, ['-e', '']).pid!;
+  writeFileSync(`${dbPath}.public-off-unkept.${gone}`, '');
+  // Not a mark: another file of the same start, or a name with no process in it.
+  writeFileSync(`${dbPath}.public-off-unkept.x`, '');
+  const facts = await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS: 'funnel' }, dbPath, 8080,
+    { autoUpgrade: async () => ({ ok: true }), funnel: async () => ({ readable: true, entries: [] }), envPath: deps.env!.HATCHABOT_ENV_FILE });
+  expect(facts.offUnkept).toEqual({ pid: gone, running: false });
+  expect(publicAccessLines(facts).filter((l) => l.level === 'fail')).toEqual([{
+    level: 'fail', text: `Hatchabot (process ${gone}) stopped while it held an Off of public access that nothing could keep: the saved setting still says on, so its next start turns public access back on`,
+    fix: expect.stringMatching(/^Free space, then comment out HATCHABOT_PUBLIC_ACCESS and HATCHABOT_PUBLIC_ACCESS_URL in \.env .*before Hatchabot starts: .*Start it, then run hatchabot reach off to finish\.$/),
+  }]);
+  // Never "start it and run hatchabot reach off": that start reads the setting and opens the public listener (HB-1726 review 1).
+  expect(publicAccessLines(facts).some((l) => /^Free space, start Hatchabot/.test(l.fix ?? ''))).toBe(false);
+});
+
+it('the doctor takes a mark written before this machine started for a process that stopped, whatever runs with its id now (HB-1726 review 1)', async () => {
+  // This process runs, as anything that has the id of a process from before the boot may.
+  const mark = `${dbPath}.public-off-unkept.${process.pid}`;
+  writeFileSync(mark, '');
+  const look = async () => (await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS: 'funnel' }, dbPath, 8080,
+    { autoUpgrade: async () => ({ ok: true }), funnel: async () => ({ readable: true, entries: [] }), envPath: deps.env!.HATCHABOT_ENV_FILE })).offUnkept;
+  expect(await look()).toEqual({ pid: process.pid, running: true });
+  const beforeBoot = (Date.now() - uptime() * 1000) / 1000 - 3600;
+  utimesSync(mark, beforeBoot, beforeBoot);
+  expect(await look()).toEqual({ pid: process.pid, running: false });
+});
+
+it('the doctor reads no mark beside saved settings that say public access is off: "Public access: off", and nothing of a restart reopening (HB-1726 review 1)', async () => {
+  // The stop's readback cleared the settings after its mark step, or the owner commented them out before starting.
+  writeFileSync(`${dbPath}.public-off-unkept.${process.pid}`, '');
+  const facts = await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS_URL: 'https://house.example:8443' }, dbPath, 8080,
+    { autoUpgrade: async () => ({ ok: true }), funnel: async () => ({ readable: true, entries: [] }), envPath: deps.env!.HATCHABOT_ENV_FILE });
+  expect(facts.offUnkept).toBeUndefined();
+  const lines = publicAccessLines(facts);
+  expect(lines[0]).toMatchObject({ level: 'ok', text: expect.stringMatching(/^Public access: off \(private only\)/) });
+  expect(lines.filter((l) => /held only in the memory|stopped while it held|turns public access back on/.test(l.text))).toEqual([]);
+});
+
 it('an Off nothing could keep brings every target, and which were verified gone, to the record a look writes (HB-1722)', async () => {
   const { published, remove, store, app } = await offOnAFullDisk(false);
   // Hatchabot's own forward went (verified). Since, another service is published at that HTTPS port, and Hatchabot's address moved to 10000.
@@ -1131,6 +1476,164 @@ it('the stop gives an Off nothing could keep five seconds of its time at most, w
   await vi.advanceTimersByTimeAsync(200);
   await Promise.race([stopping, new Promise((_, fail) => realTimeout(() => fail(new Error('still stopping after 5.1 s of its time')), 2_000))]);
   expect(logged).toHaveBeenCalledWith(...offUnkept);
+});
+
+it('the stop lets a readback of the saved settings that outlasts their five seconds finish, and takes its answer: nothing is said of a restart reopening (HB-1750)', async () => {
+  const logged = errorLog();
+  const { settings } = await offOnAFullDisk(true);
+  writeFileSync(settings, '');
+  // The write fails at once (a full disk); the readback answers only when let (a loaded machine).
+  const reading = latch(), answer = latch();
+  const verify = vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockImplementation(async () => { reading.release(); await answer.wait; });
+  const realTimeout = globalThis.setTimeout;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  let stopped = false;
+  const stopping = running!.stop().then(() => { stopped = true; });
+  running = undefined;
+  await reading.wait;
+  // The reader itself is given all the stop's ten seconds but the quarter kept for the checkpoint and the close, not its own four.
+  expect(verify).toHaveBeenCalledWith(settings, process.platform, process.execPath, 7_500);
+  // Past the five seconds the write may take, well inside the stop's ten.
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(stopped).toBe(false);
+  expect(logged).not.toHaveBeenCalledWith(...offUnkept);
+  answer.release();
+  await Promise.race([stopping, new Promise((_, fail) => realTimeout(() => fail(new Error('still stopping once the readback answered')), 10_000))]);
+  expect(logged).not.toHaveBeenCalledWith(...offUnkept);
+  expect(heldCleanup()).toBeNull();
+});
+
+/**
+ * The stop's checkpoint from the next start on: a stand-in that takes `ms` of
+ * the faked clock unless the stop's deadline cuts it off. Says whether it ran
+ * to its end.
+ */
+function slowCheckpoint(ms: number) {
+  const seen = { done: false, cut: false };
+  vi.spyOn(databaseShutdown, 'registerDatabaseShutdown').mockImplementation((owner, db) =>
+    registerDatabaseShutdown(owner, db, (_path, _lockWaitMs, signal) => new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { seen.done = true; resolve(); }, ms);
+      signal.addEventListener('abort', () => { clearTimeout(timer); seen.cut = true; resolve(); });
+    })));
+  return seen;
+}
+
+it('the stop gives up a readback of the saved settings that never answers when only its reserve is left: it says a restart can reopen, and a checkpoint of two seconds still ends inside the deadline (HB-1750 review 1)', async () => {
+  const logged = errorLog();
+  const checkpoint = slowCheckpoint(2_000);
+  await offOnAFullDisk(true);
+  const reading = latch();
+  vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockImplementation(async () => { reading.release(); await new Promise(() => {}); });
+  const realTimeout = globalThis.setTimeout;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  let stopped = false;
+  const stopping = running!.stop().then(() => { stopped = true; });
+  running = undefined;
+  await reading.wait;
+  await vi.advanceTimersByTimeAsync(7_400);
+  expect(stopped).toBe(false);
+  expect(logged).not.toHaveBeenCalledWith(...offUnkept);
+  // At seven and a half seconds, a quarter of the stop's ten left: given up, and said.
+  await vi.advanceTimersByTimeAsync(200);
+  expect(logged).toHaveBeenCalledWith(...offUnkept);
+  expect(checkpoint).toEqual({ done: false, cut: false });
+  // The checkpoint takes two seconds of the two and a half kept for it and the close.
+  await vi.advanceTimersByTimeAsync(2_000);
+  await Promise.race([stopping, new Promise((_, fail) => realTimeout(() => fail(new Error('still stopping after the checkpoint')), 10_000))]);
+  expect(checkpoint).toEqual({ done: true, cut: false });
+  expect(logged).not.toHaveBeenCalledWith(expect.objectContaining({ service: 'drain' }), expect.anything());
+});
+
+it('the stop gives a readback of the saved settings what is left but the reserve after a settings write that took two seconds: one that never answers is given up at seven and a half seconds (HB-1750 review 2)', async () => {
+  const logged = errorLog();
+  const { settings } = await offOnAFullDisk(true);
+  const reading = latch();
+  const verify = vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockImplementation(async () => { reading.release(); await new Promise(() => {}); });
+  const realTimeout = globalThis.setTimeout;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  // The write fails after two seconds (a lock held, a loaded disk): inside its five.
+  vi.mocked(tailnet.unsetEnvVar).mockImplementation(() => new Promise(r => setTimeout(() => r({ ok: false, code: 'ENOSPC' }), 2_000)));
+  let stopped = false;
+  const stopping = running!.stop().then(() => { stopped = true; });
+  running = undefined;
+  await vi.advanceTimersByTimeAsync(2_000);
+  await reading.wait;
+  // Ten seconds, two and a half kept, two taken by the write.
+  expect(verify).toHaveBeenCalledWith(settings, process.platform, process.execPath, 5_500);
+  await vi.advanceTimersByTimeAsync(5_400);
+  expect(stopped).toBe(false);
+  expect(logged).not.toHaveBeenCalledWith(...offUnkept);
+  await vi.advanceTimersByTimeAsync(200);
+  await Promise.race([stopping, new Promise((_, fail) => realTimeout(() => fail(new Error('still stopping at seven and a half seconds')), 10_000))]);
+  expect(logged).toHaveBeenCalledWith(...offUnkept);
+  expect(logged).not.toHaveBeenCalledWith(expect.objectContaining({ service: 'drain' }), expect.anything());
+});
+
+/** A step of the stop before the settings' (a slow Docker call to a runner), from the next start on: it holds the drain until let. */
+function heldDrain() {
+  const drained = latch();
+  vi.spyOn(databaseShutdown, 'registerDatabaseShutdown').mockImplementation((owner, db) => {
+    owner.onStop('fixture slow step', () => drained.wait);
+    registerDatabaseShutdown(owner, db, async () => {});
+  });
+  return drained;
+}
+
+it.each([
+  ['the readback', false],
+  ['a settings write that hangs', true],
+] as const)('after a drain that took six of the stop\'s ten seconds, %s is given only what is left but the reserve, and the stop says a restart can reopen before its deadline (HB-1750 review 1)', async (_, hangs) => {
+  const logged = errorLog();
+  const drained = heldDrain();
+  const { settings } = await offOnAFullDisk(true);
+  const reading = latch();
+  const verify = vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockImplementation(async () => { reading.release(); await new Promise(() => {}); });
+  if (hangs) vi.mocked(tailnet.unsetEnvVar).mockReturnValue(new Promise(() => {}));
+  const realTimeout = globalThis.setTimeout;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  let stopped = false;
+  const stopping = running!.stop().then(() => { stopped = true; });
+  running = undefined;
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(stopped).toBe(false);
+  drained.release();
+  // Four seconds left, half of them kept: two for the write, or for the reader.
+  if (!hangs) {
+    await reading.wait;
+    expect(verify).toHaveBeenCalledWith(settings, process.platform, process.execPath, 2_000);
+  }
+  await vi.advanceTimersByTimeAsync(1_900);
+  expect(stopped).toBe(false);
+  expect(logged).not.toHaveBeenCalledWith(...offUnkept);
+  await vi.advanceTimersByTimeAsync(200);
+  await Promise.race([stopping, new Promise((_, fail) => realTimeout(() => fail(new Error('still stopping at eight seconds')), 10_000))]);
+  expect(logged).toHaveBeenCalledWith(...offUnkept);
+  if (hangs) expect(verify).not.toHaveBeenCalled();
+  expect(logged).not.toHaveBeenCalledWith(expect.objectContaining({ service: 'drain' }), expect.anything());
+});
+
+it('after a drain that took eight of the stop\'s ten seconds, settings already off are read back in the half of what is left kept for them, and the Off is let go: nothing is said of a restart reopening (HB-1750 review 2)', async () => {
+  const logged = errorLog();
+  const drained = heldDrain();
+  const { settings } = await offOnAFullDisk(true);
+  // The owner emptied the settings file by hand; the reader finds it clear in thirty milliseconds.
+  writeFileSync(settings, '');
+  const verify = vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockImplementation(async (path) => {
+    await new Promise(r => setTimeout(r, 30));
+    if (/^HATCHABOT_PUBLIC_ACCESS=funnel/m.test(readFileSync(path, 'utf8'))) throw new Error('fixture: still funnel');
+  });
+  const realTimeout = globalThis.setTimeout;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const stopping = running!.stop();
+  running = undefined;
+  await vi.advanceTimersByTimeAsync(8_000);
+  drained.release();
+  await vi.advanceTimersByTimeAsync(100);
+  await Promise.race([stopping, new Promise((_, fail) => realTimeout(() => fail(new Error('still stopping after the readback answered')), 10_000))]);
+  // Two seconds left: one kept for the checkpoint and the close, one for the settings.
+  expect(verify).toHaveBeenCalledWith(settings, process.platform, process.execPath, 1_000);
+  expect(logged).not.toHaveBeenCalledWith(...offUnkept);
+  expect(logged).not.toHaveBeenCalledWith(expect.objectContaining({ service: 'drain' }), expect.anything());
 });
 
 it.each(['controlled bind', 'loopback bind'])('serializes Off with the startup listener probe and leaves the listener closed (%s)', async bind => {
@@ -1914,14 +2417,14 @@ it('holds an unsigned-in start while Docker has not answered: nothing is marked 
   const store = new Store(db);
   store.insertOperation({ id: 'previous', agentId: 'fixture', kind: 'import', status: 'running',
     bootId: 'previous-boot', params: {}, requestedAt: '2026-01-01', updatedAt: '2026-01-01' });
-  store.putMgmtProposal({ id: 'card', ownerId: 'owner', status: 'pending', createdAtMs: 1, expiresAtMs: 100 });
-  store.resolveMgmtProposal('card', 'confirmed', 2);
+  store.mgmtCards.putMgmtProposal({ id: 'card', ownerId: 'owner', status: 'pending', createdAtMs: 1, expiresAtMs: 100 });
+  store.mgmtCards.resolveMgmtProposal('card', 'confirmed', 2);
   const status = () => store.getOperation('previous')?.status;
   const marked = vi.spyOn(operations, 'markInterrupted');
   const resumed = vi.fn(), told = vi.fn();
   const registration = throughRegistration((_, handle) => {
     const resume = handle.resumeOperations, tell = handle.tellInterruptedConfirms;
-    handle.resumeOperations = async () => { resumed(); await resume(); };
+    handle.resumeOperations = async (early) => { resumed(); await resume(early); };
     handle.tellInterruptedConfirms = async (cards) => { told(cards); await tell(cards); };
   });
   const listen = vi.fn(async () => '');
@@ -1965,6 +2468,54 @@ it('an unsigned-in start with HATCHABOT_DOCKER_ROOTLESS=0 and HATCHABOT_DOCKER_D
   expect(warn).not.toHaveBeenCalledWith(expect.anything(), 'signin.loopback_waiting');
 });
 
+it('HATCHABOT_DOCKER_ROOTLESS=1 alone waits for no Docker and asks it nothing: the setup code at once with sign-in on, and refused at once with sign-in off, as before HB-1720 (HB-1725)', async () => {
+  const docker = dockerShim();
+  // Docker Desktop not said, and Docker does not answer: rootless alone settles it.
+  delete deps.env!.HATCHABOT_DOCKER_DESKTOP;
+  deps.env!.HATCHABOT_DOCKER_ROOTLESS = '1';
+  deps.env!.HATCHABOT_AUTH = 'accounts';
+  running = await start({ ...deps, createProviders: undefined });
+  expect(await askedForSetupCode()).toBe(true);
+  expect((await claimFromLoopback()).statusCode).toBe(403);
+  expect(warn).not.toHaveBeenCalledWith(expect.anything(), 'signin.loopback_waiting');
+  await running.stop();
+  running = undefined;
+
+  deps.env!.HATCHABOT_AUTH = 'password';
+  const exit = vi.fn();
+  await expect(start({ ...deps, createProviders: undefined, exit })).rejects.toThrow(/under rootless Docker/);
+  expect(exit.mock.calls).toEqual([[1]]);
+  expect(docker.reads()).toBe(0);
+  expect(warn).not.toHaveBeenCalledWith(expect.anything(), 'signin.loopback_waiting');
+  lock.holdInstanceLock(dbPath, 0).release();
+});
+
+it('HATCHABOT_DOCKER_ROOTLESS=1 with HATCHABOT_CONTAINERS_ON_LOOPBACK=0 asks Docker as before: the setup code while it does not answer, and after it says Docker Desktop (HB-1725, review 1)', async () => {
+  const docker = dockerShim();
+  delete deps.env!.HATCHABOT_DOCKER_DESKTOP;
+  deps.env!.HATCHABOT_DOCKER_ROOTLESS = '1';
+  deps.env!.HATCHABOT_CONTAINERS_ON_LOOPBACK = '0';
+  deps.env!.HATCHABOT_AUTH = 'accounts';
+  // The misses of the claims before this one, from the same loopback address, count to its limit of ten: not this test's.
+  auth._resetLoginThrottle();
+  try {
+    const registration = vi.spyOn(routes, 'registerRoutes');
+    running = await start({ ...deps, createProviders: undefined });
+    const dockerEnv = registration.mock.calls[0]![1].dockerEnv!;
+    expect(await askedForSetupCode()).toBe(true);
+    expect((await claimFromLoopback()).statusCode).toBe(403);
+    expect(warn).toHaveBeenCalledWith(...waitingLine(false));
+    docker.answer('desktop');
+    await vi.waitFor(() => expect(dockerEnv).toMatchObject({ HATCHABOT_DOCKER_DESKTOP: '1' }), { timeout: 10_000 });
+    expect(dockerEnv.HATCHABOT_CONTAINERS_ON_LOOPBACK).toBe('0');
+    expect(await askedForSetupCode()).toBe(true);
+    const refused = await claimFromLoopback();
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json().error).toMatch(/setup code/);
+    expect(docker.reads()).toBe(2);
+  } finally { auth._resetLoginThrottle(); }
+});
+
 it('a setting that already makes loopback remote waits for no Docker: asked once with sign-in on, and refused at once with sign-in off, as before (HB-1720)', async () => {
   const docker = dockerShim();
   // Docker Desktop not said: it is asked for that, and does not answer.
@@ -1982,8 +2533,8 @@ it('a setting that already makes loopback remote waits for no Docker: asked once
   // A confirmed change the last process left: a refused start does not mark it, so the start that goes ahead tells it.
   const db = new Database(dbPath);
   const store = new Store(db);
-  store.putMgmtProposal({ id: 'card', ownerId: 'owner', status: 'pending', createdAtMs: 1, expiresAtMs: 100 });
-  store.resolveMgmtProposal('card', 'confirmed', 2);
+  store.mgmtCards.putMgmtProposal({ id: 'card', ownerId: 'owner', status: 'pending', createdAtMs: 1, expiresAtMs: 100 });
+  store.mgmtCards.resolveMgmtProposal('card', 'confirmed', 2);
   const marked = vi.spyOn(operations, 'markInterrupted');
   const exit = vi.fn();
   try {
@@ -2009,7 +2560,7 @@ it('a setting that already makes loopback remote waits for no Docker: asked once
  * daemon it went to (`to`: a context's name, or the address it was given).
  * Its PATH is the fixture's, which has only the shim: full paths otherwise.
  */
-function twoDaemons() {
+function twoDaemons(buildAgent = false) {
   const current = join(dir, 'current-context'), log = join(dir, 'docker-calls');
   writeFileSync(current, 'default\n');
   writeFileSync(join(dir, 'docker'), `#!/bin/sh
@@ -2053,6 +2604,15 @@ if [ "$1" = info ]; then
   /bin/cat "${dir}/up-$name"
   # Another context made current as this daemon first answers (switch-on-answer names it).
   [ ! -f '${dir}/switch-on-answer' ] || /bin/mv '${dir}/switch-on-answer' '${current}'
+fi
+# The rebuild fixture starts with a stopped predecessor and returns Docker's create ID.
+if [ "${buildAgent}" = true ]; then
+  if [ "$1" = create ]; then
+    case " $* " in *" --name hatchabot-kitchen-helper "*) echo "${'b'.repeat(64)}"; : > '${dir}/created-agent' ;; esac
+  fi
+  if [ "$1 $2" = 'inspect -f' ] && [ "$4" = hatchabot-kitchen-helper ]; then
+    if [ -f '${dir}/created-agent' ]; then echo dead; else echo "exited||||${'a'.repeat(64)}"; fi
+  fi
 fi
 # The volumes on each daemon (volumes-<context>), one a line, while it is up (HB-1733).
 if [ "$1 $2" = 'volume ls' ]; then
@@ -2499,6 +3059,25 @@ it('a first start with no record whose Docker answers with none of the database\
   expect(await inService(async () => serviceEnvironment().DOCKER_CONTEXT)).toBe('default');
 });
 
+it('under an empty HATCHABOT_PREFIX and HATCHABOT_IMAGE the start, its local provider and the backup name this machine\'s agent\'s volume as hatchabot\'s, as the doctor does (HB-1731)', async () => {
+  const docker = twoDaemons();
+  docker.up('default', 'root');
+  docker.volumes('default', 'hatchabot-kitchen-1-vol');
+  seedLocalAgents({ id: 'kitchen', ref: 'docker://hatchabot-kitchen-1', state: 'RUNNING' });
+  for (const name of ['HATCHABOT_PREFIX', 'HATCHABOT_IMAGE']) { deps.env![name] = ''; vi.stubEnv(name, ''); }
+  const { registration } = inStartedService();
+  running = await start({ ...deps, createProviders: undefined });
+  // The start's look for its agents' volumes found it: the first record is written, nothing withheld.
+  expect(warn.mock.calls.filter((c) => c[1] === 'docker.context_record_withheld')).toEqual([]);
+  expect(readFileSync(contextRecordPath(dbPath), 'utf8').split('\n')[0]).toBe('default');
+  // Its local provider names it so: the reconcile finds the volume and holds nothing, and the image is the default.
+  const { store, hostProviders } = registration.mock.calls[0]![1];
+  expect(store.agentHold('kitchen', 'docker-elsewhere')).toBeUndefined();
+  expect(hostProviders!.providerFor('host-local-default')).toMatchObject({ prefix: 'hatchabot', image: 'hatchabot-runtime:latest' });
+  // The backup archives that volume (the doctor's case is in test/doctorServiceTargets.test.ts).
+  expect(backupFiles.agentArchiveName('docker://hatchabot-kitchen-1')).toBe('hatchabot-kitchen-1-vol.tgz');
+});
+
 it('a first start with no record whose Docker has the agents writes it down, as before, and a record already there is left to its own rules (HB-1733)', async () => {
   const docker = twoDaemons();
   docker.up('default', 'root');
@@ -2562,8 +3141,8 @@ it('a restart whose record\'s context the client is too slow to confirm (a starv
   expect(readFileSync(contextRecordPath(dbPath), 'utf8')).toBe('default\n');
 });
 
-it('an agent built after the docker context switched is made and started on the daemon the start judged, the one whose loopback the sign-in trusts: its credential with a line break goes to the client with the pin, and a DOCKER_HOST row an older release kept stays out (HB-1724, HB-1727)', async () => {
-  const docker = twoDaemons();
+it('an agent built after the docker context switched is made and started on the daemon the start judged, the one whose loopback the sign-in trusts: its credential with a line break rides in the env file while the client runs on the pin, and a DOCKER_HOST row an older release kept stays out (HB-1724, HB-1727, HB-1729)', async () => {
+  const docker = twoDaemons(true);
   docker.up('default', 'root');
   docker.up('desktop-linux', 'desktop');
   delete deps.env!.HATCHABOT_DOCKER_DESKTOP;
@@ -2585,8 +3164,8 @@ it('an agent built after the docker context switched is made and started on the 
   store.setAgentRuntimeRef('a1', 'docker://hatchabot-kitchen-helper');
   // Its volume is on Docker Engine, where the rebuild's first look asks for it (HB-1739).
   docker.volumes('default', 'hatchabot-kitchen-helper-vol');
-  // A line break sends a value as a bare -e, which the client fills from its own environment
-  // (#withEnvFile): a credential the agent may have, and a row an older release could store.
+  // Values with a line break: a credential the agent may have, which rides in the env file encoded
+  // (HB-1729), and a row an older release could store, which the build leaves out (HB-1727).
   await secrets.put('env/a1/SERVICE_KEY_JSON', '{\n}');
   store.insertAgentEnv({ id: 'e0', agentId: 'a1', name: 'SERVICE_KEY_JSON', secretRef: 'env/a1/SERVICE_KEY_JSON', createdAt: 'now' });
   await secrets.put('env/a1/DOCKER_HOST', 'tcp://fixture.invalid:2375\n');
@@ -2596,15 +3175,17 @@ it('an agent built after the docker context switched is made and started on the 
   const judged = docker.calls().length;
   const after = () => docker.calls().slice(judged);
   expect((await running.app.inject({ method: 'POST', url: '/v1/agents/a1/rebuild', headers: { cookie } })).statusCode).toBe(202);
-  // Its health is never read (the shim says no state), so the rebuild ends there.
+  // The shim reports the replacement dead at its first health check, ending the rebuild.
   await vi.waitFor(() => {
     expect(after().map((c) => c.args[0])).toEqual(expect.arrayContaining(['create', 'start']));
     expect(store.getAgent('a1')!.state).not.toBe('REBUILDING');
   }, { timeout: 10_000 });
+  expect(after().find(c => c.args[0] === 'start')?.args).toEqual(['start', 'b'.repeat(64)]);
   const create = after().find((c) => c.args[0] === 'create')!;
   expect(create.args).toEqual(expect.arrayContaining(['--name', 'hatchabot-kitchen-helper']));
-  // The credential went as -e SERVICE_KEY_JSON, so the client ran with #withEnvFile's environment: still the pinned one.
-  expect(create.args.join(' ')).toContain('-e SERVICE_KEY_JSON ');
+  // The credential rides in the env file, decoded by the container's command, never as -e from the client's environment.
+  expect(create.args.join(' ')).not.toContain('-e SERVICE_KEY_JSON');
+  expect(create.args).toEqual(expect.arrayContaining(['--env-file', 'sh', '-c', 'hatchabot-env', 'openclaw', 'gateway']));
   expect(create.args).not.toContain('DOCKER_HOST');
   expect(create.to).toBe('default');
   expect(after().filter((c) => c.to !== 'default')).toEqual([]);
@@ -2631,6 +3212,196 @@ it('background work after the docker context switched goes to the daemon the sta
   await vi.waitFor(() => expect(after().filter((c) => c.args[0] === 'inspect' && c.args.includes('hatchabot-reconciled')).length).toBeGreaterThan(0), { timeout: 10_000 });
   expect(after().filter((c) => c.args.join(' ') === 'volume ls --format {{.Name}}').length).toBeGreaterThan(0);
   expect(after().filter((c) => c.to !== 'default')).toEqual([]);
+});
+
+it('an agent recorded stopped whose container a reconcile sweep finds running has what follows a start: its waiting app install is asked for (HB-1756)', async () => {
+  deps.env!.HATCHABOT_RECONCILE_MS = '100';
+  let handle: Awaited<ReturnType<typeof routes.registerRoutes>> | undefined;
+  let store: Store | undefined;
+  throughRegistration((args, h) => { handle = h; store = args[1].store; });
+  running = await start(deps);
+  const asked = vi.spyOn(handle!.services.apps.installed, 'runPendingApp').mockResolvedValue(undefined);
+  // Started outside Hatchabot after the boot's sweeps: its container runs, its record says stopped.
+  const { runtimeRef } = await provider.provision({ agentId: 'garden', slug: 'garden', workspace: { files: {}, configPatch: { agentId: 'garden', authMode: 'api-key' } }, env: {} } as never);
+  await provider.start(runtimeRef);
+  store!.insertAgent({ id: 'garden', ownerId: LOCAL_OWNER, name: 'Garden', slug: 'garden', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'host-local-default',
+    persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' });
+  store!.setAgentRuntimeRef('garden', runtimeRef);
+  store!.setAgentState('garden', 'RUNNING');
+  store!.setAgentState('garden', 'STOPPED');
+  store!.setAppPending('garden', { source: '/srv/made-up-app', ref: 'HEAD', values: {} });
+  await vi.waitFor(() => expect(asked).toHaveBeenCalledWith('garden', { failedToo: false }), { timeout: 10_000 });
+  expect(store!.getAgent('garden')!.state).toBe('RUNNING');
+});
+
+/**
+ * Garden, recorded stopped, its container running on the fixture provider,
+ * with what `seed` gives it; its status held until `open()`, then running and
+ * as healthy as `health.healthy` says: a boot reconcile that outlives its
+ * wait (HATCHABOT_BOOT_RECONCILE_MS) marks it running late (HB-1756 review 1).
+ */
+async function gardenFoundRunningLate(seed: (store: Store) => void) {
+  deps.env!.HATCHABOT_BOOT_RECONCILE_MS = '50';
+  const { runtimeRef } = await provider.provision({ agentId: 'garden', slug: 'garden', workspace: { files: {}, configPatch: { agentId: 'garden', authMode: 'api-key' } }, env: {} } as never);
+  await provider.start(runtimeRef);
+  const db = new Database(dbPath);
+  const store = new Store(db);
+  store.insertAgent({ id: 'garden', ownerId: LOCAL_OWNER, name: 'Garden', slug: 'garden', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'host-local-default',
+    persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' });
+  store.setAgentRuntimeRef('garden', runtimeRef);
+  store.setAgentState('garden', 'RUNNING');
+  store.setAgentState('garden', 'STOPPED');
+  seed(store);
+  db.close();
+  let open!: () => void;
+  const gate = new Promise<void>((done) => { open = done; });
+  const health = { healthy: true };
+  const status = provider.status.bind(provider);
+  provider.status = async (ref) => {
+    if (ref !== runtimeRef) return status(ref);
+    await gate;
+    return { phase: 'running', healthy: health.healthy } as never;
+  };
+  onTestFinished(() => open());
+  return { open, health };
+}
+
+it('an agent the boot reconcile marks running after the boot\'s resume pass began has what follows a start: its waiting app install is asked for (HB-1756 review 1 #3)', async () => {
+  const late = await gardenFoundRunningLate((store) => store.setAppPending('garden', { source: '/srv/made-up-app', ref: 'HEAD', values: {} }));
+  let store: Store | undefined;
+  let resumed = false;
+  let asked: MockInstance | undefined;
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    asked = vi.spyOn(handle.services.apps.installed, 'runPendingApp').mockResolvedValue(undefined);
+    const resume = handle.resumeOperations;
+    handle.resumeOperations = async (early) => { await resume(early); resumed = true; };
+  });
+  running = await start(deps);
+  // The boot's pass is over, and found it stopped: its sweep of waiting installs passed it by.
+  await vi.waitFor(() => expect(resumed).toBe(true), { timeout: 10_000 });
+  expect(store!.getAgent('garden')!.state).toBe('STOPPED');
+  expect(asked).not.toHaveBeenCalled();
+  late.open();
+  await vi.waitFor(() => expect(asked).toHaveBeenCalledWith('garden', { failedToo: false }), { timeout: 10_000 });
+  expect(store!.getAgent('garden')!.state).toBe('RUNNING');
+});
+
+it('an agent the boot reconcile marks running before the routes exist has all of what follows a start once, though its record owes none of it (HB-1756)', async () => {
+  const { runtimeRef } = await provider.provision({ agentId: 'garden', slug: 'garden', workspace: { files: {}, configPatch: { agentId: 'garden', authMode: 'api-key' } }, env: {} } as never);
+  await provider.start(runtimeRef);
+  {
+    const db = new Database(dbPath);
+    const seeded = new Store(db);
+    seeded.insertAgent({ id: 'garden', ownerId: LOCAL_OWNER, name: 'Garden', slug: 'garden', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'host-local-default',
+      persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' });
+    seeded.setAgentRuntimeRef('garden', runtimeRef);
+    seeded.setAgentState('garden', 'RUNNING');
+    seeded.setAgentState('garden', 'STOPPED');
+    db.close();
+  }
+  let store: Store | undefined;
+  let limits: MockInstance | undefined;
+  let atRegistration: string | undefined;
+  let resumed = false;
+  const forGarden = () => limits!.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['garden'] })).length;
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    atRegistration = store.getAgent('garden')?.state;
+    limits = vi.spyOn(handle.services.health, 'limitsCheck');
+    const resume = handle.resumeOperations;
+    handle.resumeOperations = async (early) => { await resume(early); resumed = true; };
+  });
+  running = await start(deps);
+  // Marked by the boot's own reconcile, before the routes were made.
+  expect(atRegistration).toBe('RUNNING');
+  await vi.waitFor(() => expect(resumed).toBe(true), { timeout: 20_000 });
+  await vi.waitFor(() => expect(forGarden()).toBe(1), { timeout: 10_000 });
+  // Once the app's work is over, nothing more of it can run.
+  await running!.stop();
+  running = undefined;
+  expect(forGarden()).toBe(1);
+});
+
+it('an agent the boot reconcile marks running while the old waiting installs are moved has what follows a start once, from the boot\'s pass (HB-1756 review 1 #2)', async () => {
+  // It owes its rebuild hook, so the boot's pass runs what follows a start for it; unhealthy, that hook waits, still owed.
+  const late = await gardenFoundRunningLate((store) => store.setRebuildHookDue('garden', '2026-01-01T00:00:00.000Z'));
+  late.health.healthy = false;
+  let store: Store | undefined;
+  let limits: MockInstance | undefined;
+  let resumed = false;
+  let duringTheMove: number | undefined;
+  const forGarden = () => limits!.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['garden'] })).length;
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    limits = vi.spyOn(handle.services.health, 'limitsCheck');
+    const stash = handle.stashOldPendingSecrets, resume = handle.resumeOperations;
+    handle.stashOldPendingSecrets = async () => {
+      late.open();
+      await vi.waitFor(() => expect(store!.getAgent('garden')!.state).toBe('RUNNING'), { timeout: 10_000 });
+      duringTheMove = forGarden();
+      await stash();
+    };
+    handle.resumeOperations = async (early) => { await resume(early); resumed = true; };
+  });
+  running = await start(deps);
+  // Marked during the move, it was not handed on then: it is the pass's, once.
+  expect(duringTheMove).toBe(0);
+  await vi.waitFor(() => expect(forGarden()).toBe(1), { timeout: 10_000 });
+  late.health.healthy = true;
+  await vi.waitFor(() => expect(resumed).toBe(true), { timeout: 20_000 });
+  expect(forGarden()).toBe(1);
+});
+
+it('an agent the boot reconcile marks running while the boot settles an owner\'s Start has what follows a start once (HB-1717 review 1 #2)', async () => {
+  // It owes its rebuild hook, so what follows a start runs for it; unhealthy, that hook waits, still owed.
+  const late = await gardenFoundRunningLate((store) => store.setRebuildHookDue('garden', '2026-01-01T00:00:00.000Z'));
+  late.health.healthy = false;
+  // An owner's Start of another agent a restart cut off: the boot's settle asks its runtime, which waits.
+  const { runtimeRef: kitchenRef } = await provider.provision({ agentId: 'kitchen', slug: 'kitchen', workspace: { files: {}, configPatch: { agentId: 'kitchen', authMode: 'api-key' } }, env: {} } as never);
+  await provider.start(kitchenRef);
+  {
+    const db = new Database(dbPath);
+    const store = new Store(db);
+    store.insertAgent({ id: 'kitchen', ownerId: LOCAL_OWNER, name: 'Kitchen', slug: 'kitchen', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'host-local-default',
+      persona: '', sharedMemory: true, webOnly: true, createdAt: 'now, later', updatedAt: 'now' });
+    store.setAgentRuntimeRef('kitchen', kitchenRef);
+    store.setAgentState('kitchen', 'RUNNING');
+    store.setAgentState('kitchen', 'STOPPED');
+    store.setAgentHold('kitchen', 'owner-start', JSON.stringify({ at: new Date().toISOString(), ref: kitchenRef, host: 'host-local-default' }));
+    db.close();
+  }
+  let letGo!: () => void;
+  const kitchenGate = new Promise<void>((done) => { letGo = done; });
+  let kitchenAsked = 0;
+  const status = provider.status.bind(provider);
+  provider.status = async (ref) => {
+    if (ref !== kitchenRef) return status(ref);
+    kitchenAsked++;
+    await kitchenGate;
+    return { phase: 'running', healthy: true } as never;
+  };
+  onTestFinished(() => letGo());
+  let store: Store | undefined;
+  let limits: MockInstance | undefined;
+  let resumed = false;
+  const forGarden = () => limits!.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['garden'] })).length;
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    limits = vi.spyOn(handle.services.health, 'limitsCheck');
+    const resume = handle.resumeOperations;
+    handle.resumeOperations = async (early) => { await resume(early); resumed = true; };
+  });
+  running = await start(deps);
+  // The boot reconcile waits on Garden, listed first, so this ask is the settle's.
+  await vi.waitFor(() => expect(kitchenAsked).toBe(1), { timeout: 10_000 });
+  late.open();
+  await vi.waitFor(() => expect(store!.getAgent('garden')!.state).toBe('RUNNING'), { timeout: 10_000 });
+  await vi.waitFor(() => expect(forGarden()).toBe(1), { timeout: 10_000 });
+  letGo();
+  late.health.healthy = true;
+  await vi.waitFor(() => expect(resumed).toBe(true), { timeout: 20_000 });
+  expect(forGarden()).toBe(1);
 });
 
 it('a stop signal while the start reads the docker context stops it in order: the database closed, the install let go, and the start cancelled (HB-1724)', async () => {
@@ -2889,8 +3660,8 @@ it('drops obsolete holds before reconcile and passes the interrupted cards to th
   db.prepare("INSERT INTO agent_holds VALUES (?, ?, ?, ?)").run('fixture', 'later-kind', 'value', '2026-01-01');
   store.insertOperation({ id: 'previous', agentId: 'fixture', kind: 'import', status: 'running',
     bootId: 'previous-boot', params: {}, requestedAt: '2026-01-01', updatedAt: '2026-01-01' });
-  store.putMgmtProposal({ id: 'card', ownerId: 'owner', status: 'pending', createdAtMs: 1, expiresAtMs: 100 });
-  store.resolveMgmtProposal('card', 'confirmed', 2);
+  store.mgmtCards.putMgmtProposal({ id: 'card', ownerId: 'owner', status: 'pending', createdAtMs: 1, expiresAtMs: 100 });
+  store.mgmtCards.resolveMgmtProposal('card', 'confirmed', 2);
   db.close();
   writeFileSync(mark, '2026-02-01T00:00:00Z\n');
 
@@ -3131,33 +3902,52 @@ it('finishes an admitted write, closes the database, stamps the note and then re
  * it stops (HB-1718). The port is any free one, never the real door's.
  * `logged`: what the door's wait wrote to the log.
  */
-async function startManager(gateway: () => Promise<string | undefined>, opts: { running?: boolean } = {}) {
+async function startManager(gateway: () => Promise<string | undefined>, opts: { running?: boolean; startedAt?: string; listed?: string; tools?: string; hookDue?: boolean; cutOffStart?: boolean; waitingInstall?: boolean; seed?: (store: Store) => void | Promise<void> } = {}) {
   vi.stubEnv('HATCHABOT_OPS_PORT', '0');
   const db = new Database(dbPath);
   const store = new Store(db);
   store.insertHost({ id: 'host-local-default', ownerId: LOCAL_OWNER, kind: 'local', provider: 'local-docker', name: 'Fixture machine', settings: {}, createdAt: 'now' });
-  // `running`: its container up (Docker started it with itself), and the tool list it has is today's.
+  // `running`: its container up (Docker started it with itself), and the tool list it has is today's (`tools`: another).
   const runtimeRef = opts.running
     ? (await provider.provision({ agentId: 'manager', slug: 'hatchabot', workspace: { files: {}, configPatch: { agentId: 'hatchabot', authMode: 'api-key' } }, env: {} } as never)).runtimeRef
     : undefined;
   if (runtimeRef) await provider.start(runtimeRef);
-  store.insertAgent({ id: 'manager', ownerId: LOCAL_OWNER, name: 'Hatchabot', slug: 'hatchabot', state: runtimeRef ? 'RUNNING' : 'STOPPED', runtimeRef,
+  // `cutOffStart`: its owner's Start a restart cut off after the runtime started it, so its record still says stopped (HB-1717).
+  store.insertAgent({ id: 'manager', ownerId: LOCAL_OWNER, name: 'Hatchabot', slug: 'hatchabot', state: runtimeRef && !opts.cutOffStart ? 'RUNNING' : 'STOPPED', runtimeRef,
     aiProfileId: 'profile', hostId: 'host-local-default', persona: '', sharedMemory: false, webOnly: true, ops: true, createdAt: 'now', updatedAt: 'now' } as never);
-  if (runtimeRef) store.setAppliedAppVersion('manager', opsToolsFingerprint());
+  if (runtimeRef) store.setAppliedAppVersion('manager', opts.tools ?? opsToolsFingerprint());
+  // When Docker says its container started, and when its gateway last asked the door for its tools (HB-1721).
+  if (runtimeRef && opts.startedAt) provider.infoOverride.set(runtimeRef, { startedAt: opts.startedAt });
+  if (opts.listed) store.setAgentHold('manager', 'ops-tools-listed', opts.listed);
+  // `hookDue`: its rebuild hook owed to its next start (moved while stopped), so the boot's pass owes it what follows a start.
+  if (opts.waitingInstall) store.setAppPending('manager', { source: '/srv/made-up-app', ref: 'HEAD', values: {} });
+  if (opts.hookDue) store.setRebuildHookDue('manager', '2026-12-01T08:00:00.000Z');
+  if (runtimeRef && opts.cutOffStart) store.setAgentHold('manager', 'owner-start', JSON.stringify({ at: new Date().toISOString(), ref: runtimeRef, host: 'host-local-default' }));
+  await opts.seed?.(store);
+  // Observe only calls issued by Hatchabot, after all fixture containers are up.
+  const stop = vi.spyOn(provider, 'stop'), begin = vi.spyOn(provider, 'start');
+  const stopsBefore = stop.mock.calls.length, startsBefore = begin.mock.calls.length;
+  const calls = (id = 'manager') => [
+    ...stop.mock.calls.slice(stopsBefore).map(([ref], i) => ({ ref, call: 'stop', order: stop.mock.invocationCallOrder[i + stopsBefore]! })),
+    ...begin.mock.calls.slice(startsBefore).map(([ref], i) => ({ ref, call: 'start', order: begin.mock.invocationCallOrder[i + startsBefore]! })),
+  ].filter(e => e.ref === `mock://${id}`).sort((a, b) => a.order - b.order).map(e => e.call);
   db.close();
   provider.hostAddresses = {
     hostGatewayAddress: gateway, desktop: async () => false, loopbackPeers: async () => ({ rootless: false, desktop: false }), hostAddressForAgents: gateway, agentProxySource: async () => undefined,
   };
   const logged: string[] = [];
+  const warned: string[] = [];
   const prepared = prepareHttp;
   prepareHttp = (app) => {
     prepared(app);
     app.log.info = ((detail: unknown, event?: string) => { if (typeof event === 'string' && event.startsWith('ops.door')) logged.push(`${event} ${JSON.stringify(detail)}`); }) as typeof app.log.info;
+    // The late look's warnings (HB-1721).
+    app.log.warn = ((detail: unknown, event?: string) => { if (typeof event === 'string' && event.startsWith('ops.tools_')) warned.push(`${event} ${JSON.stringify(detail)}`); }) as typeof app.log.warn;
   };
   const registration = vi.spyOn(routes, 'registerRoutes');
   running = await start(deps);
   const handle = await registration.mock.results[0]!.value as Awaited<ReturnType<typeof routes.registerRoutes>>;
-  return { door: handle.opsDoor, logged, runtimeRef };
+  return { door: handle.opsDoor, logged, warned, runtimeRef, handle, calls };
 }
 async function startWithManager(gateway: () => Promise<string | undefined>) {
   const { door } = await startManager(gateway);
@@ -3219,7 +4009,7 @@ it('a start whose Docker never answers opens no door, and its wait ends with the
  * wait has each running manager restarted once (HB-1718 review). Each stop of
  * the manager's container notes where the door was then.
  */
-async function managerRestarts(gateway: () => Promise<string | undefined>) {
+async function managerRestarts(gateway: () => Promise<string | undefined>, opts: { startedAt?: string; listed?: string } = {}) {
   const stops: string[] = [];
   let door: { boundHost(): string } | undefined;
   vi.spyOn(provider, 'stop').mockImplementation(async function (this: MockProvider, ref: string) {
@@ -3227,7 +4017,7 @@ async function managerRestarts(gateway: () => Promise<string | undefined>) {
     return MockProvider.prototype.stop.call(this, ref);
   });
   const begin = vi.spyOn(provider, 'start');
-  const started = await startManager(gateway, { running: true });
+  const started = await startManager(gateway, { running: true, ...opts });
   door = started.door;
   await vi.waitFor(() => { if (!started.door.boundHost()) throw new Error('the boot has not opened the door yet'); }, { timeout: 20_000 });
   return { ...started, stops, starts: () => begin.mock.calls.filter(([ref]) => ref === started.runtimeRef).length - 1 };
@@ -3253,6 +4043,630 @@ it('a start whose door opened at once restarts no manager whose tools are curren
   expect(m.starts()).toBe(0);
 });
 
+it('a start whose door opened at once restarts, a while later, a running manager Docker started before the door that has not asked for its tools since its start, once (HB-1721)', async () => {
+  deps.opsToolsLate = { graceMs: 50 };
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  // Docker started it a minute ago, with itself; its gateway last asked two days ago, at its start before that.
+  const m = await managerRestarts(async () => undefined, { startedAt: ago(60_000), listed: ago(2 * 86_400_000) });
+  await vi.waitFor(() => { if (m.starts() < 1) throw new Error('the manager has not been started again yet'); }, { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(m.stops).toEqual(['127.0.0.1']);
+  expect(m.starts()).toBe(1);
+});
+
+it("the late look's restart of a manager hands it to what follows a start, once (HB-1756)", async () => {
+  deps.opsToolsLate = { graceMs: 50 };
+  let limits: MockInstance | undefined;
+  throughRegistration((_args, handle) => { limits = vi.spyOn(handle.services.health, 'limitsCheck'); });
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const m = await managerRestarts(async () => undefined, { startedAt: ago(60_000), listed: ago(2 * 86_400_000) });
+  const forManager = () => limits!.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['manager'] })).length;
+  await vi.waitFor(() => { if (m.starts() < 1) throw new Error('the manager has not been started again yet'); }, { timeout: 10_000 });
+  await vi.waitFor(() => expect(forManager()).toBe(1), { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(m.starts()).toBe(1);
+  expect(forManager()).toBe(1);
+});
+
+it('a start whose door opened at once leaves running a manager that asked for its tools after its container started (HB-1721)', async () => {
+  deps.opsToolsLate = { graceMs: 50 };
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const looked = vi.spyOn(provider, 'info');
+  const m = await managerRestarts(async () => undefined, { startedAt: ago(60_000), listed: ago(30_000) });
+  // The late look asked Docker when it started, and found its ask after that.
+  await vi.waitFor(() => { if (!looked.mock.calls.some(([ref]) => ref === m.runtimeRef)) throw new Error('the late look has not run yet'); }, { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(m.stops).toEqual([]);
+  expect(m.starts()).toBe(0);
+});
+
+it('the start\'s late look asks whether the manager is at work, as the idle sweep does, and leaves one that stays at work to the next start, said (HB-1721 review 1 #2)', async () => {
+  deps.opsToolsLate = { graceMs: 50, retryMs: 20, looks: 2 };
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const busy = vi.fn(() => true);
+  const m = await managerRestarts(async () => undefined, { startedAt: ago(60_000), listed: ago(2 * 86_400_000) });
+  // At work (a turn in its conversation, a web chat): what the hibernation service asks, read when the look runs.
+  m.handle.services.hibernation.deps.isBusy = busy;
+  await vi.waitFor(() => { if (!m.warned.length) throw new Error('the late look has not given up yet'); }, { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(busy.mock.calls).toEqual([['manager'], ['manager']]);
+  expect(m.warned).toEqual(['ops.tools_restart_left {"agentId":"manager","looks":2}']);
+  expect(m.stops).toEqual([]);
+  expect(m.starts()).toBe(0);
+});
+
+it('the start\'s late look leaves a manager its owner talked to on Telegram or in its console a minute before, to the next start, said (HB-1721 review 2 #2)', async () => {
+  deps.opsToolsLate = { graceMs: 50, retryMs: 20, looks: 2 };
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const m = await managerRestarts(async () => undefined, { startedAt: ago(60_000), listed: ago(2 * 86_400_000) });
+  // Its conversations, read now in its container (as for an unattended rebuild): the newest updated a minute ago, a turn that takes a while.
+  const activity = vi.fn(async (_a: { id: string }) => ({ read: true, lastActiveAt: ago(60_000) }));
+  m.handle.services.conversations.activityEvidence = activity;
+  await vi.waitFor(() => { if (!m.warned.length) throw new Error('the late look has not given up yet'); }, { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(activity.mock.calls.map(([a]) => a.id)).toEqual(['manager', 'manager']);
+  expect(m.warned).toEqual(['ops.tools_restart_left {"agentId":"manager","looks":2}']);
+  expect(m.stops).toEqual([]);
+  expect(m.starts()).toBe(0);
+});
+
+it('the start that restarted a manager confirms, a while later with its door open, that the door has not heard it, and says so (HB-1721 review 2 #1)', async () => {
+  deps.opsToolsLate = { graceMs: 50, confirmMs: 50 };
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  const m = await managerRestarts(async () => undefined, { startedAt: ago(60_000), listed: ago(2 * 86_400_000) });
+  await vi.waitFor(() => { if (!m.warned.length) throw new Error('the restart has not been confirmed yet'); }, { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(m.starts()).toBe(1);
+  expect(m.warned).toHaveLength(1);
+  expect(m.warned[0]).toMatch(/^ops\.tools_unheard \{"agentId":"manager","restartedAt":"[^"]+","why":"Hatchabot restarted this manager for its tools then, and the door has not heard it ask since: its doorman cannot reach the door/);
+});
+
+it('a start restarts a running manager whose tool list changed, and the restarted manager has what follows a start, once (HB-1756)', async () => {
+  let limits: MockInstance | undefined;
+  throughRegistration((_args, handle) => { limits = vi.spyOn(handle.services.health, 'limitsCheck'); });
+  const begin = vi.spyOn(provider, 'start');
+  const started = await startManager(async () => undefined, { running: true, tools: 'an older tool list' });
+  const forManager = () => limits!.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['manager'] })).length;
+  await vi.waitFor(() => expect(begin.mock.calls.filter(([ref]) => ref === started.runtimeRef).length).toBe(2), { timeout: 20_000 });
+  await vi.waitFor(() => expect(forManager()).toBe(1), { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(forManager()).toBe(1);
+});
+
+it("a manager whose tool list changed and that owes its rebuild hook has what follows a start once, from its restart: the boot's pass leaves it to the restart (HB-1756 review 1 #3)", async () => {
+  let limits: MockInstance | undefined;
+  throughRegistration((_args, handle) => { limits = vi.spyOn(handle.services.health, 'limitsCheck'); });
+  const begin = vi.spyOn(provider, 'start');
+  const started = await startManager(async () => undefined, { running: true, tools: 'an older tool list', hookDue: true });
+  const forManager = () => limits!.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['manager'] })).length;
+  await vi.waitFor(() => expect(begin.mock.calls.filter(([ref]) => ref === started.runtimeRef).length).toBe(2), { timeout: 20_000 });
+  await vi.waitFor(() => expect(forManager()).toBeGreaterThanOrEqual(1), { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(forManager()).toBe(1);
+});
+
+// The refresh's stop fails (it throws), or the refresh finds the runtime
+// not answering that it runs (it restarts nothing and says false): either
+// way the manager keeps running, not restarted.
+it.each([
+  ['the runtime then refused to stop it', () => vi.spyOn(provider, 'stop').mockRejectedValue(new Error('made-up refusal to stop'))],
+  ["the runtime's status then did not answer", () => vi.spyOn(provider, 'status').mockResolvedValue({ phase: 'unknown' } as never)],
+] as const)("a manager the boot's pass left to its tools restart, which %s, has what follows a start once, from the pass (HB-1756)", async (_how, refuse) => {
+  let limits: MockInstance | undefined;
+  throughRegistration((_args, handle) => { limits = vi.spyOn(handle.services.health, 'limitsCheck'); });
+  const begin = vi.spyOn(provider, 'start');
+  const refused = refuse();
+  const started = await startManager(async () => undefined, { running: true, tools: 'an older tool list', hookDue: true });
+  const forManager = () => limits!.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['manager'] })).length;
+  await vi.waitFor(() => expect(refused).toHaveBeenCalledWith(started.runtimeRef), { timeout: 20_000 });
+  await vi.waitFor(() => expect(forManager()).toBe(1), { timeout: 10_000 });
+  await running!.stop();
+  running = undefined;
+  expect(begin.mock.calls.filter(([ref]) => ref === started.runtimeRef)).toHaveLength(1);
+  expect(forManager()).toBe(1);
+});
+
+// Observe each manager reaching the real late check, after its own queued refresh.
+function observeLateChecks() {
+  deps.opsToolsLate = { graceMs: 1 };
+  const checked = vi.fn(), finished = vi.fn();
+  const look = toolsRefresh.lookForManagersThatAskedWithNoDoor;
+  vi.spyOn(toolsRefresh, 'lookForManagersThatAskedWithNoDoor').mockImplementation((deps, at) => {
+    const owner = deps.shutdown;
+    look({ ...deps, busy: id => { checked(id); return deps.busy(id); }, shutdown: {
+      get stopping() { return owner.stopping; },
+      later: owner.later.bind(owner),
+      run: job => owner.run(job).finally(finished),
+    } }, at);
+  });
+  return { checked, finished };
+}
+
+function stubManagerInstall(installing = Promise.resolve()) {
+  const release = { sha: 'made-up-revision', manifest: { name: 'Garden', app: 'garden', tasks: [] }, tar: Buffer.alloc(0) };
+  vi.spyOn(appReleases, 'repoFor').mockResolvedValue('/srv/made-up-app');
+  vi.spyOn(appReleases, 'resolveRelease').mockResolvedValue(release);
+  return vi.spyOn(appReleases, 'installRelease').mockImplementation(async d => {
+    await installing;
+    const installed = { app: 'garden', sha: release.sha, manifest: release.manifest, tasks: [] };
+    d.record!(installed);
+    return installed;
+  });
+}
+
+function holdManagerStatus(reconcileRead: Promise<void>, settleRead: Promise<void>) {
+  deps.env!.HATCHABOT_BOOT_RECONCILE_MS = '1';
+  // Hold the boot reconcile's own status read. The settle reads the same provider independently.
+  const sweep = reconcile.reconcileAgents;
+  const heldProvider = (p: RuntimeProvider | undefined) => p && new Proxy(p, {
+    get(target, key) {
+      if (key === 'status') return async (ref: string) => {
+        if (ref === 'mock://manager') await reconcileRead;
+        return target.status(ref);
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  vi.spyOn(reconcile, 'reconcileAgents').mockImplementation((st, providers, ...args) =>
+    sweep(st, typeof providers === 'function' ? host => heldProvider(providers(host)) : providers, ...args));
+  const status = provider.status.bind(provider);
+  let settleReading = false;
+  vi.spyOn(provider, 'status').mockImplementation(async ref => {
+    if (ref === 'mock://manager' && !settleReading) {
+      settleReading = true;
+      await settleRead;
+    }
+    return status(ref);
+  });
+  return () => settleReading;
+}
+
+it.each(['settle first', 'refresh first', 'status after deadline', 'budget after deadline', 'cancelled disk intent', 'disk intent after deadline', 'current cancelled intent'] as const)(
+  "a manager whose owner's Start was cut off restarts for its tools once, with one hand-off per container start (%s, HB-1790)", async order => {
+    const reconcileRead = latch(), settleRead = latch(), unrelated = latch(), passOver = latch(), open = latch();
+    const closed = order === 'cancelled disk intent' || order === 'disk intent after deadline';
+    const cancelled = order === 'current cancelled intent';
+    const install = cancelled ? stubManagerInstall() : undefined;
+    const expected = cancelled ? [] : ['stop', 'start'];
+    const late = observeLateChecks();
+    const settlementStarted = holdManagerStatus(reconcileRead.wait, order === 'settle first' ? Promise.resolve() : settleRead.wait);
+    const resume = recovery.resumeBootOperations;
+    vi.spyOn(recovery, 'resumeBootOperations').mockImplementation((d, ...args) => resume({
+      ...d, startOperations: () => {
+        const pass = d.startOperations();
+        return order === 'refresh first' ? { ...pass, all: pass.all.then(() => unrelated.wait) } : pass;
+      },
+    }, ...args).finally(passOver.release));
+    let store!: Store, refreshed!: Promise<boolean>, limits!: MockInstance;
+    throughRegistration((args, handle) => {
+      store = args[1].store;
+      limits = vi.spyOn(handle.services.health, 'limitsCheck');
+      const pass = handle.resumeOperations;
+      handle.resumeOperations = (...args) => { refreshed = args[2]!('manager'); return pass(...args); };
+      handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async (_machine, wait) => {
+        if (order === 'settle first') await passOver.wait;
+        if (closed) { wait?.waiting?.(); await open.wait; }
+        return { host: '127.0.0.1', port: 0, waits: Number(closed) };
+      } };
+    });
+    try {
+      const m = await startManager(async () => undefined, {
+        running: true, tools: cancelled ? opsToolsFingerprint() : 'old tools', waitingInstall: cancelled, cutOffStart: true, startedAt: '2026-01-01T00:00:00.000Z', listed: '2026-01-01T01:00:00.000Z',
+        seed: st => { if (closed || cancelled) st.setAgentHold('manager', 'ops-tools-restart', JSON.stringify({ hostId: 'host-local-default', runtimeRef: 'mock://manager' })); },
+      });
+      if (order !== 'settle first') {
+        expect(settlementStarted()).toBe(true);
+        expect(store.getAgent('manager')!.state).toBe('STOPPED');
+      }
+      if (order === 'status after deadline' || order === 'budget after deadline') {
+        await passOver.wait;
+        await refreshed;
+        expect(store.agentHold('manager', 'owner-start')).toBeDefined();
+        expect(m.calls()).toEqual([]);
+        if (order === 'status after deadline') reconcileRead.release();
+        else await m.handle.services.usage.budgets.runPass();
+      }
+      if (order === 'disk intent after deadline') {
+        await passOver.wait;
+        await refreshed;
+        expect(m.calls()).toEqual([]);
+        await m.handle.services.usage.budgets.runPass();
+      }
+      settleRead.release();
+      if (closed) {
+        await refreshed;
+        expect(store.agentHold('manager', 'ops-tools-restart')).toBeUndefined();
+        expect(m.calls()).toEqual([]);
+        open.release();
+      }
+      await vi.waitFor(() => expect(m.calls()).toEqual(expected));
+      // The manager finished before the unrelated operation is allowed to finish.
+      unrelated.release();
+      if (!cancelled) reconcileRead.release();
+      await passOver.wait;
+      await vi.waitFor(() => expect(late.finished).toHaveBeenCalledOnce());
+      if (install) {
+        await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+        expect(store.getAppPending('manager')).toBeFalsy();
+        reconcileRead.release();
+      }
+      await running!.stop();
+      expect(m.calls()).toEqual(expected);
+      expect(limits.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['manager'] }))).toHaveLength(closed ? 2 : 1);
+    } finally { reconcileRead.release(); settleRead.release(); unrelated.release(); open.release(); }
+  });
+
+it.each(['stayed stopped', 'reconcile marked running'] as const)('resumes both disk intents after settlement (%s, HB-1790)', async outcome => {
+  const reconcileRead = latch(), settleRead = latch(), open = latch();
+  holdManagerStatus(reconcileRead.wait, settleRead.wait);
+  const late = observeLateChecks();
+  let closedJob!: Promise<boolean>, store!: Store;
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    const resume = handle.resumeOperations;
+    handle.resumeOperations = (...args) => { closedJob = args[2]!('manager'); return resume(...args); };
+    handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async (_, wait) => {
+      wait?.waiting?.();
+      await open.wait;
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  try {
+    const m = await startManager(async () => undefined, { running: true, cutOffStart: true, seed: async st => {
+      st.setAgentHold('manager', 'ops-tools-restart', JSON.stringify({ hostId: 'host-local-default', runtimeRef: 'mock://manager' }));
+      if (outcome === 'stayed stopped') await provider.stop('mock://manager');
+    } });
+    reconcileRead.release();
+    if (outcome === 'reconcile marked running') await vi.waitFor(() => expect(store.getAgent('manager')?.state).toBe('RUNNING'));
+    await closedJob; // the bounded boot settle timed out, leaving the owner intent on disk
+    expect(store.agentHold('manager', 'owner-start')).toBeDefined();
+    expect(m.calls()).toEqual([]);
+    if (outcome === 'stayed stopped') {
+      open.release();
+      await vi.waitFor(() => expect(late.finished).toHaveBeenCalledOnce());
+    }
+    await m.handle.services.usage.budgets.runPass();
+    expect(store.agentHold('manager', 'owner-start')).toBeUndefined();
+    open.release();
+    const expected = outcome === 'stayed stopped' ? ['start'] : ['stop', 'start'];
+    await vi.waitFor(() => expect(m.calls()).toEqual(expected));
+    await vi.waitFor(() => expect(late.finished).toHaveBeenCalledOnce());
+    expect(store.agentHold('manager', 'ops-tools-restart')).toBeUndefined();
+    expect(store.appliedAppVersion('manager')).toBe(opsToolsFingerprint());
+    await running!.stop();
+    expect(m.calls()).toEqual(expected);
+  } finally { reconcileRead.release(); settleRead.release(); open.release(); }
+});
+
+it('the immediately open door retries after reconcile started the waiting install (HB-1790)', async () => {
+  const reconcileRead = latch(), settleRead = latch(), finishInstall = latch();
+  holdManagerStatus(reconcileRead.wait, settleRead.wait);
+  const install = stubManagerInstall(finishInstall.wait);
+  const late = observeLateChecks();
+  const refresh = vi.spyOn(toolsRefresh, 'refreshOpsAgentTools');
+  let store!: Store;
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async () => ({ host: '127.0.0.1', port: 0, waits: 0 }) };
+  });
+  try {
+    const m = await startManager(async () => undefined, { running: true, cutOffStart: true, waitingInstall: true, tools: 'old tools',
+      startedAt: '2026-01-01T00:00:00.000Z', listed: '2026-01-01T01:00:00.000Z' });
+    reconcileRead.release();
+    await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+    settleRead.release();
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalled());
+    expect(heldFor('manager')).toBe('app-install');
+    expect(m.calls()).toEqual([]);
+    finishInstall.release();
+    await vi.waitFor(() => expect(late.finished).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(store.getAppPending('manager')).toBeFalsy());
+    expect(store.appliedAppVersion('manager')).toBe(opsToolsFingerprint());
+    await running!.stop();
+    expect(m.calls()).toEqual(['stop', 'start']);
+    expect(install).toHaveBeenCalledOnce();
+  } finally { reconcileRead.release(); settleRead.release(); finishInstall.release(); }
+});
+
+it('a start with no ops agent settles the boot refresh (HB-1790)', async () => {
+  let completion!: Promise<boolean>;
+  throughRegistration((_, handle) => {
+    const resume = handle.resumeOperations;
+    handle.resumeOperations = (...args) => {
+      completion = args[2]!('missing-manager');
+      return resume(...args);
+    };
+  });
+  running = await start(deps);
+  expect(await completion).toBe(false);
+});
+
+it('a door that opens late restarts a manager with stale tools only after it can ask for the new list (HB-1790)', async () => {
+  let open!: () => void;
+  const door = new Promise<void>((done) => { open = done; });
+  let opened = false;
+  const checked = observeLateChecks();
+  const stops: boolean[] = [];
+  const stop = provider.stop.bind(provider);
+  vi.spyOn(provider, 'stop').mockImplementation(async ref => { stops.push(opened); await stop(ref); });
+  throughRegistration((_args, handle) => {
+    handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async (_machine, wait) => {
+      wait?.waiting?.();
+      await door;
+      opened = true;
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  const m = await startManager(async () => undefined, { running: true, tools: 'old tools' });
+  open();
+  await vi.waitFor(() => expect(stops).toContain(true));
+  await vi.waitFor(() => expect(checked.finished).toHaveBeenCalledOnce());
+  await running!.stop();
+  expect(stops).toEqual([true]);
+  expect(m.calls()).toEqual(['stop', 'start']);
+});
+
+it.each(['current', 'stale'])('the delayed door retries the tools restart a waiting app install held, and runs its late look (%s list, HB-1790)', async tools => {
+  let finishInstall!: () => void;
+  const installing = new Promise<void>((done) => { finishInstall = done; });
+  const install = stubManagerInstall(installing);
+  let open!: () => void;
+  const door = new Promise<void>((done) => { open = done; });
+  const checked = observeLateChecks();
+  const refresh = vi.spyOn(toolsRefresh, 'refreshOpsAgentTools');
+
+  let store!: Store, secondRefresh = true;
+  const status = provider.status.bind(provider);
+  vi.spyOn(provider, 'status').mockImplementation(async ref => {
+    if (ref === 'mock://manager-two' && secondRefresh && heldFor('manager-two') === 'ops-tools-restart') {
+      secondRefresh = false;
+      return { phase: 'unknown' };
+    }
+    return status(ref);
+  });
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    vi.spyOn(handle.services.conversations, 'activityEvidence').mockResolvedValue({ read: true });
+    handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async (_machine, wait) => {
+      wait?.waiting?.();
+      await door;
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  const m = await startManager(async () => undefined, { running: true, tools: tools === 'current' ? opsToolsFingerprint() : 'old tools', waitingInstall: true,
+    seed: async st => {
+      const { runtimeRef } = await provider.provision({ agentId: 'manager-two', slug: 'second', workspace: { files: {}, configPatch: {} }, env: {} } as never);
+      await provider.start(runtimeRef);
+      st.insertAgent({ ...st.getAgent('manager')!, id: 'manager-two', ownerId: 'second-owner', slug: 'second', runtimeRef });
+      provider.infoOverride.set(runtimeRef, { startedAt: '2026-01-02T00:00:00.000Z' });
+      st.setAgentHold('manager-two', 'ops-tools-listed', '2026-01-01T00:00:00.000Z');
+    },
+  });
+  try {
+    await vi.waitFor(() => expect(install).toHaveBeenCalledOnce());
+    expect(heldFor('manager')).toBe('app-install');
+    open();
+    await vi.waitFor(() => expect(refresh.mock.calls.some(args => args[4].force)).toBe(true));
+    await vi.waitFor(() => expect(checked.checked).toHaveBeenCalledWith('manager-two'));
+    await vi.waitFor(() => expect(store.agentHold('manager-two', 'ops-tools-listed')).toMatch(/^restarted /));
+    expect(heldFor('manager')).toBe('app-install');
+    expect(checked.checked).not.toHaveBeenCalledWith('manager');
+    expect(m.calls('manager-two')).toEqual(['stop', 'start']);
+    expect(m.calls()).toEqual([]);
+  } finally { finishInstall(); open(); }
+  await vi.waitFor(() => expect(store.getAppPending('manager')).toBeFalsy());
+  await vi.waitFor(() => expect(checked.finished).toHaveBeenCalledTimes(2));
+  expect(store.appliedAppVersion('manager')).toBe(opsToolsFingerprint());
+  await running!.stop();
+  expect(m.calls()).toEqual(['stop', 'start']);
+  expect(m.calls('manager-two')).toEqual(['stop', 'start']);
+  expect(install).toHaveBeenCalledOnce();
+});
+
+it.each(['opening during recovery', 'build opened during backoff', 'shutdown before opening'] as const)('a disk restart records the door at the container start (%s, HB-1790)', async order => {
+  const door = latch(), reading = latch(), answer = latch();
+  let boots = 0, store!: Store, boundAt: string | undefined;
+  const checked = observeLateChecks();
+  const status = provider.status.bind(provider);
+  vi.spyOn(provider, 'status').mockImplementation(async ref => {
+    if (heldFor('manager') === 'ops-tools-restart') { reading.release(); await answer.wait; }
+    return status(ref);
+  });
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    const first = ++boots === 1;
+    handle.opsDoor = { ...handle.opsDoor, openedAt: () => boundAt, openWhenReadable: async (_machine, wait) => {
+      if (first) { wait?.waiting?.(); await door.wait; }
+      return { host: '127.0.0.1', port: 0, waits: Number(first) };
+    } };
+  });
+  try {
+    const m = await startManager(async () => undefined, { running: true, seed: st =>
+      st.setAgentHold('manager', 'ops-tools-restart', JSON.stringify({ hostId: 'host-local-default', runtimeRef: 'mock://manager' })) });
+    await reading.wait;
+    if (order === 'opening during recovery') {
+      door.release();
+      // Let the opener queue its turn while the recovery still owns this container.
+      await new Promise<void>(done => setImmediate(done));
+    }
+    if (order === 'build opened during backoff') boundAt = new Date().toISOString();
+    answer.release();
+    await vi.waitFor(() => expect(store.agentHold('manager', 'ops-tools-restart')).toBeUndefined());
+    if (order === 'build opened during backoff') door.release();
+    if (order === 'shutdown before opening') {
+      expect(m.calls()).toEqual(['stop', 'start']);
+      await running!.stop();
+      door.release();
+      running = await start(deps); // same SQLite file and container, no recorded tools/list
+    }
+    await vi.waitFor(() => expect(checked.finished).toHaveBeenCalledOnce());
+    await running!.stop();
+    const expected = order === 'shutdown before opening' ? ['stop', 'start', 'stop', 'start'] : ['stop', 'start'];
+    expect(m.calls()).toEqual(expected);
+    if (order === 'shutdown before opening') {
+      running = await start(deps);
+      await vi.waitFor(() => expect(checked.finished).toHaveBeenCalledTimes(2));
+      expect(store.appliedAppVersion('manager')).toBe(opsToolsFingerprint());
+      await running.stop();
+      expect(m.calls()).toEqual(expected);
+    }
+  } finally { door.release(); answer.release(); }
+});
+
+it('the grace check leaves the known open-door retry alone with a slow Docker clock (HB-1790)', async () => {
+  const opening = latch(), late = observeLateChecks();
+  let bound: string | undefined;
+  throughRegistration((_, handle) => {
+    vi.spyOn(handle.services.conversations, 'activityEvidence').mockResolvedValue({ read: true });
+    handle.opsDoor = { ...handle.opsDoor, openedAt: () => bound, openWhenReadable: async (_, wait) => {
+      wait?.waiting?.();
+      await opening.wait;
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  const begin = provider.start.bind(provider);
+  vi.spyOn(provider, 'start').mockImplementation(async ref => {
+    await begin(ref);
+    if (heldFor('manager') === 'ops-tools-restart') {
+      bound = '2026-10-01T12:00:00.000Z';
+      provider.infoOverride.set(ref, { startedAt: '2026-10-01T11:00:00.000Z' });
+      opening.release();
+    }
+  });
+  const m = await startManager(async () => undefined, { running: true, listed: '2026-09-01T00:00:00.000Z',
+    seed: st => st.setAgentHold('manager', 'ops-tools-restart', JSON.stringify({ hostId: 'host-local-default', runtimeRef: 'mock://manager' })) });
+  await vi.waitFor(() => expect(late.finished).toHaveBeenCalledOnce());
+  await running!.stop();
+  expect(m.calls()).toEqual(['stop', 'start', 'stop', 'start']);
+});
+
+it.each(['replacement listed', 'old runtime listed', 'no listing'] as const)('a rebuild opened the door during backoff without a disk intent (%s, HB-1790)', async listing => {
+  const late = observeLateChecks();
+  const bound = '2026-10-01T09:00:00.000Z', listedAt = new Date(bound);
+  let openedAt: string | undefined;
+  throughRegistration(([_, { store }], handle) => {
+    handle.opsDoor = { ...handle.opsDoor, openedAt: () => openedAt, openWhenReadable: async (_, wait) => {
+      wait?.waiting?.();
+      openedAt = bound;
+      if (listing === 'old runtime listed') toolsRefresh.noteToolsListed(store, 'manager', listedAt);
+      recordApplied(store, 'manager', { workspace: { configPatch: {}, files: {} } } as never);
+      store.insertOperation({ id: 'backoff-build', agentId: 'manager', kind: 'rebuild', requestedAt: bound,
+        params: {}, status: 'succeeded', bootId: 'fixture', updatedAt: bound, finishedAt: bound });
+      if (listing === 'replacement listed') toolsRefresh.noteToolsListed(store, 'manager', listedAt);
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  const m = await startManager(async () => undefined, { running: true, listed: '2026-09-01T08:00:00.000Z' });
+  await vi.waitFor(() => expect(late.finished).toHaveBeenCalledOnce());
+  await running!.stop();
+  expect(m.calls()).toEqual(listing === 'replacement listed' ? [] : ['stop', 'start']);
+});
+
+it.each([true, false])('a forced retry checks a rebuild at the bind with the same runtime reference (replacement listed: %s, HB-1790)', async listed => {
+  const late = observeLateChecks();
+  let release!: () => void, store!: Store;
+  throughRegistration((args, handle) => {
+    store = args[1].store;
+    handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async (_machine, wait) => {
+      wait?.waiting?.();
+      release = markBusy('manager', 'rebuild');
+      const at = new Date().toISOString();
+      store.insertOperation({ id: 'fixture-rebuild', agentId: 'manager', kind: 'rebuild', requestedAt: at,
+        params: {}, status: 'running', bootId: 'fixture-boot', updatedAt: at });
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  const m = await startManager(async () => undefined, { running: true });
+  try {
+    await vi.waitFor(() => expect(busyWaiters('manager')).toBeGreaterThan(0));
+    store.updateOperation('fixture-rebuild', { status: 'succeeded', finishedAt: new Date().toISOString() });
+    if (listed) toolsRefresh.noteToolsListed(store, 'manager');
+    expect(store.getAgent('manager')?.runtimeRef).toBe(m.runtimeRef);
+  } finally { release(); }
+  await vi.waitFor(() => expect(late.finished).toHaveBeenCalledOnce());
+  await running!.stop();
+  expect(m.calls()).toEqual(listed ? [] : ['stop', 'start']);
+});
+
+it('shutdown during the forced retry status read writes no tools intent (HB-1790)', async () => {
+  const reading = latch(), answer = latch();
+  let release!: () => void, writes!: MockInstance;
+  const status = provider.status.bind(provider);
+  vi.spyOn(provider, 'status').mockImplementation(async ref => {
+    if (heldFor('manager') === 'ops-tools-restart') { reading.release(); await answer.wait; }
+    return status(ref);
+  });
+  throughRegistration((args, handle) => {
+    writes = vi.spyOn(args[1].store, 'setAgentHold');
+    handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async (_machine, wait) => {
+      wait?.waiting?.();
+      release = markBusy('manager', 'app-install');
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  try {
+    const m = await startManager(async () => undefined, { running: true });
+    await vi.waitFor(() => expect(busyWaiters('manager')).toBeGreaterThan(0));
+    release();
+    await reading.wait;
+    const stopped = running!.stop();
+    answer.release();
+    await stopped;
+    expect(writes.mock.calls.filter(([, kind]) => kind === 'ops-tools-restart')).toEqual([]);
+    expect(m.calls()).toEqual([]);
+  } finally { release?.(); answer.release(); }
+});
+
+it('logs a manager enumeration failure when the grace timer fires (HB-1790)', async () => {
+  deps.opsToolsLate = { graceMs: 1 };
+  const logged = vi.fn(), prepared = prepareHttp;
+  prepareHttp = app => { prepared(app); app.log.error = logged; };
+  throughRegistration((_, handle) => {
+    handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async (_, wait) => {
+      wait?.waiting?.();
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  const look = toolsRefresh.lookForManagersThatAskedWithNoDoor;
+  vi.spyOn(toolsRefresh, 'lookForManagersThatAskedWithNoDoor').mockImplementation((deps, at) => {
+    vi.spyOn(deps.store, 'listOpsAgents').mockImplementationOnce(() => { throw new Error('fixture enumeration'); });
+    look(deps, at);
+  });
+  await startManager(async () => undefined, { running: true });
+  await vi.waitFor(() => expect(logged).toHaveBeenCalledWith({ err: 'Error: fixture enumeration' }, 'ops.restart_for_tools_failed'));
+});
+
+it.each(['first wait', 'bind failure'] as const)('a closed-door database read failure releases boot recovery (%s, HB-1790)', async path => {
+  let completion!: Promise<boolean>;
+  const checked = observeLateChecks();
+  const failed = vi.fn();
+  throughRegistration((args, handle) => {
+    const store = args[1].store, pass = handle.resumeOperations;
+    handle.resumeOperations = (...args) => { completion = args[2]!('missing-manager'); return pass(...args); };
+    handle.opsDoor = { ...handle.opsDoor, openWhenReadable: async (_machine, wait) => {
+      vi.spyOn(store, 'listOpsAgents').mockImplementationOnce(() => { failed(); throw new Error('fixture disk read'); });
+      if (path === 'bind failure') throw new Error('fixture bind failure');
+      wait?.waiting?.();
+      return { host: '127.0.0.1', port: 0, waits: 1 };
+    } };
+  });
+  const m = await startManager(async () => undefined, { running: true });
+  expect(failed).toHaveBeenCalledOnce();
+  expect(await completion).toBe(false);
+  if (path === 'first wait') await vi.waitFor(() => expect(checked.finished).toHaveBeenCalledOnce());
+  await running!.stop();
+  expect(m.calls()).toEqual(path === 'first wait' ? ['stop', 'start'] : []);
+});
+
 it('the start marks the first setups that failed before their purge was marked, before its first sweep, on its own store; and a later sweep that lets a held agent go queues the setup that waits on it (HB-1739 review 1 #2, #7)', async () => {
   const order: string[] = [];
   const mark = dockerHold.markFailedFirstSetups;
@@ -3270,4 +4684,443 @@ it('the start marks the first setups that failed before their purge was marked, 
   const queued = vi.spyOn(handed.handle!.services.lifecycle.queue, 'provisionWhenFree').mockImplementation(() => {});
   setupWaits!('fixture');
   expect(queued).toHaveBeenCalledExactlyOnceWith('fixture');
+});
+
+it('checks a running agent on the boot and daily health timers, keeping its unread finding through startup', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'clearTimeout', 'setTimeout'] });
+  deps.env!.HATCHABOT_POSTURE_SWEEP_MS = '70000';
+  const db = new Database(dbPath);
+  const store = new Store(db);
+  const { runtimeRef } = await provider.provision({ agentId: 'garden', slug: 'garden',
+    workspace: { files: {}, configPatch: { agentId: 'garden', authMode: 'api-key' } }, env: {} } as never);
+  await provider.start(runtimeRef);
+  store.insertAgent({ id: 'garden', ownerId: LOCAL_OWNER, name: 'Garden', slug: 'garden', state: 'RUNNING', aiProfileId: 'p1',
+    hostId: 'host-local-default', persona: '', runtimeRef, sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+  const prior = JSON.stringify({ memory: "Memory search isn't using the built-in engine" });
+  store.setAgentHold('garden', 'capability-alerts', prior);
+  const reads: string[] = [];
+  stubCapabilityProbe(provider, async ref => {
+    reads.push(ref);
+    return { code: 0, stdout: reads.length === 1 ? '{}' : '{"memory":true}', stderr: '' };
+  });
+  try {
+    running = await start(deps);
+    expect(store.agentHold('garden', 'capability-alerts')).toBe(prior);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(reads).toEqual([runtimeRef]);
+    expect(store.agentHold('garden', 'capability-alerts')).toBe(prior);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(reads).toEqual([runtimeRef, runtimeRef]);
+    expect(store.agentHold('garden', 'capability-alerts')).toBeUndefined();
+  } finally { db.close(); }
+});
+
+it('settles a persisted row of every operation and hold kind through start, in recovery order', async () => {
+  // These holds belong to agents already removed. Active work that no longer applies is
+  // cleared by its feature. A saved guard or observation stays until its own consumer runs.
+  const holds = {
+    'class-limits': true, // the settings retry applies it after resume (HB-1819)
+    'class-detach': false, 'model-apply': false, 'model-waits-image': true,
+    'embed-reindex': true, 'skip-pool': true, 'pending-joins': false,
+    'budget-pause': false, 'docs-sync': false, 'first-contact': false,
+    'download-stop': false, 'knock-door': false, 'ops-tools-restart': true,
+    'ops-tools-listed': true, 'bot-handover': false, 'owner-start': false,
+    'docker-elsewhere': false, 'setup-purged': true, 'judged-image': true, 'capability-alerts': true,
+  } satisfies Record<import('../src/store/store.js').AgentHoldKind, boolean>;
+  const outcomes = {
+    'move-host': ['failed', /before it changed anything/], migrate: ['failed', /before anything was sent/],
+    import: ['succeeded', /Imported/], 'restore-backup': ['held', /half-restored/],
+    'restore-snapshot': ['succeeded', /Restored its files from "garden"/], 'adopt-workspace': ['succeeded', /after the copy/],
+    archive: ['succeeded', /archived/i], provision: ['succeeded', /setup/i], rebuild: ['succeeded', /Rebuilt/],
+    'app-install': ['rolled_back', /orchard install/], 'app-update': ['rolled_back', /orchard update/],
+    'app-rollback': ['rolled_back', /orchard/], unarchive: ['failed', /archive/i], 'install-image': ['failed', /install it again/],
+    'base-build': ['succeeded', /names candidate now/], 'backup-run': ['failed', /set it was writing is incomplete/],
+    'restore-drill': ['failed', /proved nothing/],
+  } satisfies Record<operations.OpKind, [string, RegExp]>;
+  deps.env!.HATCHABOT_READY_POLL_MS = '1';
+  vi.stubEnv('HATCHABOT_READY_POLL_MS', '1');
+  const machine = new Set(['base-build', 'install-image', 'backup-run', 'restore-drill']);
+  const ops = Object.keys(outcomes) as operations.OpKind[];
+  const agents = ops.filter(kind => !machine.has(kind));
+  seedLocalAgents(...agents.map(id => ({ id, ref: `mock://${id}`, state: 'RUNNING' as const })));
+  const db = new Database(dbPath);
+  const store = new Store(db);
+  const kinds = Object.keys(holds) as Array<keyof typeof holds>;
+  for (const kind of kinds) store.setAgentHold('orphan-' + kind, kind, 'fixture');
+  const rows: Partial<Record<operations.OpKind, { step?: string; params?: Record<string, unknown> }>> = {
+    'move-host': { params: { from: 'host-local-default', to: 'shed' } },
+    migrate: { params: { wasRunning: false, peerName: 'Shed' } },
+    'restore-backup': { step: 'replaced', params: { date: '2026-01-01' } },
+    'restore-snapshot': { step: 'written', params: { label: 'garden' } },
+    'adopt-workspace': { step: 'copied', params: { from: '/fixture/.openclaw/workspace-garden' } },
+    archive: { step: 'bot-released' }, rebuild: { step: 'rebuilt', params: { rebuildOutcome: 'Rebuilt.' } },
+    'base-build': { params: { tag: 'candidate', latest: 'fleet:latest' } },
+  };
+  for (const kind of ops) {
+    const agentId = machine.has(kind) ? null : kind;
+    if (agentId) {
+      const { runtimeRef } = await provider.provision({ agentId, slug: agentId, workspace: { files: {}, configPatch: { agentId, authMode: 'api-key' } }, env: {} });
+      await provider.start(runtimeRef);
+    }
+    const row = rows[kind];
+    store.insertOperation({ id: kind, agentId, hostId: 'host-local-default', kind,
+      params: row?.params ?? (kind.startsWith('app-') ? { app: 'orchard', toSha: 'abcdef' } : {}),
+      step: row?.step, status: 'running', bootId: 'old', requestedAt: 'now', updatedAt: 'now' });
+  }
+  store.setAgentHold('import', 'setup-purged', 'old purge');
+  store.insertAIProfile({ id: 'p1', ownerId: LOCAL_OWNER, name: 'Fixture source', vendor: 'anthropic', kind: 'api_key',
+    model: 'claude-sonnet-4-6', secretRef: 'source-fixture', createdAt: 'then' });
+  await new LocalSecretStore(db, LocalSecretStore.keyFromEnv(deps.env)).put('source-fixture', 'made-up-source');
+  store.insertAgent({ ...store.getAgent('provision')!, id: 'queued-setup', slug: 'queued-setup', runtimeRef: undefined, state: 'PROVISIONING' });
+  store.insertOperation({ id: 'queued-setup', agentId: 'queued-setup', kind: 'provision', params: {}, status: 'queued',
+    bootId: 'old', requestedAt: 'now', updatedAt: 'now' });
+  // Lose the factory's first claim and leave its tag comparison to operation recovery.
+  const update = Store.prototype.updateOperation;
+  let claimsRefused = 0;
+  let storageFull = true;
+  vi.spyOn(Store.prototype, 'updateOperation').mockImplementation(function (this: Store, id, patch) {
+    if (storageFull && id === 'base-build' && patch.status === 'running') { claimsRefused++; throw new Error('fixture claim write failed'); }
+    return update.call(this, id, patch);
+  });
+  const inspected = vi.spyOn(provider, 'inspectImage').mockResolvedValue({ id: 'same-image', labels: {}, layers: [], user: 'node' });
+  for (const [id, status] of [['future-kind', 'running'], ['constructor', 'running'], ['future-queued', 'queued']]) {
+    db.prepare("INSERT INTO operations (id, agent_id, kind, params, requested_at, updated_at, boot_id, status) VALUES (?, ?, ?, '{}','now','now','old',?)").run(id, id, id, status);
+  }
+  db.close();
+  const order: string[] = [];
+  const clear = Store.prototype.clearAgentHold;
+  vi.spyOn(Store.prototype, 'clearAgentHold').mockImplementation(function (this: Store, ...args) {
+    const changed = clear.apply(this, args);
+    if (changed && ['owner-start', 'budget-pause', 'pending-joins', 'first-contact'].includes(args[1])) {
+      order.push(`${args[1]} while backup-run is ${this.getOperation('backup-run')?.status}`);
+    }
+    return changed;
+  });
+  let pass!: Promise<void>;
+  let retry!: () => NodeJS.Timeout;
+  throughRegistration((_, handle) => {
+    const resume = handle.resumeOperations;
+    handle.resumeOperations = (...args) => (pass = resume(...args));
+    retry = () => handle.startOperationRetryLoop(1);
+  });
+  running = await start(deps);
+  await pass;
+  const reopened = new Database(dbPath);
+  try {
+    const after = new Store(reopened);
+    expect(claimsRefused).toBe(2);
+    expect(after.getOperation('base-build')?.status).toBe('interrupted');
+    storageFull = false;
+    const timer = retry();
+    try { await vi.waitFor(() => expect(after.getOperation('base-build')?.status).toBe('succeeded')); }
+    finally { clearInterval(timer); }
+    for (const [kind, [status, outcome]] of Object.entries(outcomes)) {
+      expect(after.getOperation(kind), kind).toMatchObject({ status, outcome: expect.stringMatching(outcome) });
+    }
+    for (const kind of ['future-kind', 'constructor', 'future-queued']) {
+      expect(after.getOperation(kind)).toMatchObject({ status: 'failed', outcome: 'Interrupted by a restart.' });
+    }
+    expect(inspected).toHaveBeenCalledWith('candidate');
+    expect(inspected).toHaveBeenCalledWith('fleet:latest');
+    expect(after.getAgent('archive')?.state).toBe('ARCHIVED');
+    expect(after.getAgent('restore-backup')?.state).toBe('STOPPED');
+    expect((await provider.status('mock://restore-backup')).phase).toBe('stopped');
+    expect(after.getOperation('restore-backup')?.recovery?.actions.map(a => a.action)).toContain('put-back');
+    expect(after.agentHold('import', 'setup-purged')).toBeUndefined();
+    await vi.waitFor(() => expect(after.getOperation('queued-setup')?.status).toBe('succeeded'), { timeout: 15000 });
+    expect((await provider.status(after.getAgent('queued-setup')!.runtimeRef!)).phase).toBe('running');
+    for (const kind of kinds) expect(after.agentHold('orphan-' + kind, kind), kind).toBe(holds[kind] ? 'fixture' : undefined);
+    expect(order).toEqual(['owner-start', 'budget-pause', 'pending-joins', 'first-contact']
+      .map(kind => `${kind} while backup-run is interrupted`));
+  } finally { reopened.close(); }
+});
+
+it.each([false, true])('observes restart dependencies with failed setups registered first (omit its marking dependency: %s)', async omitMark => {
+  const order = phaseRunner.StartPlan.prototype.order;
+  vi.spyOn(phaseRunner.StartPlan.prototype, 'order').mockImplementation(function (this: phaseRunner.StartPlan, phases, completed) {
+    const sweep = phases.find(p => p.name === 'failed-setups');
+    return order.call(this, sweep ? [sweep, ...phases.filter(p => p !== sweep)] : phases, completed);
+  });
+  const declare = phaseRunner.startPhase;
+  vi.spyOn(phaseRunner, 'startPhase').mockImplementation((name, needs, action) =>
+    declare(name, omitMark && name === 'failed-setups' ? needs.filter(n => n !== 'interrupted-work') : needs, action));
+  const db = new Database(dbPath);
+  const store = new Store(db);
+  store.insertAgent({ id: 'garden', ownerId: LOCAL_OWNER, name: 'Garden', slug: 'garden', state: 'PROVISIONING',
+    aiProfileId: 'p1', hostId: 'host-local-default', persona: '', sharedMemory: true, createdAt: 'then', updatedAt: 'then' });
+  store.setAgentRuntimeRef('garden', 'mock://garden');
+  store.setAgentPendingAction('garden', { type: 'bot_token', instructions: 'Fixture step' });
+  store.recordEvent('garden', 'provision.failed');
+  store.insertOperation({ id: 'setup', agentId: 'garden', kind: 'provision', params: {}, status: 'running',
+    bootId: 'previous', requestedAt: 'then', updatedAt: 'then' });
+  const sweep = reconcile.reconcileAgents;
+  const observed: unknown[] = [];
+  vi.spyOn(reconcile, 'reconcileAgents').mockImplementation((...args) => {
+    observed.push([store.getOperation('setup')?.status, store.agentHold('garden', 'setup-purged') !== undefined]);
+    return sweep(...args);
+  });
+  try {
+    running = await start(deps);
+    expect(observed[0]).toEqual(['interrupted', omitMark]);
+  } finally { await running?.stop(); db.close(); }
+});
+
+it('holds only the affected class edit across a second refused startup detach, then retries it (HB-1819)', async () => {
+  const db = new Database(dbPath);
+  const store = new Store(db);
+  store.insertAIProfile({ id: 'p1', ownerId: LOCAL_OWNER, name: 'Fixture source', vendor: 'anthropic', kind: 'api_key',
+    model: 'claude-opus-4-8', models: ['claude-haiku-4-5'], secretRef: 'ai/p1', createdAt: 'then' });
+  store.upsertAgentClass({ id: 'fast', name: 'Fast', ownerId: LOCAL_OWNER, model: 'claude-haiku-4-5' });
+  store.upsertAgentClass({ id: 'other', name: 'Other', ownerId: LOCAL_OWNER });
+  store.insertAgent({ id: 'garden', ownerId: LOCAL_OWNER, name: 'Garden', slug: 'garden', state: 'STOPPED',
+    aiProfileId: 'p1', hostId: 'host-local-default', persona: '', sharedMemory: true, createdAt: 'then', updatedAt: 'then' });
+  store.setAgentClassIf('garden', null, 'fast');
+  store.setAgentHold('garden', 'class-detach', 'fast');
+  store.insertAgent({ ...store.getAgent('garden')!, id: 'pond', name: 'Pond', slug: 'pond' });
+  store.setAgentClassIf('pond', null, 'fast');
+  store.setAgentModel('pond', 'claude-haiku-4-5');
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const edit = (app: FastifyInstance, id: string, owner = LOCAL_OWNER) => app.inject({ method: 'PUT',
+    url: '/v1/agent-classes/' + id, headers: internalHeaders(owner), payload: { name: 'Edited ' + id, model: 'claude-opus-4-8' } });
+  const admitted: number[][] = [];
+  prepareHttp = app => {
+    vi.spyOn(app, 'listen').mockImplementation(async () => {
+      const blocked = await edit(app, 'fast');
+      const stranger = await edit(app, 'fast', 'user-pond');
+      admitted.push([blocked.statusCode, stranger.statusCode]);
+      expect(stranger.json()).toEqual({ error: 'Not found' });
+      expect(blocked.json().error).toMatch(/busy.*try again/i);
+      return '';
+    });
+  };
+  try {
+    for (let boot = 0; boot < 2; boot++) {
+      const refusal = vi.spyOn(Store.prototype, 'setAgentClassIf').mockImplementationOnce(() => { throw new Error('fixture disk full'); });
+      running = await start(deps);
+      expect(refusal).toHaveBeenCalledWith('garden', 'fast', null);
+      refusal.mockRestore();
+      expect(admitted[boot]).toEqual([409, 404]);
+      expect.soft(store.getAgent('garden')?.model).toBeUndefined();
+      expect(store.getAgentClass('fast')?.name).toBe('Fast');
+      expect(store.getAgent('garden')?.classId).toBe('fast');
+      expect(store.agentHold('garden', 'class-detach')).toBe('fast');
+      expect((await edit(running.app, 'other')).statusCode).toBe(200);
+      if (boot === 0) await running.stop();
+    }
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(store.getAgent('garden')?.classId).toBeUndefined();
+    expect(store.agentHold('garden', 'class-detach')).toBeUndefined();
+    expect((await edit(running!.app, 'fast')).statusCode).toBe(200);
+    expect(store.getAgentClass('fast')?.name).toBe('Edited fast');
+    expect(store.getAgent('pond')?.model).toBe('claude-opus-4-8');
+    expect(store.getAgent('garden')?.model).toBeUndefined();
+  } finally { await running?.stop(); db.close(); }
+});
+
+it('detaches a drifted class member and claims the base build before resume, admitting requests during inspection', async () => {
+  const world = testWorld({ db: new Database(dbPath), localOwner: LOCAL_OWNER });
+  const { store } = world;
+  store.upsertAgentClass({ id: 'old-class', ownerId: LOCAL_OWNER, name: 'Old class', aiProfileId: 'class-source' });
+  store.insertAgent({ id: 'garden', ownerId: LOCAL_OWNER, name: 'Garden', slug: 'garden', state: 'STOPPED',
+    aiProfileId: 'other-source', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'then', updatedAt: 'then' });
+  expect(store.setAgentClassIf('garden', null, 'old-class')).toBe(true);
+  store.setAgentHold('garden', 'class-detach', 'old-class');
+  store.insertOperation({ id: 'build', kind: 'base-build', agentId: null, hostId: 'h1', bootId: 'previous',
+    params: { tag: 'candidate', latest: 'fleet:latest' }, requestedAt: 'then', updatedAt: 'then', status: 'running' });
+  deps.createProviders = () => new Map([...world.providers, ['local-docker', world.provider]]);
+  const inspection = latch();
+  const atInspect = vi.fn();
+  vi.spyOn(world.provider, 'inspectImage').mockImplementation(async tag => {
+    atInspect(tag, store.getOperation('build')?.step);
+    await inspection.wait;
+    return { id: 'same', labels: {}, layers: [], user: 'node' };
+  });
+  const atResume = vi.fn();
+  throughRegistration((_, handle) => {
+    const resume = handle.resumeOperations;
+    handle.resumeOperations = (...args) => { atResume(store.getOperation('build')); return resume(...args); };
+  });
+  const atListen = vi.fn();
+  let server!: FastifyInstance;
+  prepareHttp = app => {
+    server = app;
+    vi.spyOn(app, 'listen').mockImplementation(async () => {
+      atListen({
+        classId: store.getAgent('garden')!.classId, detachHold: store.agentHold('garden', 'class-detach'),
+        resuming: atResume.mock.calls.length > 0, inspecting: atInspect.mock.calls.length > 0,
+      });
+      return '';
+    });
+  };
+  const boot = start(deps);
+  try {
+    await vi.waitFor(() => expect(atListen).toHaveBeenCalledOnce());
+    expect(atListen).toHaveBeenCalledWith({ classId: undefined, detachHold: undefined, resuming: true, inspecting: true });
+    expect(atResume).toHaveBeenCalledWith(expect.objectContaining({ step: 'checking-tags', status: 'running', bootId: operations.currentBootId() }));
+    expect(atInspect).toHaveBeenCalledWith('candidate', 'checking-tags');
+    await server.ready();
+    const reply = vi.fn();
+    inject((req, res) => server.server.emit('request', req, res), { url: '/v1/config' },
+      (error, response) => reply(error, response?.statusCode));
+    await vi.waitFor(() => expect(reply).toHaveBeenCalledWith(null, 200));
+  } finally {
+    inspection.release();
+    try { running = await boot; await vi.waitFor(() => expect(store.getOperation('build')?.status).toBe('succeeded')); }
+    finally { await running?.stop(); await world.f.close(); world.db.close(); }
+  }
+});
+
+it('marks interrupted work and reconciles when a signed-in Docker probe answers during shutdown', async () => {
+  deps.env!.HATCHABOT_PASSWORD = 'fixture password';
+  const entered = latch(), probe = latch();
+  Object.assign(provider, { hostAddresses: { loopbackPeers: async () => {
+    entered.release(); await probe.wait; return { rootless: false, desktop: false };
+  } } });
+  const db = new Database(dbPath);
+  const store = new Store(db);
+  store.insertOperation({ id: 'copy', agentId: 'garden', kind: 'import', status: 'running',
+    bootId: 'previous', params: {}, requestedAt: 'then', updatedAt: 'then' });
+  const sweep = vi.spyOn(reconcile, 'reconcileAgents');
+  const leases = vi.spyOn(TelegramPoolProvisioner.prototype, 'settleDeletedLeases');
+  const boot = start(deps);
+  try {
+    await entered.wait;
+    signals.emit('SIGTERM');
+    probe.release();
+    await expect(boot).rejects.toMatchObject({ name: 'StartupCancelledError' });
+    expect(store.getOperation('copy')?.status).toBe('interrupted');
+    expect(sweep).toHaveBeenCalledOnce();
+    expect(leases).not.toHaveBeenCalled();
+  } finally { probe.release(); db.close(); }
+});
+
+it('finishes the orphan sweep before the sign-in checkpoint when stopped during lease settlement', async () => {
+  const db = new Database(dbPath);
+  new Store(db);
+  const secrets = new LocalSecretStore(db, LocalSecretStore.keyFromEnv(deps.env));
+  const orphan = 'agent-env/failed-delete';
+  await secrets.put(orphan, 'fixture residue');
+  const entered = latch(), leases = latch();
+  const settle = TelegramPoolProvisioner.prototype.settleDeletedLeases;
+  vi.spyOn(TelegramPoolProvisioner.prototype, 'settleDeletedLeases').mockImplementation(async function (this: TelegramPoolProvisioner) {
+    entered.release();
+    await leases.wait;
+    return settle.call(this);
+  });
+  const sweep = vi.spyOn(Store.prototype, 'sweepOrphanBotSecrets');
+  const registration = vi.spyOn(routes, 'registerRoutes');
+  const boot = start(deps);
+  try {
+    await entered.wait;
+    signals.emit('SIGTERM');
+    leases.release();
+    await expect(boot).rejects.toMatchObject({ name: 'StartupCancelledError' });
+    expect(sweep).toHaveBeenCalledOnce();
+    expect(db.prepare('SELECT ref FROM secrets WHERE ref = ?').get(orphan)).toBeUndefined();
+    expect(registration).not.toHaveBeenCalled();
+  } finally { leases.release(); db.close(); }
+});
+
+it.each([
+  ['manager missing need', /refresh-manager-tools needs missing phase unknown/],
+  ['manager cycle', /Startup phase cycle/],
+  ['missing class decision', /needs missing phase class-detaches-decided/],
+  ['missing base claim', /agent-handoffs needs missing phase base-build-claims/],
+  ['missing image factory binding', /Missing factory binding: createMachines/],
+  ['factory missing need', /needs missing phase unknown/],
+  ['factory cycle', /Startup phase cycle/],
+  ['duplicate between factories', /Duplicate startup phase: class-settings/],
+  ['duplicate between factory and listener', /Duplicate startup phase: private-port/],
+] as const)('rejects %s before opening listeners or consuming confirmed recovery', async (fault, reason) => {
+  // Change the production declarations. Both compilation and execution read these.
+  function change<T extends phaseRunner.PhaseNeeds>(phases: T[], name: string, patch?: Partial<phaseRunner.PhaseNeeds>) {
+    const i = phases.findIndex(p => p.name === name);
+    expect(i).toBeGreaterThanOrEqual(0);
+    const original = phases[i]!;
+    phases.splice(i, 1, ...(patch ? [{ ...original, ...patch }] : []));
+    onTestFinished(() => { phases.splice(i, patch ? 1 : 0, original); });
+  }
+  switch (fault) {
+    case 'manager missing need': change(managerRefreshPhases, 'refresh-manager-tools', { needs: ['unknown'] }); break;
+    case 'manager cycle': change(managerRefreshPhases, 'owner-start-settled', { needs: ['refresh-manager-tools'] }); break;
+    case 'missing class decision': change(classStartup.phases, 'class-detaches-decided'); break;
+    case 'missing base claim':
+      // Leave both factory groups valid. Only the later resume phase still needs this missing producer.
+      change(imageStartup.phases, 'base-build-claims');
+      change(googleStartup.phases, 'google-token-cleanup', { needs: ['derived-image-recovery'] });
+      break;
+    case 'missing image factory binding': {
+      // Keep every phase and the real image factory, but use its standalone constructor.
+      const compile = bootFactories.routeFactoryStartup;
+      vi.spyOn(bootFactories, 'routeFactoryStartup').mockImplementation(plan => compile(plan, startup =>
+        Object.assign(bootFactories.routeFactoryBindings(startup), { createMachines })));
+      break;
+    }
+    case 'factory missing need': change(imageStartup.phases, 'derived-image-recovery', { needs: ['unknown'] }); break;
+    case 'factory cycle': change(imageStartup.phases, 'derived-image-recovery', { needs: ['base-build-claims'] }); break;
+    case 'duplicate between factories':
+    case 'duplicate between factory and listener': {
+      const name = fault === 'duplicate between factories' ? 'class-settings' : 'private-port';
+      change(imageStartup.phases, 'image-service', { name });
+      change(imageStartup.phases, 'derived-image-recovery', { needs: ['snapshots', name] });
+      break;
+    }
+  }
+  const db = new Database(dbPath);
+  const store = new Store(db);
+  store.insertAgent({ id: 'manager', ownerId: LOCAL_OWNER, name: 'Hatchabot', slug: 'hatchabot', state: 'STOPPED',
+    aiProfileId: 'p1', hostId: 'host-local-default', persona: '', ops: true, sharedMemory: false, createdAt: 'then', updatedAt: 'then' });
+  store.mgmtCards.putMgmtProposal({ id: 'card', ownerId: LOCAL_OWNER, status: 'pending', createdAtMs: 1, expiresAtMs: 100 });
+  store.mgmtCards.resolveMgmtProposal('card', 'confirmed', 2);
+  store.insertAgent({ ...store.getAgent('manager')!, id: 'removed', slug: 'removed', state: 'DELETED' });
+  store.setAgentHold('removed', 'class-detach', 'old-class');
+  const files = [dbPath, dbPath + '-wal', dbPath + '-shm'];
+  for (const file of files) chmodSync(file, 0o644);
+  const listen = vi.fn(async () => '');
+  prepareHttp = app => { vi.spyOn(app, 'listen').mockImplementation(listen); };
+  const rollbackRead = vi.spyOn(rollback, 'takeRollbackMark');
+  const socket = vi.spyOn(Server.prototype, 'listen').mockImplementation(() => { throw Error('unexpected listener'); });
+  try {
+    await expect.soft(start(deps).then(app => { running = app; })).rejects.toThrow(reason);
+    expect(store.getMgmtProposal('card')).toMatchObject({ status: 'confirmed' });
+    expect(store.getMgmtProposal('card')?.outcome).toBeUndefined();
+    expect(store.agentHold('removed', 'class-detach')).toBe('old-class');
+    expect(files.map(file => statSync(file).mode & 0o777)).toEqual([0o600, 0o600, 0o600]);
+    expect(rollbackRead).not.toHaveBeenCalled();
+    expect(socket).not.toHaveBeenCalled();
+    expect(listen).not.toHaveBeenCalled();
+    expect(proxy.openProxyListener).not.toHaveBeenCalled();
+  } finally { db.close(); }
+});
+
+it('the production sign-in callback waits for adoption with a pending reader', async () => {
+  const hold = latch(), entered = latch(), prepared = prepareHttp;
+  prepareHttp = app => {
+    prepared(app);
+    app.addHook('onSend', async (req, _reply, body) => {
+      if (req.url === '/healthz?reader') { entered.release(); await hold.wait; }
+      return body;
+    });
+  };
+  deps.env!.HATCHABOT_AUTH = 'accounts';
+  const db = new Database(dbPath);
+  try {
+    const store = seedOwners(db);
+    running = await start(deps);
+    const { hashPassword } = await import('../src/api/signIn/accountsAuth.js');
+    const pw = await hashPassword('made-up-password');
+    store.insertLocalAccount({ id: 'acct-garden', username: 'garden', pwHash: pw.hash, pwSalt: pw.salt,
+      hostOwner: true, disabled: false, createdAt: 'then' });
+    const old = Promise.resolve(running.app.inject('/healthz?reader'));
+    await entered.wait;
+    let answered = false;
+    const signed = Promise.resolve(running.app.inject({ method: 'POST', url: '/v1/login', payload: { username: 'garden', password: 'made-up-password' } }))
+      .then(r => { answered = true; return r; });
+    await vi.waitFor(() => expect(db.prepare('SELECT owner_id FROM first_account').pluck().get()).toBe('acct-garden'));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(answered).toBe(false);
+    hold.release(); await old;
+    expect((await signed).statusCode).toBe(200);
+    expect(store.getAgent('agent')?.ownerId).toBe('acct-garden');
+  } finally { hold.release(); db.close(); }
 });

@@ -214,13 +214,14 @@ async function saveOperator() {
 // Status for Settings → Messaging → Telegram. Prefer the bot's own heartbeat (it says alive
 // vs offline, mode, LLM); fall back to the cli-token heuristic for a bot that
 // predates heartbeats and hasn't been restarted yet.
+$('aiDlg')?.addEventListener('close', () => { if (!$('aiDlg').open) renewDialogOpening($('aiDlg')); });
 async function openAiDlg(tab) {
   $('aiErr').textContent = '';
-  if (!$('aiDlg').open) aiRowsDrawn = {}; // closing without Save drops an edit, as it always has
+  if (!$('aiDlg').open) { renewDialogOpening($('aiDlg')); forgetSourceRows(); } // closing without Save drops an edit, as it always has
   // Deep-link the tab so "add a server first" can land you where the work is,
   // rather than on a page you then have to hunt through.
-  showTab(tab || 'ai');
   $('aiDlg').showModal();
+  showTab(tab || 'ai');
   void loadSourceUsage(); // fresh usage figures for the AI sources tab
   aiKindChanged();      // populate the model dropdown + prefill for the current kind
   // Re-read account flags (hostOwner etc.) — they gate admin buttons in this
@@ -249,15 +250,20 @@ async function openAiDlg(tab) {
       if (junk.length) {
         const keep = [p.model, ...(p.models ?? [])].filter(m => m && !junk.includes(m));
         try {
-          await api(`/v1/ai-profiles/${p.id}`, { method: 'PATCH', body: { models: [...new Set(keep)] } });
+          // With the list it was worked out from (HB-1763 review 1): another window's edit stays.
+          await api(`/v1/ai-profiles/${p.id}`, { method: 'PATCH', body: { models: [...new Set(keep)], modelsWas: p.models ?? [] } });
           cleaned.push(`${p.name}: removed ${junk.join(', ')}`);
         } catch { /* leave the menu alone if the write fails */ }
       }
     } catch { availableModels[p.id] = []; staleModels[p.id] = []; }
   }));
   if (cleaned.length) {
-    try { profiles = await api('/v1/ai-profiles'); } catch { /* keep last-known */ }
+    if (!await readProfiles().catch(() => undefined)) return;
     toast(`Cleaned models no longer served — ${cleaned.join(' · ')}`, 9000);
   }
   if ($('aiDlg').open) renderAiList();
 }
+
+registerActions({
+  openAiDlg, saveOperator, settingsAdvToggled, showTab, syncOperatorBtn,
+});

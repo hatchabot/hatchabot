@@ -1,4 +1,4 @@
-import { currentShutdown, servicePass, trackedWork } from '../../util/appShutdown.js';
+import { currentShutdown, ownerJob, servicePass, trackedWork } from '../../util/appShutdown.js';
 import type { ChannelKind } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { expectedHandle, normalizeHandle, pairingSeat, type MemberStore } from '../../store/memberStore.js';
@@ -33,7 +33,7 @@ export type { PairingRequest } from './pairingRequests.js';
 
 export interface ClaimDeps {
   store: MemberData<'channelUserBoundAnywhere' | 'getMemberByIdentity' | 'openPairingWindow' | 'renewPairingWindow',
-    'activeOperationFor' | 'agentHold' | 'bindMemberIdentity' | 'bindMembershipChannelUser' | 'clearAgentHold'
+    'adoption' | 'activeOperationFor' | 'agentHold' | 'bindMemberIdentity' | 'bindMembershipChannelUser' | 'clearAgentHold'
     | 'closePairingWindow' | 'getActiveMembershipByChannelUser' | 'getAgent' | 'getChannelForAgent' | 'getMembership'
     | 'listAllowedChannelUserIds' | 'listMemberships' | 'memberIdentities' | 'pairingWindows' | 'setAgentHold' | 'transact'>;
   provider: RuntimeProvider;
@@ -710,7 +710,7 @@ async function watchFirstContact(
 }
 
 type CloseKnockDeps = Pick<ClaimDeps, 'provider' | 'providerFor' | 'log'> & {
-  store: Pick<Store, 'closePairingWindow' | 'getAgent' | 'getChannelForAgent' | 'listAllowedChannelUserIds' | 'pairingWindows'>;
+  store: Pick<Store, 'adoption' | 'closePairingWindow' | 'getAgent' | 'getChannelForAgent' | 'listAllowedChannelUserIds' | 'pairingWindows'>;
 };
 
 type HoldKnockDeps = CloseKnockDeps & { store: { members: Pick<MemberStore, 'openPairingWindow'> } };
@@ -767,7 +767,7 @@ export async function holdDoorForKnocks(
       const rows = deps.store.pairingWindows(opts.agentId, new Date(0)).filter((w) => w.seat === seat);
       if (!rows.length || rows.some((w) => Date.parse(w.until) > Date.now() + 1000)) return;
       await closeKnockWindow(deps, opts.agentId, seat, kind);
-    });
+    }, deps.store.adoption);
     const delay = Math.max(0, Date.parse(end) - Date.now()) + 500;
     if (owner) owner.later(close, delay);
     else setTimeout(close, delay).unref();
@@ -805,7 +805,7 @@ export async function holdDoorForKnocks(
         closeAt(before.until);
       } else if (before && busy) {
         // Refused for its wait (HB-1554): the close would wait as long again, so it goes on by itself.
-        void trackedWork(() => closeKnockWindow(deps, opts.agentId, seat, kind)).catch(() => {});
+        void ownerJob(deps.store.adoption, () => closeKnockWindow(deps, opts.agentId, seat, kind)).catch(() => {});
       } else if (before) await closeKnockWindow(deps, opts.agentId, seat, kind).catch(() => {});
       else deps.store.closePairingWindow(opts.agentId, seat);
     }
@@ -895,7 +895,7 @@ export async function closeKnockWindow(deps: CloseKnockDeps, agentId: string, se
  * with no limit, and the press is answered.
  */
 export async function doorAsItIs(
-  deps: { store: Pick<Store, 'getAgent' | 'pairingWindows' | 'listAllowedChannelUserIds'>; provider: RuntimeProvider; log?: ClaimDeps['log'] },
+  deps: { store: Pick<Store, 'adoption' | 'getAgent' | 'pairingWindows' | 'listAllowedChannelUserIds'>; provider: RuntimeProvider; log?: ClaimDeps['log'] },
   door: { agentId: string; runtimeRef: string; hostId: string; kind: ChannelKind; accountId: string },
   wrote: 'allowlist' | 'pairing',
   opts: { waitMs?: number } = {},
@@ -916,7 +916,7 @@ export async function doorAsItIs(
       policy: want, ...(want === 'allowlist' ? { allowFrom: admit } : {}), waitMs: opts.waitMs,
     }).catch((err: unknown) => { busy = err instanceof ChannelConfigBusyError; return false; });
     if (busy) {
-      void doorAsItIs(deps, door, wrote).catch(() => {});
+      void ownerJob(deps.store.adoption, () => doorAsItIs(deps, door, wrote)).catch(() => {});
       return;
     }
     wrote = want;

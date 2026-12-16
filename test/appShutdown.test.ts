@@ -1,4 +1,6 @@
 import { createServer } from 'node:http';
+import { DockerClient } from '../src/providers/dockerClient.js';
+import { serviceEnvironment } from '../src/config/liveSettings.js';
 import { Socket } from 'node:net';
 import { registerBootSchedules } from '../src/api/bootSchedules.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -16,6 +18,7 @@ import { Store } from '../src/store/store.js';
 import type { Host } from '../src/domain/types.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import Fastify from 'fastify';
+import { AdoptionBarrier } from '../src/util/adoptionBarrier.js';
 import { closeHttpListener, installAppShutdown, onConsoleUpgrade } from '../src/api/appShutdown.js';
 import { setImmediate } from 'node:timers/promises';
 import { makeWorld, restartWorld, seedRunningAgent } from './support/world.js';
@@ -30,6 +33,16 @@ function latch() {
 }
 
 afterEach(() => { vi.useRealTimers(); });
+
+it('an expired service cannot start a runtime command after the reachability wait', async () => {
+  const shutdown = new AppShutdown(() => {}, 20), probe = latch();
+  const docker = new DockerClient('/fixture/unused-docker', undefined, 'linux', async () => { await probe.wait; return true; });
+  const dispatch = shutdown.run(() => docker.run(['version'], 1000, {}));
+  const environment = shutdown.run(async () => { await probe.wait; return serviceEnvironment(); });
+  try { await shutdown.stop(); } finally { probe.release(); }
+  await expect(dispatch).rejects.toMatchObject({ name: 'AbortError' });
+  await expect(environment).rejects.toMatchObject({ name: 'AbortError' });
+});
 
 it('stops immediately after a completed sign-in registered before the shutdown owner', async () => {
   const h = await publicApp({ fullRoutes: true, off: true, port: 0 });
@@ -154,7 +167,7 @@ it.each(['SIGTERM', 'SIGINT'])('%s clears boot timers and waits for a held write
   const boot = registerBootSchedules(w.shutdown!, signals, exit);
   const count = vi.getTimerCount();
   boot.startOneShotSweeps(sweep);
-  boot.startReconcile(w.store, w.providers, vi.fn(), Promise.resolve());
+  boot.startReconcile(w.store, w.providers, vi.fn(), Promise.resolve(), { markedRunning: () => {} });
   boot.startMaintenanceTimers(vi.fn(), vi.fn());
   w.routes!.startOperationRetryLoop();
   expect(vi.getTimerCount() - count).toBe(6);
@@ -347,6 +360,26 @@ it('an upgraded console holds its runner after handshake until the socket closes
   await setImmediate();
   expect(dispose).toHaveBeenCalledOnce();
   await owner.stop();
+});
+
+it('an open console delays handover and a second upgrade is refused during the drain', async () => {
+  const app = Fastify(), owner = installAppShutdown(app);
+  const barrier = owner.adoption = new AdoptionBarrier();
+  const first = new PassThrough(), next = new PassThrough(), handle = vi.fn(async () => {});
+  onConsoleUpgrade(app, owner, handle);
+  app.server.emit('upgrade', {}, first, Buffer.alloc(0));
+  const change = vi.fn();
+  const handover = barrier.exclusive(change);
+  try {
+    app.server.emit('upgrade', {}, next, Buffer.alloc(0));
+    await setImmediate();
+    expect(next.destroyed).toBe(true);
+    expect(handle).toHaveBeenCalledOnce();
+    expect(change).not.toHaveBeenCalled();
+    first.destroy();
+    await handover;
+    expect(change).toHaveBeenCalledOnce();
+  } finally { first.destroy(); next.destroy(); await handover; await owner.stop(); }
 });
 
 it('disables SQLite lock waits while services stop', async () => {

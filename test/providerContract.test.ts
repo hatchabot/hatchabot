@@ -60,6 +60,12 @@ interface Fixture {
   provider: RuntimeProvider;
   setAwake(awake: boolean): void;
   loseVolume(ref: string): void;
+  /**
+   * A container named `name` with this runtime's volume mounted: one of this
+   * install's labelled one-shots, or not Hatchabot's (a copy made by hand);
+   * running and read-write unless `how` says otherwise.
+   */
+  mountOn(ref: string, name: string, oneShot?: boolean, how?: { state?: string; readOnly?: boolean }): void;
 }
 
 function docker() {
@@ -75,7 +81,7 @@ function docker() {
   const bin = writeDockerStandIn(dir, {
     // The persistent agent containers have no one-shot label. This fixture
     // runs its one-shots to completion before it asks for a listing.
-    ps: 'case " $* " in *" --filter label=hatchabot.oneshot="*) exit 0 ;; esac',
+    ps: `case " $* " in *" --filter label=hatchabot.oneshot="*) exit 0 ;; esac`,
     commands: `
 V="${volumes}"
 [ -z "\${CONTRACT_CALLER_VALUE:-}" ] || { echo "caller environment reached Docker" >&2; exit 1; }
@@ -144,6 +150,8 @@ esac`,
     restoredNote: (ref: string) => readFileSync(join(volumeDir(ref), note), 'utf8'),
     loseVolume: (ref: string) => rmSync(volumeDir(ref), { recursive: true }),
     setAwake: (awake: boolean) => awake ? rmSync(join(volumes, 'offline'), { force: true }) : writeFileSync(join(volumes, 'offline'), ''),
+    mountOn: (ref: string, name: string, oneShot = false, how: { state?: string; readOnly?: boolean } = {}) =>
+      writeFileSync(join(dir, 'containers', name), `${how.state ?? 'running'}|${ref.slice('docker://'.length)}-vol|${how.readOnly ? 'false' : 'true'}|${oneShot ? 'hatchabot' : ''}\n`),
   };
 }
 
@@ -154,6 +162,8 @@ function mock(): Fixture {
   return {
     provider, setAwake: (awake) => { provider.awake = awake; },
     loseVolume: (ref) => { provider.goneVolumes.add(ref); },
+    // Hatchabot's own one-shots are not listed: the mock lists only the others.
+    mountOn: (ref, name, oneShot = false, how = {}) => { if (!oneShot) provider.othersOn.set(ref, [...(provider.othersOn.get(ref) ?? []), { name, ...how }]); },
   };
 }
 
@@ -481,6 +491,32 @@ describe.each([['MockProvider', mock], ['LocalDockerProvider on the Docker stand
     await expect(provider.volumesThere([other])).rejects.toBeInstanceOf(ProviderError);
     setAwake(true);
     expect(await provider.volumesThere([])).toEqual(new Set());
+  });
+
+  it('names the containers that have a runtime\'s volume mounted and are not Hatchabot\'s own (a copy made by hand), not its own container or this install\'s one-shots, and throws while Docker does not answer (HB-1743)', async () => {
+    const { provider, setAwake, mountOn } = fixture();
+    const { runtimeRef } = await provider.provision(spec);
+    const other = provider.runtimeRefFor({ ...spec, agentId: 'a0000002', slug: 'garden' });
+    expect(await provider.othersOnVolume(runtimeRef)).toEqual([]);
+    mountOn(runtimeRef, 'hatchabot-io-made-up', true);
+    expect(await provider.othersOnVolume(runtimeRef)).toEqual([]);
+    mountOn(runtimeRef, 'made-up-copy');
+    mountOn(other, 'made-up-other-copy');
+    expect(await provider.othersOnVolume(runtimeRef)).toEqual(['made-up-copy']);
+    setAwake(false);
+    await expect(provider.othersOnVolume(runtimeRef)).rejects.toBeInstanceOf(ProviderError);
+  });
+
+  it('names only containers that can still write into the volume: not an exited one or a read-only mount, but one made and not started, which docker cp writes into (S14 review 1 #2)', async () => {
+    const { provider, mountOn } = fixture();
+    const { runtimeRef } = await provider.provision(spec);
+    mountOn(runtimeRef, 'made-up-ended-copy', false, { state: 'exited' });
+    mountOn(runtimeRef, 'made-up-dead-copy', false, { state: 'dead' });
+    mountOn(runtimeRef, 'made-up-backup-reader', false, { readOnly: true });
+    expect(await provider.othersOnVolume(runtimeRef)).toEqual([]);
+    mountOn(runtimeRef, 'made-up-made-copy', false, { state: 'created' });
+    mountOn(runtimeRef, 'made-up-paused-copy', false, { state: 'paused' });
+    expect((await provider.othersOnVolume(runtimeRef)).sort()).toEqual(['made-up-made-copy', 'made-up-paused-copy']);
   });
 
   it('reports unknown offline and preserves a failed purge for retry', async () => {

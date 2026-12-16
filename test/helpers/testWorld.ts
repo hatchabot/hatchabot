@@ -19,7 +19,7 @@ export { MemSecrets, type MemSecretsOptions, type SecretCall } from './memSecret
 // bot token. The pool is a real little in-memory pool so the stock/recycle
 // routes are testable; `entries` is exposed for assertions.
 function channelStub(secrets: SecretStore, availableBots = 0) {
-  const entries: Array<{ username: string; token: string; leasedTo?: string; ownerId?: string | null }> = [];
+  const entries: Array<{ username: string; token: string; leasedTo?: string; ownerId?: string | null; leftBy?: string }> = [];
   const pool = {
     entries,
     // Mirrors the real pool's ownership scoping: own + shared (null owner).
@@ -39,6 +39,12 @@ function channelStub(secrets: SecretStore, availableBots = 0) {
       const ex = entries.find((e) => e.username === u);
       if (ex) { ex.token = t; ex.ownerId = ownerId ?? null; }
       else entries.push({ username: u, token: t, ownerId: ownerId ?? null });
+    },
+    // A lease left to a downloaded copy (archive.ts leaveBotToCopy, HB-1781): noted on the entry, while it is that agent's.
+    markLeftToCopy: (u: string, agentId: string) => {
+      const e = entries.find((x) => x.username === u && x.leasedTo === agentId);
+      if (e) e.leftBy = agentId;
+      return !!e;
     },
     removeFromPool: async (u: string, o: { leasedTo?: string } = {}) => {
       const e = entries.find((x) => x.username === u);
@@ -69,6 +75,7 @@ export const APP_DEFAULT: unique symbol = Symbol('the app’s own default');
  * login) or reaches the network (the management model, Telegram, a search, Slack, Discord): not offered.
  */
 export const APP_DEFAULT_KEYS = {
+  buildBase: 'the real builder requires a sandbox HOME and a PATH containing only the recording bash shim',
   peerFetch: 'pinnedPeerFetch dials only the address a peer row names: a peer that is the test\'s own listener on 127.0.0.1 keeps it here',
   openclawDistTags: 'fetchOpenclawDistTags() asks npm through the global fetch, read at each call: a test that stubs the global fetch keeps it here',
 } as const;

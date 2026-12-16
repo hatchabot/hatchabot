@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { agentsMissingFromSet, keepDays, listBackups, readSetStatus } from '../src/orchestrator/backups/backupFiles.js';
@@ -13,7 +12,7 @@ import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { withServiceSettings } from '../src/config/liveSettings.js';
 import { contextRecordPath, pinDockerContext } from '../src/providers/dockerContext.js';
 import { heldStep, loopTurns } from './helpers/heldStep.js';
-import { pinDay, systemPathWithout } from './helpers/scriptEnv.js';
+import { pinDay, readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // Most of this file runs real scripts in a sandbox (shell, git, SQLite,
@@ -28,7 +27,7 @@ vi.setConfig({ testTimeout: 30_000 });
 
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
-const tmp = (p: string) => { const d = mkdtempSync(join(tmpdir(), p)); dirs.push(d); return d; };
+const tmp = (p: string) => { const d = readerHome(p); dirs.push(d); return d; };
 
 describe('a set is judged by its run\'s record', () => {
   it('complete, incomplete, still running, killed long ago, and no record at all', () => {
@@ -149,9 +148,9 @@ function scriptWorld(volumes: string[], agentRefs: string[], day?: string) {
 # answer. Anything on stdin is logged: over ssh it would be the script's list.
 if [ "$1" = -H ]; then
   host="$2"; shift 2
-  if read -r -t 0.2 leak; then echo "STDIN: $leak" >> "${root}/remote.log"; fi
+  if read -r -t 0.2 leak; then echo "STDIN: $leak" >> ${shellWord(`${root}/remote.log`)}; fi
   case "$host" in *asleep*) exit 255;; esac
-  echo "$host $*" >> "${root}/remote.log"
+  echo "$host $*" >> ${shellWord(`${root}/remote.log`)}
   # A tcp:// runner is spoken to over TLS: the flag comes first.
   if [ "$1" = --tlsverify ]; then shift; fi
   case "$1" in
@@ -162,21 +161,21 @@ if [ "$1" = -H ]; then
   esac
   exit 0
 fi
-echo "$*" >> "${root}/local.log"
+echo "$*" >> ${shellWord(`${root}/local.log`)}
 case "$1 $2" in
   # The kept-logins label's listing: every volume, as if each were labelled so. The script
   # leaves out only those whose name says so too: an agent's own volume is never skipped.
   "volume ls") printf '%s\\n' ${volumes.map((v) => `'${v}'`).join(' ')} ;;
   "image inspect") exit 0 ;;
-  "info --format") if [ -f "${root}/rootless" ]; then echo '[name=seccomp name=rootless name=cgroupns]'; else echo '[name=seccomp name=cgroupns]'; fi ;;
+  "info --format") if [ -f ${shellWord(`${root}/rootless`)} ]; then echo '[name=seccomp name=rootless name=cgroupns]'; else echo '[name=seccomp name=cgroupns]'; fi ;;
   run*)
     # The client passes a TERM on to the container (where the archive's shell,
     # PID 1, ignores it) and waits, as docker run does unless --sig-proxy=false.
     case "$*" in *--sig-proxy=false*) ;; *) trap '' TERM ;; esac
     # A slow volume: the run holds its lock long enough for another to look.
-    if [ -f "${root}/slow" ]; then sleep 1; fi
+    if [ -f ${shellWord(`${root}/slow`)} ]; then sleep 1; fi
     # A held volume: the run waits here, its lock held, until the test removes the file (at most a minute).
-    n=0; while [ -f "${root}/hold" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
+    n=0; while [ -f ${shellWord(`${root}/hold`)} ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
     vol=""; out=""
     for a in "$@"; do case "$a" in *:/data:ro) vol="\${a%%:/data:ro}";; *:/out) out="\${a%%:/out}";; esac; done
     # The file the script's own command writes, under /out.
@@ -186,13 +185,16 @@ case "$1 $2" in
     # A client killed (137) while its container goes on writing.
     case "$vol" in *killed*) echo part > "$out/$f"; exit 137;; esac
     # What a rootless daemon made of the chown: this user may rename it, not read it.
-    if [ -f "${root}/unreadable" ] && grep -q chown <<<"\${@: -1}"; then echo x > "$out/$f"; chmod 000 "$out/$f"; exit 0; fi
-    if [ -f "${root}/killing-at" ] && [ "$vol" = "$(cat "${root}/killing-at")" ]; then exit 2; fi
+    if [ -f ${shellWord(`${root}/unreadable`)} ] && grep -q chown <<<"\${@: -1}"; then echo x > "$out/$f"; chmod 000 "$out/$f"; exit 0; fi
+    if [ -f ${shellWord(`${root}/killing-at`)} ] && [ "$vol" = "$(cat ${shellWord(`${root}/killing-at`)})" ]; then exit 2; fi
     # A volume with a fixture tree runs the script's own tar command for
     # real, /data and /out pointed at temp dirs (review, 2026-09-29).
-    if [ -d "${root}/vols/$vol" ]; then
+    volsRoot=${shellWord(`${root}/vols`)}
+    if [ -d "$volsRoot/$vol" ]; then
       o='/out/'; d='-C /data '
-      cmd="\${@: -1}"; cmd="\${cmd//"$o"/$out/}"; cmd="\${cmd//"$d"/-C ${root}/vols/$vol }"
+      cmd="\${@: -1}"; cmd="\${cmd//"$o"/"$out/"}"; cmd="\${cmd//"$d"/"-C $(printf %q "$volsRoot/$vol") "}"
+      # The replacements are quoted, so an ampersand in a folder is not the matched text (bash 5.2). /out/ sits inside the command's own
+      # single quotes, so a single quote in the backups folder is still not handled; /data is a bare word there, so its folder is quoted for bash.
       exec bash -c "$cmd"
     fi
     echo fake > "$out/$f" ;;
@@ -202,11 +204,9 @@ esac
   // runs either side of midnight wrote two sets (HB-1334).
   const setDay = pinDay(bin, day);
   const backups = join(root, 'backups');
-  const env = (extraEnv: Record<string, string>) => ({
-    HOME: home, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
+  const env = (extraEnv: Record<string, string>) => scriptEnv(home, `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, {
     HATCHABOT_BACKUP_DIR: backups, HATCHABOT_PREFIX: 'hatchabot',
     NODE_PATH: join(dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json')), '..'),
-    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
     ...extraEnv,
   });
   const run = (extraEnv: Record<string, string> = {}) => spawnSync('bash', [join(repo, 'scripts', 'backup-volumes.sh')], { encoding: 'utf8', env: env(extraEnv) });
@@ -741,15 +741,15 @@ function twoDaemons(w: ReturnType<typeof scriptWorld>) {
 if [ "$1" = -H ]; then to=$2
 elif [ -n "\${DOCKER_HOST:-}" ]; then to=$DOCKER_HOST
 elif [ -n "\${DOCKER_CONTEXT:-}" ]; then to=$DOCKER_CONTEXT
-else read -r to < '${current}'; fi
-echo "$to|$*" >> '${log}'
+else read -r to < ${shellWord(current)}; fi
+echo "$to|$*" >> ${shellWord(log)}
 if [ "$1 $2" = 'context inspect' ]; then
   name="\${5:-$to}"
   case "$name" in default|desktop-linux) echo "$name"; exit 0 ;; esac
   echo "context \\"$name\\": context not found: fixture" >&2; exit 1
 fi
 case "$to" in
-  default|*://*) exec '${world}' "$@" ;;
+  default|*://*) exec ${shellWord(world)} "$@" ;;
   desktop-linux) case "$1 $2" in "image inspect") exit 0 ;; "info --format") echo '[name=seccomp name=cgroupns]' ;; esac; exit 0 ;;
   *) echo "context \\"$to\\": context not found: fixture" >&2; exit 1 ;;
 esac
@@ -764,7 +764,7 @@ esac
   };
 }
 
-describe('scripts/backup-volumes.sh goes to the Docker the service pinned at its start, not the docker CLI\'s current context (HB-1728)', () => {
+describe('scripts/backup-volumes.sh goes to the Docker the service runs its agents on, as its start wrote it down, not the docker CLI\'s current context (HB-1728)', () => {
   const VOLS = ['hatchabot-kitchen-1-vol', 'hatchabot-garden-2-vol'];
   const REFS = ['docker://hatchabot-kitchen-1', 'docker://hatchabot-garden-2'];
 
@@ -844,6 +844,7 @@ describe('scripts/backup-volumes.sh goes to the Docker the service pinned at its
     }
   });
 
+  // The probe runs the timeout it found as one word, so a PATH folder named with whitespace holds (HB-1777).
   it.each([
     ['killed at its time limit', 'exec sleep 30', 'docker context inspect did not answer in 10 s'],
     ['its own words that are not that it lacks the context', "echo 'made-up: config.json: resource temporarily unavailable' >&2; exit 1", 'made-up: config.json: resource temporarily unavailable'],
@@ -859,7 +860,7 @@ describe('scripts/backup-volumes.sh goes to the Docker the service pinned at its
     writeFileSync(docker, readFileSync(docker, 'utf8').replace('if [ "$1 $2" = \'context inspect\' ]; then\n', `if [ "$1 $2" = 'context inspect' ] && [ $# -ge 5 ]; then ${ask}; fi\nif [ "$1 $2" = 'context inspect' ]; then\n`));
     // A time limit of a second, as the shell's timeout is asked for ten.
     const real = execFileSync('sh', ['-c', 'command -v timeout'], { encoding: 'utf8' }).trim();
-    writeFileSync(join(w.bin, 'timeout'), `#!/usr/bin/env bash\no=(); while :; do case "$1" in -k) o=(-k 1); shift 2 ;; *) break ;; esac; done\nd="$1"; shift; [ "$d" != 10 ] || d=1\nexec "${real}" "\${o[@]}" "$d" "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(w.bin, 'timeout'), `#!/usr/bin/env bash\no=(); while :; do case "$1" in -k) o=(-k 1); shift 2 ;; *) break ;; esac; done\nd="$1"; shift; [ "$d" != 10 ] || d=1\nexec ${shellWord(real)} "\${o[@]}" "$d" "$@"\n`, { mode: 0o755 });
     const r = w.run();
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stderr).toContain(`  ⚠ The docker client did not confirm the docker context "default" Hatchabot's service runs its agents on (data/hatchabot.sqlite.docker-context) (${why}): this run goes to it all the same, as the service does.`);
@@ -1162,8 +1163,8 @@ exec "$@"
     writeFileSync(join(w.bin, 'cat'), `#!/usr/bin/env bash
 case "$*" in
   *.backup-lock/pid) seen="$(/bin/cat "$@" 2>/dev/null)"; rc=$?
-    mktemp "${reads}/r.XXXXXX" > /dev/null
-    for _ in $(seq 50); do [ "$(ls "${reads}" | wc -l)" -ge 2 ] && break; sleep 0.1; done
+    mktemp ${shellWord(`${reads}/r.XXXXXX`)} > /dev/null
+    for _ in $(seq 50); do [ "$(ls ${shellWord(reads)} | wc -l)" -ge 2 ] && break; sleep 0.1; done
     printf '%s\\n' "$seen"; exit $rc ;;
 esac
 exec /bin/cat "$@"
@@ -1347,7 +1348,7 @@ describe('"Back up now" has a time limit, and what it started stops with it (HB-
     // the trap's call has begun, in that order however slow the machine; the
     // run was settled by the KILL, as nothing else ends it (HB-1631).
     const script = join(dir, 'backup.sh'), began = join(dir, 'began');
-    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\ntrap 'sleep 60 & echo $! >> "${pids}"; wait $!' EXIT\necho "  ✓ made-up volume one"\n: > "${began}"\nsleep 60\n`, { mode: 0o700 });
+    writeFileSync(script, `#!/bin/bash\ntrap 'exit 143' TERM\npids=${shellWord(pids)}\ntrap 'sleep 60 & echo $! >> "$pids"; wait $!' EXIT\necho "  ✓ made-up volume one"\n: > ${shellWord(began)}\nsleep 60\n`, { mode: 0o700 });
     const saved = process.env.HATCHABOT_BACKUP_SCRIPT;
     process.env.HATCHABOT_BACKUP_SCRIPT = script;
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -1357,7 +1358,7 @@ describe('"Back up now" has a time limit, and what it started stops with it (HB-
       await until('the run to reach its step that never ends', () => existsSync(began));
       await loopTurns(); // for the app to read the line the run wrote before it
       await vi.advanceTimersByTimeAsync(300); // the time limit: the TERM
-      await until("the trap's own docker call to begin", () => existsSync(pids));
+      await until("the trap's own docker call to begin", () => existsSync(pids) && /^\d+\n/.test(readFileSync(pids, 'utf8')));
       expect(done).toBeUndefined(); // the trap's call holds it
       await vi.advanceTimersByTimeAsync(500); // the KILL
       expect(done).toMatchObject({ status: 'error', summary: expect.stringMatching(/made-up volume one[\s\S]*took longer than its time limit and was stopped: Docker may not be answering/) });
@@ -1381,7 +1382,7 @@ describe('"Back up now" has a time limit, and what it started stops with it (HB-
     const one = join(dir, 'one.sh');
     writeFileSync(one, `#!/bin/bash\ntrap 'exit 143' TERM\necho "run one"\n${step.line}\n`, { mode: 0o700 });
     const two = join(dir, 'two.sh');
-    writeFileSync(two, `#!/bin/bash\nn=0; until [ -e "${goTwo}" ] || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done\necho "run two done"\n`, { mode: 0o700 });
+    writeFileSync(two, `#!/bin/bash\nn=0; until [ -e ${shellWord(goTwo)} ] || [ "$n" -ge 600 ]; do sleep 0.05; n=$((n + 1)); done\necho "run two done"\n`, { mode: 0o700 });
     const saved = process.env.HATCHABOT_BACKUP_SCRIPT;
     try {
       const first: Array<{ status: string }> = [], second: Array<{ status: string; summary?: string }> = [];
@@ -1434,10 +1435,10 @@ describe('"Back up now" has a time limit, and what it started stops with it (HB-
     const w = scriptWorld(['hatchabot-kitchen-1-vol'], ['docker://hatchabot-kitchen-1']);
     // timeout as a shim: what it was asked, then the real one with a second's limit.
     writeFileSync(join(w.bin, 'timeout'), `#!/usr/bin/env bash
-echo "$*" >> "${w.root}/timeout.log"
+echo "$*" >> ${shellWord(`${w.root}/timeout.log`)}
 o=(); while :; do case "$1" in --foreground) o+=(--foreground); shift ;; -k) o+=(-k 1); shift 2 ;; *) break ;; esac; done
 shift
-exec "${realTimeout}" "\${o[@]}" 1 "$@"
+exec ${shellWord(realTimeout)} "\${o[@]}" 1 "$@"
 `, { mode: 0o755 });
     // The archive's docker run never answers (its shim waits a minute at least, past the test's 30 s): a run
     // that ends at all had it cut off, and each call's limit is read from what timeout was asked (HB-1631).
@@ -1462,10 +1463,10 @@ exec "${realTimeout}" "\${o[@]}" 1 "$@"
     const w = scriptWorld(['hatchabot-kitchen-1-vol'], ['docker://hatchabot-kitchen-1']);
     // gtimeout as a shim: what it was asked, then the real one with a second's limit.
     writeFileSync(join(w.bin, 'gtimeout'), `#!/usr/bin/env bash
-echo "$*" >> "${w.root}/gtimeout.log"
+echo "$*" >> ${shellWord(`${w.root}/gtimeout.log`)}
 o=(); while :; do case "$1" in --foreground) o+=(--foreground); shift ;; -k) o+=(-k 1); shift 2 ;; *) break ;; esac; done
 shift
-exec "${realTimeout}" "\${o[@]}" 1 "$@"
+exec ${shellWord(realTimeout)} "\${o[@]}" 1 "$@"
 `, { mode: 0o755 });
     symlinkSync(process.execPath, join(w.bin, 'node'));
     // The archive's docker run never answers (its shim waits a minute at least, past the test's 30 s): a run
@@ -1589,9 +1590,9 @@ op=""
 for a in "$@"; do case "$a" in hatchabot-k1-vol:/data:ro) op="a1 restore-snapshot succeeded" ;; hatchabot-notes-3-vol:/vol:ro) op="r0 restore-backup running" ;; esac; done
 if [ -n "$op" ]; then
   node -e 'const D = require("better-sqlite3"); const db = new D(process.argv[1]); const [a, k, s] = process.argv[2].split(" ");
-    const t = new Date().toISOString(); db.prepare("INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?)").run("op-" + a, a, k, s, t, t);' "${join(w.repo, 'data', 'hatchabot.sqlite')}" "$op"
+    const t = new Date().toISOString(); db.prepare("INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?)").run("op-" + a, a, k, s, t, t);' ${shellWord(join(w.repo, 'data', 'hatchabot.sqlite'))} "$op"
 fi
-exec "${real}" "$@"
+exec ${shellWord(real)} "$@"
 `, { mode: 0o755 });
     const r = w.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
@@ -1619,9 +1620,9 @@ op=""
 for a in "$@"; do case "$a" in hatchabot-k1-vol:/data:ro) op="a1 succeeded" ;; hatchabot-k2-vol:/data:ro) op="a2 held" ;; esac; done
 if [ -n "$op" ]; then
   node -e 'const D = require("better-sqlite3"); const db = new D(process.argv[1]); const [a, s] = process.argv[2].split(" ");
-    db.prepare("UPDATE operations SET status = ?, updated_at = ? WHERE agent_id = ?").run(s, new Date().toISOString(), a);' "${join(w.repo, 'data', 'hatchabot.sqlite')}" "$op"
+    db.prepare("UPDATE operations SET status = ?, updated_at = ? WHERE agent_id = ?").run(s, new Date().toISOString(), a);' ${shellWord(join(w.repo, 'data', 'hatchabot.sqlite'))} "$op"
 fi
-exec "${real}" "$@"
+exec ${shellWord(real)} "$@"
 `, { mode: 0o755 });
     const r = w.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
@@ -1643,9 +1644,9 @@ exec "${real}" "$@"
     writeFileSync(join(w.bin, 'docker'), `#!/usr/bin/env bash
 for a in "$@"; do case "$a" in hatchabot-k1-vol:/data:ro)
   node -e 'const D = require("better-sqlite3"); const db = new D(process.argv[1]);
-    db.prepare("UPDATE operations SET status = ?, updated_at = ? WHERE agent_id = ?").run("held", new Date().toISOString(), "a1");' "${join(w.repo, 'data', 'hatchabot.sqlite')}" ;;
+    db.prepare("UPDATE operations SET status = ?, updated_at = ? WHERE agent_id = ?").run("held", new Date().toISOString(), "a1");' ${shellWord(join(w.repo, 'data', 'hatchabot.sqlite'))} ;;
 esac; done
-exec "${real}" "$@"
+exec ${shellWord(real)} "$@"
 `, { mode: 0o755 });
     const r = w.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);

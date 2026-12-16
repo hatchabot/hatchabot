@@ -1,3 +1,4 @@
+import { stubCapabilityProbe } from './helpers/capabilityContainer.js';
 import { describe, expect, it, vi } from 'vitest';
 import { fixtureOpsDoor } from './helpers/opsDoors.js';
 import { memoryBudgetSection } from '../src/domain/memoryCap.js';
@@ -23,7 +24,7 @@ import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
 /** Channel stub: succeeds by default; can park once; records releases. */
-function stubChannel(opts: { parkFirst?: boolean } = {}) {
+function stubChannel(secrets: MemSecrets, opts: { parkFirst?: boolean } = {}) {
   let parked = opts.parkFirst ?? false;
   const released: string[] = [];
   let provisions = 0;
@@ -37,6 +38,7 @@ function stubChannel(opts: { parkFirst?: boolean } = {}) {
         throw new ChannelSetupRequired('paste a token', req.agentId);
       }
       provisions++;
+      await secrets.put('chan/stub', 'bot-token');
       return { accountId: 'stubbot', secretRef: 'chan/stub', deepLink: 'https://t.me/stubbot' };
     },
     async release(accountId) { released.push(accountId); },
@@ -48,7 +50,7 @@ async function world(opts: { failOn?: 'provision' | 'start'; parkFirst?: boolean
   const store = new Store(new Database(':memory:'));
   const secrets = new MemSecrets();
   const provider = new MockProvider(opts.failOn ? { failOn: opts.failOn } : {});
-  const channel = stubChannel({ parkFirst: opts.parkFirst });
+  const channel = stubChannel(secrets, { parkFirst: opts.parkFirst });
   store.insertHost({
     id: 'h1', ownerId: 'o', kind: (opts.hostKind ?? 'local') as any, provider: 'mock',
     name: 'box', settings: {}, createdAt: 'now',
@@ -64,7 +66,6 @@ async function world(opts: { failOn?: 'provision' | 'start'; parkFirst?: boolean
     createdAt: 'now',
   });
   await secrets.put('ai/p1', 'sk-test');
-  await secrets.put('chan/stub', 'bot-token');
   const deps = { store, operations: quietOperations(store), opsDoor: NO_OPS_DOOR, secrets, provider, channel, sleep: async () => {} };
   return { store, secrets, provider, channel, deps };
 }
@@ -80,6 +81,36 @@ it('keeps an optional setup failure in the agent event trail (HB-1603)', async (
   expect(log).toHaveBeenCalledWith('runtime.setup_warning', { agentId: agent.id, step: 'openclaw doctor' });
   expect(eventLabel('runtime.setup_warning', { step: 'openclaw doctor' }))
     .toBe('optional setup step failed: openclaw doctor; setup continued');
+});
+
+it('checks capabilities once after create and Rebuild even when the gateway read fails', async () => {
+  const w = await world();
+  const reads: string[] = [];
+  stubCapabilityProbe(w.provider, async ref => {
+    reads.push(ref);
+    throw new Error('gateway read failed');
+  });
+  const first = await provisionAgent(w.deps, INPUT);
+  const made = (await runProvisionSteps(w.deps, first.agent.id)).agent;
+  expect(made.state).toBe('RUNNING');
+  await vi.waitFor(() => expect(reads).toEqual([made.runtimeRef]));
+  const rebuilt = await rebuildAgent(w.deps, made.id);
+  expect(rebuilt.state).toBe('RUNNING');
+  await vi.waitFor(() => expect(reads).toEqual([made.runtimeRef, rebuilt.runtimeRef]));
+});
+
+it('saves a successful post-build discrepancy on create and its repair on Rebuild', async () => {
+  const w = await world();
+  let available = false;
+  stubCapabilityProbe(w.provider, async () => ({ code: 0, stderr: '', stdout: JSON.stringify({ 'plugin.memory-core': available }) }));
+  const { agent } = await provisionAgent(w.deps, INPUT);
+  const events = () => w.store.listEvents([agent.id]).filter(e => e.event.startsWith('capability.')).map(e => [e.event, e.detail?.piece]);
+  await runProvisionSteps(w.deps, agent.id);
+  const label = "Memory search isn't loaded";
+  await vi.waitFor(() => expect(events()).toEqual([['capability.missing', label]]));
+  available = true;
+  await rebuildAgent(w.deps, agent.id);
+  await vi.waitFor(() => expect(events()).toEqual([['capability.fixed', label], ['capability.missing', label]]));
 });
 
 describe('curated selections are applied only with the accepted runtime spec', () => {
@@ -267,7 +298,7 @@ describe('runProvisionSteps', () => {
     const w = await world({ parkFirst: true });
     const first = await provisionAgent(w.deps, INPUT);
     // The owner's chat is known, so an announcing task has somewhere to post.
-    w.store.setAccountTelegram('o', ['55', '50', '0', '02'].join(''));
+    w.store.setAccountTelegram('o', '502');
     w.store.setPendingSchedules(first.agent.id, [
       { name: 'Quiet check', message: 'Check the inbox.', everyMs: 900_000, announce: false },
       { name: 'Morning brief', message: 'Post the brief.', cron: '0 8 * * *' },
@@ -621,7 +652,7 @@ describe('pairing happens once per person, not once per agent', () => {
     const w = await world();
     // Agent #1: the first-contact claim bound the owner's Telegram identity.
     const first = await provisionAgent(w.deps, INPUT);
-    w.store.bindMembershipChannelUser(first.agent.id, 'o', '1000000001');
+    w.store.bindMembershipChannelUser(first.agent.id, 'o', '10001');
 
     // Agent #2 must trust the same person from birth: id carried onto the
     // owner membership and into allowFrom — no "access not configured", no
@@ -630,7 +661,7 @@ describe('pairing happens once per person, not once per agent', () => {
     // (channel stub reuses @stubbot, so the clash guard fails this one — the
     // membership row is what we're testing, and it's created up front.)
     const owner = w.store.listMemberships(second.agent.id).find((m) => m.userId === 'o');
-    expect(owner?.channelUserId).toBe('1000000001');
+    expect(owner?.channelUserId).toBe('10001');
   });
 
   it('leaves the very first agent to the pairing claim (nothing known yet)', async () => {
@@ -997,6 +1028,7 @@ describe('AGENTS.md "## Data sources" stays in step with reality', () => {
     w.store.insertAgent({ id: 'peer1', ownerId: 'o', name: 'Peer', slug: 'peer', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', runtimeRef: 'docker://peer', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' } as any);
     const p = w.provider as MockProvider;
     // Grant → rebuild: section written, tool installed, applied snapshot taken.
+    await w.secrets.put(`agent-call-token/${agent.id}`, 'fixture-call-credential');
     w.store.setAgentPeers(agent.id, ['peer1']);
     p.execResponses.set('sh', { code: 0, stdout: '# K\n', stderr: '' });
     p.execLog.length = 0;

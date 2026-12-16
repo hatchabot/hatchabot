@@ -138,7 +138,7 @@ export class HttpApiClient implements ApiClient {
   async setModel(id: string, model: string): Promise<string | void> {
     // The live route: OpenClaw reads the model per turn, so it applies now (PATCH only recorded it).
     const r = (await this.#req('POST', `/v1/agents/${id}/model`, { model })) as
-      | { model?: string; live?: boolean; staged?: boolean; rebuild?: boolean; failed?: boolean; classDetached?: boolean | 'pending'; limitsKept?: { why?: string } }
+      | { model?: string; live?: boolean; staged?: boolean; rebuild?: boolean; rebuildReason?: string; failed?: boolean; classDetached?: boolean | 'pending'; limitsKept?: { why?: string } }
       | null;
     // How it was applied, as the app says it: resolving with nothing turned
     // a refused or waiting change into a plain ✅ (audit #077).
@@ -152,7 +152,7 @@ export class HttpApiClient implements ApiClient {
       + (r.limitsKept ? ` It left its class, but its container kept its old memory limits (${r.limitsKept.why || 'not applied'}); a rebuild applies them.` : '');
     if (r.live) return `It answers on ${m} from its next message.${kept}`;
     if (r.staged) return `It is stopped: ${m} is written to it and applies when it next starts.${kept}`;
-    if (r.rebuild) return `An AI-source switch is waiting for its rebuild too, so ${m} applies with it (rebuild_agent applies both now).${kept}`;
+    if (r.rebuild) return `${r.rebuildReason ?? `${m} applies on its next rebuild.`} Use rebuild_agent to apply it now.${kept}`;
     if (r.failed) throw new Error(`its runtime did not take ${m}, so it still answers on its old model. The change is recorded: rebuild_agent applies it, or try set_model again.${kept}`);
     return `Recorded, but not on the agent yet (it was busy or not running): ${m} applies at its next rebuild or start.${kept}`;
   }

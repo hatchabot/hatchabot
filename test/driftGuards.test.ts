@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseRelease } from '../src/openclaw/releaseLabel.mjs';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -35,21 +36,34 @@ describe('OPENCLAW_VERSION: Dockerfile ARG ↔ build script default', () => {
   // the Dockerfile's own comment demands this and nothing enforced it.
   it('defaults match', () => {
     const df = /ARG OPENCLAW_VERSION=(\S+)/.exec(read('docker/Dockerfile.runtime'));
-    const sh = /OPENCLAW_VERSION="\$\{OPENCLAW_VERSION:-([^}]+)\}"/.exec(
-      read('scripts/build-runtime-image.sh'),
-    );
     expect(df?.[1]).toBeTruthy();
-    expect(df?.[1]).toBe(sh?.[1]);
+    const sh = read('scripts/build-runtime-image.sh');
+    expect(sh).toContain("DEFAULT_OPENCLAW=\"$(sed -n 's/^ARG OPENCLAW_VERSION=//p' docker/Dockerfile.runtime");
+    expect(sh).toContain('build-release "${OPENCLAW_VERSION:-}" "$DEFAULT_OPENCLAW"');
+  });
+  it.each(['scripts/setup-host.sh', 'scripts/upgrade.sh'])('%s fetches an installed release only when the shared ordering puts it behind the default', file => {
+    const decision = read(file).split('|| HAVE=""').at(-1)!.split('keeping the existing :latest')[0];
+    expect(decision).toContain('[ "$(node scripts/runtime-pins.mjs version-behind "$HAVE" "$WANT")" = older ]');
+    expect(decision).not.toContain('sort -V');
+  });
+  it('the gate can find the bundle’s private Node before its first release lookup', () => {
+    const bundle = read('scripts/build-bundle.sh');
+    const privateNode = /cp "\$\(command -v node\)" (\S+)\/node/.exec(bundle)?.[1];
+    expect(privateNode).toBeTruthy();
+    const gate = read('scripts/candidate-gate.sh').split('node "$ROOT/scripts/runtime-pins.mjs"')[0];
+    expect(gate).toContain('PATH="$ROOT/' + privateNode + ':$PATH"');
   });
   // The Slack/Discord plugins are published in step with OpenClaw and import
   // from it; a pin from an older line fails to load (v2.77.0–.2 built 2026.9.6
   // against 2026.7.1 and the image workflow failed on both arches). The CI
   // workflow resolves the pin from npm; this is the offline floor.
   it('the channel plugin pin is from the same OpenClaw line, and CI passes one', () => {
-    const dfText = read('docker/Dockerfile.runtime');
-    const oc = /ARG OPENCLAW_VERSION=(\d+)\.(\d+)\./.exec(dfText);
-    const ch = /ARG CHANNEL_PLUGIN_VERSION=(\d+)\.(\d+)\./.exec(dfText);
-    expect(ch?.slice(1)).toEqual(oc?.slice(1));
+    for (const dfText of [read('docker/Dockerfile.runtime'), 'ARG OPENCLAW_VERSION=v2026.9.8\nARG CHANNEL_PLUGIN_VERSION=2026.9.7']) {
+      const oc = parseRelease(/^ARG OPENCLAW_VERSION=(\S+)/m.exec(dfText)?.[1]);
+      const plugin = /^ARG CHANNEL_PLUGIN_VERSION=(\d+)\.(\d+)\./m.exec(dfText);
+      expect(oc?.patch).toBeDefined();
+      expect(plugin?.slice(1)).toEqual([oc!.year, oc!.month]);
+    }
     // The build moved to the reusable workflow both the release and a candidate call (2026-10-10).
     const wf = read('.github/workflows/runtime-image-build.yml');
     expect(wf).toContain('runtime-pins.mjs plugin');
@@ -347,7 +361,7 @@ describe('a handle as typed: the page\'s copy ↔ the server\'s (HB-1439 review)
     const web = runInNewContext(`${piece(/^const HANDLE_LINK = .*;$/m)}\n${piece(/^const HANDLE_MAX = .*;$/m)}\n${piece(/^function handleTyped\(v\) \{[\s\S]*?^\}$/m)}\n({ handleTyped, HANDLE_MAX })`, {});
     expect(web.HANDLE_MAX).toBe(HANDLE_MAX);
     for (const v of ['', '  ', '@', '@@', ' @ @Maria_K ', '@ @ @x', '@ @ @', 'https://t.me/@ @x', 'maria_k', 'maria_k/', 't.me/', 'T.ME/Maria_K', 'https://t.me/@', 'https://www.t.me/maria_k/',
-      'http://telegram.me/maria_k?start=x', 'telegram.me/@maria_k#top', '@t.me/maria_k', 't.me/t.me/maria_k', 'Maria K', '123456789', 'maria.t.me/x']) {
+      'http://telegram.me/maria_k?start=x', 'telegram.me/@maria_k#top', '@t.me/maria_k', 't.me/t.me/maria_k', 'Maria K', '42', 'maria.t.me/x']) {
       expect(web.handleTyped(v), JSON.stringify(v)).toBe(handleText(v));
     }
   });

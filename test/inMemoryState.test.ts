@@ -78,25 +78,28 @@ function longLived(file: string, text: string): Found[] {
   return out;
 }
 
+type StateRow = { state: string; kind: string; browserFile?: string };
+
 /**
  * The section of the spec, and the rows of its state tables: the tables
  * with a "Kind" column, each row as its state cell and its kind. (The table
  * of former holds has no such column: what it names is no longer in memory.)
  */
-function sorted(): { section: string; rows: Array<{ state: string; kind: string }> } {
+function sorted(): { section: string; rows: StateRow[] } {
   const doc = read(SPEC);
   const from = doc.indexOf('\n## In-memory state, sorted');
   const to = doc.indexOf('\n## ', from + 1);
   const section = from < 0 ? '' : doc.slice(from, to < 0 ? undefined : to);
   const cells = (line: string) => line.split('|').slice(1, -1).map((c) => c.trim());
-  const rows: Array<{ state: string; kind: string }> = [];
+  const rows: StateRow[] = [];
   let kindAt = -1;
   for (const line of section.split('\n')) {
     if (!line.startsWith('|')) { kindAt = -1; continue; }
     const row = cells(line);
     if (row.includes('Kind') && row[0] === 'State') { kindAt = row.indexOf('Kind'); continue; }
     if (kindAt < 0 || /^-+$/.test(row[0] ?? '')) continue;
-    rows.push({ state: row[0] ?? '', kind: row[kindAt] ?? '' });
+    const browserFile = names(row[1] ?? '').find(file => file.startsWith('web/app/'));
+    rows.push({ state: row[0] ?? '', kind: row[kindAt] ?? '', browserFile });
   }
   return { section, rows };
 }
@@ -143,7 +146,7 @@ describe('in-memory state is sorted (HB-0809)', () => {
     const { section, rows } = sorted();
     expect(section, `${SPEC} has no "In-memory state, sorted" section`).not.toBe('');
     // A row's State cell names it: a word of the prose around the tables sorts nothing.
-    const inRows = new Set(rows.flatMap((r) => names(r.state)));
+    const inRows = new Set(rows.filter(r => !r.browserFile).flatMap(r => names(r.state)));
     const missing = sourceFiles('src').flatMap((file) => {
       const skip = NOT_STATE[file] ?? [];
       if (skip.includes('*')) return [];
@@ -161,7 +164,10 @@ describe('in-memory state is sorted (HB-0809)', () => {
     const { rows } = sorted();
     expect(rows.length).toBeGreaterThan(50);
     const all = sourceFiles('src').map(read).join('\n');
-    const gone = rows.flatMap((r) => names(r.state)).filter((n) => !new RegExp(`(?<![\\w$#])${regexpEscape(n)}\\b`).test(all));
+    const gone = rows.flatMap(r => {
+      const source = r.browserFile ? read(r.browserFile) : all;
+      return names(r.state).filter(n => !new RegExp(`(?<![\\w$#])${regexpEscape(n)}\\b`).test(source));
+    });
     expect(gone, `Rows of ${SPEC} ("In-memory state, sorted") for state that is gone or renamed: take the row out, or name it as it is now.`).toEqual([]);
   });
 

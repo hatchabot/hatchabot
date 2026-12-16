@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import Database from 'better-sqlite3';
+import { gate } from './support/patchWorld.js';
+import { firstAccountAdoption } from '../src/api/signIn/firstAccount.js';
+import { adoptionWait } from './helpers/adoptionWait.js';
 import { registerInstallSignIn } from '../src/api/routes.js';
 import { _resetLoginThrottle, authIsEnabled, authModeFromEnv, bindHostFor, noSignInRefusal } from '../src/api/signIn/auth.js';
 import { hashPassword, verifyPassword } from '../src/api/signIn/accountsAuth.js';
@@ -14,9 +17,10 @@ const SECRET = Buffer.alloc(32, 9);
 
 async function app(store = new Store(new Database(':memory:'))) {
   const f = Fastify();
-  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store });
+  const wait = adoptionWait(store);
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, onAuthenticated: wait.authenticated });
   f.get('/v1/whoami', async (req) => principalOf(req));
-  return { f, store };
+  return { f, store, wait };
 }
 
 const cookieOf = (res: { cookies: Array<{ name: string; value: string }> }) => {
@@ -31,6 +35,44 @@ const signIn = (f: any, username: string, password: string) =>
   f.inject({ method: 'POST', url: '/v1/login', payload: { username, password } });
 
 beforeEach(() => _resetLoginThrottle());
+
+it.each(['cookie', 'recovery'])('local %s waits for a pending reader', async path => {
+  const { f, store, wait } = await app();
+  try {
+    const first = await bootstrap(f);
+    const res = await wait.check(() => path === 'cookie'
+      ? f.inject({ url: '/v1/whoami', headers: { cookie: cookieOf(first) } })
+      : f.inject({ method: 'POST', url: '/v1/local-accounts/recover-with-code',
+        payload: { username: 'robin', password: 'replacement password', code: first.json().recoveryCode } }));
+    expect(res.statusCode, res.body).toBe(200);
+  } finally { await f.close(); store.rawDb().close(); }
+});
+
+it('a recovery refused during handover keeps the original code usable and issues no cookie', async () => {
+  const store = new Store(new Database(':memory:')), f = Fastify();
+  const adopt = firstAccountAdoption(store, f.log);
+  let armed = false;
+  await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, onAuthenticated: p => armed ? adopt(p) : undefined });
+  try {
+    const first = await bootstrap(f);
+    const code = first.json().recoveryCode;
+    const recover = () => f.inject({ method: 'POST', url: '/v1/local-accounts/recover-with-code',
+      payload: { username: 'robin', password: 'replacement password', code } });
+    armed = true;
+    const hashing = gate(), lookup = store.localAccountByUsername.bind(store);
+    vi.spyOn(store, 'localAccountByUsername').mockImplementationOnce(name => { hashing.reach(); return lookup(name); });
+    const response = Promise.resolve(recover());
+    await hashing.reached;
+    const move = store.adoption.exclusive(() => {});
+    const refused = await response;
+    await move;
+    expect(refused.statusCode, refused.body).toBe(503);
+    expect(refused.headers['set-cookie']).toBeUndefined();
+    const retry = await recover();
+    expect(retry.statusCode, retry.body).toBe(200);
+    expect(retry.json().recoveryCode).toBeTruthy();
+  } finally { await f.close(); store.rawDb().close(); }
+});
 
 describe('password hashing', () => {
   it('verifies the right password and rejects the wrong one', async () => {
@@ -57,7 +99,7 @@ describe('HATCHABOT_AUTH=accounts', () => {
     const seen: unknown[] = [];
     const f = Fastify();
     try {
-      await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, onAuthenticated: (principal) => seen.push(principal) });
+      await registerInstallSignIn(f, { secret: SECRET, mode: 'accounts', store, onAuthenticated: (principal) => { seen.push(principal); } });
       expect((await signIn(f, 'recipient@example.com', 'made-up-password')).statusCode).toBe(200);
       expect(seen).toContainEqual({ ownerId: 'acct-example', via: 'password' });
       expect(seen.some((p: any) => p.email)).toBe(false);
@@ -101,9 +143,11 @@ describe('first run', () => {
     const { f, store } = await app();
     // Both pass the "no accounts yet" check before either has finished hashing its password.
     const [a, b] = await Promise.all([bootstrap(f, 'first-person', 'made-up-pass-1'), bootstrap(f, 'second-person', 'made-up-pass-2')]);
-    expect([a.statusCode, b.statusCode].sort()).toEqual([201, 403]);
-    const loser = a.statusCode === 403 ? a : b;
-    expect(loser.json().error).toBe('This installation already has accounts — sign in instead.');
+    const loser = a.statusCode === 201 ? b : a;
+    expect([a.statusCode, b.statusCode]).toContain(201);
+    // An overlapping writer is refused during the drain. A later try sees the committed owner.
+    expect([403, 503]).toContain(loser.statusCode);
+    expect((await bootstrap(f, 'second-person', 'made-up-pass-2')).json().error).toBe('This installation already has accounts — sign in instead.');
     expect(loser.cookies.find((c: { name: string }) => c.name === 'hatchabot_session')).toBeUndefined();
     const owners = store.listLocalAccounts().filter((x) => x.hostOwner);
     expect(owners).toHaveLength(1);
@@ -479,7 +523,7 @@ describe('removing an account revokes it everywhere', () => {
       store.addProblemReport({ id: `draft-${id}`, ownerId: id, by: 'person', title: 'Made-up report', body: 'Made up for a test.', createdAt: '2026-12-01T08:00:00.000Z' });
       store.setOwnerPref(id, 'ownBotsOnly', '1');
       store.dismissRecommendation(id, 'right-size:meals', 'made-up-fingerprint', '2026-12-01T08:00:00.000Z');
-      store.putMgmtProposal({ id: `card-${id}`, ownerId: id, status: 'pending', createdAtMs: Date.now(), expiresAtMs: Date.now() + 3_600_000 });
+      store.mgmtCards.putMgmtProposal({ id: `card-${id}`, ownerId: id, status: 'pending', createdAtMs: Date.now(), expiresAtMs: Date.now() + 3_600_000 });
     }
 
     expect((await f.inject({ method: 'DELETE', url: `/v1/local-accounts/${partner.id}`, headers: { cookie } })).statusCode).toBe(200);
@@ -818,6 +862,7 @@ describe('the 30th audit: containers on loopback', () => {
     const res = await bootstrap(f);
     expect(res.statusCode).toBe(403);
     expect(res.json().error).toMatch(/setup code/);
+    expect(res.json().error).toMatch(/(systemctl --user stop hatchabot|launchctl unload).*accounts create USERNAME --host-owner.*(systemctl --user start hatchabot|launchctl load)/);
     const { setupCode } = await import('../src/api/signIn/accountsAuth.js');
     const ok = await f.inject({ method: 'POST', url: '/v1/local-accounts/bootstrap', payload: { username: 'robin', password: 'correct-horse', setupCode: setupCode() } });
     expect(ok.statusCode).toBe(201);
@@ -918,6 +963,46 @@ describe('a loopback peer before Docker answers (HB-1720)', () => {
     expect(await none.read()).toBe(true);
     expect(none.remote()).toBe(false);
     expect(d.asks).toBe(0);
+  });
+
+  it('HATCHABOT_DOCKER_ROOTLESS=1 answers alone with HATCHABOT_CONTAINERS_ON_LOOPBACK unset or 1: remote, written, nothing asked (HB-1725)', async () => {
+    for (const env of [{ HATCHABOT_DOCKER_ROOTLESS: '1' }, { HATCHABOT_DOCKER_ROOTLESS: 'true', HATCHABOT_CONTAINERS_ON_LOOPBACK: '' },
+      { HATCHABOT_DOCKER_ROOTLESS: '1', HATCHABOT_CONTAINERS_ON_LOOPBACK: '1' }] as NodeJS.ProcessEnv[]) {
+      const d = docker({ rootless: false, desktop: false }); // down: a read would say nothing
+      const logged: unknown[] = [];
+      const trust = loopbackTrust(env, d.ask, (m) => logged.push(m));
+      expect(await trust.read(), JSON.stringify(env)).toBe(true);
+      expect(trust.known()).toBe(true);
+      expect(trust.remote()).toBe(true);
+      // Where the ops door reads it too: a bare loopback peer is nobody there (loopbackDoorman).
+      expect(env.HATCHABOT_CONTAINERS_ON_LOOPBACK).toBe('1');
+      expect(d.asks).toBe(0);
+      const refused = await bootstrap(await signInOn(trust));
+      expect(refused.statusCode).toBe(403);
+      expect(refused.json().error).toMatch(/setup code/);
+    }
+  });
+
+  it.each(['0', 'false', 'no'])('HATCHABOT_DOCKER_ROOTLESS=1 with HATCHABOT_CONTAINERS_ON_LOOPBACK=%s still asks Docker, and loopback stays remote before Docker answers and after it says Desktop (HB-1725, review 1)', async (set) => {
+    // Rootless writes nothing under this setting: only Docker Desktop's answer makes loopback remote.
+    const d = docker({ rootless: true, desktop: true });
+    const env: NodeJS.ProcessEnv = { HATCHABOT_DOCKER_ROOTLESS: '1', HATCHABOT_CONTAINERS_ON_LOOPBACK: set };
+    const trust = loopbackTrust(env, d.ask, () => {});
+    const f = await signInOn(trust);
+    const first = await trust.read();
+    expect(trust.remote()).toBe(true);
+    expect((await bootstrap(f)).json().error).toMatch(/setup code/);
+    expect(first).toBe(false);
+    expect(trust.known()).toBe(false);
+    expect(trust.settled()).toBe(false); // a start with sign-in off waits for it
+    d.up = true;
+    expect(await trust.read()).toBe(true);
+    expect(env).toEqual({ HATCHABOT_DOCKER_ROOTLESS: '1', HATCHABOT_CONTAINERS_ON_LOOPBACK: set, HATCHABOT_DOCKER_DESKTOP: '1' });
+    expect(trust.remote()).toBe(true);
+    const refused = await bootstrap(f);
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json().error).toMatch(/setup code/);
+    expect(d.asks).toBe(2);
   });
 
   it('waits for nothing when a setting already makes loopback remote, which nothing Docker says can change', async () => {

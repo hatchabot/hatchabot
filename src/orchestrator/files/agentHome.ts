@@ -36,7 +36,7 @@ export interface AgentHome {
   /**
    * Write one file into a folder of the agent's home, in its files turn and
    * under the busy flag. The route checked the name, where it goes, the body
-   * and `busyNow`.
+   * and `refuseAgentWork`.
    */
   upload(agent: Agent, rel: string, name: string, body: Buffer, opts: { overwrite: boolean; owned: (id: string) => Agent | undefined }):
     Promise<{ ok: true; body: { ok: true; path: string; name: string; size: number } } | FileRefusal>;

@@ -2,11 +2,12 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: handOverBot */
+/* offers: handOverBot, openCreateDialog */
 
 // ---- agent creation ---------------------------------------------------------
 
-$('fabBtn').onclick = () => {
+$('fabBtn').onclick = () => openCreateDialog();
+function openCreateDialog(plannedName) {
   $('createErr').textContent = '';
   // Show usage against the per-account cap up front, so hitting it isn't a
   // surprise 429. Archived agents don't count (server-side rule).
@@ -35,14 +36,13 @@ $('fabBtn').onclick = () => {
   // agents). Decided afresh on every open, so one agent's choice is not the next one's.
   $('agentTelegram').checked = false;
   $('agentUsePool').checked = true;
-  $('agentPoolCount').textContent = poolAvail > 0 ? `(${poolAvail} ready${myAccount.prefs?.ownBotsOnly ? ', yours only' : ''})` : '';
   agentTelegramChanged();
   // An app from a repo reads this machine's folders and git login: its owner only.
   $('createFromRepo').hidden = !myAccount?.hostOwner;
   $('createDlg').showModal();
-  if (pendingTodoName) { $('agentName').value = pendingTodoName; pendingTodoName = null; }
+  if (plannedName) $('agentName').value = plannedName;
   $('agentName').focus();
-};
+}
 
 /**
  * The New agent form's Telegram tick. Ticked: the pool choice, when the pool
@@ -51,6 +51,7 @@ $('fabBtn').onclick = () => {
  * (2026-09-23).
  */
 function agentTelegramChanged() {
+  $('agentPoolCount').textContent = poolAvail > 0 ? `(${poolAvail} ready${myAccount.prefs?.ownBotsOnly ? ', yours only' : ''})` : '';
   const on = $('agentTelegram').checked;
   $('agentPoolRow').style.display = on && poolAvail > 0 ? 'flex' : 'none';
   $('agentPoolEmptyNote').hidden = !on || poolAvail > 0;
@@ -404,7 +405,7 @@ function noAnswer(e) {
 // telegramManual.ts VERIFY_DEADLINE_MS), and a margin for the post's way
 // there. The CLI's HANDOVER_POST_BOUND_MS is the same.
 const HANDOVER_POST_BOUND_MS = 20000;
-async function handOverBot(id, body, say) {
+async function handOverBot(id, body, say, signal) {
   let resent = false;
   // When the last post was sent: its bound is counted from then.
   let sentAt = 0;
@@ -419,7 +420,7 @@ async function handOverBot(id, body, say) {
   // one still being checked with Telegram could take the bot after the read,
   // and the agent was removed with the token it held (HB-1427).
   const takenOrNot = async (e, again = false) => {
-    const read = () => api(`/v1/agents/${id}`).catch((r) => {
+    const read = () => api(`/v1/agents/${id}`, { signal }).catch((r) => {
       if (r.status === 404) throw Object.assign(new Error(`The agent is gone (${r.message}): it was removed while its bot was being handed over.`), { agentGone: r.message });
       const refused = `sent again after no answer, it was refused: ${e.message}`;
       // For an adopt's words (doAdopt), and for the paste-a-token box's, which name no agent.
@@ -432,7 +433,8 @@ async function handOverBot(id, body, say) {
     const left = sentAt + HANDOVER_POST_BOUND_MS - Date.now();
     if (open(a) && left > 0) {
       say(`Waiting ${Math.ceil(left / 1000)} s for the server to finish with the bot hand-over…`);
-      await sleep(left);
+      await sleep(left, signal);
+      signal?.throwIfAborted();
       a = await read();
     }
     if (open(a)) throw e;
@@ -443,9 +445,11 @@ async function handOverBot(id, body, say) {
   // is never taken unchecked (HB-1417). The CLI's HANDOVER_TELEGRAM_* are the same.
   const firstAt = Date.now();
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     sentAt = Date.now();
-    try { return await api(`/v1/agents/${id}/channel-token`, { method: 'POST', body }); }
+    try { return await api(`/v1/agents/${id}/channel-token`, { method: 'POST', body, signal }); }
     catch (e) {
+      signal?.throwIfAborted();
       const telegram = e.status === 503;
       const wait = [2000, 4000, 8000][attempt] ?? (telegram && Date.now() - firstAt + 15000 <= 60000 ? 15000 : null);
       // Sent again after no answer, and refused for the agent's state ("A bot
@@ -458,7 +462,7 @@ async function handOverBot(id, body, say) {
       if (wait === null && noAnswer(e)) return takenOrNot(e);
       if (wait === null || !noAnswer(e)) throw e;
       say(telegram ? `Telegram isn't answering, still trying (again in ${wait / 1000} s)…` : `${e.message} Trying again in ${wait / 1000} s…`);
-      await sleep(wait);
+      await sleep(wait, signal);
       resent = true;
     }
   }
@@ -709,3 +713,12 @@ async function runAdopt() {
     }
   });
 }
+
+registerPageHooks('create', {
+  poolChanged() { if ($('createDlg').open) agentTelegramChanged(); },
+});
+
+registerActions({
+  adoptInspect, adoptWebChanged, agentTelegramChanged, bringInSelected, createAgent, onHostPicked,
+  openAdoptDlg, runAdopt, updateSelCount,
+});

@@ -2,15 +2,17 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: loadEmbedder, loadEmbedFleet, loadHosts, loadRebuildPolicy, loadRebuildSection, rebuildPolicyNow,
-   saveMachineDefault */
+/* offers: loadEmbedder, loadEmbedFleet, loadHosts, loadRebuildPolicy, loadRebuildSection, rebuildPolicyNow */
 
 // ---- hosts (Cluster mode) ---------------------------------------------------
 
 /** Settings → Hosts: the defaults an owner tunes, written to .env by the app and applied at once. */
-async function loadMachineDefaults() {
+async function loadMachineDefaults(request) {
   const box = $('machineDefaults'); if (!box) return;
-  let r; try { r = await api('/v1/machine-defaults'); } catch { box.hidden = true; return; } // not this machine's owner
+  let r;
+  try { r = await api('/v1/machine-defaults', { requestSession: request }); }
+  catch { if (request.ok()) box.hidden = true; return; }
+  if (!request.ok()) return;
   box.hidden = false;
   box.innerHTML = html`<div><b>⚙️ Defaults for this machine</b></div>
     <div class="sub" style="margin:2px 0 8px">What every agent here gets unless it says otherwise. Saved to this machine's <code>.env</code>, so they survive a restart; each applies as it says, without a rebuild.</div>${
@@ -30,12 +32,20 @@ async function saveMachineDefault(key, input) {
     toast(`Saved${r.applied ? ` — applied to ${r.applied} ${key === 'engineMemory' ? 'service' : `agent${r.applied === 1 ? '' : 's'}`}` : ''}.${gone}${later}`, gone ? 8000 : undefined);
   } catch (e) { toast(e.message, 6000); }
 }
+registerPageHooks('host rows', {
+  accountLeaving() {
+    $('hostList').textContent = 'Loading hosts…';
+    $('machineDefaults').hidden = true;
+    $('machineDefaults').textContent = '';
+  },
+});
 async function loadHosts() {
-  void loadMachineDefaults();
-  const el = $('hostList');
+  const el = $('hostList'), request = pageRequest(latest('hostPane').ok);
+  void loadMachineDefaults(request);
   try {
-    hosts = await api('/v1/hosts');
-    el.innerHTML = html`${hosts.map(h => {
+    const rows = await readHosts();
+    if (!rows || rows !== hosts || !request.ok()) return;
+    el.innerHTML = html`${rows.map(h => {
       const local = h.kind === 'local';
       const where = local ? 'this machine · Claude Max or API key'
         : `${h.settings?.dockerHost || ''} · API key or Max setup-token`;
@@ -51,8 +61,8 @@ async function loadHosts() {
         <span style="display:flex;gap:6px">${check}${drain}${del}</span>
       </div>`;
     })}`;
-    for (const h of hosts) if (h.kind !== 'local') loadHostEmbedder(h.id);
-  } catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
+    for (const h of rows) if (h.kind !== 'local') loadHostEmbedder(h.id);
+  } catch (e) { if (request.ok()) el.innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 
 // A runner's own memory search service (2.147): its agents use it on their own machine.
@@ -330,3 +340,11 @@ async function setRebuildPolicy(policy) {
   } catch (e) { toast(e.message, 12000); }
   loadRebuildPolicy();
 }
+
+function saveMachineDefaultOf(key) { return saveMachineDefault(key, $('md-' + key)); }
+
+registerActions({
+  addHost, copyRunnerSetup, deleteHost, drainHost, embedderAction, embedMoveAll, installImage, pingHost,
+  saveMachineDefault, saveMachineDefaultOf, setEmbedDefault, setRebuildAtOnce, setRebuildMaxAge,
+  setRebuildPolicy, showRunnerSetup,
+});

@@ -1,3 +1,4 @@
+import { buildRelease } from '../src/openclaw/releaseLabel.mjs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -22,7 +23,7 @@ const hex = (b: Buffer | string) => createHash('sha256').update(b).digest('hex')
 const VERSION = '9.8.7';
 const DOCKERFILE = join(__dirname, '..', 'docker', 'Dockerfile.runtime');
 /** The OpenClaw the real Dockerfile builds by default: a release image's, and the manifest's image.openclaw. */
-const DOCKER_OPENCLAW = /^ARG OPENCLAW_VERSION=(\S+)$/m.exec(readFileSync(DOCKERFILE, 'utf8'))![1]!;
+const DOCKER_OPENCLAW = buildRelease(/^ARG OPENCLAW_VERSION=(\S+)$/m.exec(readFileSync(DOCKERFILE, 'utf8'))![1])!;
 const COMMIT = 'c'.repeat(40);
 const IMAGE = {
   index: `sha256:${'1'.repeat(64)}`,
@@ -115,14 +116,15 @@ describe('release-manifest.mjs', () => {
 
   it('image.openclaw comes from the Dockerfile ARG at the released commit: a different one is refused', () => {
     expect(openclawFromDockerfile(readFileSync(DOCKERFILE, 'utf8'))).toBe(DOCKER_OPENCLAW);
-    expect(openclawFromDockerfile('FROM x\nARG OPENCLAW_VERSION=2026.1.2\n')).toBe('2026.1.2');
+    expect(openclawFromDockerfile('FROM x\nARG OPENCLAW_VERSION=v2026.1.2\n')).toBe('2026.1.2');
     expect(() => openclawFromDockerfile('FROM x\n')).toThrow(/no ARG OPENCLAW_VERSION/);
     const dir = bundles();
     const assets = collectAssets(dir, VERSION);
-    const m = buildManifest({ version: VERSION, commit: COMMIT, assets, image: IMAGE, repository: REPOSITORY, dockerfileOpenclaw: DOCKER_OPENCLAW });
+    const prefixed = openclawFromDockerfile('ARG OPENCLAW_VERSION=v' + DOCKER_OPENCLAW);
+    const m = buildManifest({ version: VERSION, commit: COMMIT, assets, image: IMAGE, repository: REPOSITORY, dockerfileOpenclaw: prefixed });
     expect(m.image.openclaw).toBe(DOCKER_OPENCLAW);
     expect(m.inputs.openclaw).toBe(DOCKER_OPENCLAW);
-    expect(() => buildManifest({ version: VERSION, commit: COMMIT, assets, image: { ...IMAGE, openclaw: '2026.1.2' }, repository: REPOSITORY, dockerfileOpenclaw: DOCKER_OPENCLAW }))
+    expect(() => buildManifest({ version: VERSION, commit: COMMIT, assets, image: { ...IMAGE, openclaw: '2026.1.2' }, repository: REPOSITORY, dockerfileOpenclaw: prefixed }))
       .toThrow(`the image carries OpenClaw 2026.1.2, but the Dockerfile at the released commit says ${DOCKER_OPENCLAW}`);
   });
 

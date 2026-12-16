@@ -1,3 +1,4 @@
+import { releaseLabels } from './fixtures/openclawReleases.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -500,10 +501,17 @@ ${cut ? `head -c ${cut} | sh -c "$script"` : 'sh -c "$script"'}
 describe('moving onto a runner across the 2026.8 line', async () => {
   const { moveCrossesDown } = await import('../src/openclaw/configWriter.js');
   it('refuses only the way down (2026.7 cannot read a migrated volume); up is the normal path', () => {
+    for (const { label, olderThanMemoryPort } of releaseLabels) expect(moveCrossesDown('2026.8.0', label), label).toBe(olderThanMemoryPort);
     expect(moveCrossesDown('2026.9.8', '2026.7.1-2')).toBe(true);
     // Inverted before 2026-10-07: this refused, and the line above passed.
     expect(moveCrossesDown('2026.7.1-2', '2026.9.8')).toBe(false);
     expect(moveCrossesDown('2026.9.6', '2026.9.8')).toBe(false);
     expect(moveCrossesDown(undefined, '2026.7.1')).toBe(false);
+    expect(moveCrossesDown('2026.9.8', 'v2026.7.1')).toBe(true);
+    expect(moveCrossesDown(' v2026.9.8-2 ', 'v2026.7.1')).toBe(true);
+    expect(moveCrossesDown('2026.9.8', 'v2026.7.1+build.4')).toBe(true);
+    expect(moveCrossesDown('2026.9.8', 'v1.7.1')).toBe(true);
+    expect(moveCrossesDown('2026.9.8', 'v2026.7')).toBe(false);
+    expect(moveCrossesDown('2026.9.8', 'nightly')).toBe(false);
   });
 });

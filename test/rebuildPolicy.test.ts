@@ -390,6 +390,29 @@ describe('rebuilds (audit #092, #094, #095)', () => {
     expect(w.store.getAgent(id)?.state).toBe('RUNNING');
   });
 
+  it('a render refusal cannot restore a different container that took the predecessor name', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    w.store.insertAIProfile({ id: 'p2', ownerId: w.owner, name: 'No key yet', vendor: 'anthropic', kind: 'api_key', model: 'claude-sonnet-4-6', secretRef: 'ai/not-stored', createdAt: 'now' });
+    w.store.setAgentAIProfile(id, 'p2');
+    const read = w.secrets.get.bind(w.secrets);
+    let swapped = false;
+    vi.spyOn(w.secrets, 'get').mockImplementation(async key => {
+      if (!swapped && key === 'ai/not-stored' && w.store.getAgent(id)?.state === 'REBUILDING') {
+        swapped = true;
+        const other = await w.provider.provision(w.provider.lastSpec!);
+        await w.provider.start(other.runtimeRef);
+      }
+      return read(key);
+    });
+    const reply = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: as() });
+    expect(reply.statusCode).toBe(202);
+    await vi.waitFor(() => expect(w.store.listOperations([id])[0]?.status).toBe('failed'));
+    expect(swapped).toBe(true);
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'FAILED', rebuildOnStart: expect.any(String) });
+    expect(w.store.listOperations([id])[0]?.outcome).toMatch(/Try again rebuilds/);
+  });
+
   it('a source edited during a slow build: the model the container was seeded with is recorded, and the edit stays pending', async () => {
     const w = await world();
     const id = await seedRunningAgent(w);

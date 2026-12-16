@@ -330,7 +330,7 @@ describe('one cause, one item', () => {
     w.store.openTokenIncident(incident('stock', { id: 'ti_stock_retry', kind: 'channel-retry', key: 'telegram:123', text: 'Stuck: Telegram message retried 12 times since 08:19 — compacting a 446K conversation takes longer than the 5-minute limit' }));
     w.agent('budget', 'Budget Tracker');
     w.store.setTokenHealth('budget', health({ conv: { calls: 300, p50: 200_000, p90: 260_000, max: 320_000, over100k: 300 }, main: { budget: { ctx: 310_000, at: NOW - HOUR } } }), iso(NOW));
-    const card = (id: string, agentId: string, agentName: string, body: Record<string, unknown>, at = NOW - HOUR) => w.store.putMgmtProposal({
+    const card = (id: string, agentId: string, agentName: string, body: Record<string, unknown>, at = NOW - HOUR) => w.store.mgmtCards.putMgmtProposal({
       id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'compact_agent',
       resolved: { agentId, agentName, rest: { call: { method: 'POST', path: `/v1/agents/${agentId}/compact`, body }, card: '🗜 …' } },
       summary: `🗜 Compact "${agentName}"'s conversation`, createdAtMs: at, expiresAtMs: NOW + DAY, status: 'pending', source: 'agent',
@@ -364,7 +364,7 @@ describe('one cause, one item', () => {
     const w = world();
     w.agent('stock', 'Stock Watcher');
     w.store.setModelProfile('stock', steady(NOW), iso(NOW));
-    const card = (id: string, tool: string, resolved: Record<string, unknown>, extra: Partial<PendingConfirm> = {}) => w.store.putMgmtProposal({
+    const card = (id: string, tool: string, resolved: Record<string, unknown>, extra: Partial<PendingConfirm> = {}) => w.store.mgmtCards.putMgmtProposal({
       id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool, resolved: { agentId: 'stock', agentName: 'Stock Watcher', ...resolved }, summary: `${tool} card\nsecond line`,
       createdAtMs: NOW - HOUR, expiresAtMs: NOW + DAY, status: 'pending', source: 'agent', ...extra,
     } as PendingConfirm);
@@ -389,7 +389,7 @@ describe('one cause, one item', () => {
     w.store.setTokenHealth('a1', health({ conv: { calls: 300, p50: 200_000, p90: 260_000, max: 300_000, over100k: 300 }, main: { a1: { ctx: 180_000, at: NOW - HOUR } } }), iso(NOW));
     const raise = w.list().items.find((x) => x.id === 'budget:a1')!.action!;
     expect(w.list().items.find((x) => x.id === 'conversation:a1')!.action).toMatchObject({ kind: 'context-cap', body: { tokens: 150_000 } });
-    const card = (id: string, tool: string, path: string, body: Record<string, unknown>) => w.store.putMgmtProposal({
+    const card = (id: string, tool: string, path: string, body: Record<string, unknown>) => w.store.mgmtCards.putMgmtProposal({
       id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool, resolved: { agentId: 'a1', agentName: 'Garden Notes', rest: { call: { method: 'PUT', path, body }, card: '💵 …' } },
       summary: `💵 ${tool} card`, createdAtMs: NOW - HOUR, expiresAtMs: NOW + DAY, status: 'pending', source: 'agent',
     } as PendingConfirm);
@@ -414,7 +414,7 @@ describe('one cause, one item', () => {
     w.agent('piano', 'Piano Practice', { model: 'claude-haiku-4-5' });
     const change = recordChange(w.store, { agentId: 'piano', from: 'claude-sonnet-5', to: 'claude-haiku-4-5', by: 'owner', via: 'app', source: 'model' }, NOW - 8 * DAY)!;
     w.store.setModelChangeOutcome(change.id, 'worse', undefined, ['failed turns 0% → 13.3% of turns (4 on claude-haiku-4-5)'], iso(NOW - DAY));
-    w.store.putMgmtProposal({ id: 'g1', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'piano', agentName: 'Piano Practice', model: 'claude-sonnet-5', guardOf: change.id },
+    w.store.mgmtCards.putMgmtProposal({ id: 'g1', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'piano', agentName: 'Piano Practice', model: 'claude-sonnet-5', guardOf: change.id },
       summary: '↩ Switch "Piano Practice" back to claude-sonnet-5\n…\nBefore (claude-sonnet-5, 30 days): 120 turns\nAfter (claude-haiku-4-5, 7 days): 30 turns', createdAtMs: NOW - DAY, expiresAtMs: NOW + DAY, status: 'pending', source: 'guard' } as PendingConfirm);
     const it = w.list().items.find((x) => x.kind === 'switch-back')!;
     expect(it).toMatchObject({ id: `switch-back:${change.id}`, proposedBy: 'guard', title: 'Piano Practice does worse on claude-haiku-4-5', action: { kind: 'confirm-card', path: '/v1/proposals/g1/confirm', label: 'Switch back to claude-sonnet-5' } });
@@ -540,7 +540,7 @@ describe('the routes', () => {
   it('a cost card on an agent archived since stays in the home screen\'s cards list, as Recommended no longer has it (HB-1095)', async () => {
     const { f, store } = await app();
     const now = Date.now();
-    store.putMgmtProposal({
+    store.mgmtCards.putMgmtProposal({
       id: 'c_model', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'stock', agentName: 'Stock Watcher', model: 'claude-haiku-4-5' },
       summary: 'Switch Stock Watcher to claude-haiku-4-5', createdAtMs: now - HOUR, expiresAtMs: now + DAY, status: 'pending', source: 'agent',
     } as PendingConfirm);
@@ -563,7 +563,7 @@ describe('the routes', () => {
     expect(item.action.body.model).toBe('claude-haiku-4-5');
     expect((await f.inject({ method: 'POST', url: '/v1/recommendations/cheaper:stock/dismiss', headers: as(), payload: {} })).statusCode).toBe(200);
     // Later the Hatchabot agent files the same switch: it would merge into the item put off.
-    const put = (id: string, model: string) => store.putMgmtProposal({
+    const put = (id: string, model: string) => store.mgmtCards.putMgmtProposal({
       id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'stock', agentName: 'Stock Watcher', model },
       summary: `Switch Stock Watcher to ${model}`, createdAtMs: now, expiresAtMs: now + DAY, status: 'pending', source: 'agent',
     } as PendingConfirm);
@@ -579,8 +579,8 @@ describe('the routes', () => {
   describe('File it again on a cost or model card says where its card is, and that what it says is as of its first filing (review of HB-1053)', () => {
     /** A card confirmed an hour ago, whose change a restart then cut off. */
     const cutOff = (store: Store, id: string, fields: Partial<PendingConfirm>, at = Date.now() - HOUR) => {
-      store.putMgmtProposal({ id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, createdAtMs: at, expiresAtMs: at + DAY, status: 'pending', source: 'agent', ...fields } as PendingConfirm);
-      store.resolveMgmtProposal(id, 'confirmed', at);
+      store.mgmtCards.putMgmtProposal({ id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, createdAtMs: at, expiresAtMs: at + DAY, status: 'pending', source: 'agent', ...fields } as PendingConfirm);
+      store.mgmtCards.resolveMgmtProposal(id, 'confirmed', at);
       markInterruptedConfirms(store);
       return at;
     };
@@ -633,7 +633,7 @@ describe('the routes', () => {
       const { confirmId } = (await again(f, 'c_guard_cut')).json() as { confirmId: string };
       expect(store.getModelChange(change.id)!.guardProposalId).toBe(confirmId);
       // Only that change's, and only from that card.
-      expect(store.moveModelChangeGuard(change.id, 'c_guard_cut', 'c_other')).toBe(false);
+      expect(store.modelLedger.moveModelChangeGuard(change.id, 'c_guard_cut', 'c_other')).toBe(false);
     });
 
     it('a card Recommended does not show (the agent archived since) is under Alerts, as the cards list shows it; one filed again twice keeps its first filing\'s time', async () => {
@@ -644,7 +644,7 @@ describe('the routes', () => {
       expect(r.where).toBe('alerts');
       expect((await again(f, 'c_model_cut')).json().error).toBe('It was filed again already: its card is under Alerts.');
       // That card confirmed, and cut off by a restart too: filed again, it is still as of the first filing.
-      store.resolveMgmtProposal(r.confirmId, 'confirmed', Date.now());
+      store.mgmtCards.resolveMgmtProposal(r.confirmId, 'confirmed', Date.now());
       markInterruptedConfirms(store);
       const third = (await again(f, r.confirmId)).json() as { confirmId: string };
       expect(store.getMgmtProposal<PendingConfirm>(third.confirmId)!.firstFiledAtMs).toBe(at);
@@ -654,7 +654,7 @@ describe('the routes', () => {
   it('the cards list never fails or writes for Recommended: a build that throws shows every card, and the poll prunes nothing (HB-1269 review)', async () => {
     const { f, store } = await app();
     const now = Date.now();
-    const put = (id: string, tool: string, resolved: Record<string, unknown>) => store.putMgmtProposal({
+    const put = (id: string, tool: string, resolved: Record<string, unknown>) => store.mgmtCards.putMgmtProposal({
       id, ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool, resolved,
       summary: `card ${id}`, createdAtMs: now, expiresAtMs: now + DAY, status: 'pending', source: 'agent',
     } as unknown as PendingConfirm);
@@ -684,7 +684,7 @@ describe('the routes', () => {
   it('a Recommended build that keeps failing is logged once a minute, and again at once for another reason, not at every poll (HB-1269 review)', async () => {
     const { f, store } = await app();
     const now = Date.now();
-    store.putMgmtProposal({
+    store.mgmtCards.putMgmtProposal({
       id: 'c_model', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'stock', agentName: 'Stock Watcher', model: 'claude-haiku-4-5' },
       summary: 'Switch Stock Watcher to claude-haiku-4-5', createdAtMs: now, expiresAtMs: now + DAY, status: 'pending', source: 'agent',
     } as PendingConfirm);
@@ -785,7 +785,7 @@ describe('the routes', () => {
     store.setAgentModel('stock', 'claude-haiku-4-5');
     const change = recordChange(store, { agentId: 'stock', from: 'claude-opus-4-8', to: 'claude-haiku-4-5', by: 'owner', via: 'app', source: 'model' }, now - 8 * DAY)!;
     store.setModelChangeOutcome(change.id, 'worse', undefined, ['failed turns up'], iso(now - DAY));
-    store.putMgmtProposal({ id: 'g1', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'stock', agentName: 'Stock Watcher', model: 'claude-opus-4-8', guardOf: change.id },
+    store.mgmtCards.putMgmtProposal({ id: 'g1', ownerId: OWNER, chatId: 0, fromUserId: 0, messageId: 0, tool: 'set_model', resolved: { agentId: 'stock', agentName: 'Stock Watcher', model: 'claude-opus-4-8', guardOf: change.id },
       summary: '↩ Switch "Stock Watcher" back to claude-opus-4-8', createdAtMs: now, expiresAtMs: now + DAY, status: 'pending', source: 'guard', risk: 'disruptive' } as PendingConfirm);
     const it = (await f.inject({ method: 'GET', url: '/v1/recommendations', headers: as() })).json().items.find((x: { kind: string }) => x.kind === 'switch-back');
     expect(it.action.path).toBe('/v1/proposals/g1/confirm');

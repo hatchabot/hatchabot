@@ -120,7 +120,7 @@ function clearStaleParts(dest: string): void {
 
 export class EmbedderService {
   readonly #o: EmbedderServiceOpts;
-  #busy: Promise<unknown> = Promise.resolve();
+  readonly #serviceTurns = keyedLock();
   constructor(opts: EmbedderServiceOpts) { this.#o = opts; }
 
   get hostId(): string | undefined { return this.#o.hostId; }
@@ -178,9 +178,7 @@ export class EmbedderService {
 
   /** One operation at a time: a health tick must not race a Stop. */
   #serial<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.#busy.then(fn, fn);
-    this.#busy = next.catch(() => {});
-    return next;
+    return this.#serviceTurns.run('service', fn);
   }
 
   async status(): Promise<EmbedderView> {

@@ -16,6 +16,7 @@ it.each(['retry', 'status'])('keeps the 409 advice through an inconclusive statu
   else api.mockResolvedValueOnce({ ...off, recovered: { rolledBack: true } });
   const src = readFileSync('web/app/signin.js', 'utf8');
   const panel = runInNewContext(src + '\nappConfig = { authMode: "accounts" }; loadConfig = async () => {}; ({ press: reachTurnOff, refresh: loadReach })', {
+    registerActions() {}, registerPageHooks() {},
     document: { addEventListener: vi.fn() }, $, api, askConfirm: async () => true, withBusy: (_btn: unknown, fn: () => unknown) => fn(), toast: vi.fn(),
     html: String.raw,
   }) as { press(button: unknown): Promise<void>; refresh(): Promise<void> };

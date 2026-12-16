@@ -49,6 +49,15 @@ switch to Google sign-in, configure identity mode and set
 `HATCHABOT_OWNER_EMAIL` first. The hand-over happens when that owner signs
 in with their verified Google address.
 
+Either hand-over ends personal CLI tokens issued under the shared password.
+The new owner sees the count on the home screen, including when an upgrade repairs leftover shared data. Sign in and
+make a replacement in **Settings → Security → Access tokens** for each client.
+Existing Telegram, Discord and Slack chats keep working. Open owner pairing windows close. Confirm a carried-over Telegram or Discord ID in **Settings → You** before it can receive reset links, or pair it again as yourself.
+Agent call tokens and peer move tokens keep their limited permissions.
+If the installation switched on an older release, the token list has no record
+of which tokens came from the shared owner. Revoke any you cannot account for
+in **Settings → Security → Access tokens**.
+
 Switching from identity mode to local accounts is unsupported. This applies
 to both Google sign-in and Identity Platform email/password. Hatchabot
 checks who owns the local machine, agents (including stopped and archived

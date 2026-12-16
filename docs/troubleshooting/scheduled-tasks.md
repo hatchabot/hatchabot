@@ -130,7 +130,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** Opus 5.5 refuses a Claude subscription through those versions. Choosing that model by hand is refused for this reason, but the budget's cheaper-model step and a source switch did not ask.
 - **Fix:** upgrade, then pick a model that answers (or a newer runtime image). The budget now takes the next cheapest model the runtime can use, or says there is nothing cheaper it can run. A source switch drops such a pin and uses the source's default; if that default cannot run either, the switch is refused with the reason (skipped, in a bulk switch).
 - **Fixed in:** `v2.173.0`
-- **Code:** `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeProblem`, `sourceSwitchRuntime`; `src/domain/modelOptions.ts` — `SUBSCRIPTION_MIN_OPENCLAW`
+- **Code:** `src/orchestrator/sources/aiSources.ts` — `switchAgentToSource`; `src/orchestrator/lifecycle/modelRuntime.ts` — `subscriptionRuntimeProblem`, `sourceSwitchRuntime`; `src/openclaw/modelCompatibility.ts` — `SUBSCRIPTION_MIN_OPENCLAW`
 
 ### An app still uses the old Telegram bot after the agent's bot changed; Update says "Already running the newest commit"
 - **Check:** the app's `hatchabot.json` has a field with `"from": "agent.telegramAccount"` (or `owner.telegram`, and you linked it after installing). Its `config.json` in the agent names the old value, and its messages through that account fail.
@@ -325,14 +325,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** completion checked the agent and task id, but did not compare the visible draft with the one submitted.
 - **Fix:** use a build with this fix. Only the submitted draft is cleared. Later typing stays, and the next Save compares it with the successfully submitted values.
 - **Fixed in:** `v2.185.1` (HB-0704).
-- **Code:** `web/app/panels.js` — `cronFormDraft`, `addCronJob`, `cronEditFilled`
+- **Code:** `web/app/panels.js` — `addCronJob`. The draft and baseline belong to `web/app/sheetstate.js` — `AgentSheetSession`
 
 ### An old schedule response replaces a newer list or changes another agent's trigger checkbox
 - **Check:** reload or reopen Schedule while a prior read waits, or change agents while saving the event-trigger permission. The older response replaces the latest list or reverses the new panel's checkbox after failing.
 - **Cause:** schedule reads and trigger error cleanup did not distinguish successive requests or successive openings of the same agent.
-- **Fix:** use a build with this fix. Request generations discard obsolete reads and limit checkbox rollback to the still-current write and opening.
+- **Fix:** use a build with this fix. Each opening accepts only its current list read or trigger change.
 - **Fixed in:** `v2.185.1` (HB-0705).
-- **Code:** `web/app/panels.js` — `prepareCrons`, `loadCrons`, `saveCronTriggers`; `web/app/core.js` — `latest`
+- **Code:** `web/app/panels.js` — `prepareCrons`, `loadCrons`, `saveCronTriggers`; `web/app/sheetstate.js` — `AgentSheetSession`
 
 ### An adopted agent has none of its scheduled tasks
 - **Symptom:** an adopted agent has no tasks, or an alert says the scheduled tasks of the OpenClaw agent adopted into it "could not be read".
@@ -405,3 +405,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** to bring the task as the old install has it now, delete the copy in the agent's Tasks page and adopt the folder again: a task whose copy is gone is brought over afresh, and counted from then. Editing the copy to match does not clear the message: what is compared is the old install's task now and as it was when carried, which stays as it was while the copy is there. A task carried before v2.193.0 is never counted as changed (its record holds nothing to compare with): delete its copy and adopt again once, and later edits are counted.
 - **Fixed in:** `v2.193.0` (said; the copy is kept, as before)
 - **Code:** `src/orchestrator/transfer/cronImport.ts` — `migrateCrons`, `sourceTaskFingerprint`; `src/store/store.ts` — `recordCarriedTask`, `carriedTasks`; `web/app/create.js` — `adoptTasksChanged`
+
+### A scheduled task confirmation finished after its agent’s sheet changed
+
+- **Check:** a Run or Delete question was open while the sheet closed or changed agents. Check Schedule on both agents for the task and its last run.
+- **Cause:** the confirmation handler looked up the agent after receiving the answer. A change of sheet could send the request to the newly selected agent.
+- **Fix:** reopen Schedule for the intended agent and check the task before trying again. In the fixed build, leaving Schedule cancels its pending confirmation, and a late reply to a save cannot start another list read. A request already sent may still finish on the original agent. Run, Delete and file replacement now share one question at a time. Tapping outside a task question cancels it. Removing Schedule cancels both its active and waiting questions.
+- **Fixed in:** — pending release (HB-1671).
+- **Code:** `web/app/panels.js` — `runCron`, `deleteCron`, `addCronJob`. `web/app/sheetstate.js` — `AgentSheetSession`.
+
+### A task’s Telegram notification checkbox changes back after Refresh
+
+- **Check:** change the checkbox, then refresh Schedule before the change finishes. The replacement checkbox may accept another click while the save is pending, or revert when an earlier list request finishes after the save.
+- **Cause:** the save disabled the checkbox in the original list row. Refresh drew a new row without the pending state and could apply a snapshot taken before the save.
+- **Fix:** refresh to read the saved choice. The fixed build keeps the replacement checkbox disabled until the save finishes and preserves the confirmed choice when an earlier Refresh finishes.
+- **Fixed in:** — pending release (HB-1671).
+- **Code:** `web/app/panels.js` — `cronNoteBox`, `setCronNote`, `loadCrons`.

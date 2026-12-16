@@ -1,6 +1,9 @@
+import { constants as zlib, inflateRaw } from 'node:zlib';
+import { promisify } from 'node:util';
 import type { Duplex } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import { CONSOLE_SCOPES_HEADER, CONSOLE_USER_HEADER, GUEST_SCOPES } from '../../openclaw/consoleIdentity.js';
+import { redactConsoleJsonText } from '../../domain/consoleIdentityShape.js';
 import { withoutTrailingSlashes } from '../../domain/trailingSlashes.js';
 import { controlUiScriptInsertionPoint } from './controlUiHtml.js';
 import { underWay } from '../../util/queues.js';
@@ -21,7 +24,7 @@ import { underWay } from '../../util/queues.js';
  * refusal before they reach the gateway), an allowlist of HTTP paths, and the
  * hello, presence and health frames scrubbed of other people.
  *
- * The owner's connection is not parsed at all: identity headers, then bytes.
+ * Owner text messages retain the full roster and administrative replies, with console identities masked.
  *
  * A guest's WebSocket frames are read and written here by hand (FrameReader,
  * MessageAssembler, encodeFrame), not by a library, on purpose (HB-0645). With
@@ -342,12 +345,20 @@ const sameIdentity = (a: unknown, identity: string): boolean => typeof a === 'st
 
 /** Keep the gateway's own presence and this guest's; drop everyone else's. */
 function scrubPresence(list: unknown, identity: string): unknown {
-  if (!Array.isArray(list)) return list;
-  return list.filter((e) => {
-    if (!e || typeof e !== 'object') return false;
-    const p = e as { mode?: unknown; reason?: unknown; user?: { email?: unknown } };
-    if (p.mode === 'gateway') return true;
-    return sameIdentity(p.user?.email, identity);
+  if (!Array.isArray(list)) return [];
+  return list.flatMap(row => {
+    if (!row || typeof row !== 'object') return [];
+    if (row.mode !== 'gateway' && !sameIdentity(row.user?.email, identity)) return [];
+    const display: Record<string, unknown> = {};
+    for (const field of ['mode', 'host', 'reason']) {
+      if (typeof row[field] === 'string') display[field] = row[field];
+    }
+    if (typeof row.ts === 'number') display.ts = row.ts;
+    if (sameIdentity(row.user?.email, identity)) {
+      if (typeof row.instanceId === 'string') display.instanceId = row.instanceId;
+      if (typeof row.user.name === 'string') display.user = { id: 'self', name: row.user.name };
+    }
+    return [display];
   });
 }
 
@@ -540,8 +551,8 @@ export function scrubForGuest(msg: unknown, identity: string, pending: GuestRepl
     if (f.event === 'presence') {
       const p = f.payload;
       if (Array.isArray(p)) return { ...f, payload: scrubPresence(p, identity) };
-      if (p && typeof p === 'object' && 'presence' in p) return { ...f, payload: { ...p, presence: scrubPresence(p.presence, identity) } };
-      return undefined;
+      if (p && typeof p === 'object' && 'presence' in p) return { ...f, payload: { presence: scrubPresence(p.presence, identity) } };
+      return { ...f, payload: { presence: [] } };
     }
     if (f.event === 'health') return { ...f, payload: scrubHealth(f.payload) };
   }
@@ -583,6 +594,30 @@ export class WsFrame {
 
 /** A frame's header, read once: its payload's length, and where in the frame it starts. */
 type FrameHead = { fin: boolean; rsv: number; opcode: number; masked: boolean; length: number; at: number };
+
+function readFrameHead(b: Buffer, maxPayload: number): FrameHead | undefined {
+  if (b.length < 2) return undefined;
+  let length = b[1]! & 0x7f;
+  let at = 2;
+  if (length === 126) {
+    if (b.length < 4) return undefined;
+    length = b.readUInt16BE(2); at = 4;
+  } else if (length === 127) {
+    if (b.length < 10) return undefined;
+    const big = b.readBigUInt64BE(2);
+    if (big > BigInt(maxPayload)) throw new Error('frame too large');
+    length = Number(big); at = 10;
+  }
+  if (length > maxPayload) throw new Error('frame too large');
+  const masked = (b[1]! & 0x80) !== 0;
+  if (masked) at += 4;
+  if (b.length < at) return undefined;
+  const fin = (b[0]! & 0x80) !== 0, opcode = b[0]! & 0x0f;
+  // A control frame is whole and small (RFC 6455 5.5): one that is not is refused before its payload is held.
+  if (opcode >= 0x8 && length > 125) throw new ProtocolFault('a control frame over 125 bytes');
+  if (opcode >= 0x8 && !fin) throw new ProtocolFault('a control frame in fragments');
+  return { fin, rsv: (b[0]! >> 4) & 0x07, opcode, masked, length, at };
+}
 
 /** What each chunk held costs beyond its bytes (FrameReader.held): many tiny ones count as more. */
 const CHUNK_COST = 64;
@@ -634,26 +669,7 @@ export class FrameReader {
   #header(): FrameHead | undefined {
     if (this.#size < 2) return undefined;
     const b = this.#front(Math.min(this.#size, 14));
-    let length = b[1]! & 0x7f;
-    let at = 2;
-    if (length === 126) {
-      if (b.length < 4) return undefined;
-      length = b.readUInt16BE(2); at = 4;
-    } else if (length === 127) {
-      if (b.length < 10) return undefined;
-      const big = b.readBigUInt64BE(2);
-      if (big > BigInt(this.maxPayload)) throw new Error('frame too large');
-      length = Number(big); at = 10;
-    }
-    if (length > this.maxPayload) throw new Error('frame too large');
-    const masked = (b[1]! & 0x80) !== 0;
-    if (masked) at += 4;
-    if (b.length < at) return undefined;
-    const fin = (b[0]! & 0x80) !== 0, opcode = b[0]! & 0x0f;
-    // A control frame is whole and small (RFC 6455 5.5): one that is not is refused before its payload is held.
-    if (opcode >= 0x8 && length > 125) throw new ProtocolFault('a control frame over 125 bytes');
-    if (opcode >= 0x8 && !fin) throw new ProtocolFault('a control frame in fragments');
-    return { fin, rsv: (b[0]! >> 4) & 0x07, opcode, masked, length, at };
+    return readFrameHead(b, this.maxPayload);
   }
   /**
    * The first `n` bytes held, copied into a buffer of their own. The chunks
@@ -718,6 +734,143 @@ const closeFrame = (code: number, reason: string, mask: boolean): Buffer => {
   r.copy(p, 2);
   return encodeFrame(0x8, p, mask);
 };
+
+function gatewayCloseCode(payload: Buffer): number | undefined {
+  if (payload.length < 2) return undefined;
+  const code = payload.readUInt16BE(0);
+  if ((code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)) return code;
+}
+
+function browserGatewayClose(payload: Buffer): Buffer {
+  if (!payload.length) return encodeFrame(8, NOTHING, false);
+  const code = gatewayCloseCode(payload);
+  return closeFrame(code ?? 1000, 'Gateway closed the connection', false);
+}
+
+/** Read one field across socket chunks. The unused suffix stays in its original buffer. */
+class GatewayBytes {
+  private chunk: Buffer = NOTHING;
+  constructor(private readonly source: AsyncIterator<Buffer>) {}
+
+  async available(): Promise<boolean> {
+    while (!this.chunk.length) {
+      const next = await this.source.next();
+      if (next.done) return false;
+      this.chunk = next.value;
+    }
+    return true;
+  }
+
+  async part(n: number): Promise<Buffer> {
+    if (!await this.available()) throw new Error('incomplete gateway frame');
+    const bytes = this.chunk.subarray(0, n);
+    this.chunk = this.chunk.subarray(bytes.length);
+    return bytes;
+  }
+
+  async exact(n: number): Promise<Buffer> {
+    if (!n) return NOTHING;
+    const first = await this.part(n);
+    if (first.length === n) return first;
+    // Allocate in blocks as the bytes arrive. A header advertising a large
+    // message followed by one byte must not reserve the whole message.
+    const parts = [first];
+    let remaining = n - first.length;
+    while (remaining) {
+      const block = Buffer.allocUnsafe(Math.min(remaining, 64 * 1024));
+      let offset = 0;
+      while (offset < block.length) offset += (await this.part(block.length - offset)).copy(block, offset);
+      parts.push(block);
+      remaining -= block.length;
+    }
+    return Buffer.concat(parts, n);
+  }
+}
+
+const inflateMessage = promisify(inflateRaw);
+const DEFLATE_TAIL = Buffer.from([0, 0, 255, 255]);
+const OWNER_MESSAGE_LIMIT = 100 * 1024 * 1024;
+
+/** The owner can write RPC results back verbatim (notably config.get → config.set).
+ * Only hello snapshots and event notifications are display copies. */
+function ownerDisplayMessage(data: Buffer): Buffer {
+  const text = data.toString('utf8');
+  const masked = redactConsoleJsonText(text);
+  if (masked === text) return data;
+  let message;
+  try { message = JSON.parse(text); } catch { return data; }
+  if (message?.type === 'event' || (message?.type === 'res' && message.ok === true && message.payload?.type === 'hello-ok')) {
+    return Buffer.from(masked);
+  }
+  return data;
+}
+
+/** Owners keep administrative replies and the full roster. Decode permessage-deflate
+ * on the gateway side and publish uncompressed messages, allowed by the same
+ * negotiation. Its input dictionary belongs to this connection and contains
+ * the original bytes, including any compressed binary messages. */
+export async function* ownerGatewayFrames(source: AsyncIterable<Buffer>, extension?: string) {
+  const iterator = source[Symbol.asyncIterator]();
+  const bytes = new GatewayBytes(iterator);
+  const messages = new MessageAssembler(OWNER_MESSAGE_LIMIT);
+  const deflate = extension?.split(';').map(p => p.trim().toLowerCase());
+  let compressed = false;
+  let dictionary: Buffer = NOTHING;
+  try {
+    while (await bytes.available()) {
+      const prefix = await bytes.exact(2);
+      if (prefix[1]! & 0x80) throw new ProtocolFault('a masked gateway frame');
+      const lengthCode = prefix[1]! & 0x7f;
+      const header = lengthCode < 126 ? prefix : Buffer.concat([prefix, await bytes.exact(lengthCode === 126 ? 2 : 8)]);
+      const head = readFrameHead(header, Number.MAX_SAFE_INTEGER)!;
+      const { fin, rsv, opcode, length } = head;
+      if (rsv && !(rsv === 4 && (opcode === 1 || opcode === 2) && deflate?.[0] === 'permessage-deflate')) {
+        throw new ProtocolFault('unexpected gateway extension bits');
+      }
+      if (opcode >= 8) {
+        const payload = await bytes.exact(length);
+        if (opcode === 8) {
+          yield browserGatewayClose(payload);
+          // Keep the socket alive for the browser's acknowledgement until the gateway ends it.
+          while (!(await iterator.next()).done) { /* discard bytes after Close */ }
+          return;
+        }
+        yield encodeFrame(opcode, payload, false);
+        continue;
+      }
+      if (opcode === 2 && fin && !rsv && !messages.begun) {
+        yield header;
+        let left = length;
+        while (left) {
+          const part = await bytes.part(left);
+          left -= part.length;
+          yield part;
+        }
+        continue;
+      }
+      if (opcode !== 0) compressed = rsv === 4;
+      if (messages.size + length > OWNER_MESSAGE_LIMIT) throw new Error('gateway message too large');
+      // The assembler only needs the payload and FIN/opcode, already decoded above.
+      const frame = new WsFrame(fin, 0, opcode, false, await bytes.exact(length), 0);
+      const message = messages.take(frame)?.message;
+      if (!message) continue;
+      let data = message.data;
+      if (compressed) {
+        data = await inflateMessage(Buffer.concat([data, DEFLATE_TAIL]), {
+          dictionary, finishFlush: zlib.Z_SYNC_FLUSH, maxOutputLength: OWNER_MESSAGE_LIMIT,
+        });
+        if (!deflate?.includes('server_no_context_takeover')) {
+          const tail = data.subarray(-32768);
+          dictionary = Buffer.concat([dictionary.subarray(Math.max(0, dictionary.length + tail.length - 32768)), tail]);
+        }
+      }
+      if (message.opcode === 1) data = ownerDisplayMessage(data);
+      yield encodeFrame(message.opcode, data, false);
+    }
+  } finally {
+    await iterator.return?.();
+  }
+}
 
 /**
  * The most frames one message may come in. Browsers and OpenClaw's gateway
@@ -1345,16 +1498,15 @@ export function spliceGuest(client: Duplex, upstream: Duplex, opts: GuestSpliceO
    */
   const gatewayClosed = (payload: Buffer | null) => {
     if (closed || gatewayGone !== undefined) return;
-    const code = payload && payload.length >= 2 ? payload.readUInt16BE(0) : 0;
-    const sendable = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999);
-    gatewayGone = !payload ? null : sendable ? encodeFrame(0x8, payload, false) : closeFrame(1000, '', false);
+    const code = payload ? gatewayCloseCode(payload) : undefined;
+    gatewayGone = payload ? browserGatewayClose(payload) : null;
     clearTimeout(expiry);
     readClient.stop();
     readGateway.stop();
     kept.clear(); keptBytes = 0; // nowhere to go now
     // Its close is answered at once, with the same code, as RFC 6455 asks;
     // unless it answered the browser's (written now if it still waited).
-    toGateway.shut(closeToGateway ? closeLeft() : payload ? encodeFrame(0x8, sendable ? payload.subarray(0, 2) : NOTHING, true) : undefined);
+    toGateway.shut(closeToGateway ? closeLeft() : payload ? encodeFrame(0x8, code !== undefined ? payload.subarray(0, 2) : NOTHING, true) : undefined);
     closeToGateway = true;
     // The browser is read again, if it was held back, so its leaving is seen; what it sends is dropped.
     client.resume();
@@ -1535,7 +1687,8 @@ export function spliceGuest(client: Duplex, upstream: Duplex, opts: GuestSpliceO
         // OpenClaw sends only JSON objects in text frames.
         let parsed: unknown;
         let readable = msg.opcode === 0x1;
-        if (readable) { try { parsed = JSON.parse(msg.data.toString('utf8')); } catch { readable = false; } }
+        const gatewayText = readable ? msg.data.toString('utf8') : '';
+        if (readable) { try { parsed = JSON.parse(gatewayText); } catch { readable = false; } }
         if (!readable || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           const what = msg.opcode !== 0x1 ? 'a binary message' : !readable ? 'a text message that is not JSON' : Array.isArray(parsed) ? 'a JSON array' : 'a JSON value that is not an object';
           opts.onScrubError?.(new Error(`the gateway sent ${what} (${msg.data.length} bytes); the guest's chat was closed`));
@@ -1555,7 +1708,9 @@ export function spliceGuest(client: Duplex, upstream: Duplex, opts: GuestSpliceO
           const scrubbed = scrubForGuest(parsed, opts.identity, pending, opts.scope);
           if (scrubbed === GUEST_DROP) continue;
           if (reply.type === 'event') sessionEvent(reply);
-          if (scrubbed !== undefined) text = JSON.stringify(scrubbed);
+          const published = scrubbed === undefined ? gatewayText : JSON.stringify(scrubbed);
+          const masked = redactConsoleJsonText(published);
+          if (scrubbed !== undefined || masked !== published) text = masked;
         } catch (e) {
           opts.onScrubError?.(e);
           if (asked) toClient(guestUnscrubbable(asked.id, asked.method));

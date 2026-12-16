@@ -28,7 +28,8 @@ describe('what OpenClaw is told', () => {
     const shared = buildConfigCommands({ ...base, embed: { baseUrl: 'http://172.17.0.1:8093/v1', token: 'agent-key', model: 'embeddinggemma' }, openclawVersion: '2026.7.1-2' });
     const flat = shared.map((c) => c.argv.join(' '));
     expect(flat.some((l) => l.includes('agents.defaults.memorySearch.provider openai-compatible'))).toBe(true);
-    expect(flat.some((l) => l.includes('agents.defaults.memorySearch.remote.baseUrl http://172.17.0.1:8093/v1'))).toBe(true);
+    const baseUrl = shared.find(c => c.argv[2] === 'agents.defaults.memorySearch.remote.baseUrl');
+    expect(JSON.parse(baseUrl!.argv[3]!)).toBe('http://172.17.0.1:8093/v1');
     expect(shared.find((c) => c.argv.includes('agents.defaults.memorySearch.remote.apiKey'))?.sensitive).toBe(true);
     expect(flat.some((l) => l.includes('plugins enable llama-cpp'))).toBe(false);
     expect(flat.some((l) => l.includes('local.modelPath'))).toBe(false);

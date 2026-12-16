@@ -6,8 +6,8 @@
  * This is deliberately blunt — it would rather mask a harmless string than
  * let a real one through.
  */
-const RULES: Array<[RegExp, string]> = [
-  [/\/\/[^/\s:@]+:[^/\s@]+@/g, '//***:***@'],          // credentials in a URL
+export const CREDENTIAL_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\/\/[^/\s:@]*:[^/\s@]+@/g, '//***:***@'],          // credentials in a URL
   [/\b\d{8,10}:AA[A-Za-z0-9_-]{30,}/g, '***'],          // a Telegram bot token
   [/\bxox[baprs]-[A-Za-z0-9-]{10,}/gi, '***'],          // a Slack token
   [/\bxapp-[0-9]-[A-Za-z0-9-]{10,}/gi, '***'],          // a Slack app-level token
@@ -207,11 +207,15 @@ export function redactCredentialFields(text: string): string {
     });
 }
 
-export function redactSecrets(text: string): string {
-  let out = redactCredentialFields(String(text ?? ''));
-  for (const [re, to] of RULES) out = out.replace(re, to);
-  return out;
+export function createSecretRedactor(rules: typeof CREDENTIAL_RULES): (text: string) => string {
+  return (text) => {
+    let out = redactCredentialFields(String(text ?? ''));
+    for (const [re, to] of rules) out = out.replace(re, to);
+    return out;
+  };
 }
+
+export const redactSecrets = createSecretRedactor(CREDENTIAL_RULES);
 
 // A key's block: its first line, then the last, or for one cut off the base64 that follows. A label is in capitals, so
 // a sentence that only says "BEGIN" is no block; a start that lost dashes in a paste still is.
@@ -458,13 +462,13 @@ export function maskKeyMaterial(text: string): string {
  * Known credential values, masked exactly wherever they appear (a short one
  * the shape rules cannot recognise). Plain string search, no pattern built
  * from them; the list is the caller's, used for one call and never kept or
- * logged. Under 6 characters a value would mask ordinary words, so it is left
- * to the field rules.
+ * logged. Public reports skip short values that also mask ordinary words. A
+ * diagnostic with a known credential can request every nonempty value.
  */
-export function maskKnownValues(text: string, values: Iterable<string> | undefined): string {
+export function maskKnownValues(text: string, values: Iterable<string> | undefined, minLength = 6): string {
   let out = String(text ?? '');
   if (!values) return out;
-  const list = [...new Set([...values].filter((v) => typeof v === 'string' && v.trim().length >= 6))].sort((a, b) => b.length - a.length);
+  const list = [...new Set([...values].filter((v) => typeof v === 'string' && v.length > 0 && v.trim().length >= minLength))].sort((a, b) => b.length - a.length);
   for (const v of list) if (out.includes(v)) out = out.split(v).join('***');
   return out;
 }

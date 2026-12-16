@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { webChatStoreKey } from '../src/orchestrator/conversation/webChat.js';
+import { gate } from './support/patchWorld.js';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { createConversations, type Conversations } from '../src/orchestrator/conversation/conversations.js';
@@ -284,6 +286,17 @@ describe('the unread mark and Recent', () => {
     expect(await w.c.unreadNow(a, STRANGER)).toBe(false);
   });
 
+  it('returns healthy Recent rows when live or stored session times exceed the Date range', async () => {
+    const w = world(), now = Date.now();
+    w.agent('live');
+    w.agent('stored', { state: 'STOPPED' });
+    w.agent('healthy', { state: 'STOPPED' });
+    w.store.setAgentRecent('stored', { lastActiveAt: 1e16, sessions: {} });
+    w.store.setAgentRecent('healthy', { lastActiveAt: now, sessions: {} });
+    w.sessions = () => ({ code: 0, stdout: at(1e16), stderr: '' });
+    expect((await w.c.recent(OWNER, true)).items).toEqual([expect.objectContaining({ id: 'healthy', at: new Date(now).toISOString() })]);
+  });
+
   it("lists the agents this person can open, with the owner's alerts, and nobody else's agents", async () => {
     const w = world();
     w.agent('a1');
@@ -299,4 +312,34 @@ describe('the unread mark and Recent', () => {
     expect(rows.find((r) => r.id === 'a2')).toMatchObject({ by: 'needs-you', line: expect.stringContaining('it failed') });
     expect((await w.c.recent(STRANGER, true)).items).toEqual([]);
   });
+});
+
+it('keeps a continuing member in Recent with the current preview and unread mark after a sibling waits', async () => {
+  const w = world(), now = Date.now(), pause = gate();
+  w.agent('garden', { webOnly: true });
+  w.store.ensureGatewayAccess('garden');
+  w.store.insertMembership({ id: 'seat', agentId: 'garden', userId: OWNER, role: 'user', status: 'active', webChat: true });
+  w.store.setAgentSeen(OWNER, 'garden', now - 5000);
+  w.store.setAgentRecent('garden', { lastActiveAt: now, sessions: {
+    'agent:main:main': { at: now, role: 'assistant', text: 'Private owner line' },
+    [webChatStoreKey('garden', OWNER)]: { at: now - 6000, role: 'assistant', text: 'Member line' },
+  } });
+  w.sessions = () => ({ code: 0, stderr: '', stdout: JSON.stringify({
+    'agent:main:main': { updatedAt: now, lastChannel: 'webchat' },
+    [webChatStoreKey('garden', OWNER)]: { updatedAt: now - 6000, lastChannel: 'webchat' },
+  }) });
+  await w.c.sessionsFor(w.store.getAgent('garden')!);
+  expect((await w.c.recent(OWNER, true)).items).toEqual([expect.objectContaining({ id: 'garden', unread: true, line: 'Private owner line' })]);
+  w.agent('slow');
+  w.store.setAgentRecent('slow', { lastActiveAt: now - 1000, sessions: {} });
+  w.sessions = async () => { pause.reach(); await pause.held; return { code: 0, stdout: '{}', stderr: '' }; };
+  const pending = w.c.recent(OWNER, true);
+  await pause.reached;
+  w.store.rawDb().prepare('UPDATE agents SET owner_id = ? WHERE id = ?').run(STRANGER, 'garden');
+  pause.open();
+  const list = await pending;
+  expect(list.total).toBe(2);
+  expect(list.items).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'garden', unread: false, line: 'Member line' }), expect.objectContaining({ id: 'slow' })]));
+  expect(JSON.stringify(list)).not.toContain('Private owner line');
+  expect(list).toEqual(await w.c.recent(OWNER, true));
 });

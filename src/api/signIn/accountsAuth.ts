@@ -1,3 +1,6 @@
+import type { OnAuthenticated } from './firstAccount.js';
+import { adoptionNotice } from '../../domain/localOwner.js';
+import { offlineOwnerInstructions } from '../../config/firstOwnerSetup.js';
 import { createHmac, randomBytes, scrypt as scryptCb } from 'node:crypto';
 import { promisify } from 'node:util';
 import { loopbackIsRemote, type SharedBucket } from './signInGuards.js';
@@ -6,7 +9,6 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Store } from '../../store/store.js';
 import type { LocalAccount } from '../../domain/types.js';
 import type { LocalAccounts } from '../../orchestrator/accounts/localAccounts.js';
-import type { Principal } from '../principal.js';
 import type { LinkSignIn } from './signinLink.js';
 import { setSessionCookie as setSessionCookieAs, type SessionCookieEvents } from './sessionCookie.js';
 import { safeEqual } from '../../util/safeEqual.js';
@@ -92,8 +94,7 @@ export interface AccountsAuthDeps {
   accounts: LocalAccounts;
   secret: Buffer;
   /** Called with the account's owner id after a successful sign-in. */
-  onAuthenticated?: (principal: Principal) => void;
-  cliTokenOwner?: (token: string) => string | undefined;
+  onAuthenticated?: OnAuthenticated;
 }
 
 const TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -219,13 +220,14 @@ function setSessionCookie(sessions: SessionCookieEvents, reply: FastifyReply, re
  * one is used, and the owner leaves with a password and a recovery code that
  * work without the provider.
  */
-export function signInLocalByLink(sessions: SessionCookieEvents, store: Store, accounts: Pick<LocalAccounts, 'linkClaim'>, secret: Buffer, req: FastifyRequest, reply: FastifyReply, account: LocalAccount | undefined): LinkSignIn {
+export async function signInLocalByLink(sessions: SessionCookieEvents, store: Store, accounts: Pick<LocalAccounts, 'linkClaim'>, secret: Buffer, req: FastifyRequest, reply: FastifyReply, account: LocalAccount | undefined, onAuthenticated?: OnAuthenticated): Promise<LinkSignIn> {
   if (!account) return { kind: 'refused', why: 'no-account' };
   if (account.disabled) return { kind: 'refused', why: 'disabled' };
   if (account.pwHash === '') {
     if (ownerFirstClaimFromPublic(store, req, account)) return { kind: 'refused', why: 'no-account' };
     return { kind: 'claim', ownerId: account.id, code: accounts.linkClaim(account.id) };
   }
+  await onAuthenticated?.({ ownerId: account.id, via: 'password' });
   setSessionCookie(sessions, reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
   return { kind: 'session', ownerId: account.id };
 }
@@ -316,7 +318,7 @@ export function registerAccountRoutes(
           error:
             'Creating the first account from another machine needs the setup code this server printed when it started. ' +
             (remote()
-              ? 'Find it in the server log ("first-run setup code"), or run on this machine: hatchabot accounts create <you> --host-owner'
+              ? `Enter the code from the server log ("first-run setup code") on this page. For command-line setup: ${offlineOwnerInstructions()}`
               : 'Find it in the server log ("first-run setup code"), or create the account on the machine itself.'),
         });
       }
@@ -333,13 +335,13 @@ export function registerAccountRoutes(
       // both passed it and both became host owners (#7). So it is checked
       // again, and account #1 made, in one synchronous transaction: the
       // second request finds the first one's account and is refused.
-      const made = accounts.createFirst({ username, displayName: req.body?.displayName?.trim() || undefined, pwHash: hash, pwSalt: salt }, recovery);
+      const made = await accounts.createFirst({ username, displayName: req.body?.displayName?.trim() || undefined, pwHash: hash, pwSalt: salt }, recovery);
       if (!made) return reply.code(403).send({ error: HAS_ACCOUNTS });
       const { id, adopted } = made;
       if (adopted > 0) app.log.warn({ ownerId: id, rows: adopted }, 'first account adopted this installation\'s data');
       const recoveryCode = recovery.code;
       setSessionCookie(sessions, reply, req, mintSession(secret, id, hash, Date.now() + TTL_MS, store.sessionEpoch(id)));
-      return reply.code(201).send({ ok: true, id, username, hostOwner: true, adopted, recoveryCode });
+      return reply.code(201).send({ ok: true, id, username, hostOwner: true, adopted, revokedCliTokens: made.revokedCliTokens, adoptionNotice: adoptionNotice(made), recoveryCode });
     },
   );
 
@@ -443,7 +445,7 @@ export function registerAccountRoutes(
     }
     release();
     setSessionCookie(sessions, reply, req, mintSession(secret, account.id, account.pwHash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
-    deps.onAuthenticated?.({ ownerId: account.id, via: 'password' });
+    await deps.onAuthenticated?.({ ownerId: account.id, via: 'password' });
     return { ok: true, id: account.id, username: account.username, hostOwner: store.isMachineOwner(account.id) };
   });
 
@@ -526,6 +528,8 @@ export function registerAccountRoutes(
     // the password (#8). The one that loses is answered as a used code is.
     const pw = await hashPassword(password);
     const recovery = await prepareRecoveryCode();
+    // Resolve handover before spending the code or issuing the replacement session.
+    await deps.onAuthenticated?.({ ownerId: account.id, via: 'password' });
     // …and the account's command-line tokens revoked.
     if (!accounts.recover(account.id, account.recoveryHash!, pw, recovery)) {
       guard.noteFailure(req);
@@ -537,7 +541,6 @@ export function registerAccountRoutes(
     app.log.warn({ account: account.id }, 'account.recovered_with_code');
     // The new hash signs out every other session; this browser gets a fresh one.
     setSessionCookie(sessions, reply, req, mintSession(secret, account.id, pw.hash, Date.now() + TTL_MS, store.sessionEpoch(account.id)));
-    deps.onAuthenticated?.({ ownerId: account.id, via: 'password' });
     return { ok: true, username: account.username, recoveryCode, ownerId: account.id };
   });
 

@@ -1,33 +1,133 @@
   // An agent's files (made-up data): the editor and a newer read, snapshots and a revert that runs in the background,
   // the viewer's links and pictures at the public address.
   Object.assign(T, {
+    sheetTabsAfterSwitchAndReopen: async () => {
+      const file = id => '/v1/agents/' + id + '/files/SOUL.md';
+      const reads = () => calls('GET', /\/files\/SOUL\.md$/).map(c => c.path);
+      for (const id of ['a1', 'a2']) {
+        scenarioReply('GET ' + file(id), { content: 'Notes for ' + id });
+        scenarioReply('GET /v1/agents/' + id + '/snapshots', []);
+      }
+      const checkOpening = async oldButton => {
+        const before = reads().length;
+        oldButton.click();
+        eq('the previous button leaves this agent on Overview', [v2AgentId, $('v2tab-overview').getAttribute('aria-selected')], ['a2', 'true']);
+        eq('the previous button sent no file read', reads().slice(before), []);
+        $('v2tab-personality').click();
+        await until(() => $('editContent')?.value === 'Notes for a2');
+        eq('the current button reads only this agent’s file', reads().slice(before), [file('a2')]);
+      };
+      const starts = () => calls('POST', /^\/v1\/agents\/(?:a1|a2)\/start$/).map(c => c.path);
+      const beforeStart = starts().length;
+      try {
+        await withAgents(a => ['a1', 'a2'].includes(a.id) ? { ...a, state: 'STOPPED', hibernatedAt: undefined, dockerHold: undefined } : undefined);
+        scenarioReply('POST /v1/agents/a2/start', {});
+        openV2Agent('a1', 'overview');
+        const firstStart = byText('#v2BarActions button', 'Start');
+        const first = $('v2tab-personality'), picker = $('v2AgentSwitch');
+        const firstClose = $('v2AgentDlg').querySelector('.v2sclose');
+        picker.value = 'a2';
+        picker.dispatchEvent(new Event('change', { bubbles: true }));
+        await until(() => $('v2AgentSwitch').value === 'a2' && v2AgentId === 'a2');
+        firstClose.click();
+        ok('the first agent’s Close leaves the second agent open', $('v2AgentDlg').open && v2AgentId === 'a2');
+        firstStart.click();
+        eq('the saved Start sends no request after switching agents', starts().slice(beforeStart), []);
+        byText('#v2BarActions button', 'Start').click();
+        await until(() => starts().length > beforeStart);
+        eq('only the current agent starts', starts().slice(beforeStart), ['/v1/agents/a2/start']);
+        await checkOpening(first);
+
+        $('v2tab-overview').click();
+        const beforeClose = $('v2tab-personality');
+        const oldClose = $('v2AgentDlg').querySelector('.v2sclose');
+        oldClose.click();
+        ok('the sheet closed', !$('v2AgentDlg').open);
+        openV2Agent('a2', 'overview');
+        oldClose.click();
+        ok('the previous Close button cannot close a new opening', $('v2AgentDlg').open);
+        await checkOpening(beforeClose);
+      } finally { v2Close(); await agentsCleanup(); }
+    },
     revertSnapshotInBackground: async () => {
       window.__override['/v1/agents/a1/snapshots'] = [{ id: 's2', label: 'before the trip', createdAt: new Date().toISOString(), files: ['SOUL.md', 'AGENTS.md', 'MEMORY.md'], reason: 'manual' }];
       window.__override['/v1/agents/a1/files/SOUL.md'] = { content: 'old soul' };
-      const op = { id: 'op_rv1', agentId: 'a1', kind: 'snapshot-restore', title: 'Reverting to a snapshot', status: 'running', requestedAt: new Date().toISOString() };
-      window.__answer = { 'POST /v1/agents/a1/snapshots/s2/restore': [{ status: 202, body: { operation: op } }] };
+      const op = { id: 'op_rv1', agentId: 'a1', kind: 'restore-snapshot', title: 'Reverting to a snapshot', status: 'running', requestedAt: new Date().toISOString() };
+      const original = window.__reply, accepted = heldReply();
       const reads = () => calls('GET', /\/v1\/agents\/a1\/files\/SOUL\.md$/).length;
       try {
-        editAgentId = 'a1'; $('editFile').value = 'SOUL.md';
+        openV2Agent('a1', 'personality'); $('editFile').value = 'SOUL.md';
         await loadEditFile(); await loadSnapshots();
         ok('loaded first', $('editContent').value === 'old soul' && !$('editSaveBtn').disabled);
         const before = reads();
         const btn = await until(() => [...document.querySelectorAll('#snapList button')].find((b) => b.textContent === 'Revert' && /s2/.test(b.getAttribute('data-on-click-args'))));
+        const dispatch = heldReply();
+        window.__intercept('POST /v1/agents/a1/snapshots/s2/restore', () => { dispatch.resolve(); return accepted.promise; });
         btn.click();
-        await until(() => $('editErr').textContent.includes('reloads when it is done'));
-        eq('not read again while it runs', reads(), before);
-        ok('Save is off until it has been read again', $('editSaveBtn').disabled && editLoaded === null);
+        await dispatch.promise;
+        ok('the editor explains the pending restore', $('editErr').textContent.includes('reloads when it is done'));
+        eq('the old opening does not reread before acknowledgement', reads(), before);
+        v2Close(); openV2Agent('a1', 'personality');
+        await loadEditFile();
+        ok('Save is locked in a new opening before the 202 arrives', $('editSaveBtn').disabled && !sheetSession.editLoaded);
+        const reopenedReads = reads();
+        window.__reply = original;
+        accepted.resolve(new Response(JSON.stringify({ operation: op }), { status: 202 }));
+        await until(() => v2Ops.has(op.id));
+        eq('not read again while it runs', reads(), reopenedReads);
+        ok('Save is off until it has been read again', $('editSaveBtn').disabled && sheetSession.editLoaded === null);
         ok('followed', v2Ops.has('op_rv1'));
         // It ends: the editor reads the reverted text, and Save is back.
         window.__override['/v1/agents/a1/files/SOUL.md'] = { content: 'reverted soul' };
         window.__answer['GET /v1/operations/op_rv1'] = [{ body: { ...op, status: 'succeeded', outcome: 'Reverted SOUL.md, AGENTS.md, MEMORY.md.', finishedAt: new Date().toISOString() } }];
         await v2OpTick();
         await until(() => $('editContent').value === 'reverted soul');
-        ok('Save is back on', !$('editSaveBtn').disabled && editLoaded?.file === 'SOUL.md');
+        ok('Save is back on', !$('editSaveBtn').disabled && sheetSession.editLoaded?.file === 'SOUL.md');
         ok('the hook ran once and is gone', !v2OpEnds.has('op_rv1'));
       } finally {
+        accepted.resolve(new Response('{}')); window.__reply = original;
         window.__answer = {}; v2Ops.clear(); v2OpEnds.clear();
         for (const k of ['/v1/agents/a1/snapshots', '/v1/agents/a1/files/SOUL.md']) delete window.__override[k];
+      }
+    },
+    revertSnapshotLostAcknowledgement: async () => {
+      const agent = '/v1/agents/a1', file = agent + '/files/SOUL.md', original = window.__reply;
+      const op = { id: 'op_lost', agentId: 'a1', kind: 'restore-snapshot', status: 'running' };
+      const before = heldReply(), after = heldReply(), rereading = heldReply();
+      try {
+        window.__override[file] = { content: 'old soul' };
+        window.__override[agent + '/snapshots'] = [{ id: 'saved', label: 'Before edits', createdAt: new Date().toISOString(), files: ['SOUL.md'] }];
+        openV2Agent('a1', 'personality'); await loadEditFile();
+        $('editContent').value = 'unsaved old draft';
+        openV2Agent('a1', 'ai');
+        window.__intercept('GET ' + file, () => before.promise);
+        openV2Agent('a1', 'personality');
+        const button = await until(() => byText('#snapList button', 'Revert'));
+        eq('the returning draft is still waiting for its file', $('editContent').value, 'Loading…');
+        window.__answer['POST ' + agent + '/snapshots/saved/restore'] = [{ reject: 'Acknowledgement lost' }];
+        window.__answer['GET ' + agent] = [{ status: 502, body: { error: 'Try again' } }];
+        window.__override[agent] = { ...v2Find('a1'), operation: op };
+        const checks = calls('GET', agent).length;
+        button.click();
+        await until(() => calls('GET', agent).length > checks);
+        ok('a failed status read keeps Save locked', $('editSaveBtn').disabled && !sheetSession.editLoaded);
+        await until(() => v2OpEnds.has(op.id));
+        const stale = trackedAnswer(JSON.stringify({ content: 'old soul' }));
+        before.resolve(stale); await stale.handled();
+        ok('the discovered restore keeps Save locked', $('editSaveBtn').disabled && !sheetSession.editLoaded);
+        window.__intercept('GET ' + file, () => { rereading.resolve(); return after.promise; });
+        window.__answer['GET /v1/operations/' + op.id] = [{ body: { ...op, status: 'succeeded' } }];
+        const ending = v2OpTick(); await rereading.promise;
+        ok('Save stays locked during the completion read', $('editSaveBtn').disabled && !sheetSession.editLoaded);
+        after.resolve(new Response(JSON.stringify({ content: 'restored soul' }))); await ending;
+        await until(() => !$('editSaveBtn').disabled);
+        scenarioReply('PUT ' + file, { saved: true });
+        await saveEditFile();
+        eq('Save submits the restored text', calls('PUT', file).map(c => c.body.content), ['restored soul']);
+      } finally {
+        before.resolve(new Response('{}')); after.resolve(new Response('{}')); window.__reply = original;
+        v2Ops.clear(); v2OpEnds.clear(); editReverting.clear(); v2Close();
+        for (const path of [agent, file, agent + '/snapshots']) delete window.__override[path];
       }
     },
     filesLinksSecondFactor: async () => {
@@ -81,6 +181,30 @@
           return download;
         }, () => byText('#sfDlg button', 'Cancel').click());
         ok('the file was asked for', calls('GET', /\/v1\/agents\/a1\/fs\/file$/).length >= 1);
+        const original = window.__reply, click = HTMLAnchorElement.prototype.click;
+        const reading = heldReply(), body = heldReply(), probing = heldReply(), response = heldReply();
+        let clicks = 0;
+        try {
+          const url = down.getAttribute('href');
+          window.__intercept('GET ' + url, () => {
+            const res = new Response();
+            res.blob = () => { reading.resolve(); return body.promise; };
+            return res;
+          });
+          window.__intercept('GET ' + url + '&check=1', () => { probing.resolve(); return response.promise; });
+          HTMLAnchorElement.prototype.click = () => { clicks++; };
+          opened.length = 0;
+          click.call(down); click.call(name);
+          await Promise.all([reading.promise, probing.promise]);
+          openV2Agent('a2', 'overview');
+          const probe = trackedAnswer('{"ok":true}');
+          response.resolve(probe); body.resolve(new Blob(['made-up file']));
+          await Promise.all([download, probe.handled()]);
+          eq('the disposed Files links neither save nor open', [clicks, opened.length], [0, 0]);
+        } finally {
+          body.resolve(new Blob()); response.resolve(new Response('{}'));
+          window.__reply = original; HTMLAnchorElement.prototype.click = click;
+        }
       } finally {
         for (const w of watching) w.disconnect();
         sfDrop();
@@ -99,7 +223,7 @@
       const op = { id: 'op_rv2', agentId: 'a1', kind: 'snapshot-restore', title: 'Reverting to a snapshot', status: 'running', requestedAt: new Date().toISOString() };
       window.__answer = { 'POST /v1/agents/a1/snapshots/s3/restore': [{ status: 202, body: { operation: op } }] };
       try {
-        editAgentId = 'a1'; $('editFile').value = 'SOUL.md';
+        openV2Agent('a1', 'personality'); $('editFile').value = 'SOUL.md';
         await loadEditFile(); await loadSnapshots();
         const btn = await until(() => [...document.querySelectorAll('#snapList button')].find((b) => b.textContent === 'Revert' && /s3/.test(b.getAttribute('data-on-click-args'))));
         btn.click();
@@ -112,14 +236,14 @@
         $('editFile').value = 'AGENTS.md';
         await loadEditFile();
         ok('the picked file reads', $('editContent').value === 'old agents');
-        ok('Save stays off while it reverts', $('editSaveBtn').disabled && editLoaded === null);
+        ok('Save stays off while it reverts', $('editSaveBtn').disabled && sheetSession.editLoaded === null);
         ok('and says so', $('editErr').textContent.includes('reloads when it is done'));
         // It ends: read again, Save back.
         window.__override['/v1/agents/a1/files/AGENTS.md'] = { content: 'reverted agents' };
         window.__answer['GET /v1/operations/op_rv2'] = [{ body: { ...op, status: 'succeeded', outcome: 'Reverted SOUL.md, AGENTS.md.', finishedAt: new Date().toISOString() } }];
         await v2OpTick();
         await until(() => $('editContent').value === 'reverted agents');
-        ok('Save is back on after it ends', !$('editSaveBtn').disabled && editLoaded?.file === 'AGENTS.md');
+        ok('Save is back on after it ends', !$('editSaveBtn').disabled && sheetSession.editLoaded?.file === 'AGENTS.md');
         // Gone (404) still ends it.
         const op3 = { ...op, id: 'op_rv3' };
         let ran = 0; v2FollowOp(op3, () => { ran++; });
@@ -138,8 +262,8 @@
       try {
         window.__override['/v1/agents/a1/files/SOUL.md'] = { content: 'older soul' };
         window.__override['/v1/agents/a1/files/MEMORY.md'] = { content: 'memory' };
-        editAgentId = 'a1'; $('editFile').value = 'SOUL.md';
-        h.once(/\/v1\/agents\/a1\/files\/SOUL\.md$/);
+        openV2Agent('a1', 'personality'); $('editFile').value = 'SOUL.md';
+        h.once('/v1/agents/a1/files/SOUL.md');
         const first = loadEditFile();
         await until(() => h.held.length === 1);
         $('editFile').value = 'MEMORY.md'; await loadEditFile();
@@ -149,11 +273,11 @@
         window.__override['/v1/agents/a1/files/SOUL.md'] = { content: 'older soul' };
         await h.free(); await first;
         eq('the edit stays', $('editContent').value, 'current soul, edited');
-        ok('and Save is on, for SOUL.md', !$('editSaveBtn').disabled && editLoaded?.file === 'SOUL.md');
+        ok('and Save is on, for SOUL.md', !$('editSaveBtn').disabled && sheetSession.editLoaded?.file === 'SOUL.md');
       } finally {
         await h.free();
         for (const k of ['/v1/agents/a1/files/SOUL.md', '/v1/agents/a1/files/MEMORY.md']) delete window.__override[k];
-        $('editFile').value = 'SOUL.md'; editLoaded = null;
+        $('editFile').value = 'SOUL.md'; sheetSession.editLoaded = null;
       }
     },
     mediaAtThePublicAddressAsksWhenItFails: async () => {
@@ -229,17 +353,18 @@
         sfDrop();
         appConfig.publicAddress = pub; window.__answer = {};
         delete window.__override['/v1/second-factor']; delete window.__override['/v1/agents/a1/fs'];
-        try { v2Close(); } catch {}
+        v2Close();
       }
     },
     editorAsksBeforeAnotherFile: async () => {
       // HB-0936: an unsaved SOUL.md edit, then MEMORY.md picked: asked first. No keeps the edit, on SOUL.md; yes opens MEMORY.md.
+      openV2Agent('a1', 'personality');
       const sel = $('editFile'), box = $('editContent');
       const pick = (file) => { sel.value = file; sel.dispatchEvent(new Event('change', { bubbles: true })); };
       window.__override['/v1/agents/a1/files/SOUL.md'] = { content: 'saved soul' };
       window.__override['/v1/agents/a1/files/MEMORY.md'] = { content: 'saved memory' };
       try {
-        editAgentId = 'a1'; sel.value = 'SOUL.md'; await loadEditFile();
+        openV2Agent('a1', 'personality'); sel.value = 'SOUL.md'; await loadEditFile();
         window.__confirms = [];
         pick('MEMORY.md');
         await until(() => box.value === 'saved memory' && !$('editSaveBtn').disabled);
@@ -252,17 +377,17 @@
         pick('MEMORY.md');
         await sleep(200);
         eq('asked, naming both files', window.__confirms, ['Your changes to SOUL.md are not saved. Open MEMORY.md and lose them?']);
-        eq('No: the edit stays, on SOUL.md', [box.value, sel.value, editLoaded?.file], ['saved soul, edited', 'SOUL.md', 'SOUL.md']);
+        eq('No: the edit stays, on SOUL.md', [box.value, sel.value, sheetSession.editLoaded?.file], ['saved soul, edited', 'SOUL.md', 'SOUL.md']);
         eq('and the other file is not read', calls('GET', /\/v1\/agents\/a1\/files\/MEMORY\.md$/).length, reads);
         ok('Save is still on, for SOUL.md', !$('editSaveBtn').disabled);
         window.__confirmAnswer = true;
         pick('MEMORY.md');
-        await until(() => box.value === 'saved memory' && editLoaded?.file === 'MEMORY.md');
+        await until(() => box.value === 'saved memory' && sheetSession.editLoaded?.file === 'MEMORY.md');
         eq('asked again, then let go', window.__confirms.length, 2);
       } finally {
         window.__confirmAnswer = true; window.__confirms = [];
         for (const k of ['/v1/agents/a1/files/SOUL.md', '/v1/agents/a1/files/MEMORY.md']) delete window.__override[k];
-        sel.value = 'SOUL.md'; editLoaded = null; editAgentId = null;
+        sel.value = 'SOUL.md'; sheetSession.editLoaded = null; v2Close();
       }
     },
   });

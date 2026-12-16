@@ -28,6 +28,7 @@ import { findShellOperation, type MockShellOperation, type MockWebChatTurn } fro
 export { importsTook } from './mockShellOperations.js';
 
 interface MockRuntime {
+  instanceRef?: string;
   spec: RuntimeSpec;
   phase: 'absent' | 'stopped' | 'running';
   purged: boolean;
@@ -96,13 +97,14 @@ export class MockProvider implements RuntimeProvider {
   }
 
   #healthChecks = 0;
+  #generation = 0;
 
   /** The most recent spec provisioned — lets tests assert what docker would see. */
   lastSpec?: RuntimeSpec;
 
   runtimeRefFor(spec: { agentId: string; slug: string }): string { return `mock://${spec.agentId}`; }
 
-  async provision(spec: RuntimeSpec): Promise<{ runtimeRef: string }> {
+  async provision(spec: RuntimeSpec): Promise<{ runtimeRef: string; instanceRef?: string }> {
     this.lastSpec = spec;
     const runtimeRef = spec.previousRef ?? this.runtimeRefFor(spec);
     if (spec.memory) {
@@ -120,8 +122,13 @@ export class MockProvider implements RuntimeProvider {
     // Idempotent: the ref is derived from the agent id, so a retry after a
     // partial failure reuses the same runtime instead of orphaning one.
     if (this.goneVolumes.delete(runtimeRef)) this.#clearVolume(runtimeRef);
-    this.runtimes.set(runtimeRef, { spec, phase: 'stopped', purged: false });
-    return { runtimeRef };
+    const existing = this.runtimes.get(runtimeRef);
+    if (existing && existing.phase !== 'absent' && spec.predecessorRef !== undefined && spec.predecessorRef !== existing.instanceRef) {
+      throw new Error('The container at this name changed.');
+    }
+    const instanceRef = runtimeRef + '#' + ++this.#generation;
+    this.runtimes.set(runtimeRef, { spec, phase: 'stopped', purged: false, instanceRef });
+    return { runtimeRef, ...(spec.buildRevision ? { instanceRef } : {}) };
   }
 
   async start(runtimeRef: string): Promise<void> {
@@ -134,7 +141,7 @@ export class MockProvider implements RuntimeProvider {
 
   async stop(runtimeRef: string): Promise<void> {
     this.#require(runtimeRef).phase = 'stopped';
-    this.#closeKept(runtimeRef.replace(/^mock:\/\//, ''));
+    this.#closeKept(runtimeRef.split('#')[0]!.replace(/^mock:\/\//, ''));
   }
   /** As the real one: a browser that keeps logins is closed (it writes its profile), then it is not running. */
   #closeKept(agentContainer: string): void {
@@ -162,14 +169,21 @@ export class MockProvider implements RuntimeProvider {
 
   /** Models a daemon whose inspection cannot say whether a container exists. */
   statusUnavailable = false;
-  async status(runtimeRef: string): Promise<RuntimeStatus> {
+  #runtime(runtimeRef: string): MockRuntime | undefined {
+    const [name, id] = runtimeRef.split('#');
+    const rt = this.runtimes.get(name!);
+    return id && rt?.instanceRef !== runtimeRef ? undefined : rt;
+  }
+
+  async status(runtimeRef: string, identify = false): Promise<RuntimeStatus> {
     if (!this.awake || this.statusUnavailable) return { phase: 'unknown' };
-    const rt = this.runtimes.get(runtimeRef);
+    const rt = this.#runtime(runtimeRef);
     if (!rt || rt.phase === 'absent') return { phase: 'absent' };
-    if (rt.phase === 'stopped') return { phase: 'stopped' };
+    const identity = { ...(identify && rt.instanceRef ? { instanceRef: rt.instanceRef } : {}), ...(rt.spec?.buildRevision ? { buildRevision: rt.spec.buildRevision } : {}) };
+    if (rt.phase === 'stopped') return { phase: 'stopped', ...identity };
     const threshold = this.opts.healthyAfter ?? 0;
     const healthy = this.#healthChecks++ >= threshold;
-    return { phase: 'running', healthy };
+    return { phase: 'running', healthy, ...identity };
   }
 
   /** The docker context a test says this Docker is on (a hold names it, HB-1739). */
@@ -185,8 +199,23 @@ export class MockProvider implements RuntimeProvider {
     return new Set(runtimeRefs.filter((ref) => !this.#volumeMissing(ref)));
   }
 
+  /**
+   * Containers that are not Hatchabot's on a runtime's volume, by its ref: a
+   * copy made by hand, as a test says (HB-1743). A name alone is one running
+   * with the volume read-write; listed only while one can still write, as
+   * the local provider does (S14 review 1 #2).
+   */
+  readonly othersOn = new Map<string, Array<string | { name: string; state?: string; readOnly?: boolean }>>();
+  async othersOnVolume(runtimeRef: string): Promise<string[]> {
+    if (!this.awake || this.statusUnavailable) throw new ProviderError('mock container listing unavailable', "Couldn't ask Docker which containers have its volume.");
+    return (this.othersOn.get(runtimeRef) ?? []).flatMap((c) => {
+      const { name, state = 'running', readOnly = false } = typeof c === 'string' ? { name: c } : c;
+      return ['created', 'running', 'paused', 'restarting'].includes(state) && !readOnly ? [name] : [];
+    });
+  }
+
   #execUnavailable(runtimeRef: string): ExecResult | undefined {
-    const phase = this.runtimes.get(runtimeRef)?.phase;
+    const phase = this.#runtime(runtimeRef)?.phase;
     if (phase === 'running') return undefined;
     return { code: 1, stdout: '', stderr: phase === 'stopped' ? 'container is not running' : 'No such container' };
   }
@@ -237,38 +266,41 @@ export class MockProvider implements RuntimeProvider {
   webChatTurns: MockWebChatTurn[] = [];
   webChatReply: ExecResult | ((req: MockProvider['webChatTurns'][number]) => ExecResult | Promise<ExecResult>) | undefined;
   webChatTurnOpts: Array<{ timeoutMs?: number } | undefined> = [];
-  /** Scripts sent with `secret` (over stdin in the real provider), in order. */
+  /** Scripts (or the console membership operation name) sent with `secret` (over stdin in the real provider), in order. */
   secretShells: string[] = [];
   async execShell(runtimeRef: string, script: string, opts?: { timeoutMs?: number; secret?: boolean }): Promise<ExecResult> {
-    const unavailable = this.#execUnavailable(runtimeRef);
-    if (opts?.secret) this.secretShells.push(script);
-    if (unavailable) {
-      this.execLog.push(['sh', script]);
-      return unavailable;
-    }
-    return this.#shellAnswer(runtimeRef, script, 'container', opts);
+    return this.#shellAnswer(runtimeRef.split('#')[0]!, script, 'container', opts, this.#execUnavailable(runtimeRef));
   }
 
-  /** An override for one recorded shell operation on this instance. */
-  readonly shellAnswers = new Map<MockShellOperation, ExecResult>();
+  /** A result or provider rejection for one recorded shell operation on this instance. */
+  readonly shellAnswers = new Map<MockShellOperation, ExecResult | Error>();
 
-  #shellAnswer(ref: string, script: string, scope: 'container' | 'volume', opts?: { timeoutMs?: number; secret?: boolean }) {
+  #shellAnswer(ref: string, script: string, scope: 'container' | 'volume', opts?: { timeoutMs?: number; secret?: boolean }, unavailable?: ExecResult) {
     const key = scope === 'volume' ? 'sh-volume' : 'sh';
-    const exact = this.execResponses.get((opts?.secret ? 'stdin' : key) + ' ' + script);
     const op = findShellOperation(script, scope);
-    if (op?.recordsCall) {
-      return op.answer(this, script, ref, opts, exact ?? this.shellAnswers.get(op.name));
+    const logEntry = op?.name === 'consoleConfigBatch' ? op.name : script;
+    if (opts?.secret) this.secretShells.push(logEntry);
+    if (unavailable) {
+      this.execLog.push([key, logEntry]);
+      return unavailable;
     }
-    this.execLog.push([key, script]);
-    if (exact) return exact;
+    const exact = this.execResponses.get((opts?.secret ? 'stdin' : key) + ' ' + script);
+    const override = exact ?? (op && this.shellAnswers.get(op.name));
+    if (override instanceof Error) {
+      this.execLog.push([key, logEntry]);
+      throw override;
+    }
+    if (op?.recordsCall) return op.answer(this, script, ref, opts, override);
+    this.execLog.push([key, logEntry]);
+    if (override) return override;
     if (!op) return { code: 1, stdout: '', stderr: `Unknown shell operation in MockProvider (${scope}). Register an exact script answer or add a recording.` };
-    return this.shellAnswers.get(op.name) ?? this.execResponses.get(key) ?? op.answer(this, script, ref, opts);
+    return this.execResponses.get(key) ?? op.answer(this, script, ref, opts);
   }
 
   /** Refs whose volume is gone from the machine: every use of it says so (HB-0373). */
   readonly goneVolumes = new Set<string>();
   #volumeMissing(runtimeRef: string): boolean {
-    const rt = this.runtimes.get(runtimeRef);
+    const rt = this.#runtime(runtimeRef);
     return this.goneVolumes.has(runtimeRef) || (!this.stateStore.has(runtimeRef) && (!rt || rt.purged));
   }
   #gone(runtimeRef: string): ExecResult | undefined {
@@ -340,7 +372,7 @@ export class MockProvider implements RuntimeProvider {
 
   infoOverride = new Map<string, Partial<RuntimeInfo>>();
   async info(runtimeRef?: string): Promise<RuntimeInfo> {
-    return { imageId: 'mock-image', openclawVersion: 'mock', ...(runtimeRef ? this.infoOverride.get(runtimeRef) : {}) };
+    return { imageId: 'mock-image', openclawVersion: 'mock', ...(runtimeRef && (!runtimeRef.includes('#') || this.#runtime(runtimeRef)) ? this.infoOverride.get(runtimeRef.split('#')[0]!) : {}) };
   }
   /** One listing for many: counted, so a test can see a menu load did not inspect each. */
   versionListings = 0;
@@ -364,7 +396,7 @@ export class MockProvider implements RuntimeProvider {
     // the provider's image, as the real providers read it (HB-1557); one not in `tags` answers 'mock-image'.
     const ref = image ?? this.image;
     const known = this.tags.find((t) => t.tag === ref);
-    return { imageId: known?.imageId ?? 'mock-image', openclawVersion: known?.openclawVersion ?? this.imageOpenclawVersion, channels: this.imageChannels, embedEngine: this.imageEmbedEngine, plugins: this.imagePlugins, pluginInstall: this.imagePluginInstall };
+    return { imageId: known?.imageId ?? 'mock-image', buildInputs: known?.buildInputs, openclawVersion: known?.openclawVersion ?? this.imageOpenclawVersion, channels: this.imageChannels, embedEngine: this.imageEmbedEngine, plugins: this.imagePlugins, pluginInstall: this.imagePluginInstall };
   }
 
   tags: ImageTagInfo[] = [{ tag: 'hatchabot-runtime:latest', imageId: 'mock-image' }];
@@ -613,7 +645,7 @@ export class MockProvider implements RuntimeProvider {
     }
     // Docker's restore mounts a named volume, creating it even before the agent container exists.
     if (this.goneVolumes.delete(runtimeRef)) this.#clearVolume(runtimeRef);
-    const rt = this.runtimes.get(runtimeRef);
+    const rt = this.#runtime(runtimeRef);
     if (rt) rt.purged = false;
     this.stateStore.set(runtimeRef, Buffer.from(data));
   }
@@ -633,7 +665,7 @@ export class MockProvider implements RuntimeProvider {
   }
 
   #require(runtimeRef: string): MockRuntime {
-    const rt = this.runtimes.get(runtimeRef);
+    const rt = this.#runtime(runtimeRef);
     if (!rt || rt.phase === 'absent') {
       throw new ProviderError(`unknown runtime ${runtimeRef}`, 'That agent is no longer available.');
     }

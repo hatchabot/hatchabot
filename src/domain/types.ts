@@ -128,6 +128,8 @@ export interface LocalAccount {
 }
 
 export interface Agent {
+  /** The password-mode owner once owned this agent and needs a separate member transcript. */
+  transferredLocalOwner?: boolean;
   id: string;
   ownerId: string;
   name: string;
@@ -433,6 +435,37 @@ export interface DerivedImage {
 
 export type ChannelKind = 'telegram' | 'slack' | 'discord';
 
+export interface CapabilitySettings {
+  slug: string;
+  search?: 'brave' | 'duckduckgo';
+  searchPolicy?: { own: string[]; fleetOn: boolean; fleetKey?: string; awaitingFleetKey?: boolean };
+  plugins: string[];
+  memory: 'local' | 'openai-compatible';
+  channels: Array<{ kind: ChannelKind; accountId: string; identity?: string }>;
+  tools: string[];
+}
+
+export interface AgentHealth {
+  reachable: boolean;
+  status: 'healthy' | 'degraded' | 'unreachable';
+  ok?: boolean;
+  eventLoop?: { degraded: boolean; reasons: string[] };
+  telegram?: {
+    connected: boolean;
+    running: boolean;
+    lastError: string | null;
+    reconnectAttempts: number;
+    lastEventAt?: number;
+    lastInboundAt?: number;
+    lastOutboundAt?: number;
+  };
+  pluginErrors?: string[];
+  /** Discord or Slack reporting itself not connected (Telegram has its own block above). */
+  disconnected?: Array<'discord' | 'slack'>;
+  checkedAt?: number;
+}
+
+
 export interface Channel {
   id: string;
   agentId: string;
@@ -486,3 +519,22 @@ export interface DiscordBotRow {
   /** Which app the bot is for. Discord when absent (the pool began as Discord's). */
   kind?: 'discord' | 'slack';
 }
+
+export type OpKind =
+  | 'move-host'
+  | 'migrate'
+  | 'import'
+  | 'restore-backup'
+  | 'restore-snapshot'
+  | 'provision'
+  | 'rebuild'
+  | 'archive'
+  | 'unarchive'
+  | 'app-install'
+  | 'app-update'
+  | 'app-rollback'
+  | 'install-image'
+  | 'base-build'
+  | 'backup-run'
+  | 'restore-drill'
+  | 'adopt-workspace';

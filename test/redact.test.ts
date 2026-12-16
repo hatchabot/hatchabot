@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { briefCause, credentialValuesFromEnv, maskKnownValues, redactSecrets } from '../src/domain/redact.js';
+import { CREDENTIAL_RULES, briefCause, createSecretRedactor, credentialValuesFromEnv, maskKnownValues, redactSecrets } from '../src/domain/redact.js';
 import { opsListenError } from '../src/ops/opsServer.js';
-import { SLACK_APP_TOKEN } from './support/fixtures.js';
 
 /** A failure message must say enough to act on and never carry a credential. */
 
 describe('redacting a failure', () => {
+  it('masks URL user information with an empty username', () => {
+    const url = (userInfo: string) => ['redis://', userInfo, '@', 'cache.invalid/0'].join('');
+    expect(redactSecrets(url(':fixture-password'))).toBe(url('***:***'));
+  });
   it('a credential field inside a string, however it is escaped, or written as a hash', () => {
     expect(redactSecrets(JSON.stringify({ error: 'login failed: {"username":"quincy","password":"made-up-1","apiKey":"abc"}' })))
       .toBe('{"error":"login failed: {\\"username\\":\\"quincy\\",\\"password\\":\\"***\\",\\"apiKey\\":\\"***\\"}"}');
@@ -95,12 +98,25 @@ describe('redacting a failure', () => {
     for (const [a, b] of [['PWD=hunter2', 'PWD=***'], ['pwd=/hunter2', 'pwd=***'], ['DB_PWD=/hunter2', 'DB_PWD=***']] as const) expect(redactSecrets(a), a).toBe(b);
   });
 
+  it('masks the service prefixes with their character classes, length bounds and replacement', () => {
+    const serviceRules = [
+      [/\b\d{8,10}:AA[A-Za-z0-9_-]{30,}/g, '***'],
+      [/\bxox[baprs]-[A-Za-z0-9-]{10,}/gi, '***'],
+      [/\bxapp-[0-9]-[A-Za-z0-9-]{10,}/gi, '***'],
+    ] as const;
+    expect(CREDENTIAL_RULES).toEqual(expect.arrayContaining([...serviceRules]));
+    for (const [expected, mask] of serviceRules) {
+      const rules = CREDENTIAL_RULES.map(rule => rule[0].toString() === expected.toString()
+        ? [/made-up-service/g, rule[1]] as const
+        : rule);
+      const redact = createSecretRedactor(rules);
+      expect(redact('refused made-up-service twice: made-up-service'), expected.source).toBe(`refused ${mask} twice: ${mask}`);
+    }
+  });
+
   it('masks the credentials that turn up in error text', () => {
     const cases: Array<[string, string]> = [
       ['connect ECONNREFUSED http://ops:9fZk3pQ7sample@172.19.0.1:8091', 'ops:9fZk3pQ7sample'],
-      ['telegram 401 for 1234567890:AA' + 'x'.repeat(33), '1234567890:AA'],
-      ['slack refused xoxb-0000-1111-abcdefghijklmnop', 'xoxb-0000'],
-      [`slack refused ${SLACK_APP_TOKEN}`, 'xapp-1-A0APP'],
       ['anthropic 401 sk-ant-0123456789abcdefghij', 'sk-ant-0123'],
       ['bad key ' + 'A'.repeat(48), 'A'.repeat(48)],
     ];

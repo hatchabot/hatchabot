@@ -1,8 +1,10 @@
+import type { OnAuthenticated } from './firstAccount.js';
+import { AdoptionBusyError } from '../../util/adoptionBarrier.js';
 import { createHash, createHmac } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import { z } from 'zod';
-import { LOCAL_OWNER, internalPrincipal, type Principal, type PrincipalFromCookieHeader } from '../principal.js';
+import { cliTokenFromHeader, LOCAL_OWNER, internalPrincipal, type Principal, type PrincipalFromCookieHeader } from '../principal.js';
 import { registerAccountRoutes, sessionAccount, signInLocalByLink } from './accountsAuth.js';
 import { registerSigninLink, SIGNIN_LINK_PATH, type LinkSignIn, type SigninLinkDeps } from './signinLink.js';
 import { clearSessionCookies, readSessionCookie, sessionValue, setSessionCookie, SIGN_OUT_NOT_SAVED, upgradeSessionCookie } from './sessionCookie.js';
@@ -404,16 +406,13 @@ export interface AuthOptions {
    * Called on each successful identity authentication. Phase 3 uses it to
    * hand a password-mode installation's data to its first real account.
    */
-  onAuthenticated?: (principal: Principal) => void;
+  onAuthenticated?: OnAuthenticated;
   /**
    * Resolves a long-lived CLI token to its owner. Works in BOTH auth modes,
    * so a Google-only account can still use the CLI (Google has no headless
    * password flow to offer it).
    */
-  cliTokenOwner?: (token: string) => string | undefined;
-  /** A token's scope: undefined = full owner access, 'rehost' = only what a
-   *  peer server needs to move an agent here. */
-  cliTokenScope?: (token: string) => string | undefined;
+  cliToken?: Store['resolveCliToken'];
 }
 
 export type AuthMode = 'password' | 'accounts' | 'identity';
@@ -539,7 +538,8 @@ export async function registerSignInPrelude(app: FastifyInstance, store: Store |
   registerOriginCheck(app);
 }
 
-export async function registerAuth(app: FastifyInstance, opts: AuthDeps, changes: SignIn | undefined): Promise<PrincipalFromCookieHeader> {
+export async function registerAuth(app: FastifyInstance, supplied: AuthDeps, changes: SignIn | undefined): Promise<PrincipalFromCookieHeader> {
+  const opts = { ...supplied, cliToken: supplied.cliToken ?? supplied.store?.resolveCliToken.bind(supplied.store) };
   const mode = opts.mode ?? 'password';
   const { publicGate } = opts;
   if (opts.store && changes && mode !== 'password') {
@@ -693,7 +693,7 @@ function registerAccountsAuth(app: FastifyInstance, opts: AuthDeps, changes: Sig
   const store = opts.store;
   if (!store || !changes) throw new Error('accounts mode needs a store (registerAuth opts.store)');
 
-  registerAccountRoutes(app, { store, sessions: opts.publicGate, accounts: changes.localAccounts, loopbackIsRemote: opts.loopbackIsRemote, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner }, opts.guard);
+  registerAccountRoutes(app, { store, sessions: opts.publicGate, accounts: changes.localAccounts, loopbackIsRemote: opts.loopbackIsRemote, secret: opts.secret, onAuthenticated: opts.onAuthenticated }, opts.guard);
 
   app.post('/v1/logout', async (req, reply) => {
     if (!clearSessionCookies(opts.publicGate, reply, req)) return reply.code(503).send({ error: SIGN_OUT_NOT_SAVED });
@@ -701,11 +701,9 @@ function registerAccountsAuth(app: FastifyInstance, opts: AuthDeps, changes: Sig
   });
   registerLogoutEverywhere(app, opts.publicGate, changes.security);
 
-  linkRoute(app, opts, changes, (req, reply, who): LinkSignIn => {
+  linkRoute(app, opts, changes, async (req, reply, who): Promise<LinkSignIn> => {
     const account = 'owner' in who ? store.machineOwners().map((id) => store.localAccount(id)).find((a) => !!a) : store.localAccountByUsername(who.user);
-    const r = signInLocalByLink(opts.publicGate, store, changes.localAccounts, opts.secret, req, reply, account);
-    if (r.kind === 'session' && account) opts.onAuthenticated?.({ ownerId: account.id, via: 'password' });
-    return r;
+    return signInLocalByLink(opts.publicGate, store, changes.localAccounts, opts.secret, req, reply, account, opts.onAuthenticated);
   });
 
   const read: PrincipalFromCookieHeader = (header, https) => {
@@ -754,7 +752,7 @@ function registerAccountsAuth(app: FastifyInstance, opts: AuthDeps, changes: Sig
     if (id) {
       req.principal = { ownerId: id, via: 'password', subject: id };
       upgradeSessionCookie(req, reply, TTL_MS / 1000);
-      opts.onAuthenticated?.(req.principal);
+      await opts.onAuthenticated?.(req.principal);
       return;
     }
     return reply.code(401).send({ error: 'auth required' });
@@ -786,7 +784,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
   if (localAccounts && opts.store && changes) {
     registerAccountRoutes(
       app,
-      { store: opts.store, sessions: opts.publicGate, accounts: changes.localAccounts, loopbackIsRemote: opts.loopbackIsRemote, secret: opts.secret, onAuthenticated: opts.onAuthenticated, cliTokenOwner: opts.cliTokenOwner },
+      { store: opts.store, sessions: opts.publicGate, accounts: changes.localAccounts, loopbackIsRemote: opts.loopbackIsRemote, secret: opts.secret, onAuthenticated: opts.onAuthenticated },
       opts.guard,
       { bootstrap: false }, // the host owner is the Google account; nobody bootstraps
     );
@@ -854,11 +852,12 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
         return reply.code(403).send({ error: 'Only people who were invited can sign in at this address. Ask whoever runs this Hatchabot for an invitation.' });
       }
       const exp = Date.now() + sessionTtlMs();
+      await opts.onAuthenticated?.(principal);
       setSessionCookie(opts.publicGate, reply, req, mintSession(token.sub, exp, token.email), (exp - Date.now()) / 1000);
-      opts.onAuthenticated?.(principal);
       return { ok: true, ownerId: principal.ownerId, email: principal.email };
     } catch (err) {
       // Could not check is not a guess: counted, an outage locked people out after it ended (HB-0424).
+      if (err instanceof AdoptionBusyError) throw err;
       if (err instanceof IdentityUnavailableError) return reply.code(503).header('retry-after', '60').send({ error: err.userMessage });
       if (err instanceof IdentityError && err.statusCode === 403) return reply.code(403).send({ error: err.userMessage });
       opts.guard.noteFailure(req);
@@ -878,22 +877,22 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
   // signed in here has no account to sign in to), and answers to the
   // allowed-emails list like any session; a local account (when those are
   // on) signs in as in accounts mode.
-  linkRoute(app, opts, changes, (req, reply, who): LinkSignIn => {
+  linkRoute(app, opts, changes, async (req, reply, who): Promise<LinkSignIn> => {
     const store = opts.store!;
     const ownerId = 'owner' in who ? store.machineOwners().find((id) => id.startsWith('user-') || !!store.localAccount(id)) : store.identityOwnerForEmail(who.user);
     if (ownerId?.startsWith('user-')) {
       const email = store.emailForOwner(ownerId);
       if (process.env.HATCHABOT_ALLOWED_EMAILS?.trim() && allowedEmailProblem(email)) return { kind: 'refused', why: 'not-allowed' };
       const exp = Date.now() + sessionTtlMs();
+      await opts.onAuthenticated?.({ ownerId, via: 'identity', subject: ownerId.slice('user-'.length), email });
       setSessionCookie(opts.publicGate, reply, req, mintSession(ownerId.slice('user-'.length), exp, email), (exp - Date.now()) / 1000);
-      opts.onAuthenticated?.({ ownerId, via: 'identity', subject: ownerId.slice('user-'.length), email });
       return { kind: 'session', ownerId };
     }
     if (!localAccounts) return { kind: 'refused', why: 'no-account' };
     const account = 'owner' in who
       ? (ownerId ? store.localAccount(ownerId) : undefined)
       : store.localAccountByUsername(who.user);
-    return signInLocalByLink(opts.publicGate, store, changes!.localAccounts, opts.secret, req, reply, account);
+    return signInLocalByLink(opts.publicGate, store, changes!.localAccounts, opts.secret, req, reply, account, opts.onAuthenticated);
   });
 
   const read: PrincipalFromCookieHeader = (header, https) => {
@@ -962,9 +961,10 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
       try {
         const token = await verifier.verify(authz.slice(7));
         req.principal = admittedPrincipal(token);
-        opts.onAuthenticated?.(req.principal);
+        await opts.onAuthenticated?.(req.principal);
         return;
       } catch (err) {
+        if (err instanceof AdoptionBusyError) throw err;
         const msg = err instanceof IdentityError ? err.userMessage : 'auth required';
         return reply.code(err instanceof IdentityError ? err.statusCode : 401).send({ error: msg });
       }
@@ -975,7 +975,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
     if (session) {
       req.principal = { ownerId: `user-${session.sub}`, via: 'identity', subject: session.sub, email: session.email };
       upgradeSessionCookie(req, reply, sessionTtlMs() / 1000);
-      opts.onAuthenticated?.(req.principal);
+      await opts.onAuthenticated?.(req.principal);
       return;
     }
     // …or a local account's session, when those run alongside Google. The two
@@ -988,7 +988,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
         if (owner && !owner.disabled) {
           req.principal = { ownerId: id, via: 'password', subject: id };
           upgradeSessionCookie(req, reply, TTL_MS / 1000);
-          opts.onAuthenticated?.(req.principal);
+          await opts.onAuthenticated?.(req.principal);
           return;
         }
       }
@@ -1006,7 +1006,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
 /** What a rehost-scoped token may call: the other server's move, and nothing else. */
 const REHOST_PATHS = new Set(['/v1/agents/preflight', '/v1/agents/restore', '/v1/agents']);
 /**
- * …and the receipt of a move it announced (GET /v1/moves/:id, migrate.ts
+ * …and the receipt of a move it announced (GET or DELETE /v1/moves/:id, migrate.ts
  * askAboutMove): left out, the mover's question after a lost answer was a 401,
  * read as "no answer", and a move the destination knew had failed stayed held
  * (audit #008). Answered for the token's owner only (moveState). The id's shape
@@ -1018,21 +1018,19 @@ function cliBearer(req: FastifyRequest, opts: AuthOptions): string | undefined {
   // factor: they are for the private address. At the public one they are not
   // looked at, whatever they are worth elsewhere.
   if (isPublic(req)) return undefined;
-  const authz = req.headers.authorization;
-  if (typeof authz !== 'string') return undefined;
-  if (!authz.startsWith('Bearer hatchabot_') && !authz.startsWith('Bearer agentclaw_')) return undefined;
-  const token = authz.slice(7);
-  const owner = opts.cliTokenOwner?.(token);
-  if (!owner) return undefined;
+  const token = cliTokenFromHeader(req.headers.authorization);
+  if (!token) return undefined;
+  const resolved = opts.cliToken?.(token);
+  if (!resolved) throw Object.assign(new Error('auth required'), { statusCode: 401 });
   // The token a peer server holds for moving agents here used to be a full
   // owner token: a hostile peer could read bot tokens and credentials, delete
   // agents, mint more tokens (26th audit). A scoped one opens the move's routes.
-  const scope = opts.cliTokenScope?.(token);
+  const { scope, owner } = resolved;
   if (scope === 'rehost') {
     const path = routedPath(req.url);
     const ok = (REHOST_PATHS.has(path) && (path === '/v1/agents' ? req.method === 'GET' : req.method === 'POST')) ||
-      (REHOST_MOVE_RECEIPT.test(path) && req.method === 'GET');
-    if (!ok) return undefined;
+      (REHOST_MOVE_RECEIPT.test(path) && (req.method === 'GET' || req.method === 'DELETE'));
+    if (!ok) throw Object.assign(new Error('auth required'), { statusCode: 401 });
   }
   return owner;
 }

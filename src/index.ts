@@ -1,13 +1,12 @@
 import { applyLegacyEnv, defaultDbPath } from './envCompat.js'; // Install legacy aliases before evaluating the services.
 import { sweepMoveCopies } from './orchestrator/backups/backupFiles.js';
-import { refreshOpsAgentTools } from './orchestrator/ops/opsToolsRefresh.js';
-import { opsToolsFingerprint } from './ops/opsTools.js';
+import { bootHandoffs, managementBootPhases, type ManagerRefreshTiming } from './api/bootManagement.js';
+import { routeFactoryStartup } from './api/bootFactories.js';
+import { StartPlan, runStartPhases, startPhase } from './util/startPhases.js';
 import { requestLogSerializer } from './api/requestLog.js';
-import { APP_VERSION } from './domain/appVersion.js';
 import { chmodSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { switchErrorCode } from './ops/publicIntent.js';
-import { holdForPublicRecovery } from './api/publicStartup.js';
+import { listenerPhase } from './api/bootListeners.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { hostname } from 'node:os';
@@ -41,8 +40,7 @@ import { registerInstallSignIn, registerRoutes, type RoutesHandle } from './api/
 import { markInterruptedConfirms, type InterruptedConfirm } from './orchestrator/ops/mgmtCards.js';
 import { authIsEnabled, authModeFromEnv, bindHostFor, noSignInRefusal } from './api/signIn/auth.js';
 import { loopbackTrust } from './api/signIn/signInGuards.js';
-import { openProxyListener, proxyPort, serveOffAppPort, watchForwardedOnAppPort } from './api/proxyListener.js';
-import { listenerDownWords, repointServe, serveStatus, type ServeHandler } from './ops/tailnet.js';
+import { proxyPort, watchForwardedOnAppPort } from './api/proxyListener.js';
 import { reconcileAgents, reconcileEventLog } from './orchestrator/lifecycle/reconcile.js';
 import { createOperationRecorder, markInterrupted, type OperationJournal } from './orchestrator/coordination/operations.js';
 import { runPostureSweep } from './orchestrator/health/posture.js';
@@ -52,7 +50,7 @@ import type { RuntimeProvider } from './providers/provider.js';
 import type { PinAsk } from './providers/daemonKind.js';
 import { bindLiveSettings, withServiceSettings } from './config/liveSettings.js';
 import { envSettings } from './config/envCatalog.js';
-import { syncEnvFile } from './config/envFile.js';
+import { envFilePath, syncEnvFile } from './config/envFile.js';
 
 export interface StartDeps {
   /** The boot environment. Services that read process settings expect the same install there. */
@@ -69,6 +67,8 @@ export interface StartDeps {
   now?: () => number;
   /** Tests: how long each ask for the docker CLI's current context may take (pinDockerContext's timeoutMs; 10 s). */
   contextAskMs?: number;
+  /** Tests: the late look for managers that asked for their tools before the door opened (HB-1721): after `graceMs` (5 min), one at work again after `retryMs` (1 min), `looks` in all (10), a restart confirmed unheard after `confirmMs` (5 min). */
+  opsToolsLate?: ManagerRefreshTiming;
   signals?: Parameters<typeof registerBootSchedules>[1];
   /** Only the service entry point terminates its process. */
   exit?: (code: number) => void;
@@ -93,12 +93,13 @@ function createInstallProviders(volumeEvent: VolumeEventSink, env: NodeJS.Proces
   // HATCHABOT_PREFIX namespaces docker container/volume names so a second
   // installation on the same box (another unix user) never collides. Docker is
   // host-wide even though systemd --user, HOME, and the DB are per-user.
+  // Read by the catalogue's rule, as every other reader: empty is the default (HB-1731).
   providers.set(
     'local-docker',
     new LocalDockerProvider({
       env, volumeEvent, pinContext,
-      image: env.HATCHABOT_IMAGE,
-      prefix: env.HATCHABOT_PREFIX,
+      image: envSettings.image.read(env),
+      prefix: envSettings.prefix.read(env),
     }),
   );
   return providers;
@@ -132,7 +133,7 @@ async function startInstall(deps: StartDeps): Promise<StartedApp> {
   try {
     lock = holdInstanceLock(dbPath);
     db = new Database(dbPath);
-    return await startOnDatabase(deps, env, dbPath, port, db, releaseLock);
+    return await startOnDatabase(deps, env, dbPath, port, db, lock, releaseLock);
   } catch (err) {
     // A failure can precede installation of the shutdown owner.
     try { if (db?.open) db.close(); } finally { releaseLock(); }
@@ -146,7 +147,7 @@ async function startInstall(deps: StartDeps): Promise<StartedApp> {
 }
 
 async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: string, port: number,
-  db: Database.Database, releaseLock: () => void): Promise<StartedApp> {
+  db: Database.Database, instanceLock: InstanceLock, releaseLock: () => void): Promise<StartedApp> {
   const now = deps.now ?? Date.now;
   // The DB holds encrypted secrets AND cleartext gateway tokens — no other
   // local user has any business reading it. (WAL siblings too.)
@@ -157,6 +158,10 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
       /* not created yet — sqlite makes them on first write */
     }
   }
+
+  // Compile even the deferred factory and per-manager work before opening the store,
+  // whose constructor itself performs migrations and tombstone cleanup.
+  const finishStartup = prepareStartup();
 
   // Keep the main DB file current. In WAL mode all writes land in -wal until a
   // checkpoint, so an un-checkpointed database copies as an EMPTY file — which
@@ -170,7 +175,7 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
   // docs/troubleshooting.md). An upgrade's restart then fails its health check,
   // and the upgrade puts the release before back.
   const mode = authModeFromEnv(env);
-  const store = new Store(db, undefined, { beforeMigrate: mode === 'accounts' ? assertAccountsModeSupported : undefined });
+  const store = new Store(db, undefined, { instanceLock, beforeMigrate: mode === 'accounts' ? assertAccountsModeSupported : undefined });
   // A rollback since the last start (scripts/upgrade.sh, deploy-release.sh and
   // restart.sh write its time beside the database): the holds kept before it
   // that would change an agent if served are let go, before anything reads
@@ -288,7 +293,7 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
   // The first record is written only on a Docker that has one of this machine's agents' volumes (HB-1733).
   const agentVolumes = () => store.listAllActiveAgents()
     .filter((a) => { const host = store.getHost(a.hostId); return !!host && isThisMachine(host) && liveForHold(store, a); })
-    .map((a) => dockerNames(a.runtimeRef!, env.HATCHABOT_PREFIX).volume);
+    .map((a) => dockerNames(a.runtimeRef!, envSettings.prefix.read(env)).volume);
   const contextPin = await pinDockerContext(env, app.log, { record: contextRecordPath(dbPath), agentVolumes, ...(deps.contextAskMs ? { timeoutMs: deps.contextAskMs } : {}) });
   const providerEnv = contextPin.env;
 
@@ -328,398 +333,347 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
   // journal (they were journal-only: "found stopped" never reached Activity).
   const reconcileLog = reconcileEventLog(store, (e, d) => app.log.info(d, e));
 
-  async function finishStartup(): Promise<PublicAccessApi | undefined> {
-    // Under a rootless daemon every agent container reaches this process from
-    // 127.0.0.1: loopback is not "this machine" then (auth.ts, accountsAuth.ts).
-    // Docker Desktop (its Linux edition too): containers reach this machine's
-    // loopback through the VM, so loopback is not "this machine" either, and
-    // the ops door's loopback allowance applies only here (opsServer.ts).
-    // A Docker that has not answered says neither: loopback stays remote, and
-    // it is asked again until it answers (HB-1720), unless the settings
-    // already make loopback remote, which nothing it says can change.
-    if (!(await loopback.read()) && !loopback.settled()) {
-      // With no sign-in every request is the owner, and loopback-only binding
-      // does not keep agents out when they reach this process from 127.0.0.1:
-      // such a start waits for Docker here, before anything is marked,
-      // resumed or served. It was refused instead, late in the boot, and the
-      // service manager started it again every few seconds.
-      if (!authIsEnabled(mode, env.HATCHABOT_PASSWORD)) {
-        await loopback.readUntilKnown(shutdown, { holding: true });
-        if (shutdown.stopping) return;
-      } else {
-        void shutdown.run(() => loopback.readUntilKnown(shutdown))
-          .catch((err) => app.log.error({ err: String(err) }, 'signin.loopback_read_failed'));
+  function prepareStartup() {
+    const plan = new StartPlan();
+    const factoryStartup = routeFactoryStartup(plan);
+    // A hold names the context asked (HB-1733): the one pinned, or DOCKER_CONTEXT's.
+    const dockerContext = () => contextPin.context() ?? (env.DOCKER_HOST?.trim() ? undefined : env.DOCKER_CONTEXT?.trim() || undefined);
+    const handoffs = bootHandoffs();
+    const markedRunning = (id: string) => handoffs.markedRunning(id);
+    let bootReconcile!: ReturnType<typeof reconcileAgents>;
+    const stopping = () => shutdown.stopping;
+
+    const checkLoopbackTrust = startPhase('loopback-trust', [], async () => {
+      // Under a rootless daemon every agent container reaches this process from
+      // 127.0.0.1: loopback is not "this machine" then (auth.ts, accountsAuth.ts).
+      // Docker Desktop (its Linux edition too): containers reach this machine's
+      // loopback through the VM, so loopback is not "this machine" either, and
+      // the ops door's loopback allowance applies only here (opsServer.ts).
+      // A Docker that has not answered says neither: loopback stays remote, and
+      // it is asked again until it answers (HB-1720), unless the settings
+      // already make loopback remote, which nothing it says can change.
+      if (!(await loopback.read()) && !loopback.settled()) {
+        // With no sign-in every request is the owner, and loopback-only binding
+        // does not keep agents out when they reach this process from 127.0.0.1:
+        // such a start waits for Docker here, before anything is marked,
+        // resumed or served. It was refused instead, late in the boot, and the
+        // service manager started it again every few seconds.
+        if (!authIsEnabled(mode, env.HATCHABOT_PASSWORD)) {
+          await loopback.readUntilKnown(shutdown, { holding: true });
+          shutdown.assertRunning();
+        } else {
+          void shutdown.run(() => loopback.readUntilKnown(shutdown))
+            .catch((err) => app.log.error({ err: String(err) }, 'signin.loopback_read_failed'));
+        }
       }
-    }
-    {
       const refusal = noSignInRefusal(mode, env.HATCHABOT_PASSWORD, dockerEnv, loopback.remote());
       if (refusal) {
         app.log.error(refusal);
         deps.exit?.(1);
         throw new Error(refusal);
       }
-    }
-    // Rows a previous process left `running` were cut off by the restart: marked
-    // interrupted BEFORE reconcile, so reconcile leaves those agents to
-    // resumeOperations below (an interrupted import is undone, never marked "tap Retry").
-    markInterrupted(createOperationRecorder(store, operationJournal));
-    try { interruptedConfirms = markInterruptedConfirms(store); } catch (err) { app.log.warn({ error: String(err) }, 'mgmt.interrupted_confirms_unmarked'); }
-    // A hold names the context asked (HB-1733): the one pinned, or DOCKER_CONTEXT's.
-    const dockerContext = () => contextPin.context() ?? (env.DOCKER_HOST?.trim() ? undefined : env.DOCKER_CONTEXT?.trim() || undefined);
-    // First setups that failed before their purge was marked, by their trail:
-    // their Retry is a first setup again, not held (HB-1739 review 1 #2).
-    try { markFailedFirstSetups(store, reconcileLog); } catch (err) { app.log.warn({ error: String(err) }, 'setup.purge_mark_failed'); }
-    const bootReconcile = shutdown.run(() => reconcileAgents(store, providerForHost, reconcileLog, { dockerContext }));
-    await waitAtMost(() => bootReconcile.catch(() => {}), Number(env.HATCHABOT_BOOT_RECONCILE_MS ?? 30_000));
-    if (shutdown.stopping) return;
+    });
 
-    // Volume one-shots whose client died with the last process (a restart mid-
-    // sweep) stay 'created' and pin their agent's volume (review, 2026-09-29).
-    // Only this install's labelled ones; in the background, never blocking boot.
-    // Runners too, and again every 10 minutes (HB-0385): an import's one-shot is
-    // not --rm, and one whose client was killed goes on to the end and stays
-    // 'exited' with its files; a runner asleep at boot is swept soon after it
-    // answers. A 'created' one goes only when another process made it: this
-    // one's calls (resumed operations, reconcile) may be making their own on a
-    // runner. Told apart by a label, not by this machine's clock: a runner's is
-    // not the same (HB-0511). And only once made over 5 minutes ago by the
-    // daemon's clock: another process (a CLI command) may be making one now.
-    // The same at boot and after, so a crashed process's go within 10 minutes,
-    // not at the next boot.
-    let oneShotSweepWarned = false;
-    const sweepOneShots = () => shutdown.run(async () => {
-      try {
-        const all = new Set<RuntimeProvider>(providers.values());
-        for (const id of store.listRunnerHostIds()) {
-          const host = store.getHost(id);
-          const p = host ? providerForHost(host) : undefined;
-          if (p) all.add(p);
+    const markInterruptedWork = startPhase('interrupted-work', ['loopback-trust'], () => {
+      // Rows a previous process left `running` were cut off by the restart: marked
+      // interrupted BEFORE reconcile, so reconcile leaves those agents to
+      // resumeOperations below (an interrupted import is undone, never marked "tap Retry").
+      markInterrupted(createOperationRecorder(store, operationJournal));
+      try { interruptedConfirms = markInterruptedConfirms(store); } catch (err) { app.log.warn({ error: String(err) }, 'mgmt.interrupted_confirms_unmarked'); }
+    });
+
+    const firstReconcile = startPhase('first-reconcile', ['interrupted-work', 'failed-setups'], async () => {
+      bootReconcile = shutdown.run(() => reconcileAgents(store, providerForHost, reconcileLog, { dockerContext, markedRunning }));
+      await waitAtMost(() => bootReconcile.catch(() => {}), Number(env.HATCHABOT_BOOT_RECONCILE_MS ?? 30_000));
+      // Work admitted by the probe reaches its original cancellation checkpoint here.
+      shutdown.assertRunning();
+    });
+
+    const markFailedSetups = startPhase('failed-setups', ['loopback-trust', 'interrupted-work'], () => {
+      // First setups that failed before their purge was marked, by their trail:
+      // their Retry is a first setup again, not held (HB-1739 review 1 #2).
+      try { markFailedFirstSetups(store, reconcileLog); } catch (err) { app.log.warn({ error: String(err) }, 'setup.purge_mark_failed'); }
+    });
+
+    const startSweeps = startPhase('startup-sweeps', ['first-reconcile'], () => {
+      // Volume one-shots whose client died with the last process (a restart mid-
+      // sweep) stay 'created' and pin their agent's volume (review, 2026-09-29).
+      // Only this install's labelled ones; in the background, never blocking boot.
+      // Runners too, and again every 10 minutes (HB-0385): an import's one-shot is
+      // not --rm, and one whose client was killed goes on to the end and stays
+      // 'exited' with its files; a runner asleep at boot is swept soon after it
+      // answers. A 'created' one goes only when another process made it: this
+      // one's calls (resumed operations, reconcile) may be making their own on a
+      // runner. Told apart by a label, not by this machine's clock: a runner's is
+      // not the same (HB-0511). And only once made over 5 minutes ago by the
+      // daemon's clock: another process (a CLI command) may be making one now.
+      // The same at boot and after, so a crashed process's go within 10 minutes,
+      // not at the next boot.
+      let oneShotSweepWarned = false;
+      const sweepOneShots = () => shutdown.run(async () => {
+        try {
+          const all = new Set<RuntimeProvider>(providers.values());
+          for (const id of store.listRunnerHostIds()) {
+            const host = store.getHost(id);
+            const p = host ? providerForHost(host) : undefined;
+            if (p) all.add(p);
+          }
+          await Promise.all(Array.from(all, (p) =>
+            p.oneShots?.sweepOneShots({ created: true, notThisProcess: true })
+              .then((n) => { if (n) app.log.warn({ provider: p.key, removed: n }, 'removed leftover volume one-shots'); })
+              .catch((err) => app.log.error({ err: String(err) }, 'one-shot sweep failed'))));
+        } catch (err) {
+          // A timer's throw would end the process; said once, not every 10 minutes.
+          if (!oneShotSweepWarned) app.log.warn({ err: String(err) }, 'one-shot sweep failed');
+          oneShotSweepWarned = true;
         }
-        await Promise.all(Array.from(all, (p) =>
-          p.oneShots?.sweepOneShots({ created: true, notThisProcess: true })
-            .then((n) => { if (n) app.log.warn({ provider: p.key, removed: n }, 'removed leftover volume one-shots'); })
-            .catch((err) => app.log.error({ err: String(err) }, 'one-shot sweep failed'))));
-      } catch (err) {
-        // A timer's throw would end the process; said once, not every 10 minutes.
-        if (!oneShotSweepWarned) app.log.warn({ err: String(err) }, 'one-shot sweep failed');
-        oneShotSweepWarned = true;
+      }).catch((err) => app.log.warn({ err }, 'one-shot sweep failed'));
+      schedules.startOneShotSweeps(sweepOneShots);
+
+      // Copies of a volume a move held when the process ended: they hold an agent's
+      // secrets, and no move runs yet. On disk in the data folder, read by nothing.
+      try {
+        const n = sweepMoveCopies(dbPath);
+        if (n) app.log.warn({ removed: n }, 'removed leftover move copies');
+      } catch (err) { app.log.error({ err: String(err) }, 'move copy sweep failed'); }
+
+      try {
+        const keys = store.aiSources.sweepOrphanKeys();
+        if (keys.length) app.log.warn({ count: keys.length }, 'deleted orphaned AI source keys');
+      } catch (err) { app.log.error({ err: String(err) }, 'AI source key sweep failed'); }
+    });
+
+    const settleDeletedLeases = startPhase('deleted-leases', ['first-reconcile'], async () => {
+      // A pool bot a failed retire left leased to a deleted agent: taken out of
+      // the pool where a copy or a move may answer on it; any other kept as it
+      // is, counted (HB-1767). Before the token sweep below, which then finds
+      // any token a retire let go.
+      const leases = await pool.settleDeletedLeases();
+      for (const s of leases.settled) {
+        if (s.outcome === 'left') app.log.warn({ username: s.username, agentId: s.agentId, error: s.error }, 'pool.deleted_lease_left');
+        else app.log.info({ username: s.username, agentId: s.agentId, outcome: s.outcome }, 'pool.deleted_lease_settled');
       }
-    }).catch((err) => app.log.warn({ err }, 'one-shot sweep failed'));
-    schedules.startOneShotSweeps(sweepOneShots);
+      if (leases.kept.count) app.log.warn({ count: leases.kept.count, some: leases.kept.some }, 'pool.deleted_leases_kept');
+    });
 
-    // Copies of a volume a move held when the process ended: they hold an agent's
-    // secrets, and no move runs yet. On disk in the data folder, read by nothing.
-    try {
-      const n = sweepMoveCopies(dbPath);
-      if (n) app.log.warn({ removed: n }, 'removed leftover move copies');
-    } catch (err) { app.log.error({ err: String(err) }, 'move copy sweep failed'); }
+    const sweepOrphanSecrets = startPhase('orphan-secrets', ['deleted-leases'], () => {
+      // Bot-token secrets no table references anymore are dead weight holding a live
+      // credential (a failed best-effort pool release on delete leaks them). All
+      // referencing stores are constructed above, so the sweep sees every table.
+      const sweptRefs = store.sweepOrphanBotSecrets();
+      if (sweptRefs.length) app.log.warn({ refs: sweptRefs }, 'deleted orphaned bot-token secrets');
+      // Env values, deploy keys and call tokens a failed delete left behind (an
+      // agent's removal, an import's rollback, a source's removal).
+      const sweptAgentRefs = store.sweepOrphanAgentSecrets();
+      if (sweptAgentRefs.length) app.log.warn({ count: sweptAgentRefs.length }, 'deleted orphaned agent secrets');
+    });
 
-    try {
-      const keys = store.aiSources.sweepOrphanKeys();
-      if (keys.length) app.log.warn({ count: keys.length }, 'deleted orphaned AI source keys');
-    } catch (err) { app.log.error({ err: String(err) }, 'AI source key sweep failed'); }
-
-    // Bot-token secrets no table references anymore are dead weight holding a live
-    // credential (a failed best-effort pool release on delete leaks them). All
-    // referencing stores are constructed above, so the sweep sees every table.
-    const sweptRefs = store.sweepOrphanBotSecrets();
-    if (sweptRefs.length) app.log.warn({ refs: sweptRefs }, 'deleted orphaned bot-token secrets');
-    // Env values, deploy keys and call tokens a failed delete left behind (an
-    // agent's removal, an import's rollback, a source's removal).
-    const sweptAgentRefs = store.sweepOrphanAgentSecrets();
-    if (sweptAgentRefs.length) app.log.warn({ count: sweptAgentRefs.length }, 'deleted orphaned agent secrets');
     // A reverse proxy still pointed at this port, not at the listener for it: said once a start, and under
     // Alerts. Counted once the move of serve below has left nothing on this port (serveOffAppPort).
     const ports = { main: port, proxy: proxyPort(env), env, now };
     const mainPort = deps.port === undefined ? () => envSettings.appPort.read(env) : () => ports.main;
-    const appPortWatch = watchForwardedOnAppPort(app, ports);
-    const adoptForFirstAccount = firstAccountAdoption(store, app.log, now,
-      mode === 'identity'
-        ? { identityOwner: () => store.identityInstallOwner(env.HATCHABOT_OWNER_EMAIL) }
-        : {});
     const isRemoteLoopback = () => loopback.remote();
-    const signIn = await shutdown.run(() => registerInstallSignIn(app, {
-      mainPort,
-      loopbackIsRemote: isRemoteLoopback,
-      env,
-      password: env.HATCHABOT_PASSWORD,
-      store,
-      secret: LocalSecretStore.keyFromEnv(env),
-      mode,
-      cliTokenOwner: (token) => store.ownerForCliToken(token),
-      cliTokenScope: (token) => store.cliTokenScope(token),
-      onAuthenticated: (principal) => {
-        // Register the account (email <-> owner) so agents can be shared to it by
-        // email, and bind any shares that were addressed to this email before its
-        // first sign-in. Cheap and idempotent; runs per authenticated request but
-        // the writes are no-ops once steady.
-        if (principal.ownerId !== LOCAL_OWNER) {
-          store.recordAccount(principal.ownerId, principal.email);
-          if (principal.via === 'identity' && principal.email) store.claimSharesForEmail(principal.ownerId, principal.email);
-        }
-        // Phase 3: the first real account adopts what password mode owned.
-        adoptForFirstAccount(principal);
-      },
-    }));
-    if (shutdown.stopping) return;
-    const routes: RoutesHandle = await registerRoutes(app, {
-      ...signIn,
-      shutdown,
-      store,
-      operationJournal,
-      secrets,
-      providers,
-      hostProviders,
-      restart: schedules.restart,
-      mainPort,
-      dbPath,
-      channel,
-      webIndexPath: deps.webIndexPath ?? resolve(import.meta.dirname, '../web/index.html'),
-      webJoinPath: deps.webJoinPath ?? resolve(import.meta.dirname, '../web/join.html'),
-      publicUrl: env.HATCHABOT_PUBLIC_URL,
-      dockerEnv,
-      verifyImportedToken: (token) => verifyBotToken(token),
-      authMode: mode,
-      loopbackIsRemote: isRemoteLoopback,
-    });
-    if (shutdown.stopping) return;
+    let appPortWatch!: ReturnType<typeof watchForwardedOnAppPort>;
+    let signIn!: Awaited<ReturnType<typeof registerInstallSignIn>>;
+    let routes!: RoutesHandle;
 
-    // First run in accounts mode: creating account #1 is the one action with no
-    // credential behind it. From this machine it needs nothing; from anywhere else
-    // it needs this code, which is why it goes to the log and nowhere else.
-    if (mode === 'accounts' && store.countLocalAccounts() === 0) {
-      const { setupCode } = await import('./api/signIn/accountsAuth.js');
-      app.log.warn(
-        { setupCode: setupCode() },
-        'first-run setup code — enter this code if asked when creating the first account',
-      );
-    }
-
-    // Without a password every request is treated as the owner. Agent containers
-    // can reach this process on the docker bridge, so binding 0.0.0.0 in that
-    // state hands the whole fleet to any prompt-injected agent. Bind loopback
-    // instead and say so.
-    const bindHost = bindHostFor(env, mode);
-    if (!authIsEnabled(mode, env.HATCHABOT_PASSWORD)) {
-      app.log.warn(
-        `HATCHABOT_PASSWORD is not set — auth is disabled, so binding ${bindHost} only. ` +
-          'Set a password, switch to HATCHABOT_AUTH=accounts, or set HATCHABOT_BIND ' +
-          'to accept connections from elsewhere.',
-      );
-    }
-    // Reachable from off-box but serving plaintext: the password and every request
-    // travel in the clear. Loud warning, not a refusal — a TLS-terminating proxy in
-    // front (Caddy/nginx/LB) is a valid setup where the app itself needn't do TLS.
-    if (bindHost !== '127.0.0.1' && !tls) {
-      app.log.warn(
-        'Serving plain HTTP on a non-loopback address — the password and all traffic are ' +
-          'unencrypted in transit. Set HATCHABOT_TLS_CERT/HATCHABOT_TLS_KEY, or put a TLS ' +
-          'proxy in front, before exposing this to an untrusted network.',
-      );
-    }
-    // Keep mending state after boot: a container that wedges at 3am should not
-    // stay green until someone notices.
-    // A held agent let go whose setup waits on it runs it (HB-1739 review 1 #7).
-    schedules.startReconcile(store, providerForHost, reconcileLog, bootReconcile, { dockerContext, setupWaits: (id) => routes.services.lifecycle.queue.provisionWhenFree(id) });
-
-    // Settle the long operations the last process left running (a move, a move to
-    // another Hatchabot, an import): finished or undone where the direction is
-    // certain, held for the owner otherwise. After the first reconcile; in the
-    // background, since asking another server whether an agent arrived can take
-    // minutes. Held questions are asked again every 10 minutes.
-    // Waiting app installs from before v2.160.0 kept secret values in plain text:
-    // moved to the secret store before any request or install can touch the rows.
-    await routes.stashOldPendingSecrets().catch((err) => app.log.error({ err: String(err) }, 'app_pending.secrets_migration_failed'));
-    if (shutdown.stopping) return;
-    void shutdown.run(routes.resumeOperations).catch((err) => app.log.error({ err: String(err) }, 'operations.resume_failed'));
-    // Each owner whose confirmed changes the restart cut off (above) hears it from their management agent too (HB-1053).
-    void shutdown.run(() => routes.tellInterruptedConfirms(interruptedConfirms)).catch((err) => app.log.warn({ err: String(err) }, 'mgmt.interrupted_note_failed'));
-    routes.startOperationRetryLoop();
-
-    // Finish any bot rename that didn't land. Renaming happens at the worst moment
-    // for network calls — mid-provision, while the box is churning docker — and a
-    // failure used to leave the bot advertising the wrong agent (or "unassigned")
-    // until someone rebuilt it. Nothing to do unless a rename actually failed, so
-    // this is free on a healthy pool.
-    const retryNames = () => {
-      void shutdown.run(() => pool.retryPendingNames())
-        .then((n) => { if (n) app.log.info({ fixed: n }, 'channel.names_repaired'); })
-        .catch((err) => app.log.warn({ err: String(err) }, 'channel.name_repair_failed'));
-    };
-
-    // Daily security-posture sweep: snapshot each owner's config-risk set and log
-    // anything that newly appeared (a shared machine-login source, an agent that
-    // gained send-email while reachable by a group). Runs once shortly after boot,
-    // then daily — a cheap DB-only pass. The UI's "Run check" button shows the same.
-    // Before it, each agent's storage is measured (at most once a day per agent,
-    // so the boot run after a deploy measures nothing new) — the disk warning the
-    // check shows had nothing behind it until 2026-09-30.
-    const postureSweep = async () => {
-      try {
-        const r = await routes.services.health.diskSweep();
-        if (r && (r.measured || r.failed)) app.log.info(r, 'security.disk_measured');
-      } catch (err) {
-        app.log.warn({ err: String(err) }, 'security.disk_sweep_failed');
-      }
-      try {
-        runPostureSweep(store, { authMode: authModeFromEnv(env), log: (e, d) => app.log.info(d, e) });
-      } catch (err) {
-        app.log.warn({ err: String(err) }, 'security.posture_sweep_failed');
-      }
-    };
-    const checkPosture = () => shutdown.run(postureSweep).catch((err) => app.log.warn({ err }, 'security.posture_sweep_failed'));
-    schedules.startMaintenanceTimers(retryNames, checkPosture);
-
-    if (shutdown.stopping) return;
-    async function bindPrivatePort() {
-      try {
-        await app.listen({ port, host: bindHost });
-      } catch (error) {
-        // Service managers must see the failed bind even if a signal joins the drain.
-        startupFailed = true;
-        if (deps.exit) { console.error(error); deps.exit(1); }
-        throw error;
-      }
-      if (port === 0) {
-        const address = app.server.address();
-        if (address && typeof address === 'object') ports.main = address.port;
-      }
-    }
-
-    let recoveryFailed = false;
-    async function recoverPublicSwitch() {
-      if (shutdown.stopping) return;
-      let warning: string | undefined;
-      try {
-        const rec = await routes.recoverPublicAccess('startup', pending => { if (!pending) releaseRequests(true); });
-        warning = rec?.warning;
-      } catch (err) {
-        warning = `Recover public switch (${switchErrorCode(err)}). Run hatchabot reach off.`;
-      }
-      if (warning) {
-        recoveryFailed = true;
-        app.log.error({ warning }, 'public.recover_failed');
-        try {
-          for (const ownerId of store.machineOwners()) {
-            store.addSecurityNotice({ id: randomUUID(), ownerId, kind: 'public.recover_failed', text: warning });
+    const installSignIn = startPhase('sign-in', ['startup-sweeps', 'orphan-secrets'], async () => {
+      appPortWatch = watchForwardedOnAppPort(app, ports);
+      const adoptForFirstAccount = firstAccountAdoption(store, app.log, now,
+        mode === 'identity'
+          ? { identityOwner: () => store.identityInstallOwner(env.HATCHABOT_OWNER_EMAIL) }
+          : {});
+      signIn = await shutdown.run(() => registerInstallSignIn(app, {
+        mainPort,
+        loopbackIsRemote: isRemoteLoopback,
+        env,
+        password: env.HATCHABOT_PASSWORD,
+        store,
+        secret: LocalSecretStore.keyFromEnv(env),
+        mode,
+        onAuthenticated: (principal) => {
+          // Register the account (email <-> owner) so agents can be shared to it by
+          // email, and bind any shares that were addressed to this email before its
+          // first sign-in. Cheap and idempotent; runs per authenticated request but
+          // the writes are no-ops once steady.
+          if (principal.ownerId !== LOCAL_OWNER) {
+            store.recordAccount(principal.ownerId, principal.email);
+            if (principal.via === 'identity' && principal.email) store.claimSharesForEmail(principal.ownerId, principal.email);
           }
-        } catch (err) { app.log.error({ code: switchErrorCode(err) }, 'public.recovery_notice_failed'); }
-      }
-    }
-
-    // The proxy's own listener (HB-1239): `tailscale serve` is pointed at it, and
-    // only there is a request's X-Forwarded-For believed, so each tailnet device
-    // has its own sign-in limit while a loopback peer on PORT (an agent's
-    // container, under a rootless daemon or Docker Desktop) cannot choose one.
-    // An install whose serve still lands on PORT is pointed here at each start;
-    // where Tailscale refuses (a Linux user who is not its operator), the log,
-    // hatchabot doctor and the setup guide say what to run. Never onto a
-    // listener that did not open: then serve is left as it is, and moved back
-    // by nothing (the owner's call, 2026-11-24).
-    async function openTailnetProxy() {
-      if (shutdown.stopping) return;
-      const proxy = await openProxyListener(app, proxyPort(env), env);
-      if (shutdown.stopping) return;
-      if (!proxy.listening) {
-        // What that means for the tailnet depends on where serve sends it: said as it is.
-        const say = (handlers: ServeHandler[]) => app.log.error({ error: proxy.error }, listenerDownWords(handlers, ports.main, proxy.port, proxy.error));
-        void serveStatus().then((st) => say(st.handlers)).catch(() => say([]));
-      } else {
-        void repointServe(ports.main, proxy).then((r) => {
-          if (r.moved.length) app.log.warn({ moved: r.moved, port: proxy.port }, 'tailscale.serve_repointed: tailscale serve now sends the tailnet to the listener for it');
-          if (r.left.length) app.log.error({ left: r.left, error: r.error }, `Tailscale serve still sends your tailnet to port ${ports.main}, where every device on it shares one sign-in limit: run the command shown`);
-          else if (r.error) app.log.warn({ error: r.error }, `tailscale.serve_repoint_failed: ${r.error}`);
-          if (serveOffAppPort(r)) appPortWatch.arm();
-        }).catch((err: unknown) => app.log.warn({ err: String(err) }, 'tailscale.serve_repoint_failed'));
-      }
-    }
-
-    const { publicAccess } = signIn.sessions;
-    async function openSavedPublicListener() {
-      // Public access (docs/public-access.md): off unless HATCHABOT_PUBLIC_ACCESS says
-      // otherwise. When it is on, the public listener opens on loopback for
-      // Tailscale Funnel, and serves only while every safeguard holds: with one
-      // off it answers 503 to everyone and the log says which (publicAccess.ts).
-      if (shutdown.stopping) return;
-      if (!recoveryFailed && publicAccess.config().on) {
-        const r = await publicAccess.syncListener();
-        if (shutdown.stopping) return;
-        const st = publicAccess.status();
-        if (!r.listening) app.log.error({ error: r.error }, 'public access is on but its listener did not open: nothing is served at the public address');
-        else if (!st.serving) app.log.error({ failing: st.failing.map((c) => `${c.letter}. ${c.title}`) }, 'public access is on but REFUSED: fix the safeguards listed (hatchabot doctor), or turn it off (hatchabot reach off)');
-        else app.log.warn({ url: st.url, port: st.port }, 'public access is ON: this Hatchabot\'s sign-in page is reachable from the internet');
-      }
-    }
-
-    // With no note ordinary traffic proceeds while the existing leftover check finishes.
-    app.addHook('preHandler', async (req, reply) => {
-      if (req.routeOptions.url?.startsWith('/v1/public-access')) {
-        await publicSwitchReady;
-        if (shutdown.stopping) return reply.code(503).send({ error: 'Hatchabot is stopping' });
-      }
+          // Phase 3: the first real account adopts what password mode owned.
+          return adoptForFirstAccount(principal);
+        },
+      }));
+      shutdown.assertRunning();
     });
-    const releaseRequests = holdForPublicRecovery(app.server);
-    const publicSwitchReady = bindPrivatePort().then(recoverPublicSwitch).finally(() => releaseRequests())
-      .then(openTailnetProxy).then(openSavedPublicListener);
-    await publicSwitchReady;
-    if (shutdown.stopping) return;
-    // Keep .env listing every setting (what's set stays in force; everything else
-    // commented with its default). This process already read it; the file is only
-    // put in order, never changed in meaning (src/config/envFile.ts).
-    {
-      const envPath = env.HATCHABOT_ENV_FILE ?? resolve(process.cwd(), '.env');
-      void syncEnvFile(envPath).then((r) => {
+
+    const installRoutes = startPhase('routes', ['sign-in'], async () => {
+      routes = await registerRoutes(app, {
+        ...signIn, factoryStartup,
+        shutdown,
+        store,
+        operationJournal,
+        markedRunning, settledWithoutMark: id => handoffs.settledWithoutMark(id),
+        secrets,
+        providers,
+        hostProviders,
+        restart: schedules.restart,
+        mainPort,
+        dbPath,
+        channel,
+        webIndexPath: deps.webIndexPath ?? resolve(import.meta.dirname, '../web/index.html'),
+        webJoinPath: deps.webJoinPath ?? resolve(import.meta.dirname, '../web/join.html'),
+        publicUrl: env.HATCHABOT_PUBLIC_URL,
+        dockerEnv,
+        verifyImportedToken: (token) => verifyBotToken(token),
+        authMode: mode,
+        loopbackIsRemote: isRemoteLoopback,
+      });
+    });
+
+    const registration = plan.order([
+      markFailedSetups, firstReconcile, checkLoopbackTrust, markInterruptedWork,
+      startSweeps, settleDeletedLeases, sweepOrphanSecrets, installSignIn, installRoutes,
+    ]);
+
+    let bindHost: string;
+    const startReconcileTimer = startPhase('reconcile-timer', ['first-reconcile', 'routes'], () => {
+      // Keep mending state after boot: a container that wedges at 3am should not
+      // stay green until someone notices.
+      // A held agent let go whose setup waits on it runs it (HB-1739 review 1 #7),
+      // and one it marks running has what follows a start (HB-1756).
+      schedules.startReconcile(store, providerForHost, reconcileLog, bootReconcile, { dockerContext, setupWaits: (id) => routes.services.lifecycle.queue.provisionWhenFree(id), markedRunning });
+    });
+
+    const stashPendingSecrets = startPhase('pending-secrets', ['routes', 'orphan-secrets'], async () => {
+      // Waiting app installs from before v2.160.0 kept secret values in plain text:
+      // moved to the secret store before any request or install can touch the rows.
+      await routes.stashOldPendingSecrets().catch((err) => app.log.error({ err: String(err) }, 'app_pending.secrets_migration_failed'));
+    });
+
+    const startMaintenance = startPhase('maintenance', ['agent-handoffs', 'interrupted-work'], () => {
+      // Each owner whose confirmed changes the restart cut off (above) hears it from their management agent too (HB-1053).
+      void shutdown.run(() => routes.tellInterruptedConfirms(interruptedConfirms)).catch((err) => app.log.warn({ err: String(err) }, 'mgmt.interrupted_note_failed'));
+      routes.startOperationRetryLoop();
+      // Finish any bot rename that didn't land. Renaming happens at the worst moment
+      // for network calls — mid-provision, while the box is churning docker — and a
+      // failure used to leave the bot advertising the wrong agent (or "unassigned")
+      // until someone rebuilt it. Nothing to do unless a rename actually failed, so
+      // this is free on a healthy pool.
+      const retryNames = () => {
+        void shutdown.run(() => pool.retryPendingNames())
+          .then((n) => { if (n) app.log.info({ fixed: n }, 'channel.names_repaired'); })
+          .catch((err) => app.log.warn({ err: String(err) }, 'channel.name_repair_failed'));
+      };
+
+      // Daily security-posture sweep: snapshot each owner's config-risk set and log
+      // anything that newly appeared (a shared machine-login source, an agent that
+      // gained send-email while reachable by a group). Runs once shortly after boot,
+      // then daily — a cheap DB-only pass. The UI's "Run check" button shows the same.
+      // Before it, each agent's storage is measured (at most once a day per agent,
+      // so the boot run after a deploy measures nothing new) — the disk warning the
+      // check shows had nothing behind it until 2026-09-30.
+      const postureSweep = async () => {
+        try {
+          const r = await routes.services.health.diskSweep();
+          if (r && (r.measured || r.failed)) app.log.info(r, 'security.disk_measured');
+        } catch (err) {
+          app.log.warn({ err: String(err) }, 'security.disk_sweep_failed');
+        }
+        try {
+          runPostureSweep(store, { authMode: authModeFromEnv(env), log: (e, d) => app.log.info(d, e) });
+        } catch (err) {
+          app.log.warn({ err: String(err) }, 'security.posture_sweep_failed');
+        }
+        await routes.services.health.capabilitySweep();
+      };
+      const checkPosture = () => shutdown.run(postureSweep).catch((err) => app.log.warn({ err }, 'security.posture_sweep_failed'));
+      schedules.startMaintenanceTimers(retryNames, checkPosture);
+    });
+
+    const syncSettingsFile = startPhase('settings-file', ['listeners'], () => {
+      // Keep .env listing every setting (what's set stays in force; everything else
+      // commented with its default). This process already read it; the file is only
+      // put in order, never changed in meaning, nor written over a change made since
+      // it was read (src/config/envFile.ts). Part of the drain: a stop waits for it,
+      // so it never ends with the tidy's copy left beside the file (HB-1753).
+      const envPath = envFilePath(env);
+      void shutdown.run(() => syncEnvFile(envPath)).then((r) => {
         if (r.error && !/can't read/.test(r.error)) app.log.warn({ error: r.error }, 'env.sync_refused');
         else if (r.changed) app.log.info({ backup: r.backup }, 'env.synced');
       }).catch((err) => app.log.warn({ err: String(err) }, 'env.sync_failed')); // a tidy that failed must not end the process (HB-0374)
-    }
-    // Management agents reach their tools and their AI provider only through the
-    // ops server; bring it up with the control plane whenever one exists.
-    if (store.listOpsAgents().length) {
-      // A management agent asks Hatchabot for its tool list ONCE, when its gateway
-      // starts. After an upgrade that adds or changes a tool it would keep
-      // describing the old set — and tell its owner it cannot do something it now
-      // can (reported 2026-09-19: it refused to add a package to a base image, a
-      // release after that became possible). Restarting the container is enough;
-      // its memory lives on the volume.
-      // Keyed on a hash of the list the door serves, not the app version: every
-      // release used to restart it, cutting off its turn (review, 2026-09-29).
-      // `force`: restart a running one even when it has that list (below).
-      const toolsKey = opsToolsFingerprint();
-      const refreshTools = (force: boolean) => {
-        for (const a of store.listOpsAgents()) {
-          void shutdown.run(() => refreshOpsAgentTools(store, providerForHost, a.id, toolsKey, { force })).then((refreshed) => {
-            if (refreshed) app.log.info({ agentId: a.id, version: APP_VERSION, tools: toolsKey, ...(force ? { afterDoorWait: true } : {}) }, 'ops.restarted_for_tools');
-          }).catch((err) => app.log.error({ agentId: a.id, err: String(err) }, 'ops.restart_for_tools_failed'));
-        }
-      };
-      // The door reads where to listen from this machine's runtime, as it does
-      // for making and building a manager (opsDoorCandidates): it must land on
-      // the address Docker's host alias points at, or no doorman can reach it.
-      // A gateway that cannot be read yet (Docker not answering) settles
-      // nothing: the door is opened again until it is read or Hatchabot stops
-      // (HB-1718). Docker Desktop and rootless Docker answer "nothing to
-      // bind" and open loopback at once, where their doormen dial. A door
-      // that opened only after a wait opened after Docker started the
-      // managers (they restart with it): one whose gateway asked for its tools
-      // meanwhile found no door, and asks only at a start, so each running
-      // one is restarted once, as for a new tool list. That also does the
-      // refresh below, which Docker being down defeated.
-      void routes.opsDoor.openWhenReadable(providers.get('local-docker'))
-        .then((at) => { if (at?.waits && !shutdown.stopping) refreshTools(true); })
-        .catch((err) => app.log.error({ err: String(err) }, 'ops server failed to start'));
-      refreshTools(false);
-    }
-    app.log.info(
-      {
-        availableBots: pool.availableCount(),
-        localHostId: LOCAL_HOST_ID,
-        tls: !!tls,
-        url: `${tls ? 'https' : 'http'}://localhost:${ports.main}`,
-      },
-      'Hatchabot control plane up',
-    );
-    return publicAccess;
+    });
+
+    const management = managementBootPhases(plan, () => ({
+      app, store, shutdown, routes, handoffs, localProvider: providers.get('local-docker'), providerForHost, late: deps.opsToolsLate,
+    }));
+    const admission = plan.order([
+      startReconcileTimer,
+      stashPendingSecrets,
+      startMaintenance,
+      listenerPhase(plan, () => ({
+        app, shutdown, publicAccess: signIn.sessions.publicAccess, routes, port, ports, bindHost, env, appPortWatch,
+        bindFailed: () => { startupFailed = true; }, exit: deps.exit,
+        notifyOwners(warning) {
+          for (const ownerId of store.machineOwners()) {
+            store.addSecurityNotice({ id: randomUUID(), ownerId, kind: 'public.recover_failed', text: warning });
+          }
+        },
+      })),
+      syncSettingsFile,
+      ...management,
+    ], [...registration, ...factoryStartup.phases].map(p => p.name));
+
+    return async () => {
+      await runStartPhases(registration, undefined);
+      if (shutdown.stopping) return;
+      // First run in accounts mode: creating account #1 is the one action with no
+      // credential behind it. From this machine it needs nothing; from anywhere else
+      // it needs this code, which is why it goes to the log and nowhere else.
+      if (mode === 'accounts' && store.countLocalAccounts() === 0) {
+        const { setupCode } = await import('./api/signIn/accountsAuth.js');
+        app.log.warn(
+          { setupCode: setupCode() },
+          'first-run setup code — enter this code if asked when creating the first account',
+        );
+      }
+
+      // Without a password every request is treated as the owner. Agent containers
+      // can reach this process on the docker bridge, so binding 0.0.0.0 in that
+      // state hands the whole fleet to any prompt-injected agent. Bind loopback
+      // instead and say so.
+      bindHost = bindHostFor(env, mode);
+      if (!authIsEnabled(mode, env.HATCHABOT_PASSWORD)) {
+        app.log.warn(
+          `HATCHABOT_PASSWORD is not set — auth is disabled, so binding ${bindHost} only. ` +
+            'Set a password, switch to HATCHABOT_AUTH=accounts, or set HATCHABOT_BIND ' +
+            'to accept connections from elsewhere.',
+        );
+      }
+      // Reachable from off-box but serving plaintext: the password and every request
+      // travel in the clear. Loud warning, not a refusal — a TLS-terminating proxy in
+      // front (Caddy/nginx/LB) is a valid setup where the app itself needn't do TLS.
+      if (bindHost !== '127.0.0.1' && !tls) {
+        app.log.warn(
+          'Serving plain HTTP on a non-loopback address — the password and all traffic are ' +
+            'unencrypted in transit. Set HATCHABOT_TLS_CERT/HATCHABOT_TLS_KEY, or put a TLS ' +
+            'proxy in front, before exposing this to an untrusted network.',
+        );
+      }
+
+      await runStartPhases(admission, undefined, stopping);
+      if (shutdown.stopping) return;
+      app.log.info(
+        {
+          availableBots: pool.availableCount(),
+          localHostId: LOCAL_HOST_ID,
+          tls: !!tls,
+          url: `${tls ? 'https' : 'http'}://localhost:${ports.main}`,
+        },
+        'Hatchabot control plane up',
+      );
+      return signIn.sessions.publicAccess;
+    };
   }
   let publicAccess: PublicAccessApi | undefined;
   try {

@@ -4,6 +4,13 @@ import { markProxySocket } from '../../src/api/trust.js';
 import { openProxyListener, type ProxyListener } from '../../src/api/proxyListener.js';
 import { freePort } from './ports.js';
 
+/** A later test can open another listener at the same address before fetch retires the socket. */
+export function fetchClosingConnection(url: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set('connection', 'close');
+  return fetch(url, { ...init, headers });
+}
+
 /**
  * Requests as `tailscale serve` sends them (HB-1239): through the app's
  * listener for the proxy, a real one on a free loopback port, where only the
@@ -32,7 +39,7 @@ export async function viaServe(app: FastifyInstance, peer: number | undefined = 
     port: listener.port,
     async inject({ method = 'GET', url, payload, headers = {} }) {
       const body = payload === undefined ? undefined : typeof payload === 'string' ? payload : JSON.stringify(payload);
-      const r = await fetch(`http://127.0.0.1:${listener.port}${url}`, {
+      const r = await fetchClosingConnection(`http://127.0.0.1:${listener.port}${url}`, {
         method, redirect: 'manual',
         headers: { ...(body !== undefined && typeof payload !== 'string' ? { 'content-type': 'application/json' } : {}), ...headers },
         body,

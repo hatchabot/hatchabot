@@ -1,3 +1,4 @@
+import { channelMediaLimitKey } from '../../openclaw/compatibility.js';
 import type { Agent } from '../../domain/types.js';
 import { filesMb, type ChannelKindForFiles } from '../../domain/filesLimit.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -44,13 +45,14 @@ export function createFilesCap(deps: FilesCapDeps): ApplyFilesCap {
     for (const kind of new Set(store.listChannelsForAgent(a.id).map((c) => c.kind))) {
       if (kind !== 'telegram' && kind !== 'discord' && kind !== 'slack') continue;
       if (only && kind !== only) continue;
+      const key = channelMediaLimitKey(kind);
       const mb = String(filesMb(kind, a.filesMaxMb));
       const res = await inChannelConfigTurn(store, a.id, async () => {
         const now = store.getAgent(a.id);
         if (!now?.runtimeRef || (now.state !== 'RUNNING' && now.state !== 'STOPPED') || now.hostId !== a.hostId) return 'moved' as const;
         return now.state === 'RUNNING'
-          ? provider.exec(now.runtimeRef, ['config', 'set', `channels.${kind}.mediaMaxMb`, mb])
-          : provider.execShellOnVolume(now.runtimeRef, `openclaw config set channels.${kind}.mediaMaxMb ${mb} >/dev/null`, { image: now.image ?? undefined });
+          ? provider.exec(now.runtimeRef, ['config', 'set', key, mb])
+          : provider.execShellOnVolume(now.runtimeRef, `openclaw config set ${key} ${mb} >/dev/null`, { image: now.image ?? undefined });
       }).catch(() => undefined);
       // Being set up, rebuilt, moved or deleted meanwhile: the build writes the ceiling from the setting.
       if (res === 'moved') { moved = true; continue; }

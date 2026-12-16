@@ -19,7 +19,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Store } from '../../store/store.js';
 import type { AgentBrowsers, RuntimeProvider } from '../../providers/provider.js';
-import { DEFAULT_PREFIX, dockerNames } from '../../domain/dockerNames.js';
+import { envSettings } from '../../config/envCatalog.js';
+import { dockerNames } from '../../domain/dockerNames.js';
 import { coalescer, type Coalescer } from '../../util/queues.js';
 
 let cached: { dockerfile: string; image: string } | undefined;
@@ -49,7 +50,7 @@ export function browserRefreshDate(dockerfile: string = browserImage().dockerfil
 export const containerOf = (runtimeRef: string | undefined, p?: Pick<RuntimeProvider, 'containers'>): string | undefined => {
   if (!runtimeRef) return undefined;
   if (p?.containers) return p.containers.containerName(runtimeRef);
-  if (/^docker:\/\/./.test(runtimeRef)) return dockerNames(runtimeRef, process.env.HATCHABOT_PREFIX || DEFAULT_PREFIX).container;
+  if (/^docker:\/\/./.test(runtimeRef)) return dockerNames(runtimeRef, envSettings.prefix.read()).container;
   return /^[a-z]+:\/\/(.+)$/.exec(runtimeRef)?.[1];
 };
 
