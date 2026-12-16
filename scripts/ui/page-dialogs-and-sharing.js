@@ -1150,10 +1150,9 @@
           { status: 401, body: { secondFactor: 'step-up' } }, { status: 200, body: { ok: true } },
         ] };
         await withSecondFactor('send a copy', doSendAgent, async () => {
-          const verified = sfPending.promise;
           sendAgentDlg.close(); openSendAgent('a2', 'Soccer Schedule');
           $('sendToEmail').value = 'second@example.com';
-          await sfDone(); await verified;
+          ok('disposing the only waiter closes its prompt', !sfPending && !$('sfDlg').open);
         });
         eq('completing the factor cannot send the old copy again', calls('POST', path).slice(before).map(c => c.body), [{ toEmail: 'first@example.com' }]);
         ok('the replacement draft is usable', sendAgentDlg.open && !$('sendBtn').disabled && $('sendToEmail').value === 'second@example.com');

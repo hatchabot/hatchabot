@@ -2,7 +2,8 @@ import { channelMediaLimitKey, configKeys, memoryKeyPrefix, needsPortHeal, suppo
 export { memoryKeyPrefix, moveCrossesDown, needsPortHeal, supportsModelPolicy as hasModelPolicy } from './compatibility.js';
 import { BROWSER_CDP_URL, BROWSER_PROFILE } from '../providers/browserContainer.js';
 import { filesMb, FILES_MB_DEFAULT } from '../domain/filesLimit.js';
-import type { OpenClawConfigPatch } from '../providers/provider.js';
+import { WORKSPACE_DIR_TEMPLATE, type OpenClawConfigPatch } from '../providers/provider.js';
+export { WORKSPACE_DIR_TEMPLATE } from '../providers/provider.js';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { resolve as resolvePath } from 'node:path';
@@ -80,8 +81,6 @@ export interface ConfigCommand {
    */
   marker?: { file: string; value: string };
 }
-
-export const WORKSPACE_DIR_TEMPLATE = '/home/node/.openclaw/agents/{slug}/agent';
 
 /** One agent as an OpenClaw config names it (both shapes carry these). */
 export interface OpenclawConfigAgent { id?: string; workspace?: string; agentDir?: string }

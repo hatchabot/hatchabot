@@ -206,6 +206,18 @@ describe('the copy before a step a release before it cannot read', () => {
     expect(readdirSync(dir).filter((f) => f.includes('.part')).sort()).toEqual([alive, `${alive}-journal`]);
   });
 
+  it('keeps a foreign .part when signal zero cannot determine whether its writer is alive (HB-1761)', () => {
+    const { dir, db } = notesAt(3);
+    const part = join(dir, `hatchabot.sqlite.from-v9.1.0.20261204T221400Z.${process.ppid}.part`);
+    writeFileSync(part, 'copy in progress');
+    const probe = vi.spyOn(process, 'kill').mockImplementation(() => { throw Object.assign(new Error(), { code: 'ENOSYS' }); });
+    try {
+      copyBeforeSchemaSteps(db, STEPS, { now: NOW, log: () => {}, statfs: ROOMY });
+      expect(probe).toHaveBeenCalledWith(process.ppid, 0);
+      expect(readFileSync(part, 'utf8')).toBe('copy in progress');
+    } finally { probe.mockRestore(); db.close(); }
+  });
+
   it('a clock behind the copies kept (stamped later than now): the new copy is kept all the same, with the newest two others', () => {
     const { dir, db } = notesAt(3);
     for (const d of ['20270101', '20270102', '20270103']) writeFileSync(join(dir, `hatchabot.sqlite.from-v9.0.0.${d}T000000Z`), 'made-up');

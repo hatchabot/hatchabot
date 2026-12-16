@@ -7,6 +7,15 @@ import { activeValues, syncEnvFile, syncEnvText } from '../src/config/envFile.js
 
 // Run something once a writer's copy is written, before that copy goes over the file (HB-1753).
 const staged = vi.hoisted(() => ({ then: undefined as undefined | ((copy: string) => void) }));
+// Interleave an independent editor at the last possible instant.
+const atRename = vi.hoisted(() => ({ edit: undefined as ((target: string) => void) | undefined }));
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>();
+  return { ...fs, renameSync: (...args: Parameters<typeof fs.renameSync>) => {
+    atRename.edit?.(String(args[1]));
+    fs.renameSync(...args);
+  } };
+});
 vi.mock('node:fs/promises', async (original) => {
   const fs = await original<typeof import('node:fs/promises')>();
   return { ...fs, writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
@@ -14,7 +23,7 @@ vi.mock('node:fs/promises', async (original) => {
     if (typeof args[0] === 'string' && args[0].includes('.tmp-')) staged.then?.(args[0]);
   } };
 });
-afterEach(() => { staged.then = undefined; });
+afterEach(() => { staged.then = undefined; atRename.edit = undefined; });
 
 /** The app writes settings into .env (Settings → Hosts → Defaults, rebuild policy): the line in force is the one it changes. */
 describe('writeEnvVar', () => {
@@ -107,6 +116,20 @@ describe('writeEnvVar and unsetEnvVar with the file changed under them (HB-1758)
     expect(readFileSync(f, 'utf8')).toBe('HATCHABOT_HIBERNATE_AFTER=12h\nOTHER=1\n\n# Written by Hatchabot: public access (docs/public-access.md).\nHATCHABOT_PUBLIC_ACCESS=funnel\n');
     expect(statSync(f).mode & 0o777).toBe(0o600);
     expect(readdirSync(dir).filter((n) => n.includes('.tmp-'))).toEqual([]);
+  });
+
+  it('documents the final rename window for an independent edit (HB-1761)', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'hb-env-')), 'settings');
+    writeFileSync(file, 'OTHER=first\n');
+    const edit = vi.fn((target: string) => {
+      expect(target).toBe(file);
+      writeFileSync(target, 'OTHER=last\n');
+      expect(readFileSync(target, 'utf8')).toBe('OTHER=last\n');
+    });
+    atRename.edit = edit;
+    expect(await writeEnvVar(file, 'SWITCH', '1', () => true)).toMatchObject({ ok: true });
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(activeValues(readFileSync(file, 'utf8'))).toEqual(new Map([['OTHER', 'first'], ['SWITCH', '1']]));
   });
 
   it('Off keeps a hand edit made meanwhile too, and still takes its settings out of force', async () => {

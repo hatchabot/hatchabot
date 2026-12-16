@@ -1,3 +1,4 @@
+import type { GatewayHealthCredential } from './provider.js';
 import type {
   AgentBrowsers,
   AgentContainers,
@@ -9,6 +10,8 @@ import type {
   ImageTagInfo,
   OneShots,
   OpsJails,
+  PortableCopyConfig,
+  PortableStateInspection,
   RunnerMachine,
   RuntimeInfo,
   RuntimeProvider,
@@ -17,6 +20,7 @@ import type {
   VolumeFiles,
 } from './provider.js';
 import { readFile, writeFile } from 'node:fs/promises';
+import { mockPortableState } from './mockPortableState.js';
 import { createGunzip, gzipSync } from 'node:zlib';
 import { dockerNames } from '../domain/dockerNames.js';
 import { createHash } from 'node:crypto';
@@ -27,11 +31,14 @@ import { PassThrough, Readable } from 'node:stream';
 import { findShellOperation, type MockShellOperation, type MockWebChatTurn } from './mockShellOperations.js';
 export { importsTook } from './mockShellOperations.js';
 
+const EMPTY_VOLUME = gzipSync(Buffer.alloc(1024));
+
 interface MockRuntime {
   instanceRef?: string;
   spec: RuntimeSpec;
   phase: 'absent' | 'stopped' | 'running';
   purged: boolean;
+  runningGateway?: { mode: 'password' | 'token'; value?: string };
 }
 
 // Operations whose callers can use an empty reply in a mock world. A test
@@ -136,6 +143,9 @@ export class MockProvider implements RuntimeProvider {
       throw new ProviderError('mock start failure', 'The agent could not start. Try again?');
     }
     const rt = this.#require(runtimeRef);
+    // A runtime made from a bare spec (many test worlds) has no workspace: no gateway key to load.
+    const patch = rt.spec.workspace?.configPatch;
+    rt.runningGateway = { mode: patch?.console ? 'password' : 'token', value: patch?.gatewayToken };
     rt.phase = 'running';
   }
 
@@ -175,7 +185,7 @@ export class MockProvider implements RuntimeProvider {
     return id && rt?.instanceRef !== runtimeRef ? undefined : rt;
   }
 
-  async status(runtimeRef: string, identify = false): Promise<RuntimeStatus> {
+  async status(runtimeRef: string, identify = false, credential?: GatewayHealthCredential): Promise<RuntimeStatus> {
     if (!this.awake || this.statusUnavailable) return { phase: 'unknown' };
     const rt = this.#runtime(runtimeRef);
     if (!rt || rt.phase === 'absent') return { phase: 'absent' };
@@ -183,6 +193,11 @@ export class MockProvider implements RuntimeProvider {
     if (rt.phase === 'stopped') return { phase: 'stopped', ...identity };
     const threshold = this.opts.healthyAfter ?? 0;
     const healthy = this.#healthChecks++ >= threshold;
+    if (credential) {
+      const accepts = credential.instanceRef === rt.instanceRef && credential.value === rt.runningGateway?.value
+        && credential.mode === rt.runningGateway?.mode;
+      return { phase: 'running', healthy: healthy && accepts, ...(accepts ? { gatewayAuthenticated: true } : {}), ...identity };
+    }
     return { phase: 'running', healthy, ...identity };
   }
 
@@ -619,10 +634,26 @@ export class MockProvider implements RuntimeProvider {
     if (!this.stateStore.has(runtimeRef)) this.stateStore.set(runtimeRef, gzipSync(Buffer.alloc(1024)));
   }
 
-  async exportState(runtimeRef: string): Promise<Buffer> {
+  async inspectPortableState(runtimeRef: string, portable: PortableCopyConfig): Promise<PortableStateInspection> {
+    const data = this.#savedState(runtimeRef);
+    if (!this.#archivedVolume(data)) return { bytes: data.length, omittedEnv: [] };
+    return JSON.parse((await mockPortableState(data, portable, true)).toString());
+  }
+
+  async exportState(runtimeRef: string, portable?: PortableCopyConfig): Promise<Buffer> {
+    const data = this.#savedState(runtimeRef);
+    return portable && this.#archivedVolume(data) ? mockPortableState(data, portable, false) : Buffer.from(data);
+  }
+
+  #archivedVolume(data: Buffer): boolean {
+    // Older tests use opaque memory bytes. Docker snapshots are gzip archives.
+    return data[0] === 0x1f && data[1] === 0x8b && data[2] === 8 && !data.equals(EMPTY_VOLUME);
+  }
+
+  #savedState(runtimeRef: string): Buffer {
     if (this.#volumeMissing(runtimeRef)) throw new VolumeGoneError(`volume of ${runtimeRef} does not exist`);
     const saved = this.stateStore.get(runtimeRef);
-    return saved ? Buffer.from(saved) : gzipSync(Buffer.alloc(1024)); // an empty tar
+    return saved ?? EMPTY_VOLUME;
   }
 
   /** Through exportState, so a test that replaces it decides this too. */

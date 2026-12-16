@@ -1,18 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
 import { createRequire } from 'node:module';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { agentsMissingFromSet, keepDays, listBackups, readSetStatus } from '../src/orchestrator/backups/backupFiles.js';
 import { usableFor } from '../src/orchestrator/backups/recoveryReadiness.js';
-import { backupFacts, doctorReport, type DoctorFacts } from '../src/doctor.js';
+import { backupFacts, doctorReport, localAgentVolumes, type DoctorFacts } from '../src/doctor.js';
+import { RUNTIME_MISSING_REASON } from '../src/orchestrator/lifecycle/reconcile.js';
 import { FILES_REPLACED_BY } from '../src/orchestrator/coordination/operations.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { withServiceSettings } from '../src/config/liveSettings.js';
 import { contextRecordPath, pinDockerContext } from '../src/providers/dockerContext.js';
 import { heldStep, loopTurns } from './helpers/heldStep.js';
-import { pinDay, readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, pinDay, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // Most of this file runs real scripts in a sandbox (shell, git, SQLite,
@@ -132,8 +134,7 @@ describe('agents a set does not cover', () => {
  * fails), HOME and the backup dir are temp dirs, the install is a temp dir
  * with an .env and a real SQLite registry.
  */
-function scriptWorld(volumes: string[], agentRefs: string[], day?: string) {
-  const root = tmp('hb-bkscript-');
+function scriptWorld(volumes: string[], agentRefs: string[], day?: string, root = tmp('hb-bkscript-')) {
   const home = join(root, 'home'); mkdirSync(home);
   const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
   for (const f of ['backup-volumes.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(repo, 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
@@ -142,7 +143,10 @@ function scriptWorld(volumes: string[], agentRefs: string[], day?: string) {
   db.exec(`CREATE TABLE agents (id TEXT, state TEXT, runtime_ref TEXT)`);
   agentRefs.forEach((r, i) => db.prepare(`INSERT INTO agents VALUES (?, 'RUNNING', ?)`).run(`a${i}`, r));
   db.close();
-  const bin = join(root, 'bin'); mkdirSync(bin);
+  const bin = fixtureBin(root, dirs);
+  const path = fixtureToolPath(bin, ['awk', 'bash', 'basename', 'cat', 'chmod', 'chown', 'date', 'dirname', 'env', 'find',
+    'grep', 'gzip', 'head', 'id', 'ls', 'mkdir', 'mktemp', 'mv', 'node', 'rm', 'rmdir', 'sed', 'seq', 'sh', 'sleep',
+    'sort', 'tar', 'tr', 'true', 'uname', 'wc', ...(existsSync('/usr/bin/timeout') || existsSync('/bin/timeout') ? ['timeout'] : [])]);
   writeFileSync(join(bin, 'docker'), `#!/usr/bin/env bash
 # A runner: \`docker -H <host> …\`. A host with "asleep" in its name does not
 # answer. Anything on stdin is logged: over ssh it would be the script's list.
@@ -204,7 +208,8 @@ esac
   // runs either side of midnight wrote two sets (HB-1334).
   const setDay = pinDay(bin, day);
   const backups = join(root, 'backups');
-  const env = (extraEnv: Record<string, string>) => scriptEnv(home, `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, {
+  const env = (extraEnv: Record<string, string> = {}) => scriptEnv(home, path, {
+    TMPDIR: root, NODE_V8_COVERAGE: '',
     HATCHABOT_BACKUP_DIR: backups, HATCHABOT_PREFIX: 'hatchabot',
     NODE_PATH: join(dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json')), '..'),
     ...extraEnv,
@@ -255,19 +260,29 @@ esac
   };
   /** Today's set directory, as the script names it (before any run made it): the world's day. */
   const today = () => join(backups, setDay);
-  return { run, start, spawnRun, bin, root, setDir, fillVolume, repo, onRunners, localLog, remoteLog, oldSet, record, setState, backups, today };
+  return { run, start, spawnRun, env, bin, root, setDir, fillVolume, repo, onRunners, localLog, remoteLog, oldSet, record, setState, backups, today };
 }
 
 // Complete sandboxed shell/SQLite/archive workflows, not unit-speed work:
 // process startup on a busy CI runner can exceed five seconds (HB-0800).
 describe('scripts/backup-volumes.sh records how the run ended', { timeout: 30_000 }, () => {
+  it('resolves Docker only from the fixture even when its temporary directory contains a colon', () => {
+    const w = scriptWorld([], [], undefined, tmp('hb-backup:fixture-'));
+    const paths = w.env().PATH!.split(':');
+    expect(paths.every(p => realpathSync(p).startsWith(w.root + '/'))).toBe(true);
+    const lookup = () => spawnSync('/bin/bash', ['-c', 'command -v docker'], { cwd: w.root, env: w.env(), encoding: 'utf8' });
+    expect(lookup().stdout.trim()).toBe(join(w.bin, 'docker'));
+    rmSync(join(w.bin, 'docker'));
+    expect(lookup().status).toBe(1);
+  });
+
   it('a run stopped by a signal (the service restarting, a shutdown) is incomplete, never complete (HB-0368)', async () => {
     const w = scriptWorld(['hatchabot-kitchen-1-vol', 'hatchabot-notes-2-vol'], ['docker://hatchabot-kitchen-1', 'docker://hatchabot-notes-2']);
     // Held inside its first volume until the signal is sent: no timed sleep to race (HB-0622).
     const hold = join(w.root, 'hold');
     writeFileSync(hold, '');
     const c = spawn('bash', [join(w.repo, 'scripts', 'backup-volumes.sh')], {
-      env: { HOME: join(w.root, 'home'), PATH: `${w.bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, HATCHABOT_PREFIX: 'hatchabot', NODE_PATH: join(dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json')), '..') },
+      env: w.env(),
       stdio: 'ignore',
     });
     try {
@@ -442,7 +457,7 @@ describe('scripts/backup-volumes.sh: a second run of the same day (HB-0433)', ()
     const hold = join(w.root, 'hold');
     writeFileSync(hold, '');
     const c = spawn('bash', [join(w.repo, 'scripts', 'backup-volumes.sh')], {
-      env: { HOME: join(w.root, 'home'), PATH: `${w.bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: w.backups, HATCHABOT_PREFIX: 'hatchabot', NODE_PATH: join(dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json')), '..') },
+      env: w.env(),
       stdio: 'ignore',
     });
     try {
@@ -679,6 +694,62 @@ describe('scripts/backup-volumes.sh: every agent on this machine is in the set, 
     expect(existsSync(old)).toBe(false);
   });
 
+  it.each(['current', 'legacy'].flatMap(registry => ['missing', 'setup-purged', 'present'].map(situation => [registry, situation])))(
+    'agrees with doctor on a FAILED runtime in a %s registry (%s) while retaining its newest copy', async (registry, situation) => {
+    const ref = 'docker://hatchabot-garden', volume = 'hatchabot-garden-vol';
+    const w = scriptWorld(situation === 'present' ? [volume] : [], [ref]);
+    if (registry === 'current') w.onRunners([]);
+    const path = join(w.repo, 'data', 'hatchabot.sqlite');
+    const db = new Database(path);
+    db.exec("ALTER TABLE agents ADD COLUMN state_reason TEXT; CREATE TABLE agent_holds (agent_id TEXT, kind TEXT)");
+    db.prepare("UPDATE agents SET state = 'FAILED', state_reason = ?").run(RUNTIME_MISSING_REASON);
+    if (situation === 'setup-purged') db.exec("INSERT INTO agent_holds VALUES ('a0', 'setup-purged')");
+    db.close();
+    const lastCopy = w.oldSet([volume + '.tgz'], '2026-01-03');
+    const olderCopy = w.oldSet([volume + '.tgz'], '2026-01-02');
+    const expectedMissing = situation === 'missing' ? [volume] : [];
+    const agents = await localAgentVolumes(path, 'hatchabot');
+    const doctorMissing = agents?.filter(a => !a.failed && situation !== 'present').map(a => a.volume);
+    expect(doctorMissing).toEqual(expectedMissing);
+
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(expectedMissing.length);
+    expect(w.record()).toMatchObject({ state: expectedMissing.length ? 'incomplete' : 'complete',
+      failedVolumes: expectedMissing, missing: expectedMissing, captured: situation === 'present' ? [volume] : [] });
+    expect(w.record().missing).toEqual(doctorMissing);
+    if (expectedMissing.length) expect(r.stderr).toContain(volume);
+    expect(existsSync(lastCopy)).toBe(situation !== 'present');
+    expect(existsSync(olderCopy)).toBe(false);
+  });
+
+  it.each([['  ssh://garden.test  ', true], ['ssh://garden.test', false], ['', true], ['   ', true]] as const)(
+    'expects the reconciled volume at endpoint %j with local capture %s', async (endpoint, localCapture) => {
+    const captured = localCapture ? ['hatchabot-kitchen-vol'] : [];
+    const w = scriptWorld(captured, localCapture ? ['docker://hatchabot-kitchen'] : []);
+    w.onRunners([[endpoint, 'docker://hatchabot-gone'], [endpoint, 'docker://hatchabot-purged-gone']]);
+    const dbPath = join(w.repo, 'data', 'hatchabot.sqlite');
+    const db = new Database(dbPath);
+    db.exec("ALTER TABLE agents ADD COLUMN state_reason TEXT; CREATE TABLE agent_holds (agent_id TEXT, kind TEXT)");
+    db.prepare("UPDATE agents SET state='FAILED', state_reason=? WHERE id IN ('r0','r1')").run(RUNTIME_MISSING_REASON);
+    db.exec("INSERT INTO agent_holds VALUES ('r1','setup-purged')");
+    db.close();
+    const volume = 'hatchabot-gone-vol';
+    const last = w.oldSet([volume + '.tgz'], '2026-01-03');
+    const expired = w.oldSet([volume + '.tgz']);
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(w.record()).toMatchObject({ state: 'incomplete', missing: [volume], captured });
+    expect(r.stderr).toContain(volume);
+    if (endpoint.trim()) expect(w.remoteLog()).toContain('ssh://garden.test volume inspect');
+    else {
+      expect(w.remoteLog()).toBe('');
+      const local = await localAgentVolumes(dbPath, 'hatchabot');
+      expect(local?.filter(a => !a.failed && a.volume !== 'hatchabot-kitchen-vol').map(a => a.volume)).toEqual(w.record().missing);
+    }
+    expect(existsSync(join(last, volume + '.tgz'))).toBe(true);
+    expect(existsSync(expired)).toBe(false);
+  });
+
   it('an agent held because its Docker had none of this machine\'s agents (HB-1733) is expected, FAILED or not: its volume missing holds the set incomplete, and the older sets that have its data are kept', () => {
     const w = scriptWorld(['hatchabot-present-1-vol'], ['docker://hatchabot-present-1', 'docker://hatchabot-held-2']);
     w.setState('docker://hatchabot-held-2', 'FAILED');
@@ -709,6 +780,13 @@ describe('scripts/backup-volumes.sh: every agent on this machine is in the set, 
     expect(r.stdout).toMatch(/hatchabot-never-2-vol: its agent failed to start and has no volume/);
     expect(w.record()).toMatchObject({ state: 'complete', missing: [] });
     expect(existsSync(old)).toBe(false);
+  });
+
+  it('the runner playbook explains when an incomplete set can prune and which copy survives', () => {
+    const entry = readFileSync('docs/troubleshooting/backups-and-restore.md', 'utf8')
+      .split("### A backup set says incomplete: a runner agent's volume failed or is missing")[1]!.split('###')[0]!;
+    expect(entry).toMatch(/ordinary missing volume.*suspend.*pruning/i);
+    expect(entry).toMatch(/reconcile.*retention.*newest copy/i);
   });
 
   it('a local agent without its volume, the rest on runners: the runner is still archived, the set is incomplete', () => {
@@ -759,7 +837,7 @@ esac
     calls: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
       .map((l) => ({ to: l.slice(0, l.indexOf('|')), args: l.slice(l.indexOf('|') + 1) })),
     /** The service's start, as it pins the current context: the same writer, on this machine's client. */
-    started: () => withServiceSettings(() => pinDockerContext({ PATH: `${w.bin}:/usr/bin:/bin`, HOME: w.root }, { info() {}, warn() {} },
+    started: () => withServiceSettings(() => pinDockerContext({ PATH: w.env().PATH, HOME: w.root }, { info() {}, warn() {} },
       { record: contextRecordPath(join(w.repo, 'data', 'hatchabot.sqlite')) })),
   };
 }
@@ -1243,6 +1321,14 @@ describe('scripts/backup-volumes.sh run by hand reads the install\'s .env, as th
     expect(existsSync(elsewhere)).toBe(false); // HATCHABOT_BACKUP_DIR from the command line beat the .env's
   });
 
+  it('reads the fixture key through the Darwin launchd environment', () => {
+    const w = scriptWorld([], []);
+    writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Darwin\n', { mode: 0o700 });
+    const r = w.run();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(readFileSync(join(w.setDir(), 'secret-key.env'), 'utf8')).toContain('not-a-real-key');
+  });
+
   it('a pre-rename AGENTCLAW_DB in .env is the registry when the default one is not there', () => {
     const w = scriptWorld(['hatchabot-garden-2-vol'], []);
     rmSync(join(w.repo, 'data', 'hatchabot.sqlite'));
@@ -1256,17 +1342,17 @@ describe('scripts/backup-volumes.sh run by hand reads the install\'s .env, as th
 });
 
 describe('scripts/restore-drill.sh picks a set worth drilling (2026-10-09)', () => {
-  /** The drill in a sandbox: it stops at the database check (no hatchabot.sqlite), before any docker. */
+  /** The drill reads archives in a private scratch directory with a fixture Docker. */
   function drill(base: string, args: string[] = []) {
     const root = tmp('hb-drill-');
     mkdirSync(join(root, 'install', 'scripts'), { recursive: true });
     for (const f of ['restore-drill.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(root, 'install', 'scripts', f), readFileSync(join('scripts', f)), { mode: 0o755 });
-    mkdirSync(join(root, 'bin'));
-    writeFileSync(join(root, 'bin', 'docker'), '#!/bin/sh\necho "docker must not run here" >&2; exit 99\n', { mode: 0o755 });
-    return spawnSync('bash', [join(root, 'install', 'scripts', 'restore-drill.sh'), ...args], {
-      encoding: 'utf8',
-      env: { HOME: join(root, 'install'), PATH: `${join(root, 'bin')}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: base },
-    });
+    const bin = fixtureBin(root, dirs);
+    const path = fixtureToolPath(bin, ['bash', 'dirname', 'find', 'sort', 'sed', 'node', 'cat', 'basename', 'mkdir', 'mv', 'date', 'rm', 'tr', 'uname', 'grep', 'mktemp', 'head', 'chmod', 'stat', 'tar', 'gzip', 'cut', 'cksum', 'xargs', 'awk']);
+    writeFileSync(join(bin, 'docker'), '#!/bin/sh\necho "docker must not run here" >&2; exit 99\n', { mode: 0o755 });
+    const env = scriptEnv(join(root, 'install'), path, { HATCHABOT_BACKUP_DIR: base, TMPDIR: root });
+    expect(env.TMPDIR).toBe(root);
+    return spawnSync('bash', [join(root, 'install', 'scripts', 'restore-drill.sh'), ...args], { cwd: root, encoding: 'utf8', env });
   }
   it('no backups directory: says so', () => {
     const r = drill(join(tmp('hb-drill-base-'), 'nothing-here'));
@@ -1291,8 +1377,22 @@ describe('scripts/restore-drill.sh picks a set worth drilling (2026-10-09)', () 
     const none = drill(base);
     expect(none.status).toBe(1);
     expect(none.stderr).toMatch(/No complete backup set under/);
-    // Named on the command line: drilled, with a warning.
-    expect(drill(base, [join(base, '2026-10-03')]).stderr).toMatch(/2026-10-03 is not a complete set .* drilling it anyway/);
+    // Follow the dated-set example from the missing-volume playbook in the sandbox.
+    const entry = readFileSync('docs/troubleshooting/backups-and-restore.md', 'utf8')
+      .split('### The backup and doctor disagree')[1]!.split('###')[0]!;
+    expect(entry).toContain('no-complete-set');
+    const args = entry.match(/`\.\/scripts\/restore-drill\.sh (.*?)`/)?.[1];
+    expect(args).toBe('/path/to/backups/YYYY-MM-DD');
+    const setDir = join(base, '2026-10-03');
+    const volume = 'hatchabot-garden-vol';
+    // Two zero blocks are an empty tar. It reads whole but cannot restore an agent.
+    writeFileSync(join(setDir, volume + '.tgz'), gzipSync(Buffer.alloc(1024)));
+    const dated = drill(base, [args!.replace('/path/to/backups', base).replace('YYYY-MM-DD', '2026-10-03')]);
+    expect(dated.stderr).toMatch(/2026-10-03 is not a complete set .* drilling it anyway/);
+    const records = readdirSync(join(base, 'drills')).filter(name => name.endsWith('.json'))
+      .map(name => JSON.parse(readFileSync(join(base, 'drills', name), 'utf8')));
+    expect(records).toContainEqual(expect.objectContaining({ set: '2026-10-03', setState: 'incomplete',
+      volumes: [expect.objectContaining({ volume, readable: true, layout: false, result: 'failed', note: 'layout' })] }));
   });
 });
 
@@ -1468,11 +1568,11 @@ o=(); while :; do case "$1" in --foreground) o+=(--foreground); shift ;; -k) o+=
 shift
 exec ${shellWord(realTimeout)} "\${o[@]}" 1 "$@"
 `, { mode: 0o755 });
-    symlinkSync(process.execPath, join(w.bin, 'node'));
+    rmSync(join(w.bin, 'tools', 'timeout'), { force: true });
     // The archive's docker run never answers (its shim waits a minute at least, past the test's 30 s): a run
     // that ends at all had it cut off, and each call's limit is read from what gtimeout was asked (HB-1631).
     writeFileSync(join(w.root, 'hold'), '');
-    const r = w.run({ PATH: `${w.bin}:${systemPathWithout(join(w.root, 'system'), ['timeout', 'gtimeout'])}` });
+    const r = w.run();
     expect(r.status, r.stdout + r.stderr).toBe(1);
     expect(r.stderr).toMatch(/hatchabot-kitchen-1-vol: archiving it was still going at this run's six-hour limit — stopped/);
     expect(w.record()).toMatchObject({ state: 'incomplete', failedVolumes: ['hatchabot-kitchen-1-vol'] });

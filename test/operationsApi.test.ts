@@ -6,7 +6,8 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { beginOperation } from '../src/orchestrator/coordination/operations.js';
+import { beginOperation, createOperationRecorder, oweStart, settleOwedStart } from '../src/orchestrator/coordination/operations.js';
+import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
 import { quietOperations } from './helpers/quietOperations.js';
@@ -33,6 +34,100 @@ async function heldMove(w: World, id: string) {
   });
   return op.id;
 }
+
+it('masks operation outcomes before the journal and its cut, including an owed start and old API rows', async () => {
+  const w = await makeWorld();
+  const id = await seedRunningAgent(w, { name: 'Kitchen', accountId: 'kitchenbot' });
+  const identity = ['owner-' + 'b'.repeat(24), 'hatchabot.invalid'].join('@');
+  const prefix = 'x'.repeat(575);
+  const lines: Record<string, unknown>[] = [];
+  const op = beginOperation(createOperationRecorder(w.store, (_name, detail) => { lines.push(detail); }), 'rebuild', id, {});
+  const read = async () => {
+    const res = await w.f.inject({ url: '/v1/operations/' + op.id, headers: as() });
+    expect(res.statusCode).toBe(200);
+    return res.json().outcome;
+  };
+  try {
+    op.fail(prefix + identity + ' refused');
+    const expected = prefix + '<redacted> refused';
+    expect(lines.at(-1)?.outcome).toBe(expected);
+    expect(w.store.rawDb().prepare('SELECT outcome FROM operations WHERE id = ?').pluck().get(op.id)).toBe(expected);
+    expect(await read()).toBe(expected);
+
+    w.store.updateOperation(op.id, { outcome: prefix });
+    oweStart(w.store, op.id);
+    settleOwedStart(w.store, op.id, identity + ' stopped');
+    expect(await read()).toBe(prefix + ' <redacted> stopped');
+
+    expect(w.store.rawDb().prepare('SELECT outcome FROM operations WHERE id = ?').pluck().get(op.id)).toBe(prefix + ' <redacted> stopped');
+
+    const diagnostic = 'Could not reach '.padEnd(590, '.') + 'guest-cafe';
+    expect(diagnostic).toHaveLength(600);
+    op.fail(diagnostic);
+    expect(lines.at(-1)?.outcome).toBe(diagnostic);
+    expect(w.store.rawDb().prepare('SELECT outcome FROM operations WHERE id = ?').pluck().get(op.id)).toBe(diagnostic);
+    expect(await read()).toBe(diagnostic);
+
+    const seedLegacy = (value: string) => w.store.rawDb()
+      .prepare('UPDATE operations SET outcome = ?, outcome_masked = 0 WHERE id = ?').run(value, op.id);
+    // Historical move errors contain a 200- or 300-character provider excerpt.
+    for (const length of [200, 300]) {
+      const before = 'x'.repeat(length - 22);
+      seedLegacy('Move undone (' + (before + identity).slice(0, length) + ')');
+      expect(await read()).toBe('Move undone (' + before + '<redacted>)');
+    }
+
+    op.hold('Held.', { actions: [{ action: 'retry', label: 'Retry for ' + identity }] });
+    const held = await w.f.inject({ url: '/v1/operations/' + op.id, headers: as() });
+    expect(held.json().recovery.actions).toEqual([{ action: 'retry', label: 'Retry for <redacted>' }]);
+
+    for (const old of [identity + ' refused', (prefix + identity).slice(0, 600)]) {
+      seedLegacy(old);
+      expect(await read()).toBe(old.length === 600 ? prefix + '<redacted>' : '<redacted> refused');
+    }
+  } finally { await w.f.close(); }
+});
+
+it.each([['throw', 200], ['refuse', 300]] as const)('masks an owed start that can %s before recording its excerpt', async (mode, limit) => {
+  const w = await makeWorld();
+  try {
+    const id = await seedRunningAgent(w, { name: 'Kitchen' });
+    w.store.setAgentState(id, 'STOPPED');
+    const operations = quietOperations(w.store);
+    const op = beginOperation(operations, 'move-host', id, { startOwed: 'earlier-boot' });
+    op.done('Moved.');
+    const identity = ['guest-' + 'c'.repeat(24), 'hatchabot.invalid'].join('@');
+    const prefix = 'x'.repeat(limit - 20);
+    const log = vi.fn();
+    await resumeOperations({ store: w.store, operations, afterStart: () => {}, providerForHost: () => w.provider,
+      channel: w.channel, secrets: w.secrets, opsDoor: NO_OPS_DOOR, logFor: () => log,
+      startStopped: async () => {
+        if (mode === 'throw') throw new Error(prefix + identity);
+        return { ok: false, error: prefix + identity };
+      },
+    });
+    const safe = prefix + '<redacted>';
+    expect(log).toHaveBeenCalledWith('op.start_failed', { error: safe });
+    expect(w.store.rawDb().prepare('SELECT outcome FROM operations WHERE id = ?').pluck().get(op.id))
+      .toBe(`Moved. It could not be started (${safe}), so it is stopped: start it once that is put right.`);
+  } finally { await w.f.close(); }
+});
+
+it('masks the complete provider error before a move wraps the 300-character excerpt', async () => {
+  const w = await makeWorld();
+  try {
+    w.store.insertHost({ id: 'h2', ownerId: w.owner, kind: 'cloud', provider: 'mock2', name: 'Test Runner', settings: {}, createdAt: 'now' });
+    const id = await seedRunningAgent(w, { name: 'Test Agent' });
+    const prefix = 'x'.repeat(285);
+    const identity = ['guest-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@');
+    vi.spyOn(w.provider, 'exportStateToFile').mockRejectedValueOnce(new Error(prefix + identity + ' down'));
+    await expect(moveAgentToHost({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store),
+      opsDoor: NO_OPS_DOOR, secrets: w.secrets, channel: w.channel, source: w.provider, target: new MockProvider() }, id, 'h2'))
+      .rejects.toThrow(prefix + '<redacted> down)');
+    expect(w.store.rawDb().prepare("SELECT outcome FROM operations WHERE kind = 'move-host' AND agent_id = ?").pluck().get(id))
+      .toContain(prefix + '<redacted> down)');
+  } finally { await w.f.close(); }
+});
 
 describe('a change only a new container picks up, while an operation is not over (HB-0411, HB-0420)', () => {
   /** The world's channel row, and the agent with its move held. */

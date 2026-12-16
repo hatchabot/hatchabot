@@ -521,7 +521,7 @@ describe('copies', () => {
       const snapshot = vi.spyOn(w.local, 'exportState');
       let copy;
       if (action === 'download') {
-        const result = await w.svc.copies.download(agent, machineOwner);
+        const result = await w.svc.copies.download(agent, machineOwner, 'run-elsewhere');
         expect(result.dropped.includes('telegram')).toBe(!machineOwner);
         copy = result.data;
       } else {
@@ -539,7 +539,7 @@ describe('copies', () => {
         expect(manifest.channel).toBeUndefined();
         expect(JSON.stringify(manifest)).not.toContain(token);
         expect(manifest.omitted.join(' ')).toMatch(/Telegram bot/);
-        expect(snapshot).toHaveBeenCalledWith(agent.runtimeRef, { omitBotConfig: true });
+        expect(snapshot).toHaveBeenCalledWith(agent.runtimeRef, expect.objectContaining({ slug: agent.slug, registrationOnly: true }));
       }
     }
   });

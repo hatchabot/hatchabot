@@ -1,3 +1,4 @@
+import { tailscaleShim, SHIM_DNS } from './helpers/tailscaleShim.js';
 import { stubCapabilityProbe } from './helpers/capabilityContainer.js';
 import { bindLiveSettings, readSetting, serviceEnvironment } from '../src/config/liveSettings.js';
 import inject from 'light-my-request';
@@ -6,7 +7,7 @@ import { channel } from 'node:diagnostics_channel';
 import { EventEmitter, once } from 'node:events';
 import { get as httpGet, type IncomingMessage } from 'node:http';
 import { text } from 'node:stream/consumers';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { tmpdir, uptime } from 'node:os';
@@ -16,6 +17,7 @@ import Fastify, { type FastifyInstance, type FastifyServerOptions } from 'fastif
 import { afterEach, beforeEach, expect, it, onTestFinished, vi, type MockInstance } from 'vitest';
 import type { StartDeps, StartedApp } from '../src/index.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
+import * as publicStartup from '../src/api/publicStartup.js';
 import * as publicGate from '../src/api/publicAccess.js';
 import * as proxy from '../src/api/proxyListener.js';
 import * as security from '../src/orchestrator/accounts/security.js';
@@ -24,6 +26,7 @@ import * as intent from '../src/ops/publicIntent.js';
 import * as routes from '../src/api/routes.js';
 import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import * as databaseShutdown from '../src/api/databaseShutdown.js';
+import * as offMark from '../src/ops/publicOffMark.js';
 import * as publicSettings from '../src/ops/publicSettings.js';
 import * as tailnet from '../src/ops/tailnet.js';
 import * as moves from '../src/orchestrator/transfer/moves.js';
@@ -81,10 +84,30 @@ import { activeValues, syncEnvText } from '../src/config/envFile.js';
 let start: typeof import('../src/index.js').start;
 let prepareHttp: (app: FastifyInstance) => void;
 // Deny the service one marker read even when the tests run as root.
+const markFault = vi.hoisted(() => ({
+  write: undefined as ((path: string) => void) | undefined,
+  resolve: undefined as ((path: string) => void) | undefined,
+  list: undefined as ((path: string) => void) | undefined,
+  unlink: undefined as ((path: string) => void) | undefined,
+}));
 const intentReadFault = vi.hoisted(() => ({ path: '' }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>();
-  return { ...fs, openSync: (...args: Parameters<typeof fs.openSync>) => {
+  return { ...fs,
+    writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
+      if (String(args[0]).includes('.public-off-unkept.')) markFault.write?.(String(args[0]));
+      return fs.writeFileSync(...args);
+    },
+    realpathSync: (path: string) => { markFault.resolve?.(path); return fs.realpathSync(path); },
+    readdirSync: (...args: Parameters<typeof fs.readdirSync>) => {
+      markFault.list?.(String(args[0]));
+      return fs.readdirSync(...args);
+    },
+    unlinkSync: (path: string) => {
+      if (path.includes('.public-off-unkept.')) markFault.unlink?.(path);
+      return fs.unlinkSync(path);
+    },
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
     if (args[0] === intentReadFault.path) throw Object.assign(new Error('EACCES: fixture marker read denied'), { code: 'EACCES' });
     return fs.openSync(...args);
   } };
@@ -143,7 +166,7 @@ beforeEach(async () => {
   vi.spyOn(intent, 'readPublicIntent');
   vi.spyOn(intent, 'clearPublicIntent').mockImplementation(() => {});
   vi.spyOn(tailnet, 'serveStatus').mockResolvedValue({ readable: false, handlers: [] });
-  vi.spyOn(tailnet, 'funnelStatus').mockResolvedValue({ readable: false, entries: [] });
+  vi.spyOn(tailnet, 'funnelStatus').mockResolvedValue({ readable: true, entries: [] });
   vi.spyOn(tailnet, 'funnelOff').mockResolvedValue({ ok: true });
   vi.spyOn(tailnet, 'unsetEnvVar').mockResolvedValue({ ok: true });
   vi.spyOn(tailnet, 'tailnetInfo').mockResolvedValue({ installed: false });
@@ -157,6 +180,7 @@ beforeEach(async () => {
 afterEach(async () => {
   try { await running?.stop(); }
   finally {
+    markFault.resolve = markFault.list = markFault.write = markFault.unlink = undefined;
     intentReadFault.path = '';
     stagedCopy.hold = undefined;
     running = undefined;
@@ -930,7 +954,7 @@ it('a cleanup record that cannot be read holds the start, keeps the public liste
   expect(opens).not.toHaveBeenCalled();
 });
 
-it('an Off that neither the note nor the store could keep says a restart can turn public access back on (HB-1707)', async () => {
+it('an Off that neither the note nor the store could keep says its mark keeps a restart off (HB-1707)', async () => {
   const settings = deps.env!.HATCHABOT_ENV_FILE!;
   // Saved on, as the readback finds it: with nothing saved, a failed write leaves nothing a restart could reopen (HB-1722 review 1).
   writeFileSync(settings, 'HATCHABOT_PUBLIC_ACCESS=funnel\n');
@@ -942,7 +966,7 @@ it('an Off that neither the note nor the store could keep says a restart can tur
   vi.mocked(tailnet.unsetEnvVar).mockResolvedValue({ ok: false, error: settings });
   const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
   expect(off.statusCode).toBe(409);
-  expect(off.json().error).toBe('Public cleanup is incomplete. Write switch note (ENOSPC). Run hatchabot reach off. Nothing could keep this decision: until hatchabot reach off succeeds, a restart can turn public access back on.');
+  expect(off.json().error).toBe('Public cleanup is incomplete. Write switch note (ENOSPC). Run hatchabot reach off. Nothing could keep this decision in the settings or cleanup record. The mark beside the database means a restart keeps public access off.');
   expect(off.body).not.toContain(settings);
   expect(heldCleanup()).toBeNull();
   expect(existsSync(intent.publicIntentPath(settings))).toBe(false);
@@ -1091,7 +1115,7 @@ it('an Off nothing could keep clears the saved settings at the stop when only th
   expect(enable).not.toHaveBeenCalled();
 });
 
-it('an Off nothing could keep stays unkept at the stop when the settings edit says done but the file still says funnel, and the restart opens as Off said (HB-1722 review 1)', async () => {
+it('an Off nothing could keep stays unkept at the stop when the settings edit says done but the file still says funnel, and the mark holds the restart off (HB-1722 review 1)', async () => {
   const logged = errorLog();
   const { settings, opens, enable } = await offOnAFullDisk(true);
   // The edit answers done, yet what the service manager loads still says funnel: only the readback can tell.
@@ -1102,8 +1126,8 @@ it('an Off nothing could keep stays unkept at the stop when the settings edit sa
   expect(logged).toHaveBeenCalledWith(...offUnkept);
   expect(heldCleanup()).toBeNull();
   running = await start(deps);
-  expect(opens).toHaveBeenCalledTimes(2);
-  expect(running.publicAccess.status().listening).toBe(true);
+  expect(opens).toHaveBeenCalledTimes(1);
+  expect(running.publicAccess.status().listening).toBe(false);
   expect(enable).not.toHaveBeenCalled();
 });
 
@@ -1339,22 +1363,22 @@ it('a clean stop with nothing held leaves the saved settings and the store alone
   expect(enable).not.toHaveBeenCalled();
 });
 
-it('an Off nothing could keep, with nothing freed: On is refused, a look and the stop say a restart can reopen, and it does (HB-1722)', async () => {
+it('an Off nothing could keep, with nothing freed: On is refused, a look and the stop say its mark keeps the restart off (HB-1722)', async () => {
   const logged = errorLog();
   const { opens, enable, app } = await offOnAFullDisk(true);
   const on = await app.inject({ method: 'POST', url: '/v1/public-access/on', payload: { confirm: true } });
   expect(on.statusCode).toBe(409);
   expect(on.json().error).toBe('Public cleanup is incomplete. Run hatchabot reach off.');
   const look = (await app.inject('/v1/public-access')).json();
-  expect(look.recovered.warning).toMatch(/^Public cleanup is incomplete\. Write switch note \(ENOSPC\)\..* Nothing could keep this decision: until hatchabot reach off succeeds, a restart can turn public access back on\.$/);
+  expect(look.recovered.warning).toMatch(/^Public cleanup is incomplete\. Write switch note \(ENOSPC\)\..* Nothing could keep this decision.*mark.*restart keeps public access off\.$/);
   await running!.stop();
   running = undefined;
-  expect(logged).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^public\.off_unkept: .*a restart can turn public access back on$/));
+  expect(logged).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^public\.off_unkept: .*restart keeps public access off\.$/));
   expect(heldCleanup()).toBeNull();
-  // As the answer said: the next start reads the setting and opens the public listener again.
+  // As the answer said: the next start honours the mark even with Funnel still saved.
   running = await start(deps);
-  expect(opens).toHaveBeenCalledTimes(2);
-  expect(running.publicAccess.status().listening).toBe(true);
+  expect(opens).toHaveBeenCalledTimes(1);
+  expect(running.publicAccess.status().listening).toBe(false);
   expect(enable).not.toHaveBeenCalled();
 });
 
@@ -1370,13 +1394,355 @@ async function doctorOnPublicAccess() {
     { autoUpgrade: async () => ({ ok: true }), funnel: async () => ({ readable: true, entries: [] }), envPath: deps.env!.HATCHABOT_ENV_FILE }));
 }
 
+it('an Off with nothing freed and no writable mark warns about restart and retries the mark (HB-1761)', async () => {
+  markFault.write = fullDisk;
+  const { opens } = servingPublicly(false);
+  vi.spyOn(intent, 'writePublicIntent').mockImplementation(fullDisk);
+  vi.spyOn(PublicCleanupStore.prototype, 'keepPublicCleanup').mockImplementation(fullDisk);
+  vi.mocked(tailnet.unsetEnvVar).mockResolvedValue({ ok: false, code: 'ENOSPC' });
+  running = await start(deps);
+  const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
+  expect(off.json().warning).toMatch(/restart can turn public access back on/);
+  expect((await doctorOnPublicAccess()).some(l => /public access is on/i.test(l.text))).toBe(true);
+  expect(offMarks()).toEqual([]);
+  await running.stop();
+  running = undefined;
+  expect(offMarks()).toEqual([]);
+  running = await start(deps);
+  expect(opens).toHaveBeenCalledTimes(2);
+  expect(running.publicAccess.config().on).toBe(true);
+  await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
+  markFault.write = undefined;
+  const look = await running.app.inject('/v1/public-access');
+  expect(look.json().recovered.warning).toMatch(/mark.*restart keeps public access off/i);
+  expect(offMarks()).toHaveLength(1);
+});
+
+it('an unreadable held-Off mark directory keeps startup private and On waits for a readable directory (HB-1761)', async () => {
+  const { opens, enable } = servingPublicly(false);
+  markFault.list = path => {
+    if (path === dir) throw Object.assign(new Error('fixture folder'), { code: 'EACCES' });
+  };
+  running = await start(deps);
+  expect(opens).not.toHaveBeenCalled();
+  const lines = await doctorOnPublicAccess();
+  expect(lines.some(l => /cannot check the database folder.*EACCES/i.test(l.text))).toBe(true);
+  expect(lines.some(l => /public access is on/i.test(l.text))).toBe(false);
+  const look = await running.app.inject('/v1/public-access');
+  expect(look.json()).toMatchObject({ on: false, recovered: { warning: expect.stringMatching(/database folder.*EACCES/i) } });
+  const on = () => running!.app.inject({ method: 'POST', url: '/v1/public-access/on', payload: { confirm: true } });
+  expect((await on()).json().error).toMatch(/database folder.*EACCES/i);
+  markFault.list = undefined;
+  expect((await on()).json().error).toMatch(/^Not yet:/);
+  expect(enable).not.toHaveBeenCalled();
+});
+
+it.each(['startup', 'status', 'forward missing', 'status unreadable', 'wrong HTTPS port'])('a directory-read retry at %s that finds no mark resumes the saved setting through listener checks (HB-1761)', async when => {
+  const { opens, published } = servingPublicly(false);
+  deps.port = 38001;
+  vi.mocked(tailnet.funnelStatus).mockImplementation(async () => ({
+    readable: true, entries: [...published].map(([port, to]) => ({ hostPort: 'fixture:' + port, port, targets: [String(to)] })),
+  }));
+  // Arm the filesystem fault when this start locates its cleanup database.
+  const file = PublicCleanupStore.prototype.file;
+  vi.spyOn(PublicCleanupStore.prototype, 'file').mockImplementation(function (this: PublicCleanupStore) {
+    markFault.list = path => {
+      if (path !== dir) return;
+      if (when === 'startup') markFault.list = undefined;
+      throw Object.assign(new Error('fixture listing'), { code: 'EACCES' });
+    };
+    return file.call(this);
+  });
+  running = await start(deps);
+  expect(warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('EACCES'));
+  expect(opens).toHaveBeenCalledTimes(when === 'startup' ? 1 : 0);
+  markFault.list = undefined;
+  if (when === 'forward missing') published.clear();
+  if (when === 'wrong HTTPS port') { published.clear(); published.set(10000, 8092); }
+  if (when === 'status unreadable') vi.mocked(tailnet.funnelStatus).mockResolvedValue({ readable: false, entries: [] });
+  if (when !== 'startup' && when !== 'status') {
+    expect((await running.app.inject('/v1/public-access')).json()).toMatchObject({ on: false, serving: false, recovered: { warning: expect.stringMatching(/public address could not be verified/) } });
+    expect(opens).not.toHaveBeenCalled();
+    return;
+  }
+  for (let i = 0; i < 2; i++) expect((await running.app.inject('/v1/public-access')).json()).toMatchObject({ on: true });
+  expect([...published]).toEqual([[8443, 8092]]);
+  expect(opens).toHaveBeenCalledTimes(1);
+  expect((await doctorOnPublicAccess()).some(l => /public access is on/i.test(l.text))).toBe(true);
+});
+
+it('a deferred listing excludes the running service’s own mark after cleanup and a clean stop (HB-1761)', async () => {
+  const { opens } = servingPublicly(false);
+  markFault.list = path => {
+    if (path === dir) throw Object.assign(new Error('fixture listing'), { code: 'EACCES' });
+  };
+  const note = vi.spyOn(intent, 'writePublicIntent').mockImplementation(fullDisk);
+  vi.spyOn(PublicCleanupStore.prototype, 'keepPublicCleanup').mockImplementation(fullDisk);
+  vi.mocked(tailnet.unsetEnvVar).mockResolvedValue({ ok: false, code: 'ENOSPC' });
+  const verify = vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockImplementation(fullDisk);
+  running = await start(deps);
+  const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
+  expect(off.json().warning).toMatch(/mark.*restart keeps/i);
+  markFault.list = undefined;
+  expect(offMarks()).toHaveLength(1);
+  note.mockRestore();
+  vi.mocked(intent.clearPublicIntent).mockRestore();
+  vi.mocked(tailnet.unsetEnvVar).mockResolvedValue({ ok: true });
+  verify.mockResolvedValue();
+  const status = (await running.app.inject('/v1/public-access')).json();
+  expect(status.heldOffReason).toBeUndefined();
+  expect(status.recovered).toEqual({ rolledBack: true });
+  const again = (await running.app.inject('/v1/public-access')).json();
+  expect(again).toMatchObject({ on: false, listening: false });
+  expect(again.recovered).toBeUndefined();
+  expect(opens).not.toHaveBeenCalled();
+  expect(offMarks()).toEqual([]);
+  await running.stop();
+  running = undefined;
+  expect(offMarks()).toEqual([]);
+});
+
+it.each(['main', 'proxy', 'ops', 'embed', 'query', 'empty stdout', 'unreadable', 'removal refused', 'dynamic port', 'changed during cleanup', 'failed final read'])('marked startup verifies Funnel before private admission (%s, HB-1761)', async target => {
+  const shim = tailscaleShim();
+  symlinkSync('/bin/cat', join(dir, 'cat')); // The shim reads its fixture JSON with cat on the isolated PATH.
+  onTestFinished(() => shim.cleanup());
+  vi.stubEnv('HATCHABOT_TAILSCALE_BIN', shim.bin);
+  vi.mocked(tailnet.funnelStatus).mockRestore();
+  vi.mocked(tailnet.funnelOff).mockRestore();
+  deps.port = 39011;
+  deps.env!.HATCHABOT_PROXY_PORT = '39014';
+  const ports = { main: deps.port, proxy: 39014, ops: 8091, embed: 8093 };
+  const port = ports[target as keyof typeof ports] ?? deps.port;
+  const mine = SHIM_DNS + ':10000', other = SHIM_DNS + ':8443';
+  shim.setConfig({ AllowFunnel: { [mine]: true, [other]: true }, Web: {
+    [mine]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:' + port + (target === 'query' ? '?check=1' : '') } } },
+    [other]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } },
+  } });
+  if (target === 'dynamic port') vi.stubEnv('HATCHABOT_OPS_PORT', '0');
+  if (target === 'changed during cleanup' || target === 'failed final read') {
+    const remove = tailnet.funnelOff;
+    vi.spyOn(tailnet, 'funnelOff').mockImplementation(async (...args) => {
+      const result = await remove(...args);
+      shim.setConfig({ AllowFunnel: { [mine]: true }, Web: { [mine]: { Handlers: { '/': { Proxy: 'http://localhost:' + ports.proxy } } } } });
+      if (target === 'failed final read') writeFileSync(join(shim.dir, 'serve.json'), '');
+      return result;
+    });
+  }
+  if (target === 'empty stdout') writeFileSync(join(shim.dir, 'serve.json'), '');
+  if (target === 'unreadable') writeFileSync(join(shim.dir, 'serve.json'), 'invalid');
+  if (target === 'removal refused') shim.failOff(true);
+  writeFileSync(dbPath + '.public-off-unkept.1234', '');
+  if (['empty stdout', 'unreadable', 'removal refused', 'dynamic port', 'changed during cleanup', 'failed final read'].includes(target)) {
+    const why = ['unreadable', 'empty stdout'].includes(target) ? /Cannot read Tailscale Funnel status/ :
+      target === 'removal refused' ? /Remove Funnel entry/ : /may still forward/;
+    const order: string[] = [];
+    let admission: Promise<string> | undefined;
+    const hold = publicStartup.holdForPublicRecovery;
+    vi.spyOn(publicStartup, 'holdForPublicRecovery').mockImplementation(server => {
+      const release = hold(server);
+      return admit => { order.push('release'); release(admit); };
+    });
+    const setup = prepareHttp;
+    prepareHttp = app => {
+      setup(app);
+      app.addHook('preClose', async () => {
+        order.push('closing');
+        admission = inject((req, res) => app.server.emit('request', req, res), { url: '/v1/config' }).then(res => res.payload);
+      });
+    };
+    await expect(start(deps)).rejects.toThrow(why);
+    expect(order).toEqual(['closing', 'release']);
+    expect(await admission).toBe('starting');
+    expect(proxy.openProxyListener).not.toHaveBeenCalled();
+  } else {
+    vi.mocked(proxy.openProxyListener).mockImplementation(async () => {
+      expect(shim.config().AllowFunnel).toEqual({ [other]: true });
+      return { listening: true, port: 0, close: async () => {} };
+    });
+    running = await start(deps);
+    expect(proxy.openProxyListener).toHaveBeenCalledOnce();
+    expect(shim.config().AllowFunnel).toEqual({ [other]: true });
+  }
+  expect(offMarks()).toHaveLength(1);
+});
+
+it.each(['ready', 'pending', 'record', 'unreadable', 'private forward', 'owner On'])('the doctor checks the closed port without changing Funnel (%s, HB-1761)', async result => {
+  const gone = spawnSync(process.execPath, ['-e', '']).pid!;
+  const mark = dbPath + '.public-off-unkept.' + gone;
+  writeFileSync(mark, '');
+  const settings = deps.env!.HATCHABOT_ENV_FILE!;
+  writeFileSync(settings, 'HATCHABOT_PUBLIC_ACCESS=funnel\n');
+  if (result === 'pending' || result === 'owner On') intent.writePublicIntent({ port: 8092, funnelPort: 8443 }, settings);
+  if (result === 'record') {
+    const db = new Database(dbPath);
+    try { new Store(db).publicCleanup.keepPublicCleanup('[{"port":8092,"funnelPort":8443}]', 'now'); } finally { db.close(); }
+  }
+  const facts = await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS: 'funnel' }, dbPath, 8080, {
+    envPath: settings, autoUpgrade: async () => ({ ok: true }),
+    funnel: async () => {
+      if (result === 'owner On') { rmSync(mark); rmSync(intent.publicIntentPath(settings)); }
+      return { readable: result !== 'unreadable', entries: [{ hostPort: 'fixture:10000', port: 10000, targets: [result === 'private forward' ? '8080' : '8092'] }] };
+    },
+  });
+  expect(tailnet.funnelOff).not.toHaveBeenCalled();
+  expect(facts.on).toBe(false);
+  const lines = publicAccessLines(facts);
+  const advice = lines.map(l => [l.text, l.fix].join(' ')).join(' ');
+  if (result === 'ready') expect(advice).toMatch(/reach on/);
+  if (['pending', 'record', 'unreadable', 'private forward'].includes(result)) {
+    expect(advice).not.toMatch(/reach on|turn on public access/i);
+    expect(advice).toMatch(result === 'unreadable' ? /tailscale funnel status/i : result === 'private forward' ? /tailscale funnel reset/ : /reach off/);
+  }
+});
+
+it.each(['available', 'inaccessible'])('a migrated database opened on another disk finds its sole legacy mark (%s, HB-1761)', async access => {
+  const disk = join(dir, 'disk');
+  const old = join(dir, 'agentclaw-prod', 'data');
+  mkdirSync(disk);
+  mkdirSync(old, { recursive: true });
+  symlinkSync(disk, join(dir, 'hatchabot-data'));
+  const real = join(disk, 'hatchabot.sqlite'), alias = join(old, 'agentclaw.sqlite');
+  writeFileSync(real, '');
+  symlinkSync(real, alias);
+  const legacy = alias + '.public-off-unkept.42';
+  writeFileSync(legacy, '');
+  if (access === 'inaccessible') markFault.resolve = path => {
+    if (path === alias) throw Object.assign(new Error('fixture directory'), { code: 'EACCES' });
+  };
+  const { opens } = servingPublicly(false);
+  running = await start({ ...deps, dbPath: real });
+  const look = (await running.app.inject('/v1/public-access')).json();
+  expect(look).toMatchObject({ on: false, listening: false });
+  if (access === 'inaccessible') expect(look.recovered.warning).toContain('EACCES');
+  else {
+    expect(look.heldOffReason).toMatch(/stopped/);
+    expect(offMark.unkeptOffMarks(real).map(m => m.path)).toEqual([legacy]);
+  }
+  expect(opens).not.toHaveBeenCalled();
+});
+
+it('Reach checks the locked database after its configured alias is retargeted (HB-1761)', async () => {
+  const alias = join(dir, 'current.sqlite');
+  symlinkSync(dbPath, alias);
+  writeFileSync(dbPath + '.public-off-unkept.42', '');
+  const register = routes.registerInstallSignIn;
+  vi.spyOn(routes, 'registerInstallSignIn').mockImplementation(async (...args) => {
+    const signIn = await register(...args);
+    rmSync(alias);
+    const other = join(dir, 'replacement.sqlite');
+    writeFileSync(other, '');
+    symlinkSync(other, alias);
+    return signIn;
+  });
+  const { opens } = servingPublicly(false);
+  running = await start({ ...deps, dbPath: alias });
+  expect((await running.app.inject('/v1/public-access')).json().heldOffReason).toMatch(/stopped/);
+  expect(opens).not.toHaveBeenCalled();
+});
+
+it.each(['boot-stamped', 'legacy', 'partial release'])('a crash with a held-Off mark (%s) keeps consecutive starts off until a confirmed On clears it (HB-1761)', async format => {
+  const { opens, enable, settings } = servingPublicly(false);
+  const alias = join(dir, 'old.sqlite');
+  symlinkSync(dbPath, alias);
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { writeFileSync } from 'node:fs';
+    import { markUnkeptOff } from './src/ops/publicOffMark.ts';
+    const [alias, format] = process.argv.slice(1);
+    if (format !== 'legacy' && !markUnkeptOff(alias)) process.exit(1);
+    if (format !== 'boot-stamped') writeFileSync(alias + '.public-off-unkept.' + process.pid, '');
+    process.kill(process.pid, 'SIGKILL');
+  `, alias, format], { env: { HOME: dir, PATH: dir } });
+  expect(child.signal, child.stderr.toString()).toBe('SIGKILL');
+  const paths = () => offMark.unkeptOffMarks(dbPath).map(m => m.path);
+  const count = format === 'partial release' ? 2 : 1;
+  if (format !== 'legacy') expect(offMarks()).toHaveLength(1);
+  const released = vi.fn();
+  const hold = publicStartup.holdForPublicRecovery;
+  vi.spyOn(publicStartup, 'holdForPublicRecovery').mockImplementation(server => {
+    const release = hold(server);
+    return noPendingSwitch => { released(noPendingSwitch); release(noPendingSwitch); };
+  });
+  for (let i = 0; i < 2; i++) {
+    running = await start(deps);
+    expect(opens).not.toHaveBeenCalled();
+    expect(released).not.toHaveBeenCalledWith(true);
+    expect(running.publicAccess.status()).toMatchObject({ on: false, serving: false, listening: false });
+    const status = await running.app.inject('/v1/public-access');
+    expect(status.json().heldOffReason).toMatch(/stopped.*turn on public access/i);
+    expect((await doctorOnPublicAccess()).some(l => /stopped/.test(l.text) && /hatchabot reach on/.test(l.fix ?? ''))).toBe(true);
+    expect(paths()).toHaveLength(count);
+    if (!i) { await running.stop(); running = undefined; }
+  }
+  const on = (confirm: boolean) => running!.app.inject({ method: 'POST', url: '/v1/public-access/on', payload: { confirm } });
+  expect((await on(false)).statusCode).toBe(400);
+  expect((await on(true)).json().error).toMatch(/^Not yet:/);
+  expect(paths()).toHaveLength(count);
+  expect(enable).not.toHaveBeenCalled();
+  const allowFixtureOn = (gate: StartedApp['publicAccess']) => {
+    vi.spyOn(gate, 'evaluate').mockResolvedValue([]);
+    const status = gate.status;
+    vi.spyOn(gate, 'status').mockImplementation(() => ({ ...status(), serving: gate.config().on }));
+    vi.spyOn(gate, 'syncListener').mockResolvedValue({ listening: true });
+    vi.spyOn(gate, 'readyToServe').mockReturnValue(true);
+  };
+  allowFixtureOn(running!.publicAccess);
+  vi.spyOn(tailnet, 'funnelPreflight').mockResolvedValue({ ok: true, missing: [] });
+  enable.mockResolvedValue({ ok: true, url: 'https://house.example:8443' });
+  vi.mocked(intent.clearPublicIntent).mockRestore();
+  const unlinks: string[] = [];
+  markFault.unlink = path => {
+    expect(intent.readPublicIntent(settings)).toBeDefined();
+    unlinks.push(path);
+    if (unlinks.length === count) throw Object.assign(new Error('fixture unlink'), { code: 'EACCES' });
+  };
+  vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockResolvedValue();
+  expect((await on(true)).json().error).toMatch(/Remove held-Off mark \(EACCES\)/);
+  expect(running!.publicAccess.config().on).toBe(false);
+  expect(paths()).toHaveLength(1);
+  if (format === 'legacy') {
+    await running!.stop();
+    running = await start({ ...deps, dbPath: alias });
+    expect(running.publicAccess.status()).toMatchObject({ on: false, serving: false, listening: false });
+    expect((await running.app.inject('/v1/public-access')).json().heldOffReason).toMatch(/stopped/i);
+    allowFixtureOn(running.publicAccess);
+  }
+  let crashNote: Buffer | undefined;
+  const clear = intent.clearPublicIntent;
+  vi.spyOn(intent, 'clearPublicIntent').mockImplementation((...args) => {
+    expect(paths()).toEqual([]);
+    crashNote = readFileSync(intent.publicIntentPath(settings));
+    clear(...args);
+  });
+  expect((await on(true)).json()).toMatchObject({ turnedOn: true });
+  expect(paths()).toEqual([]);
+  const attempts = unlinks.length;
+  expect((await on(true)).json()).toMatchObject({ alreadyOn: true });
+  expect(unlinks).toHaveLength(attempts);
+  expect(enable).toHaveBeenCalledTimes(2);
+  expect((await running!.app.inject('/v1/public-access')).json().heldOffReason).toBeUndefined();
+  await running!.stop();
+  running = undefined;
+  if (format === 'boot-stamped') {
+    // Resume from the files at the last successful unlink, before the note was cleared.
+    writeFileSync(intent.publicIntentPath(settings), crashNote!);
+    const port = 8092;
+    vi.mocked(tailnet.funnelStatus).mockResolvedValue({ readable: true, entries: [{ hostPort: 'fixture:8443', port: 8443, targets: [String(port)] }] });
+    vi.mocked(tailnet.funnelOff).mockResolvedValue({ ok: false });
+    await expect(start({ ...deps, port })).rejects.toThrow(/Cannot verify held-Off startup/);
+    expect(opens).not.toHaveBeenCalled();
+  } else {
+    running = await start(deps);
+    expect(opens).toHaveBeenCalledTimes(1);
+  }
+});
+
 it('the doctor says an Off nothing could keep is held by the running Hatchabot, and stops saying so once it is kept (HB-1726)', async () => {
   const { store, app } = await offOnAFullDisk(true);
-  expect(offMarks()).toEqual([`fixture.sqlite.public-off-unkept.${process.pid}`]);
+  expect(offMarks()).toEqual([basename(offMark.offMarkPath(dbPath))]);
   let lines = await doctorOnPublicAccess();
   expect(lines.filter((l) => l.level === 'fail')).toEqual([{
-    level: 'fail', text: expect.stringMatching(new RegExp(`^Turning public access off is held only in the memory of the running Hatchabot \\(process ${process.pid}\\): nothing could keep the decision .* a restart now turns public access back on$`)),
-    fix: expect.stringMatching(/^Free space, then run hatchabot reach off .*Do not restart Hatchabot before then, unless HATCHABOT_PUBLIC_ACCESS and HATCHABOT_PUBLIC_ACCESS_URL are first commented out in \.env \(a # before each\)\.$/),
+    level: 'fail', text: expect.stringContaining(`A held-Off mark names process ${process.pid}`),
+    fix: expect.stringMatching(/cleanup is incomplete.*reach off.*stopped holder.*Turn on/i),
   }]);
   // Not "on", and never the advice to turn it on, which the service refuses while it holds the Off.
   expect(lines.filter((l) => /Public access is on|Public access is ON/.test(l.text) || l.fix?.includes('hatchabot reach on'))).toEqual([]);
@@ -1388,25 +1754,25 @@ it('the doctor says an Off nothing could keep is held by the running Hatchabot, 
   expect((await app.inject('/v1/public-access')).json().recovered.warning).not.toMatch(/Nothing could keep/);
   expect(offMarks()).toEqual([]);
   lines = await doctorOnPublicAccess();
-  expect(lines.filter((l) => /held only in the memory|stopped while it held/.test(l.text))).toEqual([]);
+  expect(lines.filter((l) => /holds public access off|stopped before it could finish/.test(l.text))).toEqual([]);
   expect(lines.filter((l) => /^Turning public access off has not finished/.test(l.text))).toHaveLength(1);
 });
 
-it('an Off the stop could not keep leaves its mark for the doctor, and the next start clears it, saying so (HB-1726)', async () => {
+it('an Off the stop could not keep leaves its mark for the doctor, and the next start honours it, saying so (HB-1726)', async () => {
   const logged = errorLog();
   await offOnAFullDisk(true);
   await running!.stop();
   running = undefined;
   expect(logged).toHaveBeenCalledWith(...offUnkept);
-  expect(offMarks()).toEqual([`fixture.sqlite.public-off-unkept.${process.pid}`]);
+  expect(offMarks()).toEqual([basename(offMark.offMarkPath(dbPath))]);
   warn.mockClear();
   running = await start(deps);
-  expect(offMarks()).toEqual([]);
-  expect(warn).toHaveBeenCalledWith({ pids: [process.pid] }, expect.stringMatching(/^public\.off_unkept_lost: /));
-  expect((await doctorOnPublicAccess()).filter((l) => /held only in the memory|stopped while it held/.test(l.text))).toEqual([]);
+  expect(offMarks()).toEqual([basename(offMark.offMarkPath(dbPath))]);
+  expect(warn).toHaveBeenCalledWith({ marks: 1 }, expect.stringMatching(/^public\.off_held: /));
+  expect(running.publicAccess.status()).toMatchObject({ on: false, listening: false });
 });
 
-it('the doctor says an Off nothing could keep went with a Hatchabot that stopped holding it (HB-1726)', async () => {
+it('the doctor explains how to restore access after a holder stopped (HB-1726)', async () => {
   const gone = spawnSync(process.execPath, ['-e', '']).pid!;
   writeFileSync(`${dbPath}.public-off-unkept.${gone}`, '');
   // Not a mark: another file of the same start, or a name with no process in it.
@@ -1414,12 +1780,12 @@ it('the doctor says an Off nothing could keep went with a Hatchabot that stopped
   const facts = await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS: 'funnel' }, dbPath, 8080,
     { autoUpgrade: async () => ({ ok: true }), funnel: async () => ({ readable: true, entries: [] }), envPath: deps.env!.HATCHABOT_ENV_FILE });
   expect(facts.offUnkept).toEqual({ pid: gone, running: false });
-  expect(publicAccessLines(facts).filter((l) => l.level === 'fail')).toEqual([{
-    level: 'fail', text: `Hatchabot (process ${gone}) stopped while it held an Off of public access that nothing could keep: the saved setting still says on, so its next start turns public access back on`,
-    fix: expect.stringMatching(/^Free space, then comment out HATCHABOT_PUBLIC_ACCESS and HATCHABOT_PUBLIC_ACCESS_URL in \.env .*before Hatchabot starts: .*Start it, then run hatchabot reach off to finish\.$/),
-  }]);
-  // Never "start it and run hatchabot reach off": that start reads the setting and opens the public listener (HB-1726 review 1).
-  expect(publicAccessLines(facts).some((l) => /^Free space, start Hatchabot/.test(l.fix ?? ''))).toBe(false);
+  const lines = publicAccessLines(facts);
+  expect(lines).toContainEqual({
+    level: 'warn', text: expect.stringContaining(`Hatchabot (process ${gone}) stopped before it could finish turning public access off`),
+    fix: expect.stringMatching(/Turn on public access.*private address.*hatchabot reach on/),
+  });
+  expect(lines.some(l => /Public access is ON/.test(l.text))).toBe(false);
 });
 
 it('the doctor takes a mark written before this machine started for a process that stopped, whatever runs with its id now (HB-1726 review 1)', async () => {
@@ -1434,15 +1800,17 @@ it('the doctor takes a mark written before this machine started for a process th
   expect(await look()).toEqual({ pid: process.pid, running: false });
 });
 
-it('the doctor reads no mark beside saved settings that say public access is off: "Public access: off", and nothing of a restart reopening (HB-1726 review 1)', async () => {
-  // The stop's readback cleared the settings after its mark step, or the owner commented them out before starting.
+it.each(['off', 'funnel'])('the doctor shows a potentially reused PID with settings saved %s (HB-1726)', async saved => {
   writeFileSync(`${dbPath}.public-off-unkept.${process.pid}`, '');
-  const facts = await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS_URL: 'https://house.example:8443' }, dbPath, 8080,
+  const facts = await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS: saved }, dbPath, 8080,
     { autoUpgrade: async () => ({ ok: true }), funnel: async () => ({ readable: true, entries: [] }), envPath: deps.env!.HATCHABOT_ENV_FILE });
-  expect(facts.offUnkept).toBeUndefined();
-  const lines = publicAccessLines(facts);
-  expect(lines[0]).toMatchObject({ level: 'ok', text: expect.stringMatching(/^Public access: off \(private only\)/) });
-  expect(lines.filter((l) => /held only in the memory|stopped while it held|turns public access back on/.test(l.text))).toEqual([]);
+  expect(facts.on).toBe(false);
+  expect(facts.offUnkept).toEqual({ pid: process.pid, running: true });
+  expect(publicAccessLines(facts)).toContainEqual(expect.objectContaining({
+    text: expect.stringMatching(/PID.*may have been reassigned/),
+    fix: expect.stringMatching(/cleanup is incomplete.*reach off.*stopped holder.*Turn on/i),
+  }));
+  expect(publicAccessLines(facts).some(l => /^Public access: off/.test(l.text))).toBe(false);
 });
 
 it('an Off nothing could keep brings every target, and which were verified gone, to the record a look writes (HB-1722)', async () => {
@@ -4725,7 +5093,7 @@ it('settles a persisted row of every operation and hold kind through start, in r
     'budget-pause': false, 'docs-sync': false, 'first-contact': false,
     'download-stop': false, 'knock-door': false, 'ops-tools-restart': true,
     'ops-tools-listed': true, 'bot-handover': false, 'owner-start': false,
-    'docker-elsewhere': false, 'setup-purged': true, 'judged-image': true, 'capability-alerts': true,
+    'docker-elsewhere': false, 'setup-purged': true, 'judged-image': true, 'capability-alerts': true, 'owed-hook-attempt': false,
   } satisfies Record<import('../src/store/store.js').AgentHoldKind, boolean>;
   const outcomes = {
     'move-host': ['failed', /before it changed anything/], migrate: ['failed', /before anything was sent/],

@@ -515,7 +515,7 @@ it('a rebuild a budget resume queued, still authorized at its turn, runs', async
 // for the next pass. Before, the rebuilt agent ran over its budget until the
 // next pass stopped it.
 it.each([
-  ['lowered again', 'stops'], ['replaced', 'stops'], ['replaced', 'restarts'], ['replaced', 'loses hook reply'], ['lowered again', 'will not stop'],
+  ['lowered again', 'stops'], ['replaced', 'stops'], ['replaced', 'restarts'], ['replaced', 'loses hook reply'], ['replaced', 'restarts after stopping'], ['replaced', 'restarts after hook-finished'], ['lowered again', 'will not stop'],
 ] as const)('a rebuild a budget resume queued, its pause %s during its own run, is stopped again at its end (it %s)', async (change, stops) => {
   const { db, store, other, provider } = await house();
   const w = testWorld({ store, localOwner: owner, provider });
@@ -542,10 +542,11 @@ it.each([
       else other.addBudgetPause(id, month, id, '2026-10-12T12:00:01Z');
       if (stops === 'restarts') await db.backup(crash);
     });
-    if (stops === 'loses hook reply') {
+    const stoppedCheckpoint = stops === 'restarts after stopping' || stops === 'restarts after hook-finished';
+    if (stops === 'loses hook reply' || stoppedCheckpoint) {
       const shell = provider.execShell.bind(provider);
       vi.spyOn(provider, 'execShell').mockImplementation(async (...args) => {
-        if (args[1].includes('timeout 300 bash')) throw new Error('fixture lost reply');
+        if (args[1].includes('on-rebuild.sh') && args[1].includes('set -o pipefail')) throw new Error('fixture lost reply');
         return shell(...args);
       });
     }
@@ -554,22 +555,54 @@ it.each([
     vi.spyOn(provider, 'stop').mockImplementation(async r => {
       stopped.push(r.split('#')[0]!);
       if (stops === 'will not stop' && started.includes(r.split('#')[0]!)) throw new Error('the daemon did not answer');
-      return stop(r);
+      await stop(r);
+      if (stoppedCheckpoint && started.includes(r.split('#')[0]!)) await db.backup(crash);
     });
     await routes.services.usage.budgets.runPass({ record: false });
     await queue.inFlight(id);
     expect(started).toHaveLength(1);
     const rebuiltRef = started[0]!;
-    if (stops === 'restarts') {
-      const reopened = new Database(crash);
+    if (stops === 'restarts' || stoppedCheckpoint) {
+      const resume = async (recovered: Store) => {
+        const op = recovered.listOperations([id])[0]!;
+        recovered.updateOperation(op.id, { bootId: 'previous' });
+        const logFor = () => (event: string, detail: Record<string, unknown>) => recovered.recordEvent(id, event, detail);
+        await resumeOperations({ store: recovered, logFor, operations: quietOperations(recovered), opsDoor: NO_OPS_DOOR,
+          secrets: w.secrets, channel: {} as never, providerForHost: () => provider, afterStart: () => {}, sleep: async () => {} });
+      };
+      let checkpoint = crash;
+      if (stops === 'restarts after hook-finished') {
+        // First restart sees the replacement running. Capture its recovery immediately after it stops Docker.
+        const attempted = new Database(crash);
+        try {
+          checkpoint = join(db.name, '..', 'after-hook-finished.sqlite');
+          await start(rebuiltRef);
+          vi.mocked(provider.stop).mockImplementationOnce(async r => {
+            await stop(r);
+            await attempted.backup(checkpoint);
+          });
+          await resume(new Store(attempted));
+        } finally { attempted.close(); }
+      }
+      const reopened = new Database(checkpoint);
       try {
         const recovered = new Store(reopened);
         const op = recovered.listOperations([id])[0]!;
-        recovered.updateOperation(op.id, { bootId: 'previous' });
-        await start(rebuiltRef); // The runtime was running at the crash point.
-        await resumeOperations({ store: recovered, operations: quietOperations(recovered), opsDoor: NO_OPS_DOOR,
-          secrets: w.secrets, channel: {} as never, providerForHost: () => provider, afterStart: () => {}, sleep: async () => {} });
+        const previousDue = recovered.getAgent(id)?.rebuildOnStart;
+        if (stoppedCheckpoint) expect(op.step).toBe(stops === 'restarts after hook-finished' ? 'hook-finished' : 'hook-attempted');
+        if (stops === 'restarts after hook-finished') expect(op.params.hookOutcomeUnknown).toBe(true);
+        if (stops === 'restarts') await start(rebuiltRef);
+        await resume(recovered);
         expect(recovered.getOperation(op.id)).toMatchObject({ status: 'succeeded', outcome: expect.stringContaining('budget pause') });
+        if (stoppedCheckpoint) {
+          const nextStart = recovered.getAgent(id)?.rebuildOnStart;
+          expect(nextStart).toEqual(expect.any(String));
+          expect(nextStart).not.toBe(previousDue);
+          expect(recovered.getOperation(op.id)?.outcome).toMatch(/hook.*outcome.*unknown.*next start/i);
+          const event = recovered.listEvents([id]).find(e => e.event === 'budget.resume_called_off');
+          expect(event?.detail).toMatchObject({ stopped: true, hookOutcomeUnknown: true });
+          expect(eventLabel('budget.resume_called_off', event?.detail)).toMatch(/hook.*may have taken effect/i);
+        }
         expect(recovered.getAgent(id)?.state).toBe('STOPPED');
         expect((await provider.status(rebuiltRef)).phase).toBe('stopped');
         expect(recovered.getBudgetPause(id, month)?.pausedAt).toBe('2026-10-12T12:00:01Z');
@@ -579,7 +612,8 @@ it.each([
     if (stops === 'loses hook reply') {
       expect((await provider.status(rebuiltRef)).phase).toBe('stopped');
       expect(store.getAgent(id)).toMatchObject({ state: 'STOPPED', rebuildOnStart: expect.any(String) });
-      expect(store.listOperations([id])[0]?.status).toBe('succeeded');
+      expect(store.listOperations([id])[0]).toMatchObject({ status: 'succeeded', outcome: expect.stringMatching(/hook.*outcome.*unknown.*next start/i) });
+      expect(store.listEvents([id]).find(e => e.event === 'budget.resume_called_off')?.detail).toMatchObject({ hookOutcomeUnknown: true });
       return;
     }
     expect(stopped).toContain(rebuiltRef);

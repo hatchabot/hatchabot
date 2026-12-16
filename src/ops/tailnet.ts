@@ -1,5 +1,6 @@
 import { serviceEnvironment } from '../config/liveSettings.js';
 import { FUNNEL_PORTS, switchErrorCode } from './publicIntent.js';
+import { z } from 'zod';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { multilineSetting, replaceEnvFile, withEnvFileLock } from '../config/envFile.js';
@@ -344,27 +345,23 @@ export async function funnelPreflight(): Promise<FunnelPreflight> {
 export interface FunnelEntry { hostPort: string; port: number; targets: string[] }
 export interface FunnelStatus { readable: boolean; entries: FunnelEntry[] }
 
-/** `tailscale funnel status --json`: every host:port the internet can reach, and where each lands on this machine. */
+// Tailscale can omit empty maps. Validate the fields we inspect before treating a configuration as empty.
+const webHandler = z.object({ Proxy: z.string().optional(), Path: z.string().optional(), Text: z.string().optional() });
+const funnelConfig = z.object({
+  AllowFunnel: z.record(z.string(), z.boolean()).nullish(),
+  Web: z.record(z.string(), z.object({ Handlers: z.record(z.string(), webHandler).nullish() })).nullish(),
+  TCP: z.record(z.string(), z.object({ TCPForward: z.string().optional() })).nullish(),
+});
+const funnelWithSessions = funnelConfig.extend({ Foreground: z.record(z.string(), funnelConfig.nullable()).nullish() });
+
+/** `tailscale funnel status --json`: every host:port the internet can reach, including foreground sessions. */
 export function parseFunnelStatus(raw: string | undefined): FunnelStatus {
-  if (raw === undefined) return { readable: false, entries: [] };
-  interface ServeConfig {
-    AllowFunnel?: Record<string, boolean>;
-    Web?: Record<string, { Handlers?: Record<string, { Proxy?: string; Path?: string; Text?: string }> }>;
-    TCP?: Record<string, { TCPForward?: string }>;
-    /**
-     * Sessions started WITHOUT --bg (`tailscale funnel 8080`, the form its own
-     * help shows first): each is a whole configuration of its own, kept under
-     * its session id for as long as that command runs. Reading only the top
-     * level missed exactly the hand-made Funnel safeguard d exists to notice
-     * (second review, 2026-10-01).
-     */
-    Foreground?: Record<string, ServeConfig | null>;
-  }
-  let cfg: ServeConfig;
-  try { cfg = JSON.parse(raw.trim() || '{}') ?? {}; } catch { return { readable: false, entries: [] }; }
-  if (typeof cfg !== 'object' || Array.isArray(cfg)) return { readable: false, entries: [] };
+  let cfg: z.infer<typeof funnelWithSessions>;
+  // Empty output is no answer. `null` is how the CLI prints "nothing is configured".
+  try { cfg = funnelWithSessions.parse(JSON.parse(raw ?? '') ?? {}); }
+  catch { return { readable: false, entries: [] }; }
   const entries: FunnelEntry[] = [];
-  const read = (c: ServeConfig): void => {
+  const read = (c: z.infer<typeof funnelConfig>): void => {
     for (const [hostPort, allowed] of Object.entries(c.AllowFunnel ?? {})) {
       if (!allowed) continue;
       const port = Number(hostPort.split(':').pop());
@@ -382,7 +379,14 @@ export function parseFunnelStatus(raw: string | undefined): FunnelStatus {
 /** Does a Funnel target land on this local port? */
 export function targetsPort(entry: FunnelEntry, localPort: number): boolean {
   // Whatever name this machine is called by (loopback, a LAN or tailnet address, its hostname): the port is what matters.
-  return entry.targets.some((t) => new RegExp(`:${localPort}(/|$)`).test(t) || t === String(localPort));
+  return entry.targets.some(target => {
+    if (/^\d+$/.test(target)) return Number(target) === localPort;
+    try {
+      const url = new URL(target.includes('://') ? target : 'tcp://' + target);
+      const port = url.port || (['https:', 'https+insecure:'].includes(url.protocol) ? '443' : url.protocol === 'http:' ? '80' : undefined);
+      return Number(port) === localPort;
+    } catch { return false; }
+  });
 }
 
 export async function funnelStatus(): Promise<FunnelStatus> {

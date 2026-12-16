@@ -1,7 +1,7 @@
 import type { Store } from '../../store/store.js';
 
-/** A line to the log AND to the agent's timeline (with no id: `detail.agentId`'s). */
-export type Trace = (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
+/** An agent's log and timeline, or just the journal when a transaction writes the timeline. */
+export type Trace = (agentId?: string, sink?: 'journal') => (event: string, detail: Record<string, unknown>) => void;
 
 export interface TraceDeps {
   /** Where the timeline is kept. */
@@ -21,8 +21,9 @@ export interface TraceDeps {
  */
 export function createTrace(deps: TraceDeps): Trace {
   const { store, info } = deps;
-  return (agentId) => (event, detail) => {
+  return (agentId, sink) => (event, detail) => {
     info(detail, event);
+    if (sink === 'journal') return; // The caller committed the timeline entry with its state change.
     const id = agentId ?? (typeof detail.agentId === 'string' ? detail.agentId : undefined);
     if (id) {
       try {

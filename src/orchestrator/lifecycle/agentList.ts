@@ -1,3 +1,4 @@
+import { needsGatewayCheck, classifyAdoptedGateway } from '../provisioning/adoptedGateway.js';
 import type { Conversations } from '../conversation/conversations.js';
 import type { AgentView } from './agentView.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
@@ -82,7 +83,7 @@ export function createAgentList(deps: AgentListDeps): AgentList {
     const done = work().then((v) => { slowHostUntil.delete(hostId); return v; }, () => fallback);
     return Promise.race([done, late]).finally(() => clearTimeout(timer));
   };
-  const readMachines = async (agents: Agent[]) => {
+  const readMachines = async (agents: Agent[], viewer: string) => {
     // Machines that do not answer a quick connect (asleep or offline): their
     // agents' lookups are skipped for a minute and their tiles say so at once,
     // rather than each lookup finding out by timing out (2026-10-05).
@@ -110,6 +111,9 @@ export function createAgentList(deps: AgentListDeps): AgentList {
           /* provider hiccup — omit version info rather than fail the list */
         }
       }
+      if (a.ownerId === viewer && needsGatewayCheck(a) && ['RUNNING', 'STOPPED', 'FAILED', 'ARCHIVED'].includes(a.state)) {
+        await forHost(a.hostId, () => classifyAdoptedGateway(store, providerFor(a.hostId), a), undefined);
+      }
       const chan = store.getChannelForAgent(a.id);
       const swap = await forHost(a.hostId, () => swapViewOf(a, rebuild?.running), {});
       const aliases = a.image ? await forHost(a.hostId, () => defaultAliasesFor(a.hostId), new Set([a.image])) : undefined;
@@ -125,7 +129,7 @@ export function createAgentList(deps: AgentListDeps): AgentList {
   };
   const view: AgentList['view'] = async (viewer, { all, machineOwner }) => {
     const agents = all ? store.listAllActiveAgents() : store.listVisibleAgents(viewer);
-    const observed = await readMachines(agents);
+    const observed = await readMachines(agents, viewer);
     // The projection can initialize a seen mark or reset a container counter.
     const project = () => {
       const machine = machineOwner();

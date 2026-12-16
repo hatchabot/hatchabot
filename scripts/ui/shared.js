@@ -106,6 +106,12 @@
     }
   };
   const byText = (sel, text) => [...document.querySelectorAll(sel)].find((el) => el.textContent.trim().includes(text));
+  const downloadWithChoice = async (id, name, label = 'A copy to keep') => {
+    const pending = downloadAgent(id, name);
+    await until(() => $('choiceDlg').open);
+    byText('#choiceBtns button', label).click();
+    return pending;
+  };
   // Register an exact method and path for this scenario, including repeat presses.
   const scenarioReply = (key, body, status = 200) => { window.__routes[key] = { body, status }; };
   function slackManifestReply(name) {

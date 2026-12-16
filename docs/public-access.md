@@ -370,6 +370,7 @@ or rebuild make a new, empty volume here (docs/troubleshooting/docker-disk-and-m
 | signed-in | Skill availability checks (owner only; no AI tasks or credentials returned) |
 | signed-in | Report a problem: your drafts, the diagnostics, the installed source and docs |
 | signed-in | Your agents: list, create, settings, files, schedules, members, start and stop |
+| signed-in | Reading the installed release notes (GET /v1/release-notes) |
 | signed-in | Reading lists and settings (no credential is shown) |
 | signed-in | Removing a Google connection |
 | step-up | Adding or replacing a second factor |
@@ -544,34 +545,34 @@ never verified. They go once the settings are cleared and read back and
 every target's removal is verified. With no settings file at all, create an
 empty one, then run `hatchabot reach off`.
 
-- **Nothing could keep it.** When neither the note nor the database can be
-  written and the setting cannot be cleared (usually a full disk), Off's
-  answer ends "Nothing could keep this decision": until `hatchabot reach off`
-  succeeds, a restart can turn public access back on. The running Hatchabot
-  holds the decision meanwhile and refuses **On**: each status look runs Off
-  again, and its stop writes the decision to the database, or else clears the
-  saved setting, whichever has room. So free space, then look at Settings or
-  run `hatchabot reach off`, before restarting. A stop that could keep
-  neither says `public.off_unkept` in the log; it gives the settings write
-  half its time at most and their readback, once begun, all it has left but
-  what it keeps for the database's checkpoint and close: a quarter of its
-  time, or half of what is left once another step of the stop took more than
-  half (HB-1750). Out of that time, on a loaded machine or after a slow step,
-  it says `public.off_unkept` though the settings may read off. Whether a
-  restart could reopen is the settings readback's to say, a failed write or
-  not: an Off whose saved settings already say off holds nothing. While the
-  service holds such an Off it leaves an empty mark beside the database,
-  named for its process (`hatchabot.sqlite.public-off-unkept.<pid>`), and
-  `hatchabot doctor` says the Off is held by the running Hatchabot, or went
-  with one that stopped (HB-1726), while the saved setting says on. A stop
-  that kept nothing leaves the mark; the next start removes it and logs
-  `public.off_unkept_lost`. That start reads the saved setting and opens the
-  public listener again, so first comment out `HATCHABOT_PUBLIC_ACCESS` and
-  `HATCHABOT_PUBLIC_ACCESS_URL` in the settings file: the start then reads
-  public access off and removes a Funnel entry left on the listener, and
-  `hatchabot reach off` finishes. When even the mark cannot be written, the
-  doctor still says public access is on, and its Funnel line's fix names
-  this case.
+- **Off on a full disk.** If the switch note, database and settings all
+  refuse a write, the running service holds Off in memory. It retries
+  cleanup on a status check and at shutdown. Free space and run
+  `hatchabot reach off` to finish. The stop logs `public.off_unkept` if
+  it still cannot keep the cleanup targets or verify the settings are off.
+  While it holds Off, the service also tries to create an empty mark
+  beside the database. If it succeeds, a crash leaves the mark in place.
+  Each subsequent start keeps the listener closed even with Funnel saved
+  as on. Reach settings and `hatchabot doctor` explain the hold. The
+  machine owner can restore access at the private address with **Turn on
+  public access** or `hatchabot reach on`. A confirmed On clears the
+  mark after the final safeguards pass. Requests stay closed until the switch
+  finishes. Before releasing the last mark, On records the startup check in its
+  switch note. A crash with only that note left still requires verification.
+  Startup checks Funnel against the private app, proxy, management
+  and embed ports before admitting traffic. If it cannot verify those ports,
+  it stops and reports the cleanup needed.
+  New marks use the database’s real path. Startup reads PID-only marks from
+  older releases beside the configured path, beside the real database and
+  beside the standard pre-migration database link. If an older version used
+  a custom symlink in another directory, finish Off using that path before
+  changing the configured database path.
+  If downgrading to a release before this fix, finish Off and check the
+  saved settings first. Older releases can reopen despite a mark.
+  If even the empty mark cannot be created, Off warns that a restart can
+  turn public access back on. The doctor can then see only the saved
+  setting. Finish Off before restarting, or comment out
+  `HATCHABOT_PUBLIC_ACCESS` and `HATCHABOT_PUBLIC_ACCESS_URL` first.
 - **A record that cannot be read** (damaged, or from a release with other
   ports) keeps public access off for good: Off cannot tell what it was meant
   to remove. Run `tailscale funnel status` and turn off every entry that
@@ -595,12 +596,13 @@ need different commands or their HTTPS port is uncertain, use
 and **Retry cleanup** until status reports a completed rollback or confirms
 Off after a successful retry.
 
-With public access off and no note, startup, status and the doctor also
+With public access off and no note, startup and Reach status also
 check for an existing Funnel entry pointing at the configured public port,
 and remove each entry that lands there, on whichever HTTPS port. Another
 service published at Hatchabot's own HTTPS port is left alone.
 A successful removal appears in the security record as
-`public.funnel_leftover` when the app performs it.
+`public.funnel_leftover`. The doctor reports the forward. Reach status or
+`hatchabot reach off` lets the service clean it up under the switch lock.
 
 **Port 8443.** The public address is `https://<machine>.<tailnet>.ts.net:8443`.
 Funnel allows 443, 8443 and 10000; 443 is left to `tailscale serve`, your
@@ -814,7 +816,4 @@ Known, and left as they are:
 - **A chat-only guest reads through the signed-in class's GET routes.** Each
   route shows only what is the caller's, which for a guest is the agents they
   chat with; the allow-list is by class and method, not route by route.
-- **`hatchabot doctor` changes something**: it removes a leftover Funnel
-  entry that lands on the closed public port, and nothing else Funnel
-  publishes. Everything else it does is read-only.
 - **The public trial has not happened**: everything under "Not verified yet".

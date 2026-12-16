@@ -20,7 +20,7 @@ import { activeValues, envValue, inlineComments } from './config/envFile.js';
 import { zonedTarget } from './config/installTls.js';
 import { foreignSet, ownerMark, readSetStatus } from './orchestrator/backups/backupFiles.js';
 import { setAgeDays } from './orchestrator/backups/recoveryReadiness.js';
-import { funnelOff, funnelStatus, serveLeftOnMainPort, serveStatus, tailnetInfo, targetsPort } from './ops/tailnet.js';
+import { funnelStatus, serveLeftOnMainPort, serveStatus, tailnetInfo, targetsPort } from './ops/tailnet.js';
 import { proxyPort, proxyPortClash, serveCommand } from './api/proxyListener.js';
 import { tailscaleProcesses, trustedUids, type TailscaleProcess } from './ops/peerUser.js';
 import { envFilePath, publicIntentIsStale, readCleanupRecord, readPublicIntent, switchErrorCode } from './ops/publicIntent.js';
@@ -165,11 +165,9 @@ export interface DoctorFacts {
     offHeld?: 'held' | 'unreadable';
     /**
      * An Off nothing could keep (HB-1722), as its mark beside the database says (HB-1726): held in the
-     * memory of process `pid`, which is `running` still, or stopped holding it (its next start reopens).
+     * memory of process `pid` while it runs. A later start inherits the mark as an Off (HB-1761).
      */
-    offUnkept?: { pid: number; running: boolean };
-    /** Off, and Funnel pointed at the public port: what happened when the doctor took the entry out. */
-    leftover?: { removed: boolean; error?: string; command?: string };
+    offUnkept?: { pid: number; running: boolean } | { readErrorCode: string };
   };
 }
 
@@ -613,20 +611,22 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
   } else if (p.offHeld) {
     settings.push({ level: 'fail', text: 'Turning public access off has not finished: Hatchabot keeps the public listener closed until hatchabot reach off completes', fix: 'Run hatchabot reach off: its answer names the step that stops it. If the settings file is missing, create an empty one first.' });
   }
-  // An Off nothing could keep (HB-1726): the saved setting says on, and the service refuses On meanwhile.
-  // A start reads that setting and opens the public listener, so the way out of a stopped holder's comments
-  // it out first: the start then reads off, and its look removes a Funnel entry left on the listener.
-  if (p.offUnkept) {
+  if (p.offUnkept && 'readErrorCode' in p.offUnkept) {
+    settings.push({ level: 'warn', text: `Cannot check the database folder for a held-Off mark (${p.offUnkept.readErrorCode}).`, fix: 'Restore read access to the database folder, then check Reach settings at the private address.' });
+  } else if (p.offUnkept && !p.funnel) {
+    settings.push({ level: 'fail', text: 'A held-Off mark keeps public access off. Hatchabot cannot verify the Funnel configuration at startup.', fix: 'Restore access to tailscale funnel status --json, then restart Hatchabot.' });
+  } else if (p.offUnkept && !pending && !p.offHeld && !p.funnel?.toPrivatePort) {
     const { pid } = p.offUnkept;
     settings.push(p.offUnkept.running
-      ? { level: 'fail', text: `Turning public access off is held only in the memory of the running Hatchabot (process ${pid}): nothing could keep the decision (neither the switch note beside the settings file nor the database took it, and the saved setting still says on, usually for want of disk space). It keeps the public listener closed and refuses On meanwhile, but a restart now turns public access back on`, fix: 'Free space, then run hatchabot reach off (or open Settings → Reach it from anywhere) until its answer no longer says "Nothing could keep this decision". Do not restart Hatchabot before then, unless HATCHABOT_PUBLIC_ACCESS and HATCHABOT_PUBLIC_ACCESS_URL are first commented out in .env (a # before each).' }
-      : { level: 'fail', text: `Hatchabot (process ${pid}) stopped while it held an Off of public access that nothing could keep: the saved setting still says on, so its next start turns public access back on`, fix: 'Free space, then comment out HATCHABOT_PUBLIC_ACCESS and HATCHABOT_PUBLIC_ACCESS_URL in .env (a # before each) before Hatchabot starts: it then reads public access off, keeps the public listener closed and removes a Funnel entry left on it. Start it, then run hatchabot reach off to finish.' });
+      ? { level: 'fail', text: `A held-Off mark names process ${pid}. That PID is in use and may have been reassigned. Public access is held off.`, fix: 'Free space and check Reach at the private address. If cleanup is incomplete, run hatchabot reach off. If Reach reports a stopped holder, choose Turn on public access when you want it back.' }
+      : { level: 'warn', text: `Hatchabot (process ${pid}) stopped before it could finish turning public access off. Its mark keeps the public listener closed across restarts.`, fix: 'To restore public access, free space, then choose Turn on public access in Reach settings at the private address, or run hatchabot reach on.' });
+  }
+  if (!p.on && (!p.offUnkept || 'pid' in p.offUnkept) && (!pending || pending.stale)) {
+    if (p.funnel?.toPublicPort) out.push({ level: 'warn', text: 'Tailscale Funnel still points at the closed public listener.', fix: 'hatchabot reach off' });
   }
   if (pending || p.offHeld || p.offUnkept) return [...out, ...settings];
   if (!p.on) {
     out.push({ level: 'ok', text: `Public access: off (private only)${off.length ? ` — not ready to turn on: ${off.map((c) => c.title).join('; ')}` : ' — every safeguard is in place'}` });
-    if (p.leftover?.removed) out.push({ level: 'warn', text: `Tailscale Funnel pointed at the public listener's port ${p.port} while public access is off (a switch that did not finish): the entry has been removed` });
-    else if (p.funnel?.toPublicPort) out.push({ level: 'warn', text: `Tailscale Funnel still points at the closed public listener${p.leftover?.error ? ` (removing it failed: ${p.leftover.error})` : ''}`, fix: p.leftover?.command ?? 'hatchabot reach off' });
     out.push(...settings);
     return out;
   }
@@ -649,7 +649,7 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
 
 /** The public-access facts, from .env, the database (read-only) and the machine. */
 export async function publicAccessFacts(env: Record<string, string>, dbPath: string, mainPort: number, probe: {
-  autoUpgrade?: typeof autoUpgradeStatus; funnel?: typeof funnelStatus; funnelOff?: typeof funnelOff;
+  autoUpgrade?: typeof autoUpgradeStatus; funnel?: typeof funnelStatus;
   /** The .env the service reads (the note of an unfinished switch sits beside it). */
   envPath?: string;
 } = {}): Promise<NonNullable<DoctorFacts['publicAccess']>> {
@@ -670,21 +670,20 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
       } finally { db.close(); }
     } catch { /* unreadable: nobody is known to have a second factor, which fails the safeguard */ }
   }
-  // An Off the running service holds because nothing could keep it leaves a mark beside the database (HB-1726).
-  // Only while the saved setting says on: beside settings that read off a mark holds nothing (the stop's
-  // readback cleared them after its mark step, or the owner commented the setting out), and the next start
-  // removes it. A mark written before this machine started is a stopped process's, whatever has its id now.
-  const marks = cfg.on ? unkeptOffHolders(dbPath) : [];
-  const offUnkept = marks.find((m) => m.running) ?? marks[0];
+  // A previous service's mark survives restarts, even with the saved setting off.
+  let offUnkept: NonNullable<DoctorFacts['publicAccess']>['offUnkept'];
+  try {
+    const marks = unkeptOffHolders(dbPath);
+    offUnkept = marks.find(m => !m.running) ?? marks[0];
+  } catch (err) {
+    const code = switchErrorCode(err);
+    if (code !== 'ENOENT') offUnkept = { readErrorCode: code };
+  }
   const fs = await (probe.funnel ?? funnelStatus)().catch(() => ({ readable: false, entries: [] }));
   // The listener tailscale serve is pointed at is private too (HB-1239).
   const proxy = proxyPort(env as NodeJS.ProcessEnv);
-  let funnel = fs.readable ? { toPublicPort: fs.entries.some((e) => targetsPort(e, cfg.port)), toPrivatePort: fs.entries.some((e) => targetsPort(e, mainPort) || targetsPort(e, proxy)) } : undefined;
-  // A switch to "on" that has not finished. While it is fresh it may be in
-  // progress in the running app: nothing is touched. Stale, or absent: a
-  // Funnel entry on the public port with public access off is a leftover,
-  // and is taken out here (the port is closed; the entry must not wait for
-  // whatever opens that port next).
+  const funnel = fs.readable ? { toPublicPort: fs.entries.some((e) => targetsPort(e, cfg.port)), toPrivatePort: fs.entries.some((e) => targetsPort(e, mainPort) || targetsPort(e, proxy)) } : undefined;
+  // The service owns Funnel changes under its switch lock. The doctor only observes.
   let pending: NonNullable<DoctorFacts['publicAccess']>['pending'];
   try {
     const intent = readPublicIntent(probe.envPath ?? envFilePath());
@@ -692,13 +691,7 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
   } catch (error) {
     pending = { readErrorCode: switchErrorCode(error) };
   }
-  let leftover: { removed: boolean; error?: string; command?: string } | undefined;
-  if (!cfg.on && funnel?.toPublicPort && (!pending || pending.stale)) {
-    // Only what lands on the public listener: another service at the HTTPS port stays (HB-1723).
-    const r = await (probe.funnelOff ?? funnelOff)(cfg.port, cfg.funnelPort, { onlyTargeting: true }).catch(() => ({ ok: false, command: undefined }));
-    leftover = r.ok ? { removed: true } : { removed: false, error: 'Remove Funnel entry (EIO)', command: r.command ?? 'hatchabot reach off' };
-    if (r.ok) funnel = { ...funnel, toPublicPort: false };
-  }
+  const on = cfg.on && !offUnkept;
   const publicHost = hostOf(cfg.url) ?? hostOf(env.HATCHABOT_PUBLIC_URL);
   const safeguards = evaluateSafeguards({
     authMode,
@@ -709,16 +702,16 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
     ports: { main: mainPort, public: cfg.port, ops: Number(env.HATCHABOT_OPS_PORT ?? 8091), embed: Number(env.HATCHABOT_EMBED_PORT ?? 8093), proxy },
     autoUpgrade: await (probe.autoUpgrade ?? autoUpgradeStatus)().catch(() => ({ ok: false, why: 'Automatic upgrades could not be checked.' })),
     funnelOnPrivatePort: funnel?.toPrivatePort,
-    publicOn: cfg.on,
+    publicOn: on,
     loginFailLimit: Number(env.HATCHABOT_LOGIN_FAILS_PER_WINDOW ?? 10),
     publicHost,
     guestsExempt: cfg.guestsWithoutSecondFactor,
   });
   return {
-    on: cfg.on, unknownProvider: cfg.unknownProvider, url: cfg.url, port: cfg.port, safeguards, funnel,
+    on, unknownProvider: cfg.unknownProvider, url: cfg.url, port: cfg.port, safeguards, funnel,
     ...(cfg.guestsWithoutSecondFactor ? { guestsExempt: true } : {}),
     ...(cfg.forAllIgnored !== undefined ? { forAllIgnored: cfg.forAllIgnored } : {}),
-    ...(pending ? { pending } : {}), ...(offHeld ? { offHeld } : {}), ...(offUnkept ? { offUnkept } : {}), ...(leftover ? { leftover } : {}),
+    ...(pending ? { pending } : {}), ...(offHeld ? { offHeld } : {}), ...(offUnkept ? { offUnkept } : {}),
   };
 }
 

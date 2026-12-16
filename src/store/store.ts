@@ -32,7 +32,7 @@ import { PublicCleanupStore } from './publicCleanupStore.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { holdInstanceLock, type InstanceLock } from './instanceLock.js';
 import { AdoptionRecovery } from './adoptionRecovery.js';
-import { redactConsoleIdentities, redactTruncatedEventDetail } from '../domain/consoleIdentityShape.js';
+import { redactConsoleIdentities, redactTruncatedEventDetail, redactOperationOutcome } from '../domain/consoleIdentityShape.js';
 import { adoptionNotice, type OwnerAdoption } from '../domain/localOwner.js';
 import { adoptOwnerColumns, OWNER_COLUMNS } from './adoptOwnerColumns.js';
 import { AdoptionBarrier } from '../util/adoptionBarrier.js';
@@ -122,7 +122,7 @@ export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } f
  *    provision makes it or a sweep finds it (dockerHold.ts `SETUP_PURGED`);
  *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772).
  */
-export type AgentHoldKind = 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts';
+export type AgentHoldKind = 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';
@@ -239,7 +239,7 @@ export class Store {
     this.accounts = new AccountStore(db, (ownerId) => forgetOwnerRows(this, ownerId));
     this.connections = new ConnectionStore(db);
     this.consoleImageDigests = new ConsoleImageDigests(db);
-    this.publicCleanup = new PublicCleanupStore(db);
+    this.publicCleanup = new PublicCleanupStore(db, options.instanceLock?.databasePath);
     this.usage = new UsageStore(db);
     // Before anything here touches it: a database a newer release changed in
     // a way this one cannot work with stops the start (SchemaTooNewError);
@@ -1995,7 +1995,7 @@ export class Store {
 
   /**
    * Debug access to the agent's own OpenClaw Control UI: a host port and a
-   * gateway auth token, allocated once and stable across rebuilds. Ports
+   * gateway auth token. Rebuild replaces an inherited token-mode credential. Ports
    * start at 19100 and count up per installation. Allocation runs in a
    * transaction — two concurrent provisions must not get the same port.
    */
@@ -3014,18 +3014,15 @@ export class Store {
   // ---- Operations (orchestrator/coordination/operations.ts) ----------------------------
 
   insertOperation(op: OperationRow & { kind: OpKind }): void {
-    this.db
-      .prepare(
+    this.db.prepare(
         `INSERT INTO operations (id, agent_id, host_id, kind, requested_by, requested_at, params, step, step_at,
-           status, outcome, recovery, boot_id, updated_at, finished_at)
+           status, outcome, outcome_masked, recovery, boot_id, updated_at, finished_at)
          VALUES (@id, @agentId, @hostId, @kind, @requestedBy, @requestedAt, @params, @step, @stepAt,
-           @status, @outcome, @recovery, @bootId, @updatedAt, @finishedAt)`,
-      )
-      .run({
+           @status, @outcome, 1, @recovery, @bootId, @updatedAt, @finishedAt)`).run({
         ...op,
         agentId: op.agentId ?? null, hostId: op.hostId ?? null, requestedBy: op.requestedBy ?? null,
         params: JSON.stringify(op.params ?? {}), step: op.step ?? null, stepAt: op.stepAt ?? null,
-        outcome: op.outcome ?? null, recovery: op.recovery ? JSON.stringify(op.recovery) : null,
+        outcome: op.outcome == null ? null : redactConsoleIdentities(op.outcome), recovery: op.recovery ? JSON.stringify(op.recovery) : null,
         finishedAt: op.finishedAt ?? null,
       });
     this.pruneOperations(op.agentId ?? null);
@@ -3046,7 +3043,10 @@ export class Store {
     if ('step' in patch) set('step', patch.step ?? null);
     if ('stepAt' in patch) set('step_at', patch.stepAt ?? null);
     if ('status' in patch) set('status', patch.status);
-    if ('outcome' in patch) set('outcome', patch.outcome ?? null);
+    if ('outcome' in patch) {
+      set('outcome', patch.outcome == null ? null : redactConsoleIdentities(patch.outcome));
+      set('outcome_masked', 1);
+    }
     if ('recovery' in patch) set('recovery', patch.recovery ? JSON.stringify(patch.recovery) : null);
     if ('params' in patch) set('params', JSON.stringify(patch.params ?? {}));
     if ('bootId' in patch) set('boot_id', patch.bootId);
@@ -5810,7 +5810,7 @@ function operationFromRow(r: any): OperationRow {
     ...(r.rebuild_predecessor ? { rebuildPredecessor: r.rebuild_predecessor } : {}),
     requestedBy: r.requested_by ?? null, requestedAt: r.requested_at,
     params: parse(r.params) ?? {}, step: r.step ?? null, stepAt: r.step_at ?? null,
-    status: r.status, outcome: r.outcome ?? null, recovery: parse(r.recovery) ?? null,
+    status: r.status, outcome: r.outcome == null ? null : redactOperationOutcome(r.outcome, !!r.outcome_masked), recovery: parse(r.recovery) ?? null,
     bootId: r.boot_id, updatedAt: r.updated_at, finishedAt: r.finished_at ?? null,
   };
 }
@@ -5929,6 +5929,7 @@ function rowToAgent(r: any): Agent {
     appliedProfileAt: r.applied_profile_at ?? undefined,
     gatewayPort: r.gateway_port ?? undefined,
     gatewayToken: r.gateway_token ?? undefined,
+    ...(r.gateway_handover ? { gatewayHandover: r.gateway_handover } : {}),
     group: r.group_name ?? undefined,
     classId: r.class_id ?? undefined,
     icon: r.icon ?? undefined,

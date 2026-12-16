@@ -698,6 +698,113 @@ it.each([
   expect(ran()).toBe(1);
 });
 
+it('keeps the 16 most recent open offers per account across issuing connections', () => {
+  const { first, second } = twoStores();
+  vi.useFakeTimers({ toFake: ['Date'] }); // All offers have the same timestamp.
+  try {
+    const offerRows = (owner: string) => first.rawDb().prepare(
+      'SELECT id FROM move_offers WHERE owner_id = ? ORDER BY rowid',
+    ).pluck().all(owner);
+    const other = receipts(first).offerMove(OTHER);
+    const issued = Array.from({ length: 16 }, () => receipts(first).offerMove(OWNER));
+    expect(offerRows(OWNER)).toEqual(issued);
+    // Older releases could record a cancellation by a different account.
+    first.rawDb().prepare('INSERT INTO move_cancellations (owner_id, move_id, closed_at) VALUES (?, ?, ?)')
+      .run(OTHER, issued[15], Date.now());
+    issued.push(receipts(second).offerMove(OWNER));
+    expect(offerRows(OWNER)).toEqual(issued.slice(1));
+    expect(offerRows(OTHER)).toEqual([other]);
+
+    // A cancelled or expired id must not cost the mover a usable slot.
+    const cancelled = issued[14]!;
+    expect(receipts(first).moveState(cancelled, OWNER, true)).toBe('failed');
+    const expired = issued[13]!;
+    first.rawDb().prepare('UPDATE move_offers SET issued_at = ? WHERE id = ?').run(Date.now() - 90 * DAY, expired);
+    issued.push(receipts(second).offerMove(OWNER), receipts(first).offerMove(OWNER));
+    expect(offerRows(OWNER)).toEqual(issued.slice(1).filter(id => id !== cancelled && id !== expired));
+    expect(receipts(first).moveState(cancelled, OWNER)).toBe('failed');
+  } finally { vi.useRealTimers(); }
+});
+
+it('rolls back issuance when eviction fails, keeping admission outside the transaction', () => {
+  const { first, second } = twoStores();
+  const issued = Array.from({ length: 16 }, () => receipts(first).offerMove(OWNER));
+  const visible = () => second.rawDb().prepare('SELECT id FROM move_offers ORDER BY rowid').pluck().all();
+  const ran = interleave(first, 'DELETE FROM move_offers WHERE rowid IN', 'run', () => {
+    expect(visible()).toEqual(issued);
+    expect(() => receiveMove(second, issued[0]!, OWNER)).toThrow(/database is locked/);
+    throw new Error('fixture eviction failed');
+  });
+  expect(() => receipts(first).offerMove(OWNER)).toThrow('fixture eviction failed');
+  expect(ran()).toBe(1);
+  expect(visible()).toEqual(issued);
+  expect(() => receiveMove(second, issued[0]!, OWNER)).not.toThrow();
+});
+
+it('caps retained cancellations and first-delivery receipts per account, keeping existing proofs and live leases', async () => {
+  const { first, second } = twoStores();
+  const store = receipts(first);
+  const live = receiveMove(first, 'live-delivery', OWNER);
+  const cancelled = store.offerMove(OWNER);
+  expect(store.moveState(cancelled, OWNER, true)).toBe('failed');
+  for (let i = 1; i < 128; i++) {
+    const offer = store.offerMove(OWNER);
+    expect(store.moveState(offer, OWNER, true)).toBe('failed');
+    await receiveMove(second, 'refused-delivery-' + i, OWNER).finished('failed');
+  }
+  for (let i = 0; i < 20; i++) {
+    const offer = store.offerMove(OWNER);
+    expect(store.moveState(offer, OWNER, true)).toBe('unknown');
+    expect(() => receiveMove(second, offer, OWNER)).toThrow(/cannot accept/);
+    expect(() => receiveMove(second, 'over-limit-' + i, OWNER)).toThrow(/cannot accept/);
+  }
+  const counts = () => first.rawDb().prepare(`SELECT
+    (SELECT count(*) FROM move_offers WHERE owner_id = ?) offers,
+    (SELECT count(*) FROM move_cancellations WHERE owner_id = ?) cancellations,
+    (SELECT count(*) FROM move_receipts WHERE owner_id = ?) receipts,
+    (SELECT count(*) FROM move_request_leases) leases`).get(OWNER, OWNER, OWNER);
+  expect(counts()).toEqual({ offers: 16, cancellations: 128, receipts: 128, leases: 1 });
+  expect(store.moveState(cancelled, OWNER)).toBe('failed');
+  expect(store.moveState('live-delivery', OWNER)).toBe('running');
+  await receiveMove(second, 'live-delivery', OWNER).finished('failed');
+  expect(store.moveState('live-delivery', OWNER)).toBe('running');
+  expect(store.moveState(store.offerMove(OTHER), OTHER, true)).toBe('failed');
+  await receiveMove(second, 'other-delivery', OTHER).finished('failed');
+  await live.finished('failed');
+  expect(store.moveState('live-delivery', OWNER)).toBe('failed');
+  // Expiry frees capacity even before periodic maintenance next runs.
+  first.rawDb().prepare('UPDATE move_cancellations SET closed_at = 0 WHERE owner_id = ?').run(OWNER);
+  first.rawDb().prepare("UPDATE move_receipts SET created_at = '2000-01-01' WHERE owner_id = ?").run(OWNER);
+  expect(store.moveState(store.offerMove(OWNER), OWNER, true)).toBe('failed');
+  await receiveMove(second, 'new-delivery', OWNER).finished('failed');
+  expect(counts()).toMatchObject({ cancellations: 1, receipts: 1 });
+});
+
+it('upgrading installs an index that scopes offer eviction to the issuing account', () => {
+  const { first, path } = twoStores(SCHEMA_STEPS.slice(0, 135));
+  const issued = Array.from({ length: 100 }, (_, i) => 'existing-owner-offer-' + i);
+  const other = Array.from({ length: 24 }, (_, i) => 'existing-other-offer-' + i);
+  const seed = first.rawDb().prepare('INSERT INTO move_offers (id, owner_id, issued_at) VALUES (?, ?, ?)');
+  for (const id of issued) seed.run(id, OWNER, Date.now());
+  for (const id of other) seed.run(id, OTHER, Date.now());
+  const upgraded = new Store(new Database(path));
+  try {
+    const db = upgraded.rawDb();
+    const prepare = vi.spyOn(db, 'prepare');
+    const newest = receipts(upgraded).offerMove(OWNER);
+    const statements = prepare.mock.calls.map(([sql]) => sql);
+    prepare.mockRestore();
+    const eviction = statements.find(sql => /^DELETE FROM move_offers/i.test(sql))!;
+    const plan = db.prepare('EXPLAIN QUERY PLAN ' + eviction).all(OWNER, Date.now() - 90 * DAY, Date.now(), 16);
+    expect(plan).toContainEqual(expect.objectContaining({ detail: expect.stringMatching(/SEARCH offer USING .*INDEX.*owner_id=/i) }));
+    expect(plan).not.toContainEqual(expect.objectContaining({ detail: expect.stringMatching(/SCAN (?:offer|move_offers)\b/i) }));
+    const offers = db.prepare('SELECT id FROM move_offers WHERE owner_id = ? ORDER BY rowid').pluck();
+    expect(offers.all(OWNER)).toEqual([...issued.slice(-15), newest]);
+    expect(offers.all(OTHER)).toEqual(other);
+    expect(() => receiveMove(upgraded, newest, OWNER)).not.toThrow();
+  } finally { upgraded.rawDb().close(); }
+});
+
 it('an expired or undated missing move never proves failure, and an expired offer cannot admit a first delivery', () => {
   const { first } = twoStores();
   const db = receipts(first);
@@ -766,6 +873,9 @@ it('a legacy receipt without leases follows its primary import', () => {
 
 it('the step-125 reader sees the secondary land during downgraded recovery', () => {
   const { first, second, path } = twoStores(SCHEMA_STEPS.slice(0, 130));
+  // The fixture creates the imports with today's operation writer. Give it
+  // step 138's column while keeping the step-130 receipts and downgrade.
+  first.rawDb().exec(SCHEMA_STEPS[137]!.sql);
   const id = 'move-downgraded-recovery';
   const primary = operation(first);
   receiveMove(first, id, OWNER).operation(primary.id);

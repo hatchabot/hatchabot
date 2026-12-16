@@ -2,9 +2,10 @@ import { requireSettledClass } from '../coordination/classDetach.js';
 import { telegramCredentialOwner } from '../../channels/telegramSpare.js';
 import { isPublishedRelease } from '../../openclaw/compatibility.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
+import { CHANNEL_TOKEN_ENV, PORTABLE_STATE_DIR_ERROR } from '../../providers/portableConfig.js';
 import { moveCrossesDown } from '../../openclaw/configWriter.js';
 import { validIcon, validIconColor } from '../homeScreen/agentIcons.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants as zlibConstants, createGzip, gzip, gunzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
@@ -18,7 +19,7 @@ import { runRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisi
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { slugify } from '../../domain/slug.js';
 import { sharePathProblem, hostPathTargetProblem } from '../../domain/sharePaths.js';
-import { markBusy } from '../coordination/busy.js';
+import { busyDone, heldFor, markBusy } from '../coordination/busy.js';
 import { clearStaleRuntimePins } from '../sources/runtimePins.js';
 import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { clientEnvProblem, ENV_NAME_RE, envValueProblem, MAX_IMPORTED_ENV_VARS, reservedEnvProblem } from '../../domain/envPolicy.js';
@@ -28,13 +29,14 @@ import { DERIVED_TAG_PREFIX } from '../machines/derivedImage.js';
 import { defaultMemoryCap, formatMemoryCap, memberMemoryMax, parseMemoryCap } from '../../domain/memoryCap.js';
 import { formatSwapAllowance, parseSwapAllowance } from '../../domain/swap.js';
 import { imageRepository } from '../../domain/imageRepository.js';
+import { posix } from 'node:path';
 import { statSync } from 'node:fs';
 import { MAX_FILE_BYTES } from '../files/snapshots.js';
 import { MAX_TEMPLATE_PARAMS } from './templateLimits.js';
 import { PARAM_KEY_RE, TemplateParamSchema } from '../../domain/templateParams.js';
 import { folderMountNameProblem, MAX_DATA_SOURCES, MAX_MOUNT_NAME } from '../apps/dataSourceLimits.js';
 import { validGitMountName, normalizeGitUrl } from '../apps/gitSource.js';
-import { STATE_CACHE_EXCLUDES } from '../../providers/volumeCopy.js';
+import type { PortableCopyConfig } from '../../providers/provider.js';
 import { manifestSchema as appManifestSchema } from '../apps/apps.js';
 import { TelegramUnavailableError } from '../../channels/telegramManual.js';
 import { ranOnAnEarlierSource } from '../usage/usageReadings.js';
@@ -46,9 +48,8 @@ import { briefCause } from '../../domain/redact.js';
  * machine" is download-here, upload-there (§ the distributed-hosts direction).
  *
  * The archive is gzipped JSON: a manifest (identity, members, channel + bot
- * token, AI hints) plus the runtime volume snapshot base64-inlined. The bot
- * token IS the agent's Telegram identity — it must travel, which makes the
- * file itself a credential. Handle like one.
+ * token when moving, AI hints) plus the runtime volume snapshot base64-inlined.
+ * Kept files restore web-only. Both kinds can contain private credentials.
  *
  * The cardinal rule of a move: the source copy must never poll again once the
  * import runs — Telegram delivers each message to exactly one poller, and two
@@ -561,29 +562,6 @@ export function tooLarge(bytes: number, limit = MAX_RAW_STATE_BYTES, metaBytes =
 }
 
 /**
- * What the export's archive would weigh, measured on a read-only mount while
- * the agent keeps running. The raw size answers when it is already under the
- * limit (compression only shrinks it); only a bigger volume pays for a trial
- * compress, and that runs beside the live agent, not after stopping it.
- * `limit`: what this agent's state may weigh (stateAllowance), so the raw size
- * answers only when it fits that. Undefined when it can't be measured: the
- * check after the real tar still holds.
- */
-export async function estimateStateBytes(provider: ProvisionDeps['provider'], runtimeRef: string, limit = MAX_RAW_STATE_BYTES): Promise<number | undefined> {
-  const script =
-    `s=$(du -sb /home/node 2>/dev/null | cut -f1); ` +
-    `if [ -n "$s" ] && [ "$s" -le ${Math.max(0, Math.floor(limit))} ]; then echo "$s"; ` +
-    `else tar cz ${STATE_CACHE_EXCLUDES.join(' ')} -C /home/node . 2>/dev/null | wc -c; fi`;
-  try {
-    const res = await provider.execShellOnVolume(runtimeRef, script, { readOnly: true });
-    const n = Number(res.stdout.trim());
-    return /^\d+$/.test(res.stdout.trim()) && n > 0 ? n : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * The model its owner chose: while a budget's switch to a cheaper model is
  * open and it is still on that model, the one the switch puts back when it
  * ends (none: its source's default); else its own pin. A copy carries this,
@@ -608,14 +586,20 @@ export async function exportImage({ provider, store }: ImageDeps, agent: Agent):
     : { tag: agent.image, recipe: { base: r.base, packages: r.packages, lines: r.lines, channels: r.channels, inputs: r.inputs, layers: r.layers, config: r.config } };
 }
 
+export type CopyPurpose = 'keep' | 'run-elsewhere';
+
 export async function exportAgent(
   // An export records no operation. `afterStart`: what follows a start (the
   // after-start's startHooksFor), for a running agent started again after a
   // failed copy (HB-1756). Never throws.
   deps: Omit<ProvisionDeps, 'operations'> & { afterStart: (agentId: string) => void },
   agentId: string,
-  source?: { version: string | undefined; image: ExportManifest['image'] },
-  machineOwner = false,
+  { purpose = 'keep', machineOwner = false, source, downloadHold }: {
+    purpose?: CopyPurpose;
+    downloadHold?: string;
+    machineOwner?: boolean;
+    source?: { version: string | undefined; image: ExportManifest['image'] };
+  } = {},
 ): Promise<{ filename: string; data: Buffer; dropped: string[] }> {
   const { store, secrets, provider } = deps;
   const log = deps.log ?? (() => {});
@@ -631,7 +615,8 @@ export async function exportAgent(
   // What the archive does NOT carry, said rather than lost in silence (30th
   // audit): a Discord or Slack bot and the people linked there stay behind
   // (their tokens are this machine's pool; a bot cannot be in two places).
-  const dropped = store.listChannelsForAgent(agentId).filter((c) => c.kind !== 'telegram').map((c) => c.kind);
+  const otherChannels = store.listChannelsForAgent(agentId).filter((c) => c.kind !== 'telegram');
+  const dropped: string[] = otherChannels.map(c => c.kind);
   const profile = store.getAIProfile(agent.aiProfileId);
 
   // Every secret the file carries is read BEFORE the agent is stopped: a
@@ -647,8 +632,13 @@ export async function exportAgent(
     return current?.id === channel.id && current.secretRef === channel.secretRef &&
       telegramCredentialOwner(agent.ownerId, current, pool) === agent.ownerId;
   };
-  const omitBot = !!channel && !mayCopyBot();
-  if (omitBot) dropped.push('telegram');
+  const registrationOnly = !mayCopyBot();
+  const omitBot = !!channel && (purpose === 'keep' || registrationOnly);
+  const omittedRefs = new Set(otherChannels.map(c => c.secretRef));
+  if (omitBot) {
+    dropped.push('telegram');
+    omittedRefs.add(channel.secretRef);
+  }
   let botToken: string | undefined;
   if (channel && !omitBot) {
     try { botToken = await secrets.get(channel.secretRef); } catch {
@@ -656,18 +646,22 @@ export async function exportAgent(
     }
   }
   const envVars: Array<{ name: string; value: string }> = [];
+  const portable: PortableCopyConfig = { slug: agent.slug, registrationOnly };
+  if (botToken && channel) {
+    portable.telegram = channel.accountId;
+    portable.telegramDigest = createHash('sha256').update(botToken).digest('hex');
+  }
+  const missing: string[] = [];
   for (const e of store.listAgentEnv(agentId)) {
-    if (omitBot && e.secretRef === channel!.secretRef) continue;
-    try {
-      envVars.push({ name: e.name, value: await secrets.get(e.secretRef) });
-    } catch {
-      // A missing secret means the var is already broken here — say so
-      // rather than exporting an archive that silently lacks it.
-      throw new TransferError(
-        `Env var "${e.name}" has no stored value (its secret is missing). Remove it in ` +
-          'Settings → Environment, then export again.',
-      );
+    if (omittedRefs.has(e.secretRef) || (CHANNEL_TOKEN_ENV.includes(e.name) && !(botToken && e.name === 'TELEGRAM_BOT_TOKEN'))) continue;
+    let value: string;
+    try { value = await secrets.get(e.secretRef); }
+    catch { missing.push(e.name); continue; }
+    if (e.name === 'OPENCLAW_STATE_DIR' && value && posix.resolve('/home/node', value.replace(/^~\//, '')) !== '/home/node/.openclaw') {
+      throw new TransferError(PORTABLE_STATE_DIR_ERROR);
     }
+    if (e.name === 'OPENCLAW_CONFIG_PATH') portable.selector = value;
+    else if (e.name !== 'TELEGRAM_BOT_TOKEN' || value === botToken) envVars.push({ name: e.name, value });
   }
 
   // The file, all but its state, assembled once BEFORE the stop: what it
@@ -687,7 +681,7 @@ export async function exportAgent(
   // pull and push), a folder as a declaration (audit, 2026-10-23).
   const dataSources: ExportedDataSource[] = [];
   for (const d of store.listDataSources(agentId)) {
-    if (omitBot && d.secretRef === channel!.secretRef) continue;
+    if (d.secretRef && omittedRefs.has(d.secretRef)) continue;
     const row: ExportedDataSource = { kind: d.kind, access: d.access, mountName: d.mountName,
       ...(d.hostPath ? { hostPath: d.hostPath } : {}), ...(d.mountAtHostPath ? { mountAtHostPath: true } : {}),
       ...(d.kind === 'git' ? { setupBinding: d.setupBinding ?? (agent.memberPersona !== undefined) } : {}),
@@ -756,7 +750,7 @@ export async function exportAgent(
       ...(agent.appliedProfileId ? { ranOn: agent.appliedProfileId } : {}),
       ...(ranOnAnEarlierSource(agent) ? { ranBefore: agent.appliedProfilePrevId } : {}),
     },
-    ...(omitBot && { omitted: ['The shared Telegram bot and its token stayed on the source machine.'] }),
+    ...(omitBot && { omitted: [purpose === 'keep' ? 'This backup restores without its Telegram bot.' : 'The shared Telegram bot and its token stayed on the source machine.'] }),
     channel: channel && !omitBot ? {
       kind: 'telegram',
       accountId: channel.accountId,
@@ -780,21 +774,35 @@ export async function exportAgent(
   // (reviews of HB-0582). Now it is this file's own measure: the agent is
   // stopped only for what this file can carry, and the check after the tar
   // holds the state to the same.
-  const metaBytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
-  const allowance = stateAllowance(metaBytes);
+  let metaBytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
+  let allowance = stateAllowance(metaBytes);
   // No room at all beside them: refused at once, not after measuring the
   // volume (a trial compress of it) only to refuse it (twelfth review).
   if (allowance < NO_ROOM_BYTES) throw tooLarge(0, allowance, metaBytes);
-  const estimate = await estimateStateBytes(provider, agent.runtimeRef, allowance);
-  if (estimate !== undefined && estimate > allowance) throw tooLarge(estimate, allowance, metaBytes);
+  const inspection = await provider.inspectPortableState(agent.runtimeRef, portable);
+  const omittedEnv = new Set(inspection.omittedEnv);
+  const broken = missing.find(name => !omittedEnv.has(name));
+  if (broken) throw new TransferError(`Env var "${broken}" has no stored value (its secret is missing). Remove it in Settings → Environment, then export again.`);
+  manifest.envVars = envVars.filter(e => !omittedEnv.has(e.name));
+  if (botToken && inspection.telegramEnv && !omittedEnv.has('TELEGRAM_BOT_TOKEN') && !manifest.envVars.some(e => e.name === 'TELEGRAM_BOT_TOKEN')) {
+    manifest.envVars.push({ name: 'TELEGRAM_BOT_TOKEN', value: botToken });
+  }
+  if (manifest.envVars.length !== envVars.length || inspection.telegramEnv) {
+    metaBytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
+    allowance = stateAllowance(metaBytes);
+  }
+  if (allowance < NO_ROOM_BYTES || inspection.bytes > allowance) throw tooLarge(inspection.bytes, allowance, metaBytes);
+  portable.allowedEnv = manifest.envVars.map(e => e.name);
+  portable.image = inspection.image;
 
-  // Quiesce for a consistent snapshot, and LEAVE it stopped: the whole point
-  // of an export is usually that the agent is about to live somewhere else.
+  // Quiesce for a consistent snapshot. Both kinds of download leave it stopped.
   const wasRunning = agent.state === 'RUNNING';
   await stopAndConfirm(provider, agent.runtimeRef);
   try {
     if (wasRunning) store.setAgentState(agentId, 'STOPPED');
-    const state = await provider.exportState(agent.runtimeRef, { omitBotConfig: omitBot });
+    // Restore writes the destination config. Only the manifest may carry a bot:
+    // even stale config backups can contain credentials for a detached channel.
+    const state = await provider.exportState(agent.runtimeRef, portable);
     // The whole file, not the state alone, must fit what an import reads back
     // (HB-0582), using the allowance of this same manifest measured above.
     if (state.length > allowance) throw tooLarge(state.length, allowance, metaBytes);
@@ -811,11 +819,13 @@ export async function exportAgent(
     // final write fails, no file is returned: a sleeper must keep its wake
     // mark (and previous wake/export timestamps), not become plain STOPPED.
     store.transact(() => {
-      if (!omitBot && !mayCopyBot()) throw new TransferError('The Telegram bot changed during export. Download a new copy.');
+      if (!registrationOnly && !mayCopyBot()) throw new TransferError('The Telegram bot changed during export. Download a new copy.');
       if (agent.hibernatedAt) store.setHibernated(agentId, null);
-      // A copy of it now exists, bot token included: until it runs again,
-      // deleting it must not park that bot for the next agent (audit, 2026-10-23).
-      store.setAgentExportedAt(agentId, new Date().toISOString());
+      // A backup can follow a copy already running elsewhere. Preserve that earlier mark.
+      if (purpose === 'run-elsewhere') store.setAgentExportedAt(agentId, new Date().toISOString());
+      // A completed backup has no export mark. Commit its release from restart
+      // recovery with the file's other metadata so it stays stopped after a crash.
+      if (downloadHold) store.clearAgentHold(agentId, 'download-stop', downloadHold);
       log('agent.exported', { agentId, bytes: state.length, ...(dropped.length ? { dropped } : {}) });
     });
     return { filename: `${agent.slug}.hatchabot`, data, dropped };
@@ -860,13 +870,16 @@ export async function exportAgent(
  * under way or queued is left to it: the rebuild starts it. All at once:
  * one on a machine that does not answer holds up none of the others, and
  * none waits behind another's start while its owner starts and stops it.
- * Still open: an owner's Start then Stop during `startStopped`'s own checks,
- * before it takes the agent, is followed by this start. Let go once tried:
- * a start that fails is said on its timeline. Never rejects.
+ * Start rechecks the exact hold under its lock. A retried download can
+ * finish that hold while Start is checking the machine. A failed retry
+ * leaves the original start owed. Never rejects.
  */
 export async function startCutOffDownloads(deps: {
   store: ProvisionDeps['store'];
-  startStopped?: (agentId: string, opts: { ownerAsked: boolean }) => Promise<{ ok: boolean; rebuilding?: boolean; error?: string; leftOwed?: true }>;
+  /** The parts of lifecycle's StartResult read here; transfer does not import lifecycle (HB-1620). */
+  startStopped?: (agentId: string, opts: { ownerAsked: boolean; stillOwed: () => boolean }) => Promise<{
+    ok: boolean; heldFor?: string; rebuilding?: boolean; error?: string; notOwed?: true; leftOwed?: true;
+  }>;
   /** A rebuild of it under way or queued (the rebuild queue's isInFlight). */
   isInFlight?: (agentId: string) => boolean;
   logFor?: (agentId: string) => (event: string, detail: Record<string, unknown>) => void;
@@ -876,20 +889,30 @@ export async function startCutOffDownloads(deps: {
   try { kept = store.agentHolds('download-stop'); } catch { return; }
   await Promise.allSettled(kept.map(async (k) => {
     try {
-      const a = store.getAgent(k.agentId);
-      const owed = a?.state === 'STOPPED' && !(a.exportedAt && a.exportedAt >= k.at);
-      if (owed && deps.isInFlight?.(a.id)) {
-        deps.logFor?.(a.id)('export.cut_off', { started: false, rebuilding: true });
-      } else if (owed) {
-        const r = deps.startStopped
-          ? await deps.startStopped(a.id, { ownerAsked: false }).catch((err: unknown) => { rethrowIfCrash(err); return { ok: false, rebuilding: false, error: String((err as Error)?.message ?? err) }; })
-          : { ok: false, rebuilding: false, error: 'nothing here can start it' };
-        if ('leftOwed' in r && r.leftOwed) return;
-        deps.logFor?.(a.id)('export.cut_off', r.ok
-          ? { started: true, ...(r.rebuilding ? { rebuilding: true } : {}) }
-          : { started: false, error: String(r.error ?? 'no reason given').slice(0, 200) });
+      const stillOwed = () => store.agentHold(k.agentId, 'download-stop') === k.value;
+      while (stillOwed()) {
+        if (heldFor(k.agentId) === 'download') {
+          await busyDone(k.agentId);
+          continue;
+        }
+        const a = store.getAgent(k.agentId);
+        // A previous release could commit the export mark before releasing its hold.
+        const owed = a?.state === 'STOPPED' && !(a.exportedAt && a.exportedAt >= k.at);
+        if (owed && deps.isInFlight?.(a.id)) {
+          deps.logFor?.(a.id)('export.cut_off', { started: false, rebuilding: true });
+        } else if (owed) {
+          const r = deps.startStopped
+            ? await deps.startStopped(a.id, { ownerAsked: false, stillOwed }).catch((err: unknown) => { rethrowIfCrash(err); return { ok: false, rebuilding: false, error: String((err as Error)?.message ?? err) }; })
+            : { ok: false, rebuilding: false, error: 'nothing here can start it' };
+          if (!r.ok && 'heldFor' in r && r.heldFor === 'download') continue;
+          if (('leftOwed' in r && r.leftOwed) || ('notOwed' in r && r.notOwed)) return;
+          deps.logFor?.(a.id)('export.cut_off', r.ok
+            ? { started: true, ...(r.rebuilding ? { rebuilding: true } : {}) }
+            : { started: false, error: String(r.error ?? 'no reason given').slice(0, 200) });
+        }
+        store.clearAgentHold(k.agentId, 'download-stop', k.value);
+        return;
       }
-      store.clearAgentHold(k.agentId, 'download-stop', k.value);
     } catch (err) { rethrowIfCrash(err); }
   }));
 }

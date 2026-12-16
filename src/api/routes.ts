@@ -17,6 +17,7 @@ import { loadHeldTokens, serviceIntervals, serviceRestart, startRouteBackgroundW
 import { localAccountsForMode, loopbackIsRemote, registerAuth, registerSignInPrelude, createSignInThrottle, throttled, noteFailure, type AuthOptions } from './signIn/auth.js';
 import { proxyListenerState, proxyPort } from './proxyListener.js';
 import { APP_VERSION } from '../domain/appVersion.js';
+import { registerReleaseNotesRoutes } from './machine/releaseNotesRoutes.js';
 import { createPageScripts, registerJoinPage, registerPageFiles, registerPageRoutes } from './machine/pageRoutes.js';
 import { UP_TRIES, upEveryMs, type UpWait } from '../orchestrator/coordination/afterRestart.js';
 import { cappedModelOf, syncContextCap } from '../orchestrator/memory/compaction.js';
@@ -881,7 +882,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   const interruptedNotes = { store, providerFor, bootUpWait, notify: opsNotifier.notify, warn: (obj: object, msg: string) => app.log.warn(obj, msg) };
   const publicSwitch = createPublicSwitch(app, sessions.publicAccess, accounts.security, store.publicCleanup, shutdown);
   const handle: RoutesHandle = {
-    recoverPublicAccess: (when, inspected) => publicSwitch?.recover(when, undefined, inspected),
+    recoverPublicAccess: (when, inspected, bindings) => publicSwitch?.recover(when, undefined, inspected, bindings),
     /**
      * At boot, before anything is served: waiting app installs from before
      * v2.160.0 move their secret values out of the row (the apps service's,
@@ -975,6 +976,7 @@ function registerFeatures(app: FastifyInstance, {
   registerHttpPolicy(app);
   registerRequestHolds(app, requestHolds);
   registerPageRoutes(app, page, scripts);
+  registerReleaseNotesRoutes(app, page);
   registerPageFiles(app, page);
   registerTailscaleRoutes(app, ctx);
   registerAccountsRoutes(app, ctx);
@@ -1020,7 +1022,7 @@ function registerFeatures(app: FastifyInstance, {
 
 /** What registerRoutes hands back to index.ts. */
 export interface RoutesHandle {
-  recoverPublicAccess(when: 'startup' | 'status', inspected?: (pending: boolean) => void): Promise<PublicRecovery> | undefined;
+  recoverPublicAccess(when: 'startup' | 'status', inspected?: (pending: boolean) => void, bindings?: { main: number; proxy: number }): Promise<PublicRecovery> | undefined;
   stashOldPendingSecrets(): Promise<void>;
   /**
    * `marked`: the agents the start's reconcile marked running before this,

@@ -1,5 +1,5 @@
 import { chmodSync, closeSync, fsyncSync, openSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
-import { uptime } from 'node:os';
+import { writerAlive } from '../domain/processAlive.js';
 import { basename, dirname, join, resolve } from 'node:path';
 import type Database from 'better-sqlite3';
 import { SCHEMA_STEPS, stepsText, type SchemaStep } from './schemaVersion.js';
@@ -101,19 +101,9 @@ function partName(dbFile: string): RegExp {
   return new RegExp(`^${escapeRe(basename(dbFile))}\\.from-.+\\.\\d{8}T\\d{6}Z\\.(\\d+)\\.part(-journal|-wal|-shm)?$`);
 }
 
-/** When the machine started, by its clock now. */
-const bootMs = (): number => Date.now() - uptime() * 1000;
-
-/**
- * Whether the process that wrote a file (a `.part`, the marker) is still
- * there: one that is another user's is (EPERM). Not this process (what it
- * wrote is from a try before), nor one whose file was last written before
- * the machine started: its pid is another process's since.
- */
+/** A file from this process belongs to an earlier copy attempt. */
 export function writerRunning(pid: number, writtenMs?: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-  if (writtenMs !== undefined && writtenMs < bootMs()) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as { code?: string })?.code !== 'ESRCH'; }
+  return pid !== process.pid && writerAlive(pid, writtenMs, undefined, true);
 }
 
 const mtimeOf = (f: string): number | undefined => {

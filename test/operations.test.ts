@@ -925,7 +925,7 @@ async function importWorlds() {
   await src.provider.start(runtimeRef);
   src.store.setAgentState('a1', 'RUNNING');
   src.provider.stateStore.set(runtimeRef, Buffer.from('remembered'));
-  const { data } = await exportAgent(src.deps, 'a1');
+  const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
   const dst = await mk('importer');
   const ctx: ResumeContext = { afterStart: () => {}, store: dst.store, operations: quietOperations(dst.store), opsDoor: NO_OPS_DOOR, secrets: dst.secrets, channel: dst.deps.channel, sleep: async () => {}, providerForHost: () => dst.provider };
   return { data, dst, ctx };

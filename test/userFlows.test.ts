@@ -157,7 +157,7 @@ describe('Restore — POST /v1/agents/restore', () => {
   async function backupFrom() {
     const src = await makeWorld();
     await seedRunningAgent(src, { members: [{ userId: 'member-x', displayName: 'Gran', channelUserId: '222' }] });
-    return (await src.f.inject({ method: 'GET', url: '/v1/agents/a1/backup', headers: as() })).rawPayload;
+    return (await src.f.inject({ method: 'GET', url: '/v1/agents/a1/backup?purpose=run-elsewhere', headers: as() })).rawPayload;
   }
 
   it('restores the SAME agent: token + members carried, owner reassigned, prior owner id dropped', async () => {

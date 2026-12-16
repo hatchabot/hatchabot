@@ -225,6 +225,10 @@ export const envSettings = {
     s('timings', 'HATCHABOT_READY_POLL_MS', '3000', 'How often it is asked while waiting.'),
     Number,
   ),
+  moveUploadKiBPerSecond: readable(
+    s('data', 'HATCHABOT_MOVE_UPLOAD_KIB_PER_SECOND', '256', 'Upload rate used to budget a move. Set a lower rate for slow links (minimum 1 KiB/s).'),
+    (value, dflt) => Math.max(1, positiveNumber(value, dflt)),
+  ),
   checkpointTimeoutMs: readable(
     s('timings', 'HATCHABOT_CHECKPOINT_TIMEOUT_MS', '180000', 'Saving a conversation to memory before a rebuild.'),
     Number,
@@ -343,6 +347,7 @@ export const ENV_SETTINGS: EnvSetting[] = [
 
   // Data and backups
   s('data', 'HATCHABOT_DB', null, 'The registry and secret store (SQLite). Unset: data/hatchabot.sqlite in this folder. Production keeps it outside the checkout.'),
+  envSettings.moveUploadKiBPerSecond,
   s('data', 'HATCHABOT_BACKUP_DIR', null, 'Where nightly backups go (absolute path; may be a NAS mount). Unset: ~/hatchabot-backups.'),
   s('data', 'HATCHABOT_BACKUP_KEEP_DAYS', '14', 'How many days of nightly backups to keep: a whole number above 0, anything else means 14.'),
   s('data', 'HATCHABOT_DRILL_EVERY', 'off', 'Automatic restore drills: off, weekly or daily. A drill restores each agent\'s newest backup into a throwaway volume with no network, between 05:00 and 07:00 after that night\'s backup (Settings → Backups).'),

@@ -153,7 +153,7 @@ export interface Agent {
   allowKnocks?: boolean;
   /** Asleep since (hibernate.ts): stopped by the idle sweep, started again on a message, a console, an ask. */
   hibernatedAt?: string;
-  /** A copy was downloaded (or moved by file) while it stood stopped; its bot is not parked on delete (transfer.ts). Cleared when it runs again. */
+  /** A copy may run elsewhere (including downloads from before the purpose choice); its bot is not parked on delete (transfer.ts). Cleared when it runs again. */
   exportedAt?: string;
   /** Moved while stopped, so its new container has not run its rebuild hook yet: run at its next start (moveHost.ts). */
   rebuildHookDue?: string;
@@ -276,6 +276,7 @@ export interface Agent {
   gatewayPort?: number;
   /** Gateway auth token for that Control UI. */
   gatewayToken?: string;
+  gatewayHandover?: 'check' | 'historical-check' | 'owed' | 'possibly-owed' | 'verifying';
   /**
    * Set while provisioning is parked on a human step (e.g. the user must
    * paste a bot token). The app renders this as an actionable card; resuming

@@ -196,7 +196,7 @@ describe('a copy was downloaded: deleting the stopped source does not park its b
     const { runtimeRef } = await w.provider.provision({ agentId: 'src', slug: 'src', workspace: { files: {}, configPatch: { agentId: 'src', authMode: 'api-key' } as never }, env: {} });
     await w.provider.start(runtimeRef);
     w.provider.stateStore.set(runtimeRef, Buffer.from('memory'));
-    await exportAgent({ store: w.store, secrets: w.secrets, provider: w.provider, channel: channel as never, sleep: async () => {} } as never, a.id);
+    await exportAgent({ store: w.store, secrets: w.secrets, provider: w.provider, channel: channel as never, sleep: async () => {} } as never, a.id, { purpose: 'run-elsewhere' });
     expect(w.store.getAgent('src')!.state).toBe('STOPPED');
     expect(w.store.getAgent('src')!.exportedAt).toBeTruthy();
     const shown = await w.f.inject({ method: 'GET', url: '/v1/agents', headers: H });

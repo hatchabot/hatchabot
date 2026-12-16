@@ -9,6 +9,7 @@ import type { ConnectionsAndAccess } from '../google/connectionsAndAccess.js';
 import { syncConnections } from '../google/googleConnections.js';
 import { clearStaleRuntimePinsWhenUp } from '../sources/runtimePins.js';
 import { operationsOverFor, STARTS_IT_AT_ITS_END } from '../coordination/operations.js';
+import type { Trace } from '../coordination/trace.js';
 import { busyDone, heldFor } from '../coordination/busy.js';
 import { retryPendingSchedulesWhenUp, waitsForItsOwner } from '../schedules/templateTasks.js';
 import { runOwedRebuildHook } from '../provisioning/readiness.js';
@@ -87,7 +88,7 @@ export interface AfterStartDeps {
   store: Store;
   secrets: SecretStore;
   providerFor: (hostId: string) => RuntimeProvider;
-  trace: (agentId?: string) => (event: string, detail: Record<string, unknown>) => void;
+  trace: Trace;
   /** Its browser joins its new network (the browser panel service's `browsersNow`). */
   browsersNow: (agentId: string) => Promise<unknown>;
   /** Its memory and swap limits as the kernel holds them (the health service's `limitsCheck`). */
@@ -231,8 +232,8 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
     const ref = a.runtimeRef;
     // Moved while stopped: the tools its rebuild hook puts back outside its
     // home are not in this new container yet (audit #087).
-    if (a.rebuildHookDue) {
-      jobs.push(runOwedRebuildHook({ store, secrets, provider: providerFor(a.hostId) }, a.id, ref, trace(a.id)).catch(() => {}));
+    if (a.rebuildHookDue || store.agentHold(a.id, 'owed-hook-attempt')) {
+      jobs.push(runOwedRebuildHook({ store, secrets, provider: providerFor(a.hostId) }, a.id, ref, trace(a.id, 'journal'), a.hostId).catch(() => {}));
     }
     // A removed repo source whose deploy key could not be scrubbed yet: again now.
     if (store.dataSourceRemovals(a.id).length) {

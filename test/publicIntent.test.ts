@@ -100,6 +100,14 @@ it('can extend an existing note when the settings file has gone missing', () => 
   expect(readPublicIntent(settings)).toMatchObject(extended);
 });
 
+it('retains private-port verification when cleanup updates a held-Off switch note', () => {
+  writeFileSync(settings, '');
+  const ports = { port: 8092, funnelPort: 8443 };
+  writePublicIntent({ ...ports, verifyPrivate: true }, settings);
+  writePublicIntent({ ...ports, verified: true }, settings, readPublicIntent(settings));
+  expect(readPublicIntent(settings)).toMatchObject({ ...ports, verified: true, verifyPrivate: true });
+});
+
 it('refuses to publish a note with an unusable local port', () => {
   writeFileSync(settings, '');
   writePublicIntent({ port: 2345, funnelPort: 443 }, settings);

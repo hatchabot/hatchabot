@@ -1026,13 +1026,11 @@ async function openWebChat(id) {
     const httpsHere = location.protocol === 'http:' && location.hostname !== 'localhost' ? `https://${location.host}` : null;
     return openWebChatPanel(id, `The full chat needs a secure page${httpsHere ? ` — open ${httpsHere}` : ' (https)'} for it. Meanwhile, chat here.`);
   }
-  // Numbered as the owner's console opens are: another chat or console picked
-  // while this one's access is read supersedes it. A slow answer for the
-  // first opened its chat over the one chosen since, a message away from
-  // going to the wrong agent (HB-0991).
-  const ticket = latest('console'), person = pagePerson;
+  // A newer chat or console selection retires this access read and its verification (HB-0991).
+  const ticket = nextConsoleOpening(), person = pagePerson;
   let acc = null;
-  try { acc = await api(`/v1/agents/${id}/console/access`); } catch { acc = null; }
+  const request = openingRequest($('consoleDlg'), undefined, ticket);
+  try { acc = await api(`/v1/agents/${id}/console/access`, { signal: request.signal, requestSession: request }); } catch { acc = null; }
   if (!ticket.ok() || person !== pagePerson || pagePersonAway || pageSignedOut) return;
   if (acc?.console === 'identity' && acc.session) return openGuestConsole(a, acc.session, ticket);
   return openWebChatPanel(id, acc?.console === 'needs-rebuild' ? acc.reason : '');
@@ -1385,6 +1383,7 @@ function renderV2Pane(a, tab, texts) {
       const notices = agentNotices(a, { skipFailure: true, skipTokenForm: true, setupValues: a.state !== 'ARCHIVED', texts });
       return html`
       <div class="v2notices">${String(notices).trim() ? notices : ''}</div>
+      ${gatewayHandoverNotice(a) ? row('Console', gatewayHandoverNotice(a)) : ''}
       ${a.pendingAction?.type === 'bot_token' ? row('Telegram bot', html`<div class="grow"><span class="sub">The bot pool is empty, so this agent is waiting for a bot of its own — or it can go on without one.</span>${tokenForm(a)}</div>`) : ''}
       ${a.state === 'FAILED' && a.stateReason ? html`<p class="sub" style="margin:0 0 8px" ${texts.slot(a.stateReason)}></p>` : ''}
       ${a.archiving ? row('Working on', html`<span>${a.archiving.step}${a.archiving.at ? html` <span class="sub">· ${ago(a.archiving.at)}</span>` : ''}</span>${B('Setup log', onAction('click', 'openSetupLog', [`${a.id}`, `${a.name}`]))}`) : ''}

@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: closeConsole, closeConsoleTab, consoleAgentId, consoleTabs, openGateway, openGuestConsole */
+/* offers: closeConsole, closeConsoleTab, consoleAgentId, consoleTabs, nextConsoleOpening, openGateway, openGuestConsole */
 
 // ---- Console tabs and the quick switcher (Chris, 2026-10-07) ------------------
 // One frame per open agent, so switching is instant and keeps its place. At
@@ -323,7 +323,7 @@ document.addEventListener('keydown', consoleKeys);
 $('consoleDlg')?.addEventListener('close', () => {
   if ($('consoleDlg').open) return;
   markConsoleSeen(consoleSeenAgent());
-  latest('console');
+  nextConsoleOpening();
   // Only an address this console put there (Esc): after closeConsole() it is
   // gone already, and one in the bar now was set since — a #console= link
   // whose hashchange has not run yet, which clearing left unopened (2026-10-10).
@@ -617,6 +617,10 @@ function consoleViewUrl(id, slug, view, existing = '') {
 }
 /** The console's wait for its page to load (openGateway): one at a time. */
 let consoleLoadWait = 0;
+function nextConsoleOpening() {
+  renewDialogOpening($('consoleDlg'));
+  return latest('console');
+}
 async function openGateway(id, slug, view) {
   if (view !== undefined && view !== 'voice-settings' && view !== 'chat') return toast('That console view is not available.');
   const epoch = latest.now('voice'), person = pagePerson;
@@ -654,7 +658,7 @@ async function openGateway(id, slug, view) {
   // A newer pick (another tab, the switcher) or closing this tab supersedes
   // this open while it waits on the network: it then stops, rather than take
   // the panel back when its answer lands.
-  const ticket = latest('console');
+  const ticket = nextConsoleOpening();
   const current = () => $('consoleDlg').open && ticket.ok() && consoleTabs.some(t => t.id === id && t.frame) && viewAllowed();
   // The panel opens NOW, with a spinner: the access and gateway reads below,
   // and then the console's own load, took seconds on a slow link, during
@@ -668,6 +672,7 @@ async function openGateway(id, slug, view) {
     consoleCoverSay('Opening the console…');
     $('consoleDlg').showModal();
   } else consoleCoverSay('Opening the console…');
+  const request = openingRequest($('consoleDlg'), undefined, ticket);
   try {
     const problem = await consoleWorkerProblem(id);
     if (!current()) return;
@@ -696,9 +701,9 @@ async function openGateway(id, slug, view) {
     // identities): no token rides in the address — Hatchabot's proxy says who
     // you are. One not rebuilt yet still takes the token, as before.
     let access = null;
-    try { access = await api(`/v1/agents/${id}/console/access`); } catch { access = null; }
+    try { access = await api(`/v1/agents/${id}/console/access`, { signal: request.signal, requestSession: request }); } catch { access = null; }
     if (!current()) return;
-    const g = access?.console === 'identity' ? null : await api(`/v1/agents/${id}/gateway`);
+    const g = access?.console === 'identity' ? null : await api(`/v1/agents/${id}/gateway`, { signal: request.signal, requestSession: request });
     // Proxied same-origin through the control plane so the gateway port can
     // stay bound to the host's loopback. Pass ONLY the token: the Control UI
     // derives its gateway from the page it was served from, and handing it an
@@ -763,7 +768,7 @@ function consoleCoverSay(text) {
 
 
 function closeConsole(markSeen = true) {
-  latest('console');
+  nextConsoleOpening();
   clearTimeout(consoleLoadWait); consoleLoadWait = 0;
   if (markSeen) markConsoleSeen(consoleSeenAgent()); // what it showed, before its frames go (the close event comes after)
   // Drop the frames so their WebSockets close and the tokens leave the DOM.

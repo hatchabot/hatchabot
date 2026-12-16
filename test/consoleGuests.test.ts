@@ -5,6 +5,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, request, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { LOCAL_OWNER } from '../src/domain/localOwner.js';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { FrameReader, GUEST_CONNECT_TIMEOUT_MS, GUEST_IDLE_TO_CLOSE_MS, GUEST_ROOM_EVERY_MS, MAX_GUEST_CONSOLES, encodeFrame } from '../src/api/console/consoleProxy.js';
@@ -12,7 +13,9 @@ import { consoleIdentity, guestConsoleSessionKey, OWNER_ROLE } from '../src/open
 import { ConsoleAccess, consoleAllowUsers, consoleSyncBatch, parseConsoleState } from '../src/orchestrator/console/consoleAccess.js';
 import { TALK_PROXY_SCRIPT, TALK_PROXY_SCRIPT_PATH } from '../src/api/console/controlUiRebase.js';
 import { CONTROL_UI_MATH_PREFIX, CONTROL_UI_MATH_SCRIPT_PATH, CONTROL_UI_MATH_SOURCE_PATH, KATEX_SCRIPT_PATH, KATEX_STYLES_PATH } from '../src/api/console/controlUiMath.js';
-import { writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { seededGateway } from './helpers/seededGateway.js';
 import { join } from 'node:path';
 import { databasePath } from '../src/envCompat.js';
 import { installImageFixture } from './helpers/controlUiImage.js';
@@ -219,7 +222,8 @@ async function world(opts: {
   store.insertMembership({ id: 'm2', agentId: 'a1', userId: OTHER, role: 'user' as never, status: 'active', joinedAt: now, webChat: false, displayName: 'Bob' });
   const agent = store.getAgent('a1')!;
   const want = consoleAllowUsers(store, agent, token);
-  const setListed = (allowUsers: string[]) => provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({
+  // The console's state read only: a rebuild's hook and other shell steps get their own replies.
+  const setListed = (allowUsers: string[]) => provider.shellAnswers.set('consoleState', { code: 0, stderr: '', stdout: JSON.stringify({
     mode: opts.mode ?? 'trusted-proxy', roles: (opts.mode ?? 'trusted-proxy') === 'trusted-proxy',
     allowUsers, trustedProxies: ['172.18.0.1'], route: '172.18.0.1',
   }) });
@@ -266,7 +270,7 @@ async function world(opts: {
   toClose.push({ close: () => { const raw = app.server as Server; raw.closeAllConnections?.(); raw.close(); } });
   const port = (app.server.address() as { port: number }).port;
   const access = routes.services.consoles.gateway.consoleAccess;
-  return { app, routes, port, gw, store, provider, image, token, ownerId, guestId: consoleIdentity(token, 'guest', GUEST), access, writes, grantOwnerRole: () => { ownerHasRole = true; } };
+  return { app, routes, port, gw, store, provider, image, token, ownerId, setListed, secrets: machine.secrets, guestId: consoleIdentity(token, 'guest', GUEST), access, writes, grantOwnerRole: () => { ownerHasRole = true; } };
 }
 
 /** A browser-side socket to the proxy, as `user`; resolves once the hello came back. */
@@ -371,6 +375,46 @@ describe('who may open the console, and what it is', () => {
 });
 
 describe('what the gateway is told about the person (HTTP)', () => {
+  it('opens the rebuilt identity console as its adopting owner and its granted guest', async () => {
+    const w = await world();
+    await w.secrets.put('ai/p1', 'fixture source');
+    const db = w.store.rawDb();
+    // Everything was the password-mode owner's, as before the first account: otherwise adoption finds it done.
+    for (const table of ['agents', 'ai_profiles', 'hosts']) db.prepare(`UPDATE ${table} SET owner_id = ? WHERE owner_id = ?`).run(LOCAL_OWNER, OWNER);
+    w.provider.lastSpec!.workspace.configPatch.gatewayToken = w.token;
+    expect(w.store.adoptLocalOwnerData(OWNER).adopted).toBeGreaterThan(0);
+    expect(w.store.getAgent('a1')).toMatchObject({ ownerId: OWNER });
+    vi.stubEnv('HATCHABOT_CONSOLE_IDENTITY', 'on');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    w.provider.imageOpenclawVersion = '2026.9.6';
+    w.store.setAgentWebOnly('a1', true);
+    const root = await mkdtemp(join(tmpdir(), 'hb-identity-config-'));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const fixture = seededGateway(root, w.token);
+    const make = w.provider.provision.bind(w.provider);
+    vi.spyOn(w.provider, 'provision').mockImplementationOnce(async spec => {
+      await fixture.provision(spec);
+      const installed = fixture.auth();
+      expect(installed.mode).toBe('trusted-proxy');
+      w.gw.allow = new Set<string>(installed.trustedProxy.allowUsers);
+      w.setListed([...w.gw.allow]);
+      w.gw.scopes = id => installed.identityScopes[id ?? ''] ?? ['operator.read', 'operator.write'];
+      return make(spec);
+    });
+    const queue = w.routes.services.lifecycle.queue;
+    expect(queue.kickRebuild('a1')).toBe(true);
+    await queue.inFlight('a1');
+    const a = w.store.getAgent('a1')!;
+    expect(a.state).toBe('RUNNING');
+    expect(a.gatewayToken === w.token).toBe(false);
+    for (const viewer of [OWNER, GUEST]) {
+      const hello = await openConsole(w.port, viewer).ready;
+      expect(hello?.ok).toBe(true);
+      const expected = consoleIdentity(a.gatewayToken!, viewer === OWNER ? 'owner' : 'guest', viewer);
+      expect(w.gw.received.some(r => r.method === 'connect' && r.identity === expected)).toBe(true);
+    }
+  });
+
   it('the owner: their name and a forwarded address; never what the browser claimed', async () => {
     const { port, gw, ownerId, guestId } = await world();
     const res = await fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/api/users/self/avatar`, { headers: {
@@ -1942,7 +1986,8 @@ describe('gateway content through the console proxy', () => {
     const root = '/v1/agents/a1/console-ui';
     const source = '/__openclaw__/assistant-media/item';
     let location = 'next?size=small';
-    gw.holdHttp = (_req, res) => { res.writeHead(302, { location }).end(); return true; };
+    let status = 302;
+    gw.holdHttp = (_req, res) => { res.writeHead(status, { location }).end(); return true; };
     const get = (person: string) => app.inject({ url: root + source, headers: { 'x-hatchabot-owner': person } });
     for (const person of [OWNER, GUEST]) {
       const ok = await get(person);
@@ -1951,6 +1996,12 @@ describe('gateway content through the console proxy', () => {
       expect(ok.headers['content-security-policy']).toBe('sandbox');
       expect(ok.body).toBe('');
     }
+    location = 'next?name=' + encodeURIComponent(['owner-' + 'c'.repeat(24), 'hatchabot.invalid'].join('@'));
+    status = 307;
+    const hidden = await get(OWNER);
+    expect(hidden.statusCode).toBe(307);
+    status = 302;
+    expect(hidden.headers.location).toBeUndefined();
     location = '/approve/part%2Frequest.json';
     const encoded = await get(OWNER);
     expect(encoded.headers.location).toBe(root + location);
@@ -2012,19 +2063,124 @@ describe('gateway content through the console proxy', () => {
       status = code;
       const method = code === 200 ? 'HEAD' : 'GET';
       const r = await app.inject({ method, url, headers: { ...headers, ...(code === 206 ? { range: 'bytes=0-3' } : {}) } });
-      expect(r.statusCode).toBe(code === 304 ? 502 : code);
+      expect(r.statusCode).toBe(code === 304 ? 502 : code === 206 ? 416 : code);
       expect(r.headers['content-security-policy']).toBe('sandbox');
       expect(r.headers['x-content-type-options']).toBe('nosniff');
       expect(r.headers['cache-control']).toBe('no-store');
       expect(r.headers.etag).toBeUndefined();
       expect(gw.http.at(-1)?.['if-none-match']).toBeUndefined();
       if (code === 206) {
-        expect(r.headers['content-range']).toBe('bytes 0-3/12');
+        expect(r.headers['content-range']).toBeUndefined();
         expect(gw.http.at(-1)?.range).toBe('bytes=0-3');
       }
-      if (method === 'HEAD') expect(r.headers['content-length']).toBe('12');
-      expect(r.body).toBe(code === 200 || code === 304 ? '' : code === 206 ? 'part' : '<p>error</p>');
+      if (method === 'HEAD') expect(r.headers['content-length']).toBeUndefined();
+      expect(r.body).toBe([200, 206, 304].includes(code) ? '' : '<p>error</p>');
     }
+  });
+
+  it('uses the same range decision on GET and HEAD and filters their representation headers', async () => {
+    const { app, gw, ownerId } = await world();
+    const url = '/v1/agents/a1/console-ui/__openclaw__/assistant-media/item';
+    const wide = gzipSync(Buffer.from('déjà ' + ownerId, 'utf16le'));
+    const expected = Buffer.from('déjà <redacted>');
+    const headers = { 'x-hatchabot-owner': OWNER, range: 'bytes=0-' };
+    for (const complete of [true, false]) {
+      gw.holdHttp = (_req, res) => {
+        res.writeHead(206, { 'content-type': 'text/plain; charset=utf-16le', 'content-length': wide.length,
+          'content-range': `bytes 0-${wide.length - 1}/${wide.length + (complete ? 0 : 1)}`, 'content-encoding': 'gzip',
+          'content-language': ownerId, 'content-disposition': `attachment; filename="${ownerId.split('@')[0]}.log"` }).end(wide);
+        return true;
+      };
+      for (const method of ['GET', 'HEAD'] as const) {
+        const r = await app.inject({ url, method, headers });
+        expect(r.statusCode).toBe(complete ? 206 : 416);
+        expect(r.headers['content-language']).toBeUndefined();
+        expect(r.headers['content-encoding']).toBeUndefined();
+        if (complete) expect(r.headers['content-disposition']).toBe('attachment');
+        if (method === 'HEAD' || !complete) {
+          expect(r.headers['content-range']).toBeUndefined();
+          if (complete) expect(r.headers['content-length']).toBeUndefined();
+          expect(r.body).toBe('');
+        } else {
+          expect(r.headers['content-range']).toBe(`bytes 0-${expected.length - 1}/${expected.length}`);
+          expect(r.rawPayload).toEqual(expected);
+        }
+      }
+    }
+    gw.holdHttp = (_req, res) => {
+      res.writeHead(206, { 'content-type': 'video/mp4; codecs="avc1, mp4a";', 'content-range': 'bytes 8-11/40',
+        'content-length': 4 }).end(Buffer.from([0, 255, 64, 128]));
+      return true;
+    };
+    for (const method of ['GET', 'HEAD'] as const) {
+      const r = await app.inject({ url, method, headers: { ...headers, range: 'bytes=8-11' } });
+      expect(r.statusCode).toBe(206);
+      expect(r.headers['content-type']).toBe('video/mp4');
+      expect(r.headers['content-range']).toBe('bytes 8-11/40');
+      expect(r.headers['content-length']).toBe('4');
+      expect(r.rawPayload).toEqual(method === 'GET' ? Buffer.from([0, 255, 64, 128]) : Buffer.alloc(0));
+    }
+  });
+
+  it('serves untyped binary bytes and checks untyped JSON on the registered console route', async () => {
+    const { app, gw, ownerId } = await world();
+    const url = '/v1/agents/a1/console-ui/__openclaw__/assistant-media/item';
+    const headers = { 'x-hatchabot-owner': OWNER };
+    for (const signature of ['ffd8ff', '89504e470d0a1a0a', '474946383961', '255044462d', '504b0304', '1f8b08', '0000001866747970']) {
+      const expected = Buffer.concat([Buffer.from(signature, 'hex'), Buffer.from([0, 255, 1, 128])]);
+      gw.holdHttp = (_req, res) => { res.writeHead(200).end(Buffer.from(expected)); return true; };
+      const r = await app.inject({ url, headers });
+      expect(r.statusCode).toBe(200);
+      expect(r.rawPayload).toEqual(expected);
+    }
+    gw.holdHttp = (_req, res) => { res.writeHead(200).end(JSON.stringify({ reason: ownerId }).replace('@', '\\u0040')); return true; };
+    expect((await app.inject({ url, headers })).json()).toEqual({ reason: '<redacted>' });
+  });
+
+  it('keeps a CSV charset and applies a known encoding refusal to both GET and HEAD', async () => {
+    const { app, gw } = await world();
+    const url = '/v1/agents/a1/console-ui/__openclaw__/assistant-media/item';
+    const headers = { 'x-hatchabot-owner': OWNER };
+    const csv = Buffer.from([0xe9, 44, 48, 10]);
+    gw.holdHttp = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/csv; charset=windows-1252', 'content-disposition': 'attachment; filename=report.csv' }).end(csv);
+      return true;
+    };
+    const attachment = await app.inject({ url, headers });
+    expect(attachment.headers['content-type']).toBe('application/octet-stream; charset=windows-1252');
+    expect(attachment.headers['content-disposition']).toBe('attachment; filename=report.csv');
+    expect(attachment.rawPayload).toEqual(csv);
+    gw.holdHttp = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'unsupported', 'content-disposition': 'attachment' }).end('{}');
+      return true;
+    };
+    for (const method of ['HEAD', 'GET'] as const) {
+      const r = await app.inject({ url, method, headers });
+      expect(r.statusCode).toBe(200);
+      expect(r.headers['content-type']).toMatch(/^text\/plain/);
+      expect(r.headers['content-disposition']).toBeUndefined();
+      expect(r.headers['content-encoding']).toBeUndefined();
+      expect(r.body).toBe(method === 'GET' ? 'Hatchabot could not decode the console text.' : '');
+    }
+  });
+
+  it('serves fragmented text and refuses oversized decompressed text through the registered route', async () => {
+    const { app, gw, ownerId } = await world();
+    const url = '/v1/agents/a1/console-ui/__openclaw__/assistant-media/item';
+    const headers = { 'x-hatchabot-owner': OWNER };
+    const prefix = 'line '.repeat(16384);
+    gw.holdHttp = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      for (let i = 0; i < prefix.length; i += 5) res.write(prefix.slice(i, i + 5));
+      res.end(ownerId);
+      return true;
+    };
+    expect((await app.inject({ url, headers })).body).toBe(prefix + '<redacted>');
+    const body = gzipSync(Buffer.alloc(32 * 1024 * 1024 + 1, 65));
+    gw.holdHttp = (_req, res) => { res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' }).end(body); return true; };
+    const r = await app.inject({ url, headers });
+    expect(r.headers['content-encoding']).toBeUndefined();
+    expect(r.body).toContain('32 MiB');
   });
 
   it('makes ambiguous and repeated Content-Type fields inert through the relay', async () => {
@@ -2079,10 +2235,10 @@ describe("a guest's page over HTTP (2026-09-30)", () => {
   it.each(['raw setting differs', 'unreadable state'])('uses the effective terminal setting for the page, policy and bootstrap with %s', async problem => {
     const w = await world();
     // The owner can open an existing gateway during a failed state probe.
-    if (problem === 'unreadable state') w.provider.execResponses.set('sh', { code: 1, stdout: '', stderr: 'unavailable' });
+    if (problem === 'unreadable state') w.provider.shellAnswers.set('consoleState', { code: 1, stdout: '', stderr: 'unavailable' });
     else {
-      const raw = w.provider.execResponses.get('sh')!;
-      w.provider.execResponses.set('sh', { ...raw, stdout: JSON.stringify({ ...JSON.parse(raw.stdout), terminalEnabled: true }) });
+      const raw = w.provider.shellAnswers.get('consoleState') as { code: number; stdout: string; stderr: string };
+      w.provider.shellAnswers.set('consoleState', { ...raw, stdout: JSON.stringify({ ...JSON.parse(raw.stdout), terminalEnabled: true }) });
     }
     w.gw.holdHttp = (req, res) => {
       if (req.url !== '/control-ui-config.json') return false;
@@ -2100,14 +2256,26 @@ describe("a guest's page over HTTP (2026-09-30)", () => {
   });
 
   it("boot settings isolate embedded content for both roles and hide the invite only for guests", async () => {
-    const { port, app } = await world();
+    const { port, app, gw, ownerId } = await world();
+    const encoded = encodeURIComponent(ownerId);
+    gw.holdHttp = (req, res) => {
+      if (req.url !== '/control-ui-config.json') return false;
+      res.writeHead(200).end(JSON.stringify({ ...JSON.parse(FAKE_UI_CONFIG), assistantAvatarReason: 'Error: avatar unavailable for ' + ownerId,
+        assistantAvatarUrl: '/avatar/' + encoded }));
+      return true;
+    };
     const page = await app.inject({ url: '/v1/agents/a1/console-ui/chat', headers: { 'x-hatchabot-owner': GUEST } });
     expect(page.body).toContain('data-openclaw-terminal-enabled="true"');
     expect(page.headers['content-security-policy']).toContain('wasm-unsafe-eval');
     const g = await (await fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/control-ui-config.json`, { headers: { 'x-hatchabot-owner': GUEST } })).json();
     expect(g).toMatchObject({ communityInvite: false, terminalEnabled: true, embedSandbox: 'scripts' });
     const o = await (await fetch(`http://127.0.0.1:${port}/v1/agents/a1/console-ui/control-ui-config.json`, { headers: { 'x-hatchabot-owner': OWNER } })).json() as { communityInvite?: boolean };
-    expect(o).toMatchObject({ communityInvite: true, embedSandbox: 'scripts' });
+    expect(o).toMatchObject({ communityInvite: true, terminalEnabled: true, embedSandbox: 'scripts' });
+    for (const config of [g, o]) {
+      expect(config).toMatchObject({ assistantAvatarReason: 'Error: avatar unavailable for <redacted>' });
+      expect(config).not.toHaveProperty('assistantAvatarUrl');
+      expect(JSON.stringify(config)).not.toContain(ownerId.split('@')[0]);
+    }
   });
 });
 

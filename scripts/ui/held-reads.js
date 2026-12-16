@@ -228,9 +228,8 @@
           { status: 201, body: { path: '/join/STALE' } },
         ] };
         await withSecondFactor('sheet invitation', inviteFromEdit, async () => {
-          const verified = sfPending.promise;
           openV2Agent('a2', 'sharing');
-          await sfDone(); await verified;
+          ok('disposing the only waiter closes its prompt', !sfPending && !$('sfDlg').open);
         });
         eq('A receives only the original invitation POST', calls('POST', path).slice(before).map(c => c.body), [{ for: 'first_student' }]);
         ok('B keeps its Sharing pane', sheetSession.id === 'a2' && !$('inviteDlg').open);

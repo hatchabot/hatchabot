@@ -262,23 +262,23 @@
       try {
         await withAgents((a) => a.id === 'a1' ? { ...a, budgetSwitch: { to: 'anthropic/claude-haiku-4-5', own: 'claude-opus-4-8', scope: 'agent' } } : undefined);
         openV2Agent('a1', 'advanced');
-        await downloadAgent('a1', 'Homework Helper');
-        ok('the download asks, saying so: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes('\n\n' + NOTE + '\n\n'));
+        await downloadWithChoice('a1', 'Homework Helper', 'Cancel');
+        ok('the download asks, saying so: ' + $('choiceText').textContent, $('choiceText').textContent.includes('\n\n' + NOTE + '\n\n'));
         await rehostAgent('a1', 'Homework Helper');
         ok('the move asks, saying so: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes('\n\n' + NOTE + '\n\n'));
         eq('answering no moves nothing and downloads nothing', moved(), before);
         await withAgents((a) => a.id === 'a1' ? { ...a, budgetSwitch: { to: 'claude-haiku-4-5', own: 'claude-sonnet-5', scope: 'machine' } } : undefined);
         openV2Agent('a1', 'advanced');
-        await downloadAgent('a1', 'Homework Helper');
-        ok("the machine's budget is named as this Hatchabot's", window.__confirms.at(-1).includes("This Hatchabot's budget had switched it to claude-haiku-4-5; on the other machine it runs on your own model (claude-sonnet-5) if the AI source there offers it, else its default, until you set a budget on that machine."));
+        await downloadWithChoice('a1', 'Homework Helper', 'Cancel');
+        ok("the machine's budget is named as this Hatchabot's", $('choiceText').textContent.includes("This Hatchabot's budget had switched it to claude-haiku-4-5; on the other machine it runs on your own model (claude-sonnet-5) if the AI source there offers it, else its default, until you set a budget on that machine."));
         // No model of its own: the copy runs the default of its source there, which is not named.
         await withAgents((a) => a.id === 'a1' ? { ...a, budgetSwitch: { to: 'claude-haiku-4-5', scope: 'agent' } } : undefined);
         await rehostAgent('a1', 'Homework Helper');
         ok('no model of its own: ' + window.__confirms.at(-1), window.__confirms.at(-1).includes("Its budget had switched it to claude-haiku-4-5; on the other machine it runs on the default model of its AI source there until you set a budget on that machine."));
         await withAgents((a) => a.id === 'a1' ? { ...a, budgetSwitch: undefined } : undefined);
         openV2Agent('a1', 'advanced');
-        await downloadAgent('a1', 'Homework Helper');
-        ok('none without a switch', !window.__confirms.at(-1).includes('had switched it'));
+        await downloadWithChoice('a1', 'Homework Helper', 'Cancel');
+        ok('none without a switch', !$('choiceText').textContent.includes('had switched it'));
       } finally { window.__confirmAnswer = true; window.__promptAnswer = null; delete window.__override['/v1/peers']; await agentsCleanup(); }
     },
     // Its own browser (docs/browser.md): off by default, switched on from Advanced, which rebuilds it.

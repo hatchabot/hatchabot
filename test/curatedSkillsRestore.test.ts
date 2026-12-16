@@ -34,6 +34,14 @@ async function fixture(before: string[] | undefined) {
   return { w, id, ref, date, deps: { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), provider: w.provider } };
 }
 
+function unreadableConfig(w: World) {
+  vi.spyOn(w.provider, 'execShellOnVolume').mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'Unreadable config' });
+}
+
+function failVolumeRepair(w: World) {
+  w.provider.execShellOnVolume = async () => ({ code: 1, stdout: '', stderr: 'isolated access repair failure' });
+}
+
 describe('skill apply metadata follows whole-volume backup restoration', () => {
   it('clears the old applied choice when a restored volume can only receive fallback access repairs', async () => {
     const { w, id, ref, date, deps } = await fixture(['gog']);
@@ -45,6 +53,78 @@ describe('skill apply metadata follows whole-volume backup restoration', () => {
     expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', curatedSkills: ['gog'], appliedCuratedSkills: undefined });
     const view = await w.f.inject({ method: 'GET', url: `/v1/agents/${id}/skills`, headers: as(w.owner) });
     expect(view.json()).toMatchObject({ selected: ['gog'], applied: null, pending: true });
+  });
+
+  it('rolls back a pre-renewal backup when the current settings cannot be reapplied', async () => {
+    const { w, id, ref, date, deps } = await fixture([]);
+    const current = w.store.ensureGatewayAccess(id).token;
+    const patch = w.provider.runtimes.get(ref)!.spec.workspace.configPatch;
+    patch.gatewayToken = current;
+    const restore = w.provider.importStateFromFile.bind(w.provider);
+    vi.spyOn(w.provider, 'importStateFromFile').mockImplementation(async (...args) => {
+      await restore(...args);
+      patch.gatewayToken = w.provider.stateStore.get(ref)?.toString() === 'backup-memory' ? 'previous fixture' : current;
+    });
+    const start = w.provider.start.bind(w.provider);
+    const started: boolean[] = [];
+    vi.spyOn(w.provider, 'start').mockImplementation(async name => {
+      started.push(patch.gatewayToken === current);
+      await start(name);
+    });
+    await expect(restoreAgentFromBackup({ ...deps, reapply: async () => { throw new Error('source unavailable'); } }, id, date))
+      .rejects.toThrow(/left as it was/);
+    expect(started).toEqual([true]);
+    expect(w.provider.stateStore.get(ref)?.toString()).toBe('before-restore');
+  });
+
+  it('holds a restore marked reapplied by an older writer if the saved key still belongs to the backup', async () => {
+    const { w, id, date, deps } = await fixture([]);
+    w.store.ensureGatewayAccess(id);
+    w.provider.lastSpec!.workspace.configPatch.gatewayToken = 'backup credential';
+    await expect(restoreAgentFromBackup({ ...deps, reapply: async () => { throw new SimulatedCrash(); } }, id, date))
+      .rejects.toBeInstanceOf(SimulatedCrash);
+    const op = w.store.listOperations([id])[0]!;
+    w.store.updateOperation(op.id, { step: 'reapplied' });
+    await resumeBackupRestore(deps, op.id);
+    expect(w.store.getAgent(id)?.state).toBe('STOPPED');
+    expect(w.store.getOperation(op.id)?.status).toBe('held');
+  });
+
+  it.each([false, true])('preserves token renewal when Restore reapplies identity settings (source unreadable %s)', async unreadable => {
+    const { w, id, date, deps } = await fixture([]);
+    const token = w.store.ensureGatewayAccess(id).token;
+    const patch = w.provider.lastSpec!.workspace.configPatch;
+    patch.gatewayToken = token;
+    w.store.rawDb().prepare("UPDATE agents SET gateway_handover = 'check' WHERE id = ?").run(id);
+    if (unreadable) {
+      unreadableConfig(w);
+      const roster = await w.f.inject({ url: '/v1/agents', headers: as(w.owner) });
+      expect(roster.json()[0].gatewayTokenMayPredateAdoption).toBe(true);
+      unreadableConfig(w);
+    }
+    await restoreAgentFromBackup({ ...deps, reapply: async () => {
+      patch.console = { ownerIdentity: 'fixture', guestIdentities: [], trustedProxies: [] };
+    } }, id, date);
+    const roster = await w.f.inject({ url: '/v1/agents', headers: as(w.owner) });
+    expect(roster.json()[0].gatewayTokenPredatesAdoption).toBe(true);
+  });
+
+  it('offers Put back when the reapplied config is unreadable on restart', async () => {
+    const { w, id, ref, date, deps } = await fixture([]);
+    w.provider.lastSpec!.workspace.configPatch.gatewayToken = w.store.ensureGatewayAccess(id).token;
+    await expect(restoreAgentFromBackup({ ...deps, reapply: async () => { throw new SimulatedCrash(); } }, id, date))
+      .rejects.toBeInstanceOf(SimulatedCrash);
+    const op = w.store.listOperations([id])[0]!;
+    w.store.updateOperation(op.id, { step: 'reapplied' });
+    w.store.rawDb().prepare("UPDATE agents SET gateway_handover = 'check' WHERE id = ?").run(id);
+    unreadableConfig(w);
+    await resumeBackupRestore(deps, op.id);
+    expect(w.store.getAgent(id)?.gatewayHandover).toBe('owed');
+    expect(w.store.getOperation(op.id)?.recovery?.actions.map(a => a.action)).toContain('put-back');
+    expect(w.store.getAgent(id)?.state).toBe('STOPPED');
+    await recoverBackupRestore(deps, op.id, 'put-back');
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(w.provider.stateStore.get(ref)?.toString()).toBe('before-restore');
   });
 
   it('records a fresh applied choice only after the current configuration succeeds', async () => {
@@ -61,7 +141,7 @@ describe('skill apply metadata follows whole-volume backup restoration', () => {
     it(`restores the prior ${JSON.stringify(before)} metadata when the safety volume is put back`, async () => {
       const { w, id, ref, date, deps } = await fixture(before);
       w.store.setAgentCuratedSkills(id, ['hatchabot-writing']);
-      w.provider.execShellOnVolume = async () => ({ code: 1, stdout: '', stderr: 'isolated access repair failure' });
+      failVolumeRepair(w);
       await expect(restoreAgentFromBackup({ ...deps, reapply: async () => {
         // A configuration may succeed before a subsequent safety step fails.
         w.store.setAgentCuratedSkillsApplied(id, ['hatchabot-writing']);
@@ -92,7 +172,7 @@ describe('skill apply metadata follows whole-volume backup restoration', () => {
       }
       await importFile(runtime, path);
     };
-    w.provider.execShellOnVolume = async () => ({ code: 1, stdout: '', stderr: 'isolated access scrub failure' });
+    failVolumeRepair(w);
     await expect(restoreAgentFromBackup({ ...deps, reapply: async () => {
       await reapplyCurrentSettings({ opsDoor: NO_OPS_DOOR, ...deps, secrets: w.secrets, channel: w.channel }, id);
       expect(w.store.getAgent(id)?.appliedCuratedSkills).toEqual(['hatchabot-writing']);

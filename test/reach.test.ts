@@ -1,3 +1,5 @@
+import Database from 'better-sqlite3';
+import { Store } from '../src/store/store.js';
 import { execFileSync } from 'node:child_process';
 import { applyLegacyEnv } from '../src/config/legacyEnv.js';
 import { clearLiveSettings } from '../src/config/liveSettings.js';
@@ -20,6 +22,7 @@ import { autoUpgradeStatus } from '../src/ops/autoUpgrade.js';
 import { publicAccessFacts, publicAccessLines } from '../src/doctor.js';
 import inject from 'light-my-request';
 import { markPublicSocket } from '../src/api/trust.js';
+import * as switchNote from '../src/ops/publicIntent.js';
 import * as publicSettings from '../src/ops/publicSettings.js';
 import { activeValues } from '../src/config/envFile.js';
 import { enableServe, funnelOff, funnelOn, funnelPreflight, parseFunnelStatus, targetsPort } from '../src/ops/tailnet.js';
@@ -37,6 +40,13 @@ let h: PublicApp | undefined;
 let shim: Shim;
 let dir: string;
 let envFile: string;
+let fixtureDb: Database.Database | undefined;
+
+const markUnlink = vi.hoisted(() => ({ check: undefined as ((path: string) => void) | undefined }));
+vi.mock('node:fs', async original => {
+  const fs = await original<typeof import('node:fs')>();
+  return { ...fs, unlinkSync(path: string) { markUnlink.check?.(path); fs.unlinkSync(path); } };
+});
 
 beforeEach(() => {
   shim = tailscaleShim();
@@ -45,15 +55,17 @@ beforeEach(() => {
   writeFileSync(envFile, 'HATCHABOT_AUTH=accounts\nHATCHABOT_SECRET_KEY=x\n');
 });
 afterEach(async () => {
+  markUnlink.check = undefined;
   vi.restoreAllMocks();
   await h?.close(); h = undefined;
+  fixtureDb?.close(); fixtureDb = undefined;
   shim.cleanup();
   rmSync(dir, { recursive: true, force: true });
 });
 
-const start = async (env: Record<string, string> = {}, probes = {}, port?: 0) => {
+const start = async (env: Record<string, string> = {}, probes = {}, port?: 0, store?: Store) => {
   h = await publicApp({
-    off: true, fullRoutes: true, probes, port,
+    off: true, fullRoutes: true, probes, port, store,
     env: { HATCHABOT_TAILSCALE_BIN: shim.bin, HATCHABOT_ENV_FILE: envFile, HATCHABOT_PUBLIC_ACCESS_URL: '', HATCHABOT_PUBLIC_URL: `https://${SHIM_DNS}`, ...env },
   });
   const owner = await h.addAccount('owner', { owner: true });
@@ -75,9 +87,65 @@ const turnOn = async (call: Awaited<ReturnType<typeof start>>['call']) => {
 const changing = () => shim.calls().filter((c) => c[0] === 'funnel' && c[1] !== 'status');
 
 describe('reach on', () => {
+  it.each(['success', 'safeguard', 'listener closed', 'unlink'])('holds admission through the final check and mark release (%s, HB-1761)', async outcome => {
+    const file = join(dir, 'fixture.sqlite');
+    const mark = file + '.public-off-unkept.1234';
+    writeFileSync(mark, '');
+    fixtureDb = new Database(file);
+    const { h, call } = await start({}, {}, undefined, new Store(fixtureDb));
+    const api = h.sessions.publicAccess;
+    // A listening socket and a failing safeguard independently veto this switch.
+    if (outcome === 'safeguard') vi.spyOn(api, 'readyToServe').mockReturnValue(true);
+    const final = deferred(), finish = deferred();
+    api.setProbes({ autoUpgrade: async () => {
+      if (!api.config().url) return { ok: true };
+      final.resolve();
+      await finish.promise;
+      return { ok: outcome !== 'safeguard', why: 'fixture final check' };
+    } });
+    const seen: boolean[] = [];
+    const commit: [string, boolean][] = [];
+    const record = h.store.accounts.recordSecurity.bind(h.store.accounts);
+    vi.spyOn(h.store.accounts, 'recordSecurity').mockImplementation((kind, ...args) => {
+      if (kind === 'public.on') commit.push(['audit', api.status().serving]);
+      record(kind, ...args);
+    });
+    const clear = switchNote.clearPublicIntent;
+    vi.spyOn(switchNote, 'clearPublicIntent').mockImplementation((...args) => {
+      commit.push(['note', api.status().serving]);
+      clear(...args);
+    });
+    markUnlink.check = path => {
+      if (path !== mark) return;
+      seen.push(api.status().serving);
+      expect(existsSync(publicIntentPath(envFile))).toBe(true);
+      if (outcome === 'unlink') throw Object.assign(new Error('fixture unlink'), { code: 'EACCES' });
+    };
+    const on = call('POST', '/v1/public-access/on', { confirm: true });
+    try {
+      await Promise.race([final.promise, on]);
+      expect(api.status().listening).toBe(true);
+      expect((await h.pub('/v1/config')).status).toBe(503);
+      expect(existsSync(mark)).toBe(true);
+      if (outcome === 'listener closed') await api.stopListener();
+    } finally { finish.resolve(); }
+    const answer = await on;
+    expect(seen).toEqual(['safeguard', 'listener closed'].includes(outcome) ? [] : [false]);
+    if (outcome === 'success') {
+      expect(commit).toEqual([['audit', false], ['note', false]]);
+      expect(answer.json()).toMatchObject({ turnedOn: true, serving: true });
+      expect((await h.pub('/v1/config')).status).toBe(200);
+    } else {
+      expect(answer.statusCode).toBe(409);
+      expect(api.status()).toMatchObject({ serving: false, listening: false });
+      expect(existsSync(mark)).toBe(true);
+    }
+  });
+
   it('keeps the note through the public.on record write', async () => {
     const { h, call } = await start({}, {}, 0);
     vi.spyOn(h.sessions.publicAccess, 'syncListener').mockResolvedValue({ listening: true });
+    vi.spyOn(h.sessions.publicAccess, 'readyToServe').mockReturnValue(true);
     const status = h.sessions.publicAccess.status.bind(h.sessions.publicAccess);
     vi.spyOn(h.sessions.publicAccess, 'status').mockImplementation(() => ({ ...status(), serving: !!h.sessions.publicAccess.config().url }));
     vi.spyOn(tailnet, 'funnelOn').mockResolvedValue({ ok: true, url: 'https://box.example.com' });
@@ -146,6 +214,7 @@ describe('reach on', () => {
     const { h, call } = await start({ HATCHABOT_PUBLIC_ACCESS: 'off', HATCHABOT_PUBLIC_ACCESS_URL: old }, {}, 0);
     const api = h.sessions.publicAccess;
     vi.spyOn(api, 'syncListener').mockResolvedValue({ listening: true });
+    vi.spyOn(api, 'readyToServe').mockReturnValue(true);
     const status = api.status.bind(api);
     vi.spyOn(api, 'status').mockImplementation(() => ({ ...status(), serving: api.config().on && api.config().url === url }));
     vi.spyOn(tailnet, 'funnelOn').mockResolvedValue({ ok: true, url });
@@ -741,7 +810,9 @@ describe('the tailscale module', () => {
     expect(targetsPort(st.entries[0]!, 809)).toBe(false);
     expect(targetsPort(st.entries[1]!, 8080)).toBe(true); // a raw TCP forward to the private port counts
     expect(parseFunnelStatus('{}')).toEqual({ readable: true, entries: [] });
-    expect(parseFunnelStatus('')).toEqual({ readable: true, entries: [] });
+    expect(parseFunnelStatus('null\n')).toEqual({ readable: true, entries: [] });
+    for (const raw of ['', '  ', '[]', '{"AllowFunnel":[]}', '{"Foreground":{"fixture":false}}']) expect(parseFunnelStatus(raw)).toEqual({ readable: false, entries: [] });
+    expect(targetsPort({ hostPort: '', port: 8443, targets: ['http://localhost:8092/path?other=:8080'] }, 8080)).toBe(false);
     expect(parseFunnelStatus('not json').readable).toBe(false);
     expect(parseFunnelStatus(undefined).readable).toBe(false);
   });

@@ -668,6 +668,17 @@ describe('a seed that timed out and could not be removed is a stale writer, not 
   }, 20_000);
 });
 
+it('a fresh process confirms removal of a created seed writer before reporting the volume clear', async () => {
+  const name = 'hatchabot-vx-0b0b0b0b0b0b';
+  seed(name, 'created', AGENT.vol, true);
+  stub({ rm: 'exit 1' });
+  const p = provider();
+  expect(await p.stopVolumeWriters(AGENT.ref)).toContain(name);
+  stub();
+  expect(await p.stopVolumeWriters(AGENT.ref)).toBeUndefined();
+  expect(left()).not.toContain(name);
+});
+
 it('a lost runner reply after a noisy seed leaves the surviving writer fenced off', async () => {
   const { ref } = AGENT;
   stub({ run: 'case "$*" in *seed.sh*) head -c 9000000 /dev/zero >&2; exit 255 ;; esac',

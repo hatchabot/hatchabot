@@ -12,7 +12,7 @@ export const FUNNEL_PORTS = [443, 8443, 10000];
  * that cannot change together: Tailscale's Funnel entry, and the setting in
  * .env. This file is written BEFORE the first of them and removed after the
  * last, so a process that dies anywhere in between leaves a note of what it
- * was doing, and the next start (or `hatchabot doctor`) can take all of it
+ * was doing, and the next start can take all of it
  * back: Funnel's entry, the setting, the address.
  *
  * It sits beside the .env the service reads, because that is the one place
@@ -31,6 +31,8 @@ export interface PublicIntent extends SwitchTarget {
    * note never removes it (HB-1707). Absent: Funnel may have been changed.
    */
   beforeFunnel?: true;
+  /** Releasing a held-Off mark transfers its startup verification to this note. */
+  verifyPrivate?: true;
   /**
    * The first target was verified gone by an earlier pass, as `verified` on
    * the others and in the store's record (CleanupTarget): later passes remove
@@ -75,6 +77,7 @@ export function writePublicIntent(intent: Omit<PublicIntent, 'at' | 'pid'>, envP
   // Starting a switch needs a settings file. An existing journal still needs
   // to remember failed targets when that file has gone missing.
   if (!expected) statSync(envPath);
+  if (expected?.verifyPrivate) intent = { ...intent, verifyPrivate: true };
   const note = publicIntentPath(envPath), tmp = `${note}.${randomUUID()}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...intent }), { mode: 0o600, flag: 'wx' });
@@ -103,7 +106,7 @@ export function readPublicIntent(envPath: string = envFilePath()): PublicIntent 
       const at = typeof v.at === 'string' ? Date.parse(v.at) : NaN;
       const additionalTargets = v.additionalTargets?.map(markedTarget);
       const { verified } = markedTarget(v);
-      return { port: v.port, funnelPort: v.funnelPort, ...(additionalTargets?.length ? { additionalTargets } : {}), ...(v.beforeFunnel === true ? { beforeFunnel: true } : {}), ...(verified ? { verified } : {}), ...(Number.isFinite(at) ? { at: new Date(at).toISOString() } : {}) };
+      return { port: v.port, funnelPort: v.funnelPort, ...(v.verifyPrivate === true ? { verifyPrivate: true } : {}), ...(additionalTargets?.length ? { additionalTargets } : {}), ...(v.beforeFunnel === true ? { beforeFunnel: true } : {}), ...(verified ? { verified } : {}), ...(Number.isFinite(at) ? { at: new Date(at).toISOString() } : {}) };
     }
   } catch { /* an incomplete document is unreadable too */ }
   throw Object.assign(new Error('Invalid switch note'), { code: 'EINVAL' });

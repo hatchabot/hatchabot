@@ -404,9 +404,10 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'budget.pause_disowned': () => "stopped by hand while its budget's pause was still open — the end of that pause will not start it",
   'budget.paused': (d) => `paused: ${d.scope === 'machine' ? "the machine's" : 'its'} monthly budget is used up${d.spent ? ` ($${d.spent} of $${d.usd})` : ''}`,
   'budget.resumed': (d) => `started again: ${d.why === 'new-month' ? 'a new month' : 'its budget was raised'}`,
-  'budget.resume_called_off': (d) => d.stopped === false
+  'budget.resume_called_off': (d) => (d.stopped === false
     ? `its budget's start was called off as ${d.rebuilt ? 'its rebuild ended' : 'it started'} (its budget pause is in force again), but it could not be stopped again: its budget's next check stops it`
-    : `its budget's start was called off as ${d.rebuilt ? 'its rebuild ended' : 'it started'}, and it was stopped again: its budget pause is in force again`,
+    : `its budget's start was called off as ${d.rebuilt ? 'its rebuild ended' : 'it started'}, and it was stopped again: its budget pause is in force again`)
+    + (d.hookOutcomeUnknown ? '. The rebuild hook may have taken effect. Check its effects before rebuilding again.' : ''),
   'budget.pause_closed': (d) => `its budget's pause record closed, with no start (it was stopped by hand, or asleep): ${d.why === 'new-month' ? 'a new month' : 'its budget was raised'}`,
   'budget.downgraded': (d) => `moved to ${String(d.to ?? 'a cheaper model').replace(/^.*\//, '')}: its monthly budget is used up (until the 1st)`,
   'budget.model_restored': (d) => `back on its own model: ${d.why === 'new-month' ? 'a new month' : d.why === 'archived' ? 'it was archived' : d.why === 'budget-changed' ? 'its budget was changed' : 'its budget was raised'}`,

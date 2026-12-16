@@ -38,7 +38,8 @@ export const OWNER_COLUMNS: ReadonlyArray<{
   // renamed); the caller says so.
   // Agent-id consult grants keep their two agents and the same-owner check. Member pairing windows keep their seat.
   { table: 'agents', column: 'owner_id', how: 'keep-new',
-    credentials: { gateway_token: { moves: 'The gateway token follows its agent. HB-1824 owes rotation of human-held token-mode credentials.' },
+    credentials: { gateway_token: { moves: 'An inherited token-mode credential follows its agent until Rebuild replaces it.' },
+      pending_gateway_token: { moves: 'A candidate belongs only to the agent whose Rebuild staged it.' },
       browser_logins: { moves: 'The persistent signed-in browser profile belongs to this agent on its volume.' },
       allow_knocks: { moves: 'Strangers can still request approval where the agent allows knocks.' },
       group_access: { moves: 'The agent retains its configured group-chat admission policy.' },

@@ -133,7 +133,8 @@ describe('a host being removed takes no new agent (HB-0275)', () => {
     await src.agent('pantry', { webOnly: false });
     await src.secrets.put('chan/pantry', 'made-up-bot-secret');
     src.store.insertChannel({ id: 'ch', agentId: 'pantry', kind: 'telegram', accountId: 'pantry_helper_bot', secretRef: 'chan/pantry', deepLink: 'https://t.me/pantry_helper_bot', createdAt: 'now' });
-    const { data } = await exportAgent({ store: src.store, secrets: src.secrets, provider: src.provider, channel: src.channel, sleep: async () => {} } as never, 'pantry');
+    // A copy to run elsewhere carries the bot, so the import asks Telegram about it (a kept copy restores web-only).
+    const { data } = await exportAgent({ store: src.store, secrets: src.secrets, provider: src.provider, channel: src.channel, sleep: async () => {} } as never, 'pantry', { purpose: 'run-elsewhere' });
     const dst = await world();
     const deps = { operations: quietOperations(dst.store), store: dst.store, secrets: dst.secrets, provider: dst.provider, channel: dst.channel, sleep: async () => {} } as never;
     const imported = importAgent(deps, data, {

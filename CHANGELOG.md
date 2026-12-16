@@ -2,6 +2,33 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.206.0] — 2026-12-16
+
+### Upgrading
+
+- The new database steps are additive. v2.205.0 can open the upgraded database. If you go back as far as v2.204.0, check Activity on both machines and settle any unfinished move in **Alerts** first.
+- If your account took over agents from the shared household login, an agent’s home card or **Overview** may say its gateway key predates the change of owner. Choose **Rebuild** in Overview to replace the key. The notice clears once Hatchabot verifies the running gateway is using the new key. Then reopen the console from the agent’s page.
+- If Hatchabot crashed while turning public access off and its Off mark survived, access stays off after restart. To open it again, use the private address and choose **Turn on public access** in **Settings → Reach it from anywhere**. Hatchabot checks the safeguards before opening. Reach and `hatchabot doctor` explain why access is off.
+- Agents need no rebuild for this upgrade. One optional setting is new in `.env`: `HATCHABOT_MOVE_UPLOAD_KIB_PER_SECOND` (see **Fixed**). A tab left open asks you to **Reload**.
+- **Download** now asks which copy you want. **A copy to keep** is the default. It restores with web chat only. Archive or Delete can return the original agent’s bots for reuse here unless an earlier copy still has a claim on them. Choose **A copy to run elsewhere** to take an eligible Telegram bot with you, and keep the source stopped while that copy runs. The CLI makes a copy to keep by default too. Add `--run-elsewhere` for the other choice. For a web-only backup, download a fresh copy after upgrading the source machine.
+
+### Security
+
+- Hatchabot masks private web chat identities in operation results and their log entries, console settings and health messages. It also checks the contents, filenames and redirects of console downloads. A partial text download that Hatchabot cannot check safely is refused. Binary downloads still support resuming.
+- Closing the last sheet, dialog or console waiting for **Confirm it is you** dismisses the prompt, cancels any passkey request and clears an unused backup code. Switching to another agent or chat also ends the old one’s request.
+- A new portable copy leaves out bot credentials and settings for channels the copy leaves behind. Download names the channels it left out.
+- Each destination account has a limit on unused move offers and on new move receipts and cancellations. Repeated move checks drop the oldest unused offers. Records the destination needs to confirm a move or its cancellation remain available.
+
+### Changed
+
+- Click the version at the foot of the home screen or choose **What’s new** in the account menu to read the three most recent releases. Each opens with its upgrade notes. The **New** mark clears across tabs once you’ve read the running version’s notes in that browser.
+
+### Fixed
+
+- A move across machines now allows five minutes plus time for the upload. If the destination stops answering, Hatchabot checks whether the agent arrived. While the answer is uncertain, the source stays stopped and **Alerts** offers the next choices. If the source disk was full, Hatchabot retries saving the outcome. For a slow link, lower `HATCHABOT_MOVE_UPLOAD_KIB_PER_SECOND` on the source from its default of 256 and restart Hatchabot before the next move.
+- If a runner disconnects, Hatchabot restarts or a budget pause interrupts a rebuild, Activity tells you when the rebuild hook may already have run. Check the files the hook changes before asking for another rebuild. Hatchabot skips an attempt whose result is unknown. If the container was stopped before the hook could start, the next Start retries it.
+- When a failed agent’s runtime has disappeared and its volume is missing, the nightly backup names the missing volume and marks the set incomplete. It keeps the newest available copy of that volume while older backups expire as usual. Look for the volume on the agent’s machine or restore the newest copy that contains it.
+
 ## [2.205.0] — 2026-12-15
 
 ### Upgrading

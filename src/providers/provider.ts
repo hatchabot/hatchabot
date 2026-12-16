@@ -15,6 +15,10 @@ export { EmbedderUntouchedError, type ContainerState, type EmbedderHost, type Em
 export interface RuntimeSpec {
   /** Revision stamped on this replacement when the provider creates it. */
   buildRevision?: string;
+  /** Values from the previous configuration to mask in seed diagnostics. Never sent to the seed. */
+  seedRedactions?: string[];
+  /** The saved credential could not be matched. Keep raw seed output private. */
+  omitSeedOutput?: boolean;
   /** Container the rebuild is authorized to remove at previousRef. */
   predecessorRef?: string | null; // null when the tracked rebuild observed no predecessor
   /** Stable id of the agent this runtime serves. */
@@ -246,12 +250,19 @@ export interface OpenClawConfigPatch {
  *  same three answers Telegram's group setting has. */
 export type ChannelRooms = { mode: 'off' } | { mode: 'members' } | { mode: 'room'; roomId: string };
 
+/** A Rebuild replacing an inherited credential checks the gateway on its identified container. */
+export interface GatewayHealthCredential {
+  instanceRef: string;
+  mode: 'token' | 'password';
+  value: string;
+}
+
 export type RuntimeStatus =
   /** The runtime host itself could not be reached — say nothing about the agent. */
   | { phase: 'unknown' }
   | { phase: 'absent' }
   | { phase: 'starting' }
-  | { phase: 'running'; healthy: boolean; buildRevision?: string; instanceRef?: string }
+  | { phase: 'running'; healthy: boolean; gatewayAuthenticated?: true; buildRevision?: string; instanceRef?: string }
   | { phase: 'stopped'; buildRevision?: string; instanceRef?: string }
   | { phase: 'error'; message: string };
 
@@ -283,6 +294,27 @@ export interface ImagesInUse {
   tags: { tag: string; imageId: string }[];
 }
 
+export interface PortableStateInspection {
+  bytes: number;
+  omittedEnv: string[];
+  telegramEnv?: boolean;
+  image?: string;
+}
+
+export const WORKSPACE_DIR_TEMPLATE = '/home/node/.openclaw/agents/{slug}/agent';
+
+export interface PortableCopyConfig {
+  slug: string;
+  /** Recreate only the agent registration when its shared Telegram bot cannot travel. */
+  registrationOnly: boolean;
+  telegram?: string;
+  telegramDigest?: string;
+  selector?: string;
+  allowedEnv?: string[];
+  /** Image successfully used by the read-only preflight. */
+  image?: string;
+}
+
 /**
  * What a runtime provider does. The members are what every provider does
  * (MockProvider too); what only some can do is a named capability below,
@@ -312,7 +344,7 @@ export interface RuntimeProvider {
   /** Tear down the runtime. The workspace volume survives unless purge=true. */
   destroy(runtimeRef: string, opts?: { purge?: boolean }): Promise<void>;
 
-  status(runtimeRef: string, identify?: boolean): Promise<RuntimeStatus>;
+  status(runtimeRef: string, identify?: boolean, credential?: GatewayHealthCredential): Promise<RuntimeStatus>;
 
   /**
    * Which of these runtimes' volumes are on this provider's Docker now, from
@@ -377,7 +409,7 @@ export interface RuntimeProvider {
    * the agent sees it, so scripts use the same file paths either way. A volume
    * that is gone is reported (volumeMissing), never made.
    */
-  execShellOnVolume(runtimeRef: string, script: string, opts?: { readOnly?: boolean; image?: string }): Promise<ExecResult>;
+  execShellOnVolume(runtimeRef: string, script: string, opts?: { readOnly?: boolean; image?: string; gatewayConfig?: boolean }): Promise<ExecResult>;
 
   /** What this runtime is actually running (image identity, OpenClaw version). */
   info(runtimeRef: string): Promise<RuntimeInfo>;
@@ -433,12 +465,14 @@ export interface RuntimeProvider {
    *  plus the loop lines token health counts (tokenHealth.ts LOOP_LINE: retried channel messages, failed compactions). */
   modelCallLog(runtimeRef: string, sinceIso: string): Promise<string>;
 
+  /** Measure the portable archive and identify channel environment references before stopping the source. */
+  inspectPortableState(runtimeRef: string, portable: PortableCopyConfig): Promise<PortableStateInspection>;
   /**
    * Snapshot the runtime's persistent state (the OpenClaw state dir) as a
    * gzipped tarball. The runtime should be stopped first for a consistent
    * snapshot — the orchestrator owns that dance, not the provider.
    */
-  exportState(runtimeRef: string, options?: { omitBotConfig?: boolean }): Promise<Buffer>;
+  exportState(runtimeRef: string, portable?: PortableCopyConfig): Promise<Buffer>;
 
   /**
    * The same snapshot streamed to `file` (created owner-only), for a caller

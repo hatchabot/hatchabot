@@ -123,6 +123,94 @@ describe('a move to another Hatchabot', () => {
     expect((await opOf(w, opId)).result).toEqual({ movedTo: 'Test Peer', remoteAgentId: 'remote-1' });
   });
 
+  it.each([
+    ['foreground', 'exported'], ['foreground', 'answered'],
+    ['background', 'exported'], ['background', 'answered'],
+  ])('a refused settlement write keeps Start blocked in the %s mover at %s', async (mode, step) => {
+    const w = await makeWorld(undefined, 0, { peerFetch });
+    const id = await seedRunningAgent(w);
+    const peer = { id: 'peer1', name: 'Test Peer', url: 'http://peer.example.org', secretRef: 'peer/tok' };
+    w.store.insertPeer({ ...peer, ownerId: w.owner, createdAt: 'now' });
+    await w.secrets.put(peer.secretRef, 'fixture');
+    const restart = vi.spyOn(w.provider, 'start');
+    const record = w.store.updateOperation.bind(w.store);
+    let refused = 0;
+    const failures = mode === 'foreground' ? 1 : 2; // Also reach the background handler.
+    vi.spyOn(w.store, 'updateOperation').mockImplementation((opId, patch) => {
+      if (patch.status === 'held' && refused < failures) {
+        refused++;
+        throw new Error('fixture settlement write refused');
+      }
+      return record(opId, patch);
+    });
+    let landed = false;
+    async function peerFetch(url: string) {
+      if (url.endsWith('/preflight')) return Response.json({ ok: true, ownerId: 'destination-owner' });
+      if (url.endsWith('/restore')) return step === 'answered'
+        ? Response.json({ error: 'The destination refused the archive.' }, { status: 400 }) : new Response(null, { status: 504 });
+      if (url.endsWith('/agents')) return Response.json([]);
+      return Response.json({ state: landed ? 'landed' : 'unknown' });
+    }
+    const deps = { ...w, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, peerFetch, sleep: async () => {}, afterStart: () => {} };
+    const run = (onOperation?: (id: string) => void) => migrateAgent(deps, id, peer, { onOperation });
+    if (mode === 'foreground') await expect(run()).rejects.toThrow('fixture settlement write refused');
+    else {
+      const bg = await runInBackground(deps.operations, run, { readyAt: 'preflight-ok' });
+      expect(bg.started).toBe(true);
+      if (bg.started) await bg.done;
+    }
+    expect(refused).toBe(failures);
+    expect(w.store.activeOperationFor(id)).toMatchObject({ kind: 'migrate', step, status: 'held', recovery: { recommended: 'retry' } });
+    const start = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() });
+    expect(start.statusCode).toBe(409);
+    expect(w.store.getAgent(id)?.state).toBe('STOPPED');
+    landed = true;
+    const op = w.store.activeOperationFor(id)!;
+    const again = await w.f.inject({ method: 'POST', url: `/v1/operations/${op.id}/recover`, headers: as(), payload: { action: 'retry' } });
+    expect(again.statusCode).toBe(200);
+    expect(w.store.getOperation(op.id)?.status).toBe('succeeded');
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'STOPPED', migratedTo: expect.stringContaining(peer.name) });
+    expect(restart).not.toHaveBeenCalled();
+  });
+
+  it('retries a running exported move in the same process after the mover releases the agent', async () => {
+    const w = await makeWorld();
+    const id = await seedRunningAgent(w);
+    const peer = { id: 'peer1', name: 'Test Peer', url: 'http://peer.example.org', secretRef: 'peer/tok' };
+    w.store.insertPeer({ ...peer, ownerId: w.owner, createdAt: 'now' });
+    await w.secrets.put(peer.secretRef, 'fixture');
+    const start = vi.spyOn(w.provider, 'start');
+    const stop = vi.spyOn(w.provider, 'stop');
+    const peerFetch: PeerFetch = async (url) => {
+      if (url.endsWith('/preflight')) return Response.json({ ok: true, ownerId: 'destination-owner' });
+      if (url.endsWith('/restore')) {
+        await retryHeldOperations(ctx);
+        return new Response(null, { status: 504 });
+      }
+      if (url.endsWith('/agents')) return Response.json([]);
+      return Response.json({ state: 'unknown' });
+    };
+    const ctx = { ...w, operations: quietOperations(w.store), providerForHost: () => w.provider,
+      opsDoor: NO_OPS_DOOR, peerFetch, sleep: async () => {}, afterStart: () => {} };
+    const record = w.store.updateOperation.bind(w.store);
+    const writes = vi.spyOn(w.store, 'updateOperation').mockImplementation((opId, patch) => {
+      if (patch.status === 'held') throw new Error('fixture database locked');
+      return record(opId, patch);
+    });
+    await expect(migrateAgent(ctx, id, peer)).rejects.toThrow('fixture database locked');
+    const op = w.store.activeOperationFor(id)!;
+    expect(op).toMatchObject({ status: 'running', step: 'exported' });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() })).statusCode).toBe(409);
+    writes.mockRestore();
+    await retryHeldOperations(ctx);
+    expect(w.store.getOperation(op.id)).toMatchObject({ status: 'held',
+      recovery: { actions: [{ action: 'retry' }, { action: 'arrived' }, { action: 'start-here' }] } });
+    expect(w.store.getOperation(op.id)?.outcome).not.toMatch(/restart/);
+    expect(w.store.getAgent(id)?.state).toBe('STOPPED');
+    expect(start).not.toHaveBeenCalled();
+  });
+
   it("the other server's refusal at the preflight is still a 400, and the agent keeps running", async () => {
     const w = await peerWorld({ ok: false, reasons: ['Its bot is already wired to an agent there.'] });
     const id = await seedRunningAgent(w, { name: 'Test Agent' });
@@ -137,7 +225,7 @@ describe('importing a full copy', () => {
   async function fileOf(agent: Parameters<typeof seedRunningAgent>[1] = {}) {
     const src = await makeWorld();
     await seedRunningAgent(src, { name: 'Test Agent', ...agent });
-    return (await src.f.inject({ method: 'GET', url: '/v1/agents/a1/backup', headers: as() })).rawPayload;
+    return (await src.f.inject({ method: 'GET', url: '/v1/agents/a1/backup?purpose=run-elsewhere', headers: as() })).rawPayload;
   }
 
   it("the other Hatchabot's side of a move (POST /v1/agents/restore) stays synchronous: the agent is in the answer", async () => {
@@ -847,7 +935,7 @@ describe('importing a full copy', () => {
     // Another file under the same move id: another agent, so both make their rows.
     const src = await makeWorld();
     await seedRunningAgent(src, { name: 'Garden', slug: 'garden', accountId: 'gardenbot' });
-    const garden = (await src.f.inject({ method: 'GET', url: '/v1/agents/a1/backup', headers: as() })).rawPayload;
+    const garden = (await src.f.inject({ method: 'GET', url: '/v1/agents/a1/backup?purpose=run-elsewhere', headers: as() })).rawPayload;
     const dst = await makeWorld('owner-b');
     // The first request's copy of its memory waits, its import attached, then fails.
     let reached!: () => void;
@@ -974,7 +1062,7 @@ describe('importing a full copy', () => {
   it("a file's own refusals come before anything is made — a bot token Telegram rejects leaves no record behind", async () => {
     const src = await makeWorld();
     await seedRunningAgent(src, { name: 'Test Agent' });
-    const { data } = await exportAgent({ afterStart: () => {}, opsDoor: NO_OPS_DOOR, store: src.store, secrets: src.secrets, provider: src.provider, channel: src.channel }, 'a1');
+    const { data } = await exportAgent({ afterStart: () => {}, opsDoor: NO_OPS_DOOR, store: src.store, secrets: src.secrets, provider: src.provider, channel: src.channel }, 'a1', { purpose: 'run-elsewhere' });
     const dst = await makeWorld('owner-b');
     const deps = { store: dst.store, operations: quietOperations(dst.store), opsDoor: NO_OPS_DOOR, secrets: dst.secrets, provider: dst.provider, channel: dst.channel, sleep: async () => {} };
     let begun = false;

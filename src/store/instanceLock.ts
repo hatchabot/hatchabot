@@ -130,7 +130,7 @@ const MAX_LINKS = 40;
  * linked folder, `../moved` is beside the folder it leads to, not beside the
  * link (review). readlink and realpath open no descriptor.
  */
-function realPlace(dbPath: string): string {
+export function realPlace(dbPath: string): string {
   let p = dbPath;
   for (let links = 0; links <= MAX_LINKS; links++) {
     try { return realpathSync(p); } catch { /* not made yet, or a link to what is not */ }
@@ -146,6 +146,7 @@ function realPlace(dbPath: string): string {
 export interface InstanceLock {
   /** The lock file, beside the database. */
   readonly path: string;
+  readonly databasePath: string;
   readonly adoption: AdoptionBarrier;
   holds(dbPath: string): boolean;
   retain(dbPath: string): InstanceLock;
@@ -160,11 +161,12 @@ export interface InstanceLock {
  */
 export function holdInstanceLock(dbPath: string, waitMs = 10_000, adoption = new AdoptionBarrier()): InstanceLock {
   // An in-memory database is this process's alone.
-  if (dbPath === ':memory:') return { path: '', adoption, holds: p => p === dbPath, retain(p) {
+  if (dbPath === ':memory:') return { path: '', databasePath: dbPath, adoption, holds: p => p === dbPath, retain(p) {
     if (p !== dbPath) throw new Error('Instance lock is for another database.');
     return this;
   }, release() {} };
-  const path = `${realPlace(dbPath)}.lock`;
+  const databasePath = realPlace(dbPath);
+  const path = `${databasePath}.lock`;
   // A link into a folder not there (moved, or not made yet): said in plain
   // words, not as better-sqlite3's TypeError with a stack at every restart
   // (review of HB-1443). One that is there but that this user may not look
@@ -220,7 +222,7 @@ export function holdInstanceLock(dbPath: string, waitMs = 10_000, adoption = new
     users++;
     let active = true;
     const holds = (db: string) => active && held.open && path === realPlace(db) + '.lock';
-    return { path, adoption, holds, retain(db) {
+    return { path, databasePath, adoption, holds, retain(db) {
       if (!holds(db)) throw new Error('A serving mount needs a live lock on its own database.');
       return lease();
     }, release() {

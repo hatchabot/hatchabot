@@ -15,6 +15,7 @@ classic card look was removed in v2.155.0). Clicking an icon opens the
 agent sheet, whose tabs are rendered by renderV2Pane. All data comes from the /v1
 API through one fetch helper.
 
+- `web/app/release-notes.js` — `openReleaseNotes` opens **What’s new** from the home footer or account menu. `src/api/machine/releaseNotesRoutes.ts` — `registerReleaseNotesRoutes` serves the newest three releases from the installed changelog at `/v1/release-notes`. The browser remembers the version after it displays the notes.
 - `web/app/sheet.js` — `v2LoadFiles`, `v2FilesSortBy`, `v2FilesOrder`, `v2OpenFile`: the Files tab's list, its sorting (folders first; remembered as `hb-files-sort`) and the in-tab viewer with ← Back (text, images, sound, video and PDF — `v2ShownHere`; the rest only downloads). At the public address a PDF, Open in a tab (`web/app/signin.js` — `sfOpen`), and a picture, sound or video whose load failed first ask the file route whether it may be read: `src/api/routes.ts` — `req.query.check` (`check=1`) answers 204 once the second-factor gate has passed and the download's own checks (`fsReadable`: there, a file, not too big) have, without reading the file.
 - `web/app/console.js` — `autoApproveConsole`, `openGateway`, `consoleCoverSay`: opening an agent's console: the panel opens at once with the spinner, which stays until the console's frame has loaded.
 - `web/app/start.js` — `initV2`; `web/app/home.js` — `renderV2`; `web/app/cards.js` — `refresh`; `web/app/core.js` — `api`: start-up, the home grid, the periodic reload and the fetch helper.

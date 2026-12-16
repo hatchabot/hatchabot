@@ -25,6 +25,9 @@ export interface MoveLease {
 }
 
 export const MOVE_RETENTION_MS = 90 * 86_400_000;
+const MAX_OFFERS_PER_ACCOUNT = 16;
+const MAX_RECEIPTS_PER_ACCOUNT = 128;
+const MAX_CANCELLATIONS_PER_ACCOUNT = 128;
 
 // A delivery may still be reading its file, running its import or cleaning up.
 const NO_LIVE_DELIVERY = `AND NOT EXISTS (SELECT 1 FROM move_request_leases WHERE move_id = move_receipts.id AND op_id IS NULL)
@@ -49,9 +52,20 @@ export class MoveReceiptStore {
   /** Only an actual move asks preflight for a new id. First admission consumes
    * the offer in its transaction. Pruning its receipt can never recreate the offer. */
   offerMove(ownerId: string): string {
-    const id = `m1-${randomUUID()}`;
-    this.db.prepare('INSERT INTO move_offers (id, owner_id, issued_at) VALUES (?, ?, ?)').run(id, ownerId, Date.now());
-    return id;
+    return this.db.transaction(() => {
+      const id = `m1-${randomUUID()}`;
+      const now = Date.now();
+      this.db.prepare('INSERT INTO move_offers (id, owner_id, issued_at) VALUES (?, ?, ?)').run(id, ownerId, now);
+      // Keep current, usable offers first. Insertion order also distinguishes
+      // repeat preflights issued in the same millisecond.
+      this.db.prepare(`DELETE FROM move_offers WHERE rowid IN (
+        SELECT offer.rowid FROM move_offers offer WHERE offer.owner_id = ?
+        ORDER BY (offer.issued_at > ? AND offer.issued_at <= ? AND NOT EXISTS (
+          SELECT 1 FROM move_cancellations c WHERE c.owner_id = offer.owner_id AND c.move_id = offer.id
+        )) DESC, offer.rowid DESC LIMIT -1 OFFSET ?
+      )`).run(ownerId, now - MOVE_RETENTION_MS, now, MAX_OFFERS_PER_ACCOUNT);
+      return id;
+    }).immediate();
   }
 
   private openOfferOwner(id: string, now: number): string | undefined {
@@ -87,6 +101,9 @@ export class MoveReceiptStore {
       let receipt = this.getMoveReceipt(r.id);
       const repeat = !!receipt;
       if (!receipt) {
+        // Reserve room before accepting a first delivery, even when its import will be refused.
+        if (this.db.prepare('SELECT 1 FROM move_receipts WHERE owner_id = ? LIMIT 1 OFFSET ?')
+          .get(r.ownerId, MAX_RECEIPTS_PER_ACCOUNT - 1)) return 'closed' as const;
         if (isOfferedMoveId(r.id)) {
           if (this.openOfferOwner(r.id, now) !== r.ownerId) return 'closed' as const;
           this.db.prepare('DELETE FROM move_offers WHERE id = ?').run(r.id);
@@ -187,7 +204,11 @@ export class MoveReceiptStore {
       if (cancelled) return cancelled;
       if (!receipt && cancelMissing) {
         // Only an unused, current offer proves the missing row never landed.
-        if (!this.openOfferOwner(id, now)) return { state: 'unknown' };
+        if (this.openOfferOwner(id, now) !== ownerId) return { state: 'unknown' };
+        // Never evict a current proof to make room. Its source may already have restarted.
+        this.db.prepare('DELETE FROM move_cancellations WHERE owner_id = ? AND closed_at <= ?').run(ownerId, now - MOVE_RETENTION_MS);
+        if (this.db.prepare('SELECT 1 FROM move_cancellations WHERE owner_id = ? LIMIT 1 OFFSET ?')
+          .get(ownerId, MAX_CANCELLATIONS_PER_ACCOUNT - 1)) return { state: 'unknown' };
         this.db.prepare('INSERT INTO move_cancellations (owner_id, move_id, closed_at) VALUES (?, ?, ?)').run(ownerId, id, now);
         return { state: 'failed', closedForMs: MOVE_RETENTION_MS };
       }

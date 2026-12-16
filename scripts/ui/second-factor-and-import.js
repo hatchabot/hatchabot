@@ -390,7 +390,7 @@
         // The agent's download: asked; Cancel stops it with a plain reason.
         window.__confirmAnswer = true;
         window.__answer = { 'GET /v1/agents/a1/backup': [STEP] };
-        await withSecondFactor('backup', () => downloadAgent('a1', 'Test Agent'), cancel);
+        await withSecondFactor('backup', () => downloadWithChoice('a1', 'Test Agent'), cancel);
         ok('cancelled, said: ' + document.getElementById('toastBox').textContent, document.getElementById('toastBox').textContent.includes('The second factor was not given'));
         // A backup whose first response arrives after disposal cannot ask, retry or download.
         const backup = '/v1/agents/a1/backup', sent = heldReply(), reply = heldReply();
@@ -404,7 +404,7 @@
           });
           askSecondFactor = async () => { prompts++; };
           HTMLAnchorElement.prototype.click = () => { downloads++; };
-          const pending = downloadAgent('a1', 'Test Agent');
+          const pending = downloadWithChoice('a1', 'Test Agent');
           await sent.promise;
           openV2Agent('a2', 'advanced');
           reply.resolve(new Response(JSON.stringify(STEP.body), { status: 401 }));
@@ -428,7 +428,7 @@
             });
             let clicks = 0;
             HTMLAnchorElement.prototype.click = () => { clicks++; };
-            const saving = downloadAgent('a1', agent.name);
+            const saving = downloadWithChoice('a1', agent.name);
             await reading.promise;
             agent.state = 'STOPPED'; v2RefreshSheet();
             if (leave) openV2Agent('a2', 'advanced');

@@ -5,7 +5,7 @@
 /* offers: $, actionFor, ago, api, askChoice, askConfirm, askText, availableModels, availableSource,
    CLASSIC_WAS_ON, clock, copyText, DEMO, DEV, fmtBytes, hosts, html, imageTagOf, isPhone, latest, onAction,
    openingRequest, pageRequest, pendingQuestions, renewDialogOpening, setRequestOwner, poll, profiles, raw, readFleetMeta, readHosts, readProfiles, registerActions,
-   registerPageHooks, requireRequestSession, runPageHooks, serverAheadMs, setTextAsParsed, sleep, staleModels, toast, untrustedTexts,
+   registerPageHooks, requireRequestSession, runPageHooks, serverAheadMs, setTextAsParsed, sleep, staleModels, toast, trackQuestion, untrustedTexts,
    V2_BACK_SVG, verifyListIdentity, withBusy */
 
 // The running version, which the server writes into the page as a meta tag
@@ -25,7 +25,7 @@ const $ = (id) => document.getElementById(id);
  * at its phase, and each read keeps its own completion and stale-answer handling. */
 const pageEvents = {
   beforeWrite: new Map(), apiFailure: new Map(), sessionEnded: new Map(), accountChanged: new Map(), accountLeaving: new Map(),
-  accountDialogsClosing: new Map(), accountFormsCleared: new Map(), refreshStarted: new Map(),
+  accountIdentified: new Map(), accountDialogsClosing: new Map(), accountFormsCleared: new Map(), refreshStarted: new Map(),
   poolChanged: new Map(), fleetReadStarting: new Map(), fleetReceived: new Map(), fleetMetaRefresh: new Map(), fleetDrawing: new Map(), sheetDrawn: new Map(),
 };
 function registerPageHooks(feature, handlers) {
@@ -327,6 +327,7 @@ function openingRequest(opening, secret, outputTurn) {
     request.signal = signalFor(id);
     onRebind?.();
   });
+  request.openingSignal = openingSignal;
   request.signal = signalFor(displayedOwner);
   if (previousSecret) {
     const owner = previousSecret.ownerId;
@@ -404,7 +405,7 @@ const api = async (path, opts = {}) => {
   if (!res.ok) {
     for (const handler of pageEvents.apiFailure.values()) {
       const handled = handler({
-        path, status: res.status, data, session, retrySignal, checkCancelled,
+        path, status: res.status, data, session, signal: opts.signal, retrySignal, checkCancelled,
         retry: noRetry ? undefined : () => api(path, { ...opts, requestSession: session, noRetry: true }),
       });
       if (handled) return handled;
@@ -614,7 +615,7 @@ function askChoice(title, text, choices, signal) {
   if (signal?.aborted) return Promise.resolve(null);
   choicePick(null); // a question still open is answered "no"
   $('choiceTitle').textContent = title; $('choiceText').textContent = text;
-  $('choiceBtns').innerHTML = html`<button ${onAction('click', 'choicePick', [null])}>Cancel</button>${choices.map(([k, label], i) => html`<button${i === choices.length - 1 ? html` class="primary"` : ''} ${onAction('click', 'choicePick', [`${k ?? ''}`])}>${label}</button>`)}`;
+  $('choiceBtns').innerHTML = html`<button ${onAction('click', 'choicePick', [null])}>Cancel</button>${choices.map(([k, label, autofocus], i) => html`<button${autofocus ? html` autofocus` : ''}${i === choices.length - 1 ? html` class="primary"` : ''} ${onAction('click', 'choicePick', [`${k ?? ''}`])}>${label}</button>`)}`;
   return trackQuestion(signal, new Promise((resolve) => {
     const cancel = () => choicePick(null);
     signal?.addEventListener('abort', cancel, { once: true });

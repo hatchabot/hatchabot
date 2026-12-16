@@ -41,7 +41,7 @@ function bindAccountWrite(path, session) {
     session.bind(ownerId, () => !!ownerId && (pagePersonAway || !pagePerson || pagePerson === ownerId));
   }
 }
-function signInFailure({ path, status, data, session, retrySignal, checkCancelled, retry }) {
+function signInFailure({ path, status, data, session, signal, retrySignal, checkCancelled, retry }) {
   // At the public address: signed in, and the second factor is wanted (at
   // sign-in, or again before a sensitive action). Ask for it, then make the
   // same request once more. The second-factor calls themselves never loop.
@@ -76,38 +76,68 @@ function signInFailure({ path, status, data, session, retrySignal, checkCancelle
   }
 
   async function confirmAndRetry() {
-    retrySignal?.throwIfAborted();
-    requireRequestSession(session);
-    await askSecondFactor(data.secondFactor, session.ownerId);
-    requireRequestSession(session);
-    retrySignal?.throwIfAborted();
-    checkCancelled();
+    try {
+      retrySignal?.throwIfAborted();
+      requireRequestSession(session);
+      await askSecondFactor(data.secondFactor, session, signal, retrySignal);
+      requireRequestSession(session);
+      retrySignal?.throwIfAborted();
+      checkCancelled();
+    } catch (e) {
+      // The server refused the original operation. Until its retry is dispatched
+      // this is a definite refusal, including when the opening cancels verification.
+      if (retrySignal?.aborted) throw Object.assign(new Error('The second factor was not given.'), { status, data });
+      throw e;
+    }
     return pageHold(retry); // keep the page until a request that may return one-time codes answers
   }
 }
 
-function askSecondFactor(kind, ownerId = pagePersonAway ? '' : (pagePerson || '')) {
+function askSecondFactor(kind, session, fetchSignal, retrySignal) {
+  const ownerId = session?.ownerId ?? (pagePersonAway ? '' : (pagePerson || ''));
+  const questionSignal = session?.openingSignal ?? retrySignal ?? fetchSignal;
+  const lifetimeSignals = [session?.signal, fetchSignal, retrySignal].filter(Boolean);
+  const signal = lifetimeSignals.length ? AbortSignal.any(lifetimeSignals) : null;
+  if (signal?.aborted) throw signal.reason;
+  function join(prompt) {
+    return trackQuestion(questionSignal, new Promise((resolve, reject) => {
+      function finish(error) {
+        prompt.waiters.delete(finish);
+        signal?.removeEventListener('abort', leave);
+        if (error !== undefined) reject(error); else resolve();
+      }
+      function leave() {
+        finish(signal.reason ?? new DOMException('The opening was closed.', 'AbortError'));
+        if (!prompt.waiters.size && sfPending === prompt) sfDrop();
+      }
+      prompt.waiters.add(finish);
+      signal?.addEventListener('abort', leave, { once: true });
+    }));
+  }
   // Still waiting for an answer: the same prompt, shown again if something took it off the screen.
   if (sfPending) {
     if (ownerId && sfPending.for && ownerId !== sfPending.for) throw Object.assign(new Error('The second factor was not given.'), { status: 401 });
     if (ownerId) sfPending.for = ownerId;
+    const answer = join(sfPending);
     if (!$('sfDlg').open) $('sfDlg').showModal();
-    return sfPending.promise;
+    return answer;
   }
-  let resolve, reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
   const lifetime = new AbortController();
   const opening = { lifetime, get active() { return sfPending === prompt; } };
-  const prompt = Object.assign(openingRequest(opening), { promise, resolve, reject, kind, for: ownerId });
+  const prompt = Object.assign(openingRequest(opening), { waiters: new Set(), settle, kind, for: ownerId });
   if (ownerId) prompt.bind(ownerId, () => pagePersonAway || !pagePerson || pagePerson === ownerId);
   sfPending = prompt;
+  const answer = join(prompt);
   $('sfCodeBtn').disabled = $('sfPasskeyBtn').disabled = false;
   $('sfCodeLabel').textContent = 'Code';
-  const settled = () => {
+  function settle(error) {
+    if (sfPending === prompt) {
+      $('sfCode').value = '';
+      sfPending = null;
+    }
     lifetime.abort();
-    if (sfPending === prompt) sfPending = null;
-  };
-  promise.then(settled, settled);
+    for (const finish of prompt.waiters) finish(error);
+  }
   $('sfDlgTitle').textContent = kind === 'step-up' ? 'Confirm it is you' : 'One more step';
   $('sfDlgLede').textContent = kind === 'step-up'
     ? 'This changes something sensitive, and you are at the public address: give your second factor again.'
@@ -118,22 +148,21 @@ function askSecondFactor(kind, ownerId = pagePersonAway ? '' : (pagePerson || ''
   if (!$('sfDlg').open) $('sfDlg').showModal();
   $('sfCode').focus();
   // Which factors this person has decides what is offered.
-  api('/v1/second-factor', { noRetry: true, requestSession: prompt }).then((st) => {
+  api('/v1/second-factor', { noRetry: true, signal: prompt.signal, requestSession: prompt }).then((st) => {
     if (!prompt.ok()) return;
     const kinds = st.methods || [];
     $('sfPasskeyRow').hidden = !(kinds.includes('passkey') && st.passkeyHere && window.PublicKeyCredential);
     const codes = [kinds.includes('totp') && 'Code from your authenticator app', kinds.includes('backup') && 'a backup code'].filter(Boolean);
     $('sfCodeLabel').textContent = codes.length ? codes.join(', or ') : 'Backup code';
   }).catch(() => {});
-  return promise;
+  return answer;
 }
 /** The prompt answered "not given" without signing anyone out: its session is over, or the page is someone else's now. */
 function sfDrop() {
   const was = sfPending;
   if (!was) return;
-  sfPending = null;
   if ($('sfDlg').open) $('sfDlg').close();
-  was.reject(Object.assign(new Error('The second factor was not given.'), { status: 401 }));
+  was.settle(Object.assign(new Error('The second factor was not given.'), { status: 401 }));
 }
 async function sfDone(was = sfPending) {
   if (!was?.ok()) return;
@@ -143,7 +172,7 @@ async function sfDone(was = sfPending) {
   if (was.for) {
     let who = '';
     await withBusy($('sfCodeBtn'), async () => {
-      try { who = (await api('/v1/account', { noRetry: true, requestSession: was }))?.ownerId || ''; } catch { /* not known: not sent */ }
+      try { who = (await api('/v1/account', { noRetry: true, signal: was.signal, requestSession: was }))?.ownerId || ''; } catch { /* not known: not sent */ }
     }, { current: was.ok });
     if (!was.ok()) return; // answered meanwhile (the session ended)
     if (who !== was.for) {
@@ -154,7 +183,7 @@ async function sfDone(was = sfPending) {
     }
   }
   if ($('sfDlg').open) $('sfDlg').close();
-  was.resolve();
+  was.settle();
   // Signed in through a prompt that no sign-in form raised (another tab signed in, and this page's poll was asked):
   // the sign-in finishes here, so who it is is read and the page is cleared for them, as a sign-in form does.
   if (was.kind === 'required' && pagePersonAway && !pageSignIns) void pageSigningIn(() => pageSignedIn());
@@ -183,7 +212,7 @@ async function sfFetch(url, init, session = pageRequest()) {
   init?.signal?.throwIfAborted();
   if (data.secondFactor !== 'required' && data.secondFactor !== 'step-up') return res;
   requireRequestSession(session);
-  await askSecondFactor(data.secondFactor, session.ownerId);
+  await askSecondFactor(data.secondFactor, session, init?.signal);
   requireRequestSession(session);
   init?.signal?.throwIfAborted();
   return pageHold(() => fetch(url, init));
@@ -216,8 +245,7 @@ function sfOpen(ev, el, probe) {
 }
 async function sfCancel() {
   const session = pageRequest(), kind = sfPending?.kind;
-  if ($('sfDlg').open) $('sfDlg').close();
-  sfPending?.reject(Object.assign(new Error('The second factor was not given.'), { status: 401 })); // refused, as a 401 is: the request never went on
+  sfDrop();
   pageReloadWhenQuiet();
   // At sign-in there is nothing to use without it: back to the sign-in screen, signed out.
   if (kind === 'required') {
@@ -231,7 +259,7 @@ async function sfSubmitCode() {
   if (!code || !prompt?.ok()) return;
   $('sfErr').textContent = '';
   await withBusy($('sfCodeBtn'), async () => {
-    try { await api('/v1/second-factor/verify', { method: 'POST', body: { code }, requestSession: prompt }); await sfDone(prompt); }
+    try { await api('/v1/second-factor/verify', { method: 'POST', body: { code }, signal: prompt.signal, requestSession: prompt }); await sfDone(prompt); }
     catch (e) { if (prompt.ok()) { $('sfErr').textContent = e.message; $('sfCode').select(); } }
   }, { current: prompt.ok });
 }
@@ -241,14 +269,14 @@ async function sfUsePasskey() {
   $('sfErr').textContent = '';
   await withBusy($('sfPasskeyBtn'), async () => {
     try {
-      const o = await api('/v1/second-factor/challenge', { method: 'POST', body: {}, requestSession: prompt });
+      const o = await api('/v1/second-factor/challenge', { method: 'POST', body: {}, signal: prompt.signal, requestSession: prompt });
       if (!prompt.ok()) return;
       const cred = await navigator.credentials.get({ signal: prompt.signal, publicKey: {
         challenge: b64uToBuf(o.challenge), rpId: o.rpId, timeout: o.timeout, userVerification: o.userVerification,
         allowCredentials: o.allowCredentials.map((c) => ({ type: 'public-key', id: b64uToBuf(c.id) })),
       } });
       if (!prompt.ok()) return;
-      await api('/v1/second-factor/verify', { method: 'POST', requestSession: prompt, body: { passkey: {
+      await api('/v1/second-factor/verify', { method: 'POST', signal: prompt.signal, requestSession: prompt, body: { passkey: {
         id: bufToB64u(cred.rawId), clientDataJSON: bufToB64u(cred.response.clientDataJSON),
         authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature),
       } } });
@@ -453,7 +481,7 @@ async function loadReach(preflight, offSucceeded = false) {
     return;
   }
   // A plain Off status can also mean the failed Off could never write its note.
-  if (!r.on && !r.recovered?.warning && (offSucceeded || r.recovered?.rolledBack)) reachOffWarning = '';
+  if (!r.on && !r.recovered?.warning && (offSucceeded || r.recovered?.rolledBack || r.heldOffReason)) reachOffWarning = '';
   box.hidden = false;
   reachRender(r);
 }
@@ -463,11 +491,11 @@ function reachRender(r) {
   const warning = r.recovered?.warning || reachOffWarning;
   $('reachErr').textContent = warning || (left ? `Tailscale's Funnel entry could not be removed (${left}). Hatchabot is not serving it.${r.recovered.command ? ` Run: ${r.recovered.command}` : ''}` : '');
   $('reachStatus').innerHTML = warning
-    ? html`<b>Public cleanup is incomplete.</b> ${r.listening === false ? 'The public listener is closed.' : ''}`
+    ? html`<b>Public cleanup is incomplete.</b> ${r.listening === false ? 'The public listener is closed.' : ''} ${r.heldOffReason || ''}`
     : r.on
     ? (r.serving ? html`<b>On.</b> This Hatchabot's sign-in page is reachable from the internet.`
         : r.listening === false ? html`<b>The public listener is closed.</b>` : html`<b style="color:var(--bad)">On, but refused.</b> A safeguard below is off, so the public address answers nothing until it is fixed.`)
-    : '<b>Off.</b> Reachable only on your network and your tailnet.';
+    : r.heldOffReason ? html`<b>Off.</b> ${r.heldOffReason}` : '<b>Off.</b> Reachable only on your network and your tailnet.';
   const addr = $('reachAddress');
   addr.hidden = !(r.on && r.url);
   addr.innerHTML = r.on && r.url ? html`<img src="/v1/public-access/qr.svg?${Date.now()}" alt="QR code for the public address" width="104" height="104" style="background:#fff;border-radius:8px;padding:4px">
@@ -1314,7 +1342,7 @@ function pagePersonIs(ownerId, readingFleet = false) {
   if (!ownerId) return;
   const another = pagePerson ? pagePerson !== ownerId : pagePersonAway;
   const changed = !!pagePerson && pagePerson !== ownerId; // this page showed someone else (not: it never knew who)
-  const first = !pagePerson;
+  const first = !pagePerson, arriving = first || another || pagePersonAway;
   if (first) latest('firstPageIdentity');
   if (another || pagePersonAway) latest('pageSession');
   pagePerson = ownerId; pagePersonAway = false; pageSignedOut = false; // a read that works: signed in (here, or in another tab)
@@ -1335,6 +1363,7 @@ function pagePersonIs(ownerId, readingFleet = false) {
     runPageHooks('accountChanged', changed && !readingFleet);
   }
   pageSecretsBack(ownerId);
+  if (arriving) runPageHooks('accountIdentified');
   if (changed) { pageReloadWanted = true; pageReloadWhenQuiet(); }
 }
 /**

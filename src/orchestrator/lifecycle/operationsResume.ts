@@ -1,3 +1,4 @@
+import { boundedOperationOutcome } from '../../domain/consoleIdentityShape.js';
 import { PendingClassDetachError } from '../coordination/classDetach.js';
 import type { AppShutdown } from '../../util/appShutdown.js';
 import type { ChannelProvisioner } from '../../channels/channel.js';
@@ -13,8 +14,10 @@ import { AgentBusyError, whileBusy, type Reservation } from '../coordination/bus
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { recoverMigrate, resumeMigrate, type MigrateDeps } from '../transfer/migrate.js';
 import { recoverMoveHost, resumeMoveHost } from '../transfer/moveHost.js';
-import { atPointForTests, BACKGROUND_KINDS, currentBootId, FILES_REPLACED_BY, handleFor, isFinished, markInterrupted, noteFilesReplacing, rethrowIfCrash, settleOwedStart, startOwedIn, type OpKind, type Operation, type OperationRecorder, type StartAfter } from '../coordination/operations.js';
-import { finishInterruptedRebuild, unidentifiedRebuild } from '../provisioning/rebuild.js';
+import { atPointForTests, BACKGROUND_KINDS, currentBootId, FILES_REPLACED_BY, handleFor, isFinished, markInterrupted, noteFilesReplacing, rethrowIfCrash, settleOwedStart, startOwedIn, stepReached, type OpKind, type Operation, type OperationRecorder, type StartAfter } from '../coordination/operations.js';
+import { recoverOwedHookAttempts } from '../provisioning/readiness.js';
+import { owesGatewayRenewal, settleGatewayReplacement } from '../provisioning/adoptedGateway.js';
+import { deferBudgetRebuild, finishInterruptedRebuild, unidentifiedRebuild } from '../provisioning/rebuild.js';
 import { reapplyCurrentSettings } from '../provisioning/runtimeSpec.js';
 import { runProvisionSteps } from '../provisioning/setup.js';
 import type { JudgedImage, ProvisionDeps } from '../provisioning/provisionDeps.js';
@@ -209,13 +212,13 @@ async function startAsStartDoes(ctx: ResumeContext, opId: string, agentId: strin
   if (!stillOwed()) return undefined;
   // Judged again by the start itself, once its checks are done and under its lock (HB-1252).
   const r: { ok: boolean; rebuilding?: boolean; error?: string; notOwed?: true; leftOwed?: true } = ctx.startStopped
-    ? await ctx.startStopped(agentId, { ownerAsked, stillOwed }).catch((err: unknown) => { rethrowIfCrash(err); return { ok: false, error: String((err as Error)?.message ?? err).slice(0, 200) }; })
+    ? await ctx.startStopped(agentId, { ownerAsked, stillOwed }).catch((err: unknown) => { rethrowIfCrash(err); return { ok: false, error: boundedOperationOutcome(String((err as Error)?.message ?? err), 200) }; })
     : { ok: false, error: 'nothing here can start it' };
   // Taken over while it was being checked: whoever took it over wrote its words.
   // Or the process stopped while it waited for another holder: still owed, for the next boot.
   if (r.notOwed || r.leftOwed) return undefined;
   if (r.ok) { settleOwedStart(ctx.store, opId, r.rebuilding ? REBUILT_WORDS : STARTED_WORDS); return undefined; }
-  const why = String(r.error ?? 'no reason given').slice(0, 300);
+  const why = boundedOperationOutcome(String(r.error ?? 'no reason given'), 300);
   ctx.logFor?.(agentId)('op.start_failed', { error: why });
   settleOwedStart(ctx.store, opId, notStartedWords(why));
   return then ? then.startAfter.notStarted(why) : why;
@@ -337,7 +340,7 @@ const operationRules = {
 
 type OwnerStarts = { settleOwnerStarts(): Promise<string[]> };
 type HoldRule =
-  | { resume: string | typeof startCutOffDownloads | ((deps: OwnerStarts) => Promise<string[]>) }
+  | { resume: string | typeof startCutOffDownloads | typeof recoverOwedHookAttempts | ((deps: OwnerStarts) => Promise<string[]>) }
   | { beforeOperations: string; error: string }
   | { leave: string };
 
@@ -366,6 +369,7 @@ export const RECOVERY_AT_START = {
     'judged-image': { leave: 'The next rebuild checks its image against the current model.' },
     'model-waits-image': { leave: 'The model must wait for the rebuild that installs a compatible image.' },
     'setup-purged': { leave: 'The initial reconcile (sweepDockerHolds) clears this mark when the volume exists again and the agent is free. With its volume still absent, setup may create it again.' },
+    'owed-hook-attempt': { resume: recoverOwedHookAttempts },
     'capability-alerts': { leave: 'Keep confirmed missing features until the next successful capability check.' },
   } as const satisfies Record<AgentHoldKind, HoldRule>,
 } as const;
@@ -439,6 +443,10 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
     return (held?.held || !agentWorkRefusal(agent.id)) && ctx.store.getOperation(op.id)?.status === op.status
       && current?.state === busyState && current.hostId === agent.hostId && current.runtimeRef === agent.runtimeRef;
   };
+  if (op.kind === 'rebuild' && owesGatewayRenewal(agent)) {
+    await whileBusy(agent.id, 'rebuild', () => settleGatewayReplacement(ctx.store, provider, agent, true), { reuse: held });
+    if (!stillRecovering()) return;
+  }
   let status: RuntimeStatus | undefined;
   try { status = agent.runtimeRef ? await provider.status(agent.runtimeRef, op.kind === 'rebuild') : undefined; } catch (err) {
     rethrowIfCrash(err);
@@ -532,16 +540,17 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
   // budget (HB-1763 review 1).
   if (budgetResume && status?.phase === 'stopped' && ctx.store.transact(() => {
     if (!pausedNow() || ctx.store.getAgent(agent.id)?.state !== 'REBUILDING') return false;
-    const before = Date.parse(ctx.store.getAgent(agent.id)?.rebuildOnStart ?? '') || 0;
-    ctx.store.setRebuildOnStart(agent.id, new Date(Math.max(Date.now(), before + 1)).toISOString());
-    ctx.store.setAgentState(agent.id, 'STOPPED');
-    h.done('Interrupted by a restart; its budget pause is in force again, so it stays stopped, and it is rebuilt at its next start.');
+    h.done(deferBudgetRebuild(ctx, agent.id, h, true).outcome);
     return true;
-  }, 'immediate')) {
-    base('budget.resume_called_off', { agentId: agent.id, stopped: true, rebuilt: true, afterRestart: true });
-    return;
-  }
-  if (applyReconcileRule(ctx.store, agent, status, log) === 'unknown') return; // still interrupted: the next pass asks again
+  }, 'immediate')) return;
+  const result = ctx.store.transact(() => {
+    const rule = applyReconcileRule(ctx.store, agent, status, log);
+    if (op.kind === 'rebuild' && owesGatewayRenewal(agent) && ctx.store.getAgent(agent.id)?.state === 'FAILED') {
+      ctx.store.setRebuildOnStart(agent.id, new Date().toISOString());
+    }
+    return rule;
+  }, 'immediate');
+  if (result === 'unknown') return; // still interrupted: the next pass asks again
   const after = ctx.store.getAgent(agent.id)!;
   if (after.state === 'RUNNING') h.done(`Interrupted by a restart; it was running again, so it is marked running.`);
   else if (after.state === 'FAILED') h.fail(after.stateReason ?? `The ${what} was interrupted by a restart — tap Retry.`);
@@ -585,7 +594,7 @@ async function resumeOne(ctx: ResumeContext, op: Operation, askAttempts?: number
     // SQLite may still refuse the image service's claim. Keep the old row
     // eligible for the retry timer as soon as storage is writable.
     if (op.kind === 'base-build') return;
-    const outcome = `Putting it right after a restart failed: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`;
+    const outcome = `Putting it right after a restart failed: ${boundedOperationOutcome(String(err instanceof Error ? err.message : err), 200)}`;
     if (['interrupted', 'running', 'held'].includes(was.status)) {
       if (op.kind === 'rebuild' && (was.step === 'hook-attempted' || was.step === 'hook-pending')) ctx.store.updateOperation(op.id, { status: 'interrupted' });
       else h.hold(outcome, { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
@@ -594,7 +603,7 @@ async function resumeOne(ctx: ResumeContext, op: Operation, askAttempts?: number
     // start and every ten minutes (HB-1714): its failure is logged when its
     // words change, not at every pass (HB-1714 review 1 #5).
     const sameAgain = op.status === 'held' && op.kind === 'import' && typeof op.params.shareId === 'string' && was.outcome === outcome;
-    if (!sameAgain) ctx.logFor?.(op.agentId)('op.resume_failed', { op: op.id, error: String(err).slice(0, 300) });
+    if (!sameAgain) ctx.logFor?.(op.agentId)('op.resume_failed', { op: op.id, error: boundedOperationOutcome(String(err), 300) });
   }
 }
 
@@ -652,6 +661,7 @@ function queuedBeforeBoot(ctx: ResumeContext): Operation[] {
 /** resumeOperations, with each agent's own part of it to wait for. */
 export function startResumeOperations(ctx: ResumeContext): ResumingOperations {
   ctx.store.moveReceipts.endInterruptedMoveLeases(currentBootId());
+  RECOVERY_AT_START.holds['owed-hook-attempt'].resume(ctx.store, ctx.operations.journal);
   markInterrupted(ctx.operations);
   // Rebuilds still waiting their turn when the last process ended: queued again.
   const queued = queuedBeforeBoot(ctx);
@@ -723,6 +733,7 @@ export async function recoverOperation(ctx: ResumeContext, opId: string, action:
  * "retry the question every 10 minutes"). Start stays refused meanwhile.
  */
 export async function retryHeldOperations(ctx: ResumeContext): Promise<void> {
+  RECOVERY_AT_START.holds['owed-hook-attempt'].resume(ctx.store, ctx.operations.journal);
   for (const op of queuedBeforeBoot(ctx)) await resumeOne(ctx, op);
   for (const op of ctx.store.operationsWithStatus(['running'])) {
     if (op.kind === 'base-build' && op.step === 'checking-tags') await resumeOne(ctx, op);
@@ -734,9 +745,13 @@ export async function retryHeldOperations(ctx: ResumeContext): Promise<void> {
   for (const op of ctx.store.rebuildsOwingContext()) await resumeOne(ctx, op);
   // A share import out of its recipient's sight, whose last try failed (HB-1714).
   for (const op of heldShareImportsOutOfSight(ctx)) await resumeOne(ctx, op);
-  for (const op of ctx.store.operationsWithStatus(['held'])) {
-    if (op.kind !== 'migrate' || !op.recovery?.actions.some((a) => a.action === 'retry')) continue;
-    await resumeOne(ctx, { ...op }, 1);
+  // A settlement write can fail all the way out of the mover. resumeOne takes
+  // the agent reservation, so a worker still delivering its archive wins.
+  for (const op of ctx.store.operationsWithStatus(['running', 'held'])) {
+    if (op.kind !== 'migrate') continue;
+    const retry = op.status === 'running' ? stepReached(op.kind, op.step, 'exported')
+      : op.recovery?.actions.some(a => a.action === 'retry');
+    if (retry) await resumeOne(ctx, op, 1);
   }
   ctx.store.moveReceipts.maintainMoveReceipts();
 }

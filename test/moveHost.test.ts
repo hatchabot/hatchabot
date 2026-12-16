@@ -16,6 +16,8 @@ import { box } from './helpers/routesBox.js';
 import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { rmSync } from 'node:fs';
 import { dirs, worlds, world } from './helpers/trackedWorlds.js';
+import { onShell } from './helpers/modelCommands.js';
+import { runOwedRebuildHook } from '../src/orchestrator/provisioning/readiness.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 
@@ -529,6 +531,39 @@ describe('moving between machines on this Hatchabot (audit #081, #085, #086, #08
     expect((await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/start`, headers: as() })).statusCode).toBe(200);
     await vi.waitFor(() => expect(hasHookRun(target)).toBe(true));
     await vi.waitFor(() => expect(w.store.getAgent(id)?.rebuildHookDue).toBeUndefined());
+  });
+
+  it.each(['handoff', 'restart'])('a running move consumes an earlier obligation when the destination hook loses its reply (%s)', async cut => {
+    const { w, target, deps } = await crossDaemonWorld();
+    try {
+      const id = await seedRunningAgent(w);
+      const ref = w.store.getAgent(id)!.runtimeRef!;
+      w.store.setRebuildHookDue(id, 'first move');
+      const effects: string[] = [];
+      const shell = target.execShell.bind(target);
+      onShell(target, async (...args) => {
+        if (!args[1].includes('300 bash')) return shell(...args);
+        effects.push(args[0]);
+        return { code: 255, stdout: '', stderr: 'fixture connection lost' };
+      });
+      let handed: Promise<void> | undefined;
+      const moveDeps = { ...deps, afterStart: () => {
+        handed = runOwedRebuildHook({ ...deps, provider: target }, id, ref, () => {}, 'h2');
+      } };
+      if (cut === 'restart') {
+        setStepHookForTests((_op, step) => { if (step === 'settled') throw new SimulatedCrash(); });
+        await expect(moveAgentToHost(moveDeps, id, 'h2')).rejects.toBeInstanceOf(SimulatedCrash);
+        setStepHookForTests(undefined);
+        newBootForTests();
+        const op = w.store.listOperations([id])[0]!;
+        await resumeMoveHost({ ...moveDeps, providerForHost: (host: string) => host === 'h2' ? target : w.provider }, op.id);
+        expect(w.store.getOperation(op.id)?.status).toBe('succeeded');
+      } else await moveAgentToHost(moveDeps, id, 'h2');
+      expect(handed).toBeDefined();
+      await handed;
+      expect(effects).toEqual([target.runtimes.get(ref)!.instanceRef]);
+      expect(w.store.listEvents([id]).filter(e => e.event === 'rebuild_hook.interrupted')).toHaveLength(1);
+    } finally { await w.f.close(); }
   });
 
   it('a running agent moved runs its hook on the way, and owes nothing', async () => {

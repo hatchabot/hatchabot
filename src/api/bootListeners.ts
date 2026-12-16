@@ -50,9 +50,12 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
       const { routes, shutdown, app, notifyOwners } = deps;
       if (shutdown.stopping) return;
       let warning: string | undefined;
+      let blockPrivate = false;
       try {
-        const rec = await routes.recoverPublicAccess('startup', pending => { if (!pending) releaseRequests(true); });
+        const bindings = { main: deps.ports.main, proxy: proxyPort(deps.env) };
+        const rec = await routes.recoverPublicAccess('startup', pending => { if (!pending) releaseRequests(true); }, bindings);
         warning = rec?.warning;
+        blockPrivate = !!rec?.blockPrivate;
       } catch (err) {
         warning = `Recover public switch (${switchErrorCode(err)}). Run hatchabot reach off.`;
       }
@@ -62,6 +65,7 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
         try {
           notifyOwners(warning);
         } catch (err) { app.log.error({ code: switchErrorCode(err) }, 'public.recovery_notice_failed'); }
+        if (blockPrivate) throw new Error(warning);
       }
     }
 
@@ -113,7 +117,7 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
     return [
       { name: 'saved-public-listener', needs: ['tailnet-proxy'], run: openSavedPublicListener },
       { name: 'tailnet-proxy', needs: ['public-switch'], run: openTailnetProxy },
-      { name: 'public-switch', needs: ['private-port'], run: () => recoverPublicSwitch().finally(() => releaseRequests()) },
+      { name: 'public-switch', needs: ['private-port'], run: () => recoverPublicSwitch().then(() => releaseRequests()) },
       { name: 'private-port', needs: [], run: bindPrivatePort },
     ];
   }
@@ -128,7 +132,12 @@ export function listenerPhase(plan: StartPlan, inputs: () => BootListeners): Sta
       }
     });
     releaseRequests = holdForPublicRecovery(app.server);
-    publicSwitchReady = runStartPhases(listeners, undefined).finally(() => releaseRequests());
+    // Failed held-Off verification keeps every accepted connection gated until shutdown closes the app.
+    app.addHook('onClose', async () => {
+      if (app.server.listening) app.server.once('close', () => releaseRequests());
+      else releaseRequests();
+    });
+    publicSwitchReady = runStartPhases(listeners, undefined);
     await publicSwitchReady;
   }
   return { name: 'listeners', needs: ['reconcile-timer', 'maintenance', 'class-detaches-decided'], run: openListeners };

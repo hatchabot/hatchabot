@@ -40,11 +40,36 @@ export function redactConsoleIdentities(text: string, values: readonly string[] 
 
 /** Older event excerpts were clipped before masking. The last identity can
  * end in the middle of its local part or domain, so a full match would miss it. */
+function maskClippedEnd(text: string): string {
+  return text.replace(/(?:owner|guest)-[0-9a-f]{0,24}(?:@([a-z.]*))?$/i, (token, domain?: string) =>
+    domain === undefined || CONSOLE_IDENTITY_DOMAIN.startsWith(domain.toLowerCase()) ? '<redacted>' : token);
+}
+
 export function redactTruncatedEventDetail(detail: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
   if (detail?.truncated !== true || typeof detail.detail !== 'string') return detail;
-  const excerpt = detail.detail.replace(/(?:owner|guest)-[0-9a-f]{0,24}(?:@([a-z.]*))?$/i, (token, domain?: string) =>
-    domain === undefined || CONSOLE_IDENTITY_DOMAIN.startsWith(domain.toLowerCase()) ? '<redacted>' : token);
-  return { ...detail, detail: excerpt };
+  return { ...detail, detail: maskClippedEnd(detail.detail) };
+}
+
+/** Recover a fragment only at the stored outcome limit or the end of a
+ * historically bounded, parenthesized move diagnostic. Check original offsets
+ * before replacing complete addresses, which may shorten the string. */
+export function redactOperationOutcome(text: string, masked: boolean): string {
+  if (masked) return redactConsoleIdentities(text);
+  if (text.length === 600) text = maskClippedEnd(text);
+  if (text.endsWith(')')) {
+    for (const length of [200, 300]) {
+      const start = text.length - length - 1;
+      if (start >= 2 && text.slice(start - 2, start) === ' (') {
+        text = text.slice(0, start) + maskClippedEnd(text.slice(start, -1)) + ')';
+        break;
+      }
+    }
+  }
+  return redactConsoleIdentities(text);
+}
+
+export function boundedOperationOutcome(text: string, limit = 600): string {
+  return redactConsoleIdentities(text).slice(0, limit);
 }
 
 /** JSON permits a gateway to escape any character in an email. Only rewrite

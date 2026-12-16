@@ -1,3 +1,6 @@
+import { gatewayConfigOnVolume, GATEWAY_PATH_INSPECT } from './gatewayConfigPath.js';
+import { authenticatedHealthShell, GATEWAY_AUTH_REFUSED } from './gatewayHealth.js';
+import type { GatewayHealthCredential } from './provider.js';
 import { readSetting, serviceEnvironment } from '../config/liveSettings.js';
 import { currentShutdown } from '../util/appShutdown.js';
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -22,6 +25,8 @@ import type {
   LoopbackPeers,
   OneShots,
   OpsJails,
+  PortableCopyConfig,
+  PortableStateInspection,
   ProvisionSpec,
   RunnerMachine,
   RuntimeInfo,
@@ -147,6 +152,7 @@ const NO_SUCH_NETWORK = /network \S+ not found|no such network|network not found
 import { DEFAULT_PREFIX, dockerNames, LEGACY_PREFIXES } from '../domain/dockerNames.js';
 import { DockerClient, IO_TIMEOUT_MS, UNREACHABLE_WORDS } from './dockerClient.js';
 export { clientUnrunWords } from './dockerClient.js';
+import { portableArchiveArgs, portableArchiveProblem } from './portableConfig.js';
 import { STATE_CACHE_EXCLUDES } from './volumeCopy.js';
 import { processAlive } from '../domain/processAlive.js';
 import { cachedReads, coalescer, underWay } from '../util/queues.js';
@@ -181,8 +187,11 @@ const EXPORT_VOLUME_GONE = "This agent's data isn't on that machine, so nothing 
 const DISK_FULL_COPY = "This machine's disk is full, so the agent's state could not be copied. Free some space, then try again.";
 
 /** The one-shot that tars a volume to stdout: read-only, no network, no caches. */
-function exportArgs(volume: string, flags: string[], omitBotConfig = false): string[] {
-  return ['run', '--rm', ...flags, '--network', 'none', '-v', `${volume}:/vol:ro`, 'alpine', 'tar', 'cz', ...STATE_CACHE_EXCLUDES, ...(omitBotConfig ? ['--exclude=./.openclaw/openclaw.json*', '--exclude=./openclaw.json*'] : []), '-C', '/vol', '.'];
+function exportArgs(volume: string, flags: string[], portable?: PortableCopyConfig & { image: string }, measure = false): string[] {
+  const run = ['run', '--rm', ...flags, '--network', 'none', '-v', `${volume}:/vol:ro`];
+  if (!portable) return [...run, 'alpine', 'tar', 'cz', ...STATE_CACHE_EXCLUDES, '-C', '/vol', '.'];
+  return [...run, '--pull=never', '--tmpfs', '/tmp', '--user', '0:0', '--entrypoint', 'node', portable.image,
+    ...portableArchiveArgs('/vol', portable, measure)];
 }
 /** What Docker said of a one-shot (see #inspectOneShot); `found` undefined when it did not answer. */
 interface OneShotSeen { found?: boolean; status?: string; neverRan?: boolean }
@@ -742,7 +751,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       return { name, state };
     }).filter((c) => c.name);
     // A lost client's start may still reach a created container. Remove it before releasing the volume.
-    const finished = (state: string) => NOT_WRITING.has(state) && !(awaitingWriter && state === 'created');
+    const finished = (state: string) => NOT_WRITING.has(state) && !((!ordinary || awaitingWriter) && state === 'created');
     const done = listed.filter((c) => finished(c.state)).map((c) => c.name);
     if (done.length && !ordinary) void this.#client.run(['rm', '-f', ...done], 30_000).catch(() => {});
     // Being removed, it has finished already.
@@ -1134,7 +1143,8 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (res.code !== 0) {
       // The failure text is recorded as an event every member of the agent
       // can read: whatever the CLI echoed of a rejected value is redacted.
-      throw new ProviderError(seedFailure(res, secretValuesOf(spec), failedStep), 'Setting up the agent workspace failed.');
+      const detail = spec.omitSeedOutput ? { stdout: '', stderr: '' } : res;
+      throw new ProviderError(seedFailure(detail, secretValuesOf(spec), failedStep), 'Setting up the agent workspace failed.');
     }
   }
 
@@ -1312,7 +1322,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (doomed.length) await this.#client.run(['rm', '-f', ...doomed]);
   }
 
-  async status(runtimeRef: string, identify = false): Promise<RuntimeStatus> {
+  async status(runtimeRef: string, identify = false, credential?: GatewayHealthCredential): Promise<RuntimeStatus> {
     const { container } = this.#names(runtimeRef);
     // State, the container's addresses, and the host port its gateway is
     // published on (empty when nothing is published).
@@ -1349,6 +1359,13 @@ export class LocalDockerProvider implements RuntimeProvider {
       return { phase: 'stopped', ...identity };
     }
     if (state === 'running') {
+      if (credential) {
+        if (!instanceRef || instanceRef !== credential.instanceRef) return { phase: 'running', healthy: false, ...identity };
+        const answer = await this.execShell(instanceRef, authenticatedHealthShell(credential), { secret: true, imageShell: true, timeoutMs: 12000 }).catch(() => undefined);
+        if (!answer || answer.signalled || answer.timedOut || answer.unreachable || answer.incomplete || ![0, GATEWAY_AUTH_REFUSED].includes(answer.code)) return { phase: 'unknown' };
+        const healthy = answer.code === 0;
+        return { phase: 'running', healthy, ...(healthy ? { gatewayAuthenticated: true } : {}), ...identity };
+      }
       // The gateway's own /health over HTTP, straight from this machine: a
       // millisecond, no process in the container. The CLI (`openclaw health`)
       // boots Node inside the container for about a second of CPU each time,
@@ -1442,7 +1459,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     return this.#client.run(['exec', container, 'bash', '-c', script], opts?.timeoutMs);
   }
 
-  async execShellOnVolume(runtimeRef: string, script: string, opts?: { readOnly?: boolean; image?: string }): Promise<ExecResult> {
+  async execShellOnVolume(runtimeRef: string, script: string, opts?: { readOnly?: boolean; image?: string; gatewayConfig?: boolean }): Promise<ExecResult> {
     const { volume } = this.#names(runtimeRef);
     // The runtime image (has bash + node, runs as uid 1000 like the files on
     // the volume), mounted at the path the agent itself sees. Read-only callers
@@ -1456,6 +1473,14 @@ export class LocalDockerProvider implements RuntimeProvider {
     // agent that had forgotten everything (HB-0373).
     const gone = await this.#volumeAbsent(volume);
     if (gone) return gone;
+    const configEnv: string[] = [];
+    if (opts?.gatewayConfig) {
+      const target = await this.#client.run(['container', 'inspect', '--format', GATEWAY_PATH_INSPECT, this.#names(runtimeRef).container]);
+      const path = target.code === 0 && !target.incomplete && !target.timedOut && !target.signalled && !target.unreachable
+        && gatewayConfigOnVolume(target.stdout, volume);
+      if (!path) return { code: 1, stdout: '', stderr: 'The gateway config path could not be verified.' };
+      configEnv.push('--env', 'HB_GATEWAY_CONFIG=' + path);
+    }
     // The agent's own image when a caller runs its OpenClaw CLI against the
     // volume: the default image's version could refuse, or rewrite, a config
     // written by another (night review, 2026-09-28).
@@ -1463,7 +1488,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     // No network: every caller only touches files on the volume (review,
     // 2026-09-29).
     const run = () => this.#runOneShot((flags) => [
-      'run', '--rm', ...flags, '--network', 'none', '-v', mount, image,
+      'run', '--rm', ...flags, '--network', 'none', ...configEnv, '-v', mount, image,
       'bash', '-c', script,
     ], { volume, readOnly: !!opts?.readOnly });
     if (opts?.readOnly) return run();
@@ -1946,7 +1971,21 @@ export class LocalDockerProvider implements RuntimeProvider {
     return (res.stdout + res.stderr).trim();
   }
 
-  async exportState(runtimeRef: string, options?: { omitBotConfig?: boolean }): Promise<Buffer> {
+  async inspectPortableState(runtimeRef: string, portable: PortableCopyConfig): Promise<PortableStateInspection> {
+    const image = (await this.info(runtimeRef)).imageId || this.image;
+    const result = await this.#readArchive(runtimeRef, { ...portable, image }, true);
+    const inspection = JSON.parse(result.toString()) as PortableStateInspection;
+    if (!Number.isSafeInteger(inspection.bytes) || inspection.bytes <= 0 || !Array.isArray(inspection.omittedEnv)) {
+      throw new ProviderError('invalid portable archive measurement', EXPORT_FAILED);
+    }
+    return { ...inspection, image };
+  }
+
+  async exportState(runtimeRef: string, portable?: PortableCopyConfig): Promise<Buffer> {
+    return this.#readArchive(runtimeRef, portable && { ...portable, image: portable.image ?? (await this.info(runtimeRef)).imageId ?? this.image });
+  }
+
+  async #readArchive(runtimeRef: string, portable?: PortableCopyConfig & { image: string }, measure = false): Promise<Buffer> {
     const { volume } = this.#names(runtimeRef);
     // Asked first: `-v name:/vol` CREATES a volume that is not there, empty,
     // and its archive is a valid empty tarball. An export from the wrong
@@ -1958,7 +1997,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     try {
       const { stdout } = await execFileP(
         this.docker,
-        this.#client.argv(exportArgs(volume, one.flags, options?.omitBotConfig)),
+        this.#client.argv(exportArgs(volume, one.flags, portable, measure)),
         { env: serviceEnvironment(), encoding: 'buffer', maxBuffer: 1024 * 1024 * 1024, timeout: IO_TIMEOUT_MS, killSignal: 'SIGKILL' },
       );
       return stdout as Buffer;
@@ -1968,9 +2007,10 @@ export class LocalDockerProvider implements RuntimeProvider {
       // docker's own failure: 125, a signal), whose tar may read on there (HB-1114).
       const e = err as { killed?: boolean; code?: unknown; signal?: unknown };
       if (e?.killed || /maxBuffer/i.test(String(err)) || !!e?.signal || (typeof e?.code === 'number' && cutOff({ code: e.code }))) await this.#reapOneShot(one.name);
+      const portableMessage = portable ? portableArchiveProblem((err as { stderr?: Buffer }).stderr) : EXPORT_FAILED;
       throw new ProviderError(
-        `volume export failed: ${String(err).slice(0, 500)}`,
-        EXPORT_FAILED,
+        portable ? portableMessage : `volume export failed: ${String(err).slice(0, 500)}`,
+        portableMessage,
         { cause: err },
       );
     }
@@ -3340,7 +3380,7 @@ export function dockerMemoryBytes(value: string): number | undefined {
 
 /** Every secret a seed carries: token-like values in the config patch and the env. */
 export function secretValuesOf(spec: RuntimeSpec): string[] {
-  const out = new Set<string>();
+  const out = new Set<string>(spec.seedRedactions);
   const KEY = /token|secret|password|passphrase|api[_-]?key|key$/i;
   const walk = (v: unknown, key: string): void => {
     if (typeof v === 'string') { if (KEY.test(key) && v.length > 0) out.add(v); return; }

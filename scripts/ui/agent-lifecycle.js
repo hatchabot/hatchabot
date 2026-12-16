@@ -1,5 +1,36 @@
   // Copying, archiving, deleting and rebuilding an agent, and a plan for a new one (made-up data).
   Object.assign(T, {
+    downloadCopyPurpose: async () => {
+      const path = '/v1/agents/a1/backup', before = calls('GET', path).length;
+      const click = HTMLAnchorElement.prototype.click, saved = [];
+      openV2Agent('a1', 'advanced');
+      try {
+        window.__intercept('GET ' + path, () => new Response('fixture copy', { headers: { 'x-hatchabot-dropped': saved.length ? 'discord' : 'slack,telegram' } }));
+        HTMLAnchorElement.prototype.click = function () { saved.push(this.download); };
+        const button = await until(() => byText('#v2Pane button', 'Download copy'));
+        button.click();
+        await until(() => $('choiceDlg').open);
+        eq('keep is the keyboard default', document.activeElement.textContent, 'A copy to keep');
+        const words = $('choiceText').textContent;
+        ok('both bot outcomes are explained', words.includes('return Telegram to the pool') && words.includes('restore alone'));
+        ok('restore of a kept file starts web-only', words.includes('Restore starts web-only'));
+        ok('the house bot exception is explicit', words.includes('Only the machine owner can include a shared house bot'));
+        ok('delete explains both app credentials', words.includes('Delete forgets the Discord and Slack tokens here'));
+        byText('#choiceBtns button', 'Cancel').click();
+        await until(() => !sheetSession.pending.has('backup'));
+        eq('cancel sends no download', calls('GET', path).length, before);
+        await downloadWithChoice('a1', 'Homework Helper');
+        ok('the kept download names its omissions', $('toastBox').textContent.includes('Left out of this file: Slack, Telegram.'));
+        await downloadWithChoice('a1', 'Homework Helper', 'A copy to run elsewhere');
+        eq('each choice requests one file with its purpose', calls('GET', path).slice(before).map(c => new URL(c.url, location.href).searchParams.get('purpose')), [null, 'run-elsewhere']);
+        eq('both choices save a file', saved.length, 2);
+        ok('the run-elsewhere download names its omissions', $('toastBox').textContent.includes('Left out of this file: Discord.'));
+      } finally {
+        HTMLAnchorElement.prototype.click = click;
+        if ($('choiceDlg').open) $('choiceDlg').close();
+        v2Close();
+      }
+    },
     cloneNamesSkippedCredentials: async () => {
       // A credential whose value could not be read stays behind, and the message names it (review, 2026-10-22, B32).
       const p = window.prompt;

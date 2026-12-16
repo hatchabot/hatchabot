@@ -187,7 +187,7 @@ Then, from anywhere:
 
 ```sh
 # on the source (or remotely, with --url):
-hatchabot download kitchen-helper -o kitchen.hatchabot
+hatchabot download kitchen-helper --run-elsewhere -o kitchen.hatchabot
 
 # copy the file over (scp, tailscale file cp, USB stick — it's just a file)
 
@@ -195,8 +195,8 @@ hatchabot download kitchen-helper -o kitchen.hatchabot
 hatchabot restore kitchen.hatchabot
 ```
 
-The web app can do the same: **Download copy** in the agent's Advanced tab, then
-**New** → *open a .hatchabot file* — it takes any `.hatchabot` file, restoring a full
+In the source agent's Advanced tab, choose **Download copy** → **A copy to run elsewhere**.
+On the target, choose **New** → *open a .hatchabot file* — it takes any `.hatchabot` file, restoring a full
 backup as the same agent or standing a shared template up as a fresh one.
 
 ## Moves run in the background — where to watch one
@@ -286,13 +286,14 @@ line and the Hatchabot agent can read them: `hatchabot ops`, `GET
 
 ## Rules of the road
 
-- **The file is a credential.** It contains the agent's Telegram bot token
-  AND (since v0.94.0) every env var's name **and value** — the whole point is
+- **The file is a credential.** A copy to run elsewhere can carry the agent's Telegram bot token
+  (only the machine owner can include a shared house bot)
+  and the agent's env var names **and values** — the whole point is
   that the agent arrives working, so the archive holds its secrets. Treat it
   like a password; delete it after a successful import. Import re-validates
   every env name against the reserved-name policy, so a tampered archive
   can't smuggle a proxy/credential/loader variable.
-- **One poller per bot.** Download leaves the source agent STOPPED. Keep it
+- **One poller per bot.** A download for a move leaves the source agent STOPPED. Keep it
   that way (or delete it) once the import is live — two copies polling the
   same bot flip-flop messages between them. Telegram needs no changes:
   bots connect outbound from wherever they run. Deleting the stopped source

@@ -47,7 +47,7 @@ export async function buildRuntimeSpec(
   // mid-move can't strand the record on a host that has no data yet) — this
   // overrides which host the spec resolves against, without a store mutation.
   hostOverride?: Host,
-  rebuild?: { agent: Agent; profile: AIProfile; info: RuntimeInfo; imageId?: string },
+  rebuild?: { agent: Agent; profile: AIProfile; info: RuntimeInfo; imageId?: string; gatewayToken?: string },
 ): Promise<ProvisionSpec> {
   const { store, secrets } = deps;
   const agent = rebuild?.agent ?? store.getAgent(agentId);
@@ -227,6 +227,7 @@ export async function buildRuntimeSpec(
   // Debug door: each agent's Control UI published on a stable host port
   // behind a per-agent gateway token.
   const gateway = store.ensureGatewayAccess(agentId);
+  if (rebuild?.gatewayToken) gateway.token = rebuild.gatewayToken;
   // The console with identities (openclaw/consoleIdentity.ts): the owner and
   // the people given web chat reach OpenClaw's own console, each named by
   // Hatchabot's proxy. Not the management agent (its console stays the
@@ -357,6 +358,7 @@ export async function buildRuntimeSpec(
     memory: limits.memory,
     memorySwap: limits.swap,
     previousRef: agent.runtimeRef,
+    ...(rebuild?.gatewayToken && agent.gatewayToken ? { seedRedactions: [agent.gatewayToken] } : {}),
     ports: [{ host: gateway.port, container: 18789 }],
     workspace: {
       files: buildWorkspaceSeed({

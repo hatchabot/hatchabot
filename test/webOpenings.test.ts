@@ -52,7 +52,7 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
   const toasts: string[] = [];
   const c: any = vm.createContext({
     registerActions() {}, registerPageHooks() {}, AbortController, AbortSignal, queueMicrotask,
-    ownerLifetimes: new Map(), displayedSecrets: new WeakMap(), pageSecretOwner: new Map(),
+    pendingQuestions: new WeakMap(), ownerLifetimes: new Map(), displayedSecrets: new WeakMap(), pageSecretOwner: new Map(),
     displayedOwner: extra.pagePerson ?? 'first', listVerification: null,
     $, console, Intl, Date, Math, JSON, String, Number, Promise, Set, Map, encodeURIComponent, setTimeout: () => 0, clearTimeout() {},
     ...markup, esc: (v: unknown) => String(v ?? ''), jsq: (v: unknown) => String(v ?? ''), onAction,
@@ -66,7 +66,7 @@ function page(names: string[], extra: Record<string, unknown> = {}) {
     latest: pageLatest(), // the page's newest-answer turns (web/app/core.js, HB-1624)
     ...extra,
   });
-  for (const n of ['withBusy', 'pageRequest', 'setRequestOwner', 'ownerSignal', 'openingRequest', 'dialogOpening', 'renewDialogOpening', 'verifyListIdentity', 'acceptedListRows', 'sfKeepIssuedCodes', ...names]) vm.runInContext(source(n), c); // a button kept busy as the page keeps it (HB-1626)
+  for (const n of ['withBusy', 'trackQuestion', 'pageRequest', 'setRequestOwner', 'ownerSignal', 'openingRequest', 'dialogOpening', 'renewDialogOpening', 'verifyListIdentity', 'acceptedListRows', 'sfKeepIssuedCodes', ...names]) vm.runInContext(source(n), c); // a button kept busy as the page keeps it (HB-1626)
   return { c, $, calls, toasts };
 }
 
@@ -314,7 +314,7 @@ describe('an agent left DELETING (HB-0265)', () => {
   it('still has Delete at the foot of its Overview, and says it finishes the delete', () => {
     const sheet = scripts.find(s => s.src === 'sheet.js')!.code;
     const ctx = { registerActions() {}, registerPageHooks() {}, ...markup, $: () => element(), latest: pageLatest(), jsq: String, esc: String, onAction, v2PlaceInGroup: () => undefined, v2Status: () => ({ why: [] }), TEMPLATE_WHY: 'fixture', v2Mine: () => false,
-      profiles: [], hosts: [], agents: [], agentNotices: () => '', v2OpGoing: () => false, v2ChannelKinds: () => [], V2_NEW_GROUP: 'new', v2Sort: { key: 'manual' } };
+      profiles: [], hosts: [], agents: [], agentNotices: () => '', gatewayHandoverNotice: () => '', v2OpGoing: () => false, v2ChannelKinds: () => [], V2_NEW_GROUP: 'new', v2Sort: { key: 'manual' } };
     // Its markup as text: renderV2Pane draws with html`…`, a String object (web/app/core.js).
     const drawn = vm.runInNewContext(sheet + '\nrenderV2Pane', ctx);
     const pane = (...args: unknown[]) => String(drawn(...args));
@@ -686,6 +686,315 @@ describe('replies held across account and prompt changes', () => {
     nextAccount(c); reply.open(null); await request;
     expect(changes).toEqual([]);
   });
+  function notesPage(stamped: string, seen: string, quota = false) {
+    const reads: string[] = [], firstAccount = gate();
+    const events = new EventTarget();
+    let nextNotes = Promise.resolve({ version: stamped, releases: [{ version: stamped, date: '2026-01-01', sections: [] }] });
+    const { c, $ } = page(['runPageHooks', 'registerPageHooks', 'loadMyAccount', 'pagePersonIs', 'pageSessionEnded'], {
+      DEV: false, pagePerson: null, displayedOwner: null, pagePersonAway: false, pageSignedOut: false,
+      pageCleared: false, sfPending: null, pageSecretOwner: new Map(), window: { HATCHABOT_VERSION: stamped },
+      myAccount: {}, pageSecretsBack() {}, pageSecretsPutAway() {}, clearSecurityNotice() {}, sfDrop() {},
+      paintMachineOwnerOnly() {}, loadRebuildPolicy() {}, pageClearLast() {}, pageReloadWhenQuiet() {},
+      document: { createElement: () => ({ append() {} }) }, addEventListener: events.addEventListener.bind(events),
+      localStorage: { getItem: () => seen, setItem: (_: string, v: string) => { if (quota) throw Error('Storage full'); seen = v; } },
+      api: (path: string) => { reads.push(path); return path === '/v1/account' ? firstAccount.p : nextNotes; },
+    });
+    for (const id of ['footerVersion', 'v2Ver']) $(id).setAttribute = () => {};
+    $('releaseNotesBody').replaceChildren = () => { $('releaseNotesBody').textContent = ''; };
+    $('releaseNotesBody').append = () => {};
+    vm.runInContext(js.match(/^const pageEvents = \{[\s\S]*?^\};/m)![0], c);
+    vm.runInContext(scripts.find(s => s.src === 'release-notes.js')!.code, c);
+    function show(version: string) {
+      nextNotes = Promise.resolve({ version, releases: [{ version, date: '2026-01-01', sections: [] }] });
+      return c.openReleaseNotes();
+    }
+    return { c, $, reads, firstAccount, show, events, stored: () => seen, hold: () => {
+      const held = gate<Awaited<typeof nextNotes>>(); nextNotes = held.p; return held;
+    } };
+  }
+
+  it('enables both release-note buttons after the delayed first account is identified', async () => {
+    const { c, $, firstAccount, reads, show } = notesPage('1.10.0', '1.9.0');
+    const identifying = c.loadMyAccount();
+    expect([$('footerVersion').disabled, $('v2Ver').disabled]).toEqual([true, true]);
+    expect(reads).toEqual(['/v1/account']);
+    firstAccount.open({ ownerId: 'first' }); await identifying;
+    expect([$('footerVersion').disabled, $('v2Ver').disabled]).toEqual([false, false]);
+    await show('1.10.0');
+    expect([$('releaseNotesDlg').open, $('releaseNotesBody').textContent]).toEqual([true, '']);
+  });
+
+  it.each([false, true])('uses the running version after rollback and remembers the read across accounts (storage full: %s)', async quota => {
+    const { c, $, show, stored, hold } = notesPage('1.10.0', '1.8.0', quota);
+    c.pagePersonIs('first');
+    expect($('footerVersion').textContent).toContain('New');
+    const held = hold(), abandoned = c.openReleaseNotes();
+    c.pageSessionEnded();
+    held.open({ version: '1.10.0', releases: [{ version: '1.10.0', date: '2026-01-01', sections: [] }] });
+    await abandoned;
+    expect([stored(), $('releaseNotesDlg').open]).toEqual(['1.8.0', false]);
+    c.pagePersonIs('second');
+    expect($('footerVersion').textContent).toContain('New');
+    await show('1.9.0');
+    expect(stored()).toBe(quota ? '1.8.0' : '1.9.0');
+    c.pageSessionEnded(); c.pagePersonIs('third');
+    c.renderReleaseVersion();
+    expect([$('footerVersion').textContent, $('v2Ver').textContent]).toEqual(['Hatchabot v1.9.0', 'Hatchabot v1.9.0']);
+  });
+
+  it('clears New at both entry points when another tab reads the release notes', () => {
+    const { c, $, events, reads } = notesPage('1.10.0', '1.9.0');
+    c.pagePersonIs('first');
+    const labels = () => ['footerVersion', 'v2Ver'].map(id => $(id).textContent);
+    expect(labels()).toEqual(['Hatchabot v1.10.0 · New', 'Hatchabot v1.10.0 · New']);
+    const key = 'hb-release-notes-seen';
+    c.localStorage.setItem(key, '1.10.0');
+    events.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea: c.localStorage, newValue: '1.10.0' }));
+    expect(labels()).toEqual(['Hatchabot v1.10.0', 'Hatchabot v1.10.0']);
+    expect(reads).toEqual([]);
+  });
+
+  it.each([
+    ['rc9', 'rc10', true],
+    ['rc10', 'rc9', false],
+    ['rc2beta10', 'rc10beta2', true],
+    ['rc.a', 'rc1', true],
+    ['RC2', 'rc1', true],
+    ['rc09', 'rc9', true],
+  ] as const)('orders the prerelease marker from %s to %s', (from, to, unread) => {
+    const { $ } = notesPage('2.206.0-' + to, '2.206.0-' + from);
+    expect($('footerVersion').textContent.includes('New')).toBe(unread);
+  });
+
+  it('marks each upgrade from stable through rc.1, rc.2 and the final release', async () => {
+    let seen = '2.205.0';
+    for (const version of ['2.206.0-rc.1', '2.206.0-rc.2', '2.206.0-rc.10', '2.206.0']) {
+      const { c, $, show, stored } = notesPage(version, seen);
+      c.pagePersonIs('first');
+      expect($('footerVersion').textContent, version).toContain('New');
+      await show(version);
+      expect($('footerVersion').textContent).toBe('Hatchabot v' + version);
+      seen = stored();
+    }
+    const rollback = notesPage('2.206.0-rc.2', seen);
+    expect(rollback.$('footerVersion').textContent).toBe('Hatchabot v2.206.0-rc.2');
+  });
+  // Exercise the page's JSON request and challenge handler together. Fetch and
+  // the native picker are the only verification boundaries held by these tests.
+  function stepUpPage(names: string[], fetch: (path: string, init: RequestInit) => Promise<Response>, extra = {}) {
+    const p = page(['askSecondFactor', 'sfDone', 'sfDrop', 'sfUsePasskey', 'sfSubmitCode', 'signInFailure',
+      'registerPageHooks', 'requireRequestSession', 'trackQuestion', ...names], {
+      pagePerson: 'first', pagePersonAway: false, pageSignedOut: false, sfPending: null, window: { isSecureContext: true },
+      pendingQuestions: new WeakMap(), serverAheadMs: null, SERVER_CLOCK_TRIP_MS: 1000, pageHold: (fn: any) => fn(),
+      b64uToBuf() {}, bufToB64u() {}, fetch, ...extra,
+    });
+    vm.runInContext(js.match(/^const pageEvents = \{[\s\S]*?^\};/m)![0], p.c);
+    vm.runInContext(js.match(/^const api = async [\s\S]*?^\};/m)![0], p.c);
+    p.c.api = vm.runInContext('api', p.c);
+    p.c.registerPageHooks('sign in', { apiFailure: p.c.signInFailure });
+    vm.runInContext(js.match(/^class AgentSheetSession \{[\s\S]*?^\}/m)![0], p.c);
+    const sheet = () => vm.runInContext("new AgentSheetSession('a1', { closest: () => ({ open: true }), remove() {} })", p.c);
+    return { ...p, sheet };
+  }
+  const stepUpReply = () => Response.json({ secondFactor: 'step-up' }, { status: 401 });
+
+  it('unlocks a reopened snapshot editor without polling when its refused restore loses verification', async () => {
+    const verifying = gate(), deliverCancellation = gate(), paths: string[] = [];
+    let polls = 0;
+    const { c, $, sheet } = stepUpPage(['revertSnapshot', 'reloadAfterRestore', 'loadEditFile'], async path => {
+      paths.push(path);
+      if (path.endsWith('/restore')) return stepUpReply();
+      if (path === '/v1/second-factor') verifying.open(null);
+      return Response.json({ content: 'Original file' });
+    }, {
+      editReverting: new Map(), EDIT_REVERTING: 'Reverting', sharingPage: () => () => true,
+      poll() { polls++; return { ended: Promise.resolve() }; },
+      sheetFill: (_: unknown, draw: () => void) => draw(),
+    });
+    // Let the reopened editor finish its first read before the restore receives the refusal.
+    const ask = c.askSecondFactor;
+    c.askSecondFactor = (...args: unknown[]) => ask(...args).finally(() => deliverCancellation.p);
+    c.sheetSave = () => ({ id: 'a1', signal: c.sheetSession.lifetime.signal, confirm: () => true,
+      mine: () => true, draw: (fn: () => void) => fn(), fail() {} });
+    c.sheetRead = () => ({ id: 'a1', request: c.api, fill: (_: unknown, fn: () => void) => fn() });
+    c.sheetButton = (id: string) => { $(id).disabled = false; };
+    c.sheetSession = sheet(); c.sheetSession.drafts = {};
+    $('editFile').value = 'SOUL.md';
+    const restore = c.revertSnapshot('saved', 'Before edits');
+    await verifying.p;
+    expect($('editSaveBtn').disabled).toBe(true);
+    c.sheetSession.dispose();
+    c.sheetSession = sheet();
+    expect(c.editReverting.has('a1')).toBe(true);
+    await c.loadEditFile();
+    expect([$('editContent').value, $('editSaveBtn').disabled]).toEqual(['Original file', true]);
+    deliverCancellation.open(null);
+    await restore;
+    expect(paths.filter(p => p.endsWith('/files/SOUL.md'))).toHaveLength(2);
+    expect([polls, paths.filter(p => p.endsWith('/restore')).length, $('editSaveBtn').disabled, $('editContent').value])
+      .toEqual([0, 1, false, 'Original file']);
+  });
+
+  it.each(['move-host', 'rehost'])('keeps %s on its Advanced pane across refreshes from dispatch through retry', async operation => {
+    const dispatched = gate(), first = gate<Response>(), retried = gate(), last = gate<Response>();
+    const native = gate<AbortSignal>(), credential = gate();
+    const pairings = { a1: [] as string[] };
+    let posts = 0;
+    const { c, $, sheet, toasts } = stepUpPage(['moveHostAgent', 'moveHostPost', 'rehostAgent', 'v2RefreshSheet'], async path => {
+      if (path === '/v1/peers') return Response.json([{ id: 'peer', name: 'Peer' }]);
+      if (path.endsWith('/' + operation)) {
+        if (++posts === 1) { dispatched.open(null); return first.p; }
+        retried.open(null); return last.p;
+      }
+      return Response.json({ ownerId: 'first', allowCredentials: [] });
+    }, {
+      channelsLostOnExport: () => '', budgetSwitchLostOnExport: () => '',
+      pairings, v2Tab: 'advanced', v2AgentId: 'a1', v2Find: (id: string) => ({ id }), v2Mine: () => true,
+      reconcileSheetControls() {}, v2SheetUnsaved: () => false, v2RenderSheetBar() {}, askText: async () => '1',
+      navigator: { credentials: { get: ({ signal }: { signal: AbortSignal }) => { native.open(signal); return credential.p; } } },
+    });
+    vm.runInContext(js.match(/^const v2SheetSigOf = [\s\S]*?;$/m)![0], c);
+    c.sheetSession = sheet();
+    Object.assign(c.sheetSession, { owner: true, tab: 'advanced', signature: vm.runInContext('v2SheetSigOf(agents[0])', c), field: () => null });
+    c.v2RenderSheet = () => c.sheetSession.dispose();
+    $('v2AgentDlg').showModal(); $('v2Pane').contains = () => false;
+    const moving = operation === 'move-host' ? c.moveHostAgent('a1', 'Homework Helper') : c.rehostAgent('a1', 'Homework Helper');
+    await dispatched.p;
+    pairings.a1.push('pending');
+    c.v2RefreshSheet();
+    expect(c.sheetSession.active).toBe(true);
+    first.open(stepUpReply());
+    await new Promise(resolve => setImmediate(resolve));
+    expect($('sfDlg').open).toBe(true);
+    const checking = c.sfUsePasskey(), signal = await native.p;
+    c.v2RefreshSheet();
+    expect([signal.aborted, c.sheetSession.active]).toEqual([false, true]);
+    credential.open({ response: {} }); await checking; await retried.p;
+    c.v2RefreshSheet();
+    expect(c.sheetSession.active).toBe(true);
+    last.open(Response.json({ movedTo: 'Peer', sourceState: 'stopped' })); await moving;
+    expect(posts).toBe(2);
+    expect(toasts).toContain(operation === 'move-host' ? '✅ Homework Helper now runs on this machine.'
+      : '✅ Moved to Peer. This copy is stopped — leave it that way.');
+    c.v2RefreshSheet();
+    expect(c.sheetSession.active).toBe(false);
+  });
+
+  it.each(['close', 'replace'])('drops a delayed console credential challenge after %s', async action => {
+    const sent = gate<AbortSignal | null | undefined>(), gateway = gate<Response>(), paths: string[] = [];
+    const { c, $ } = stepUpPage(['openGateway', 'closeConsole', 'nextConsoleOpening'], async (path, init) => {
+      paths.push(path);
+      if (path.endsWith('/gateway')) { sent.open(init.signal); return gateway.p; }
+      return Response.json({});
+    }, {
+      consoleGuest: false, consoleOpening: 0, consoleLoadWait: 0, consoleTabs: [{ id: 'a1', frame: {} }],
+      consoleTabFor() {}, consoleWorkerProblem: async (id: string) => id === 'a2' ? 'Runner is away' : null,
+      consoleCoverSay() {}, consoleUnloadAll() {}, closeConsoleSwitcher() {}, consoleUnmark() {}, markConsoleSeen() {}, consoleSeenAgent() {},
+    });
+    const opening = c.openGateway('a1', 'helper');
+    const signal = await sent.p;
+    if (action === 'close') c.closeConsole(); else await c.openGateway('a2', 'schedule');
+    gateway.open(stepUpReply());
+    await new Promise(resolve => setImmediate(resolve));
+    const prompted = $('sfDlg').open;
+    if (prompted) c.sfDrop();
+    await opening;
+    expect([signal?.aborted, prompted, paths.filter(p => p.endsWith('/gateway')).length, paths.includes('/v1/second-factor')])
+      .toEqual([true, false, 1, false]);
+  });
+
+  it('retires the first shared Chat access read when a second guest chat is picked', async () => {
+    const sent = gate<AbortSignal | null | undefined>(), first = gate<Response>();
+    const paths: string[] = [], opened: string[] = [];
+    const { c, $ } = stepUpPage(['openWebChat', 'nextConsoleOpening'], async (path, init) => {
+      paths.push(path);
+      if (path === '/v1/agents/a1/console/access') { sent.open(init.signal); return first.p; }
+      return Response.json({ console: 'identity', session: 'second' });
+    }, { v2Find: (id: string) => ({ id }), openGuestConsole: (a: { id: string }) => opened.push(a.id) });
+    const opening = c.openWebChat('a1'), signal = await sent.p;
+    await c.openWebChat('a2');
+    first.open(Response.json({ secondFactor: 'required' }, { status: 401 }));
+    await new Promise(resolve => setImmediate(resolve));
+    const prompted = $('sfDlg').open;
+    if (prompted) c.sfDrop();
+    await opening;
+    expect([signal?.aborted, prompted, opened, paths]).toEqual([true, false, ['a2'],
+      ['/v1/agents/a1/console/access', '/v1/agents/a2/console/access']]);
+  });
+
+  it('erases an unsubmitted backup code when the last waiter leaves', async () => {
+    const { c, $, sheet } = stepUpPage([], async () => Response.json({ methods: ['backup'] }));
+    const a = sheet(), b = sheet();
+    const ask = (s: typeof a) => c.askSecondFactor('step-up', c.openingRequest(s)).catch(() => {});
+    const waiting = [ask(a), ask(b)];
+    $('sfCode').value = 'unsubmitted fixture';
+    a.dispose();
+    expect($('sfCode').value).toBe('unsubmitted fixture');
+    b.dispose();
+    await Promise.all(waiting);
+    expect([$('sfDlg').open, $('sfCode').value]).toEqual([false, '']);
+  });
+
+  it.each(['code', 'passkey', 'challenge'])('aborts the outstanding %s verification POST only when both openings have gone', async kind => {
+    for (const order of [[0, 1], [1, 0]]) {
+      const sent = gate<RequestInit>(), reply = gate<Response>();
+      let posts = 0;
+      const { c, $, sheet } = stepUpPage([], async (path, init) => {
+        if (path.endsWith('/move-host')) { posts++; return stepUpReply(); }
+        if (path.endsWith(kind === 'challenge' ? '/challenge' : '/verify')) { sent.open(init); return reply.p; }
+        return Response.json({ allowCredentials: [], ownerId: 'first' });
+      }, { navigator: { credentials: { get: async () => ({ response: {} }) } } });
+      const openings = [sheet(), sheet()];
+      const waiting = openings.map(s => c.api('/v1/agents/a1/move-host',
+        { method: 'POST', requestSession: c.openingRequest(s) }).catch((e: Error) => e));
+      await new Promise(resolve => setImmediate(resolve));
+      $('sfCode').value = 'sample code';
+      const checking = kind === 'code' ? c.sfSubmitCode() : c.sfUsePasskey();
+      const { signal, method } = await sent.p;
+      expect([method, signal?.aborted]).toEqual(['POST', false]);
+      openings[order[0]!].dispose();
+      await waiting[order[0]!];
+      expect([signal?.aborted, $('sfDlg').open]).toEqual([false, true]);
+      openings[order[1]!].dispose();
+      expect([signal?.aborted, $('sfDlg').open]).toEqual([true, false]);
+      reply.open(Response.json({})); await checking; await Promise.all(waiting);
+      expect(posts).toBe(2);
+    }
+  });
+  it.each([false, true])('disposing a sheet during credentials.get retires its waiter (shared prompt: %s)', async shared => {
+    const native = gate<AbortSignal>(), credential = gate(), retries: string[] = [], verifies: string[] = [];
+    const { c, $ } = page(['askSecondFactor', 'sfDone', 'sfDrop', 'sfUsePasskey', 'signInFailure', 'requireRequestSession'], {
+      pagePerson: 'first', pagePersonAway: false, sfPending: null, window: {}, pageHold: (retry: () => void) => retry(),
+      api: async (path: string) => {
+        if (path.endsWith('/challenge')) return { allowCredentials: [] };
+        if (path.endsWith('/verify')) verifies.push(path);
+        return { ownerId: 'first' };
+      },
+      b64uToBuf() {}, bufToB64u() {}, navigator: { credentials: { get: ({ signal }: { signal: AbortSignal }) => {
+        native.open(signal); return credential.p;
+      } } },
+    });
+    vm.runInContext(js.match(/^class AgentSheetSession \{[\s\S]*?^\}/m)![0], c);
+    const sheet = vm.runInContext("new AgentSheetSession('a1', { closest: () => ({ open: true }), remove() {} })", c);
+    const ask = (name: string, session: unknown) => c.signInFailure({
+      path: '/v1/agents/a1/move-host', status: 401, data: { secondFactor: 'step-up' }, session,
+      checkCancelled() {}, retry: () => retries.push(name),
+    });
+    let retired = false;
+    const first = ask('sheet', c.openingRequest(sheet)).catch(() => { retired = true; });
+    const checking = c.sfUsePasskey(), signal = await native.p;
+    $('aiDlg').showModal();
+    const other = shared ? ask('other', c.openingRequest($('aiDlg'))) : undefined;
+    sheet.dispose();
+    await new Promise(resolve => setImmediate(resolve));
+    // The native picker can return after cancellation. Only a live waiter can use that credential.
+    expect([retired, signal.aborted, $('sfDlg').open]).toEqual([true, !shared, shared]);
+    await first;
+    credential.open({ response: {} });
+    await checking; await other;
+    expect(verifies.length).toBe(shared ? 1 : 0);
+    expect(retries).toEqual(shared ? ['other'] : []);
+  });
   it.each(['code', 'passkey', 'methods', 'native'])('keeps a same-account replacement prompt through a delayed %s reply', async kind => {
     const reply = gate(), sent = gate(), replacement = gate(), busy = gate();
     let second = false, replacementVerifies = 0, nativeSignal: AbortSignal | undefined;
@@ -723,7 +1032,7 @@ describe('replies held across account and prompt changes', () => {
     const reply = gate(), receipts: string[] = [];
     const frames = [element(), element()];
     for (const frame of frames) { frame.src = 'sample page'; frame.remove = () => { frame.isConnected = false; }; }
-    const { c, $ } = page(['consoleUnloadAll', 'closeConsole', 'registerPageHooks', 'runPageHooks'], {
+    const { c, $ } = page(['consoleUnloadAll', 'closeConsole', 'nextConsoleOpening', 'registerPageHooks', 'runPageHooks'], {
       pagePerson: 'first', consoleLoadWait: 0, consoleTabs: frames.map(frame => ({ frame })), consoleSeenAgent: () => 'shared',
       markConsoleSeen: (id: string) => receipts.push(id),  consoleUnmark() {}, closeConsoleSwitcher() {},
     });
@@ -1010,7 +1319,7 @@ describe('ownership through the last side effect', () => {
   function fresh(names: string[], result: Record<string, unknown>, extra: Record<string, unknown> = {}) {
     const full = gate(), paths: string[] = [];
     let reads = 0;
-    const { c, $ } = page(['loadMyAccount', 'pagePersonIs', 'bindAccountWrite', 'registerPageHooks',
+    const { c, $ } = page(['loadMyAccount', 'pagePersonIs', 'runPageHooks', 'bindAccountWrite', 'registerPageHooks',
       'requireRequestSession', ...names], {
       pagePerson: null, displayedOwner: null, pagePersonAway: false, pageCleared: false, sfPending: null,
       pageSignedOut: false, myAccount: {}, serverAheadMs: null, SERVER_CLOCK_TRIP_MS: 1000,

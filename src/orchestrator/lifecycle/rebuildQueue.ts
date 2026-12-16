@@ -8,6 +8,7 @@ import type { SecretStore } from '../../secrets/secretStore.js';
 import type { BudgetPauseRow, Store } from '../../store/store.js';
 import { coalescer, semaphore, underWay } from '../../util/queues.js';
 import { AgentBusyError } from '../coordination/busy.js';
+import { dockerHoldOf } from '../coordination/dockerHold.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { claimFirstContact } from '../members/claim.js';
 import { beginOperation, currentBootId, handleFor, kindLabel, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
@@ -199,6 +200,12 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
         }
         throw err;
       }
+      if (result.readyForEmptyRebuild) {
+        op.done('Channel setup finished for the empty rebuild.');
+        inflight.forget(agentId);
+        if (kickRebuild(agentId)) await inflight.get(agentId);
+        return;
+      }
       const s = result.agent.state;
       if (s === 'RUNNING') store.setAgentWebOnlyIfNoBot(agentId, false);
       if (s === 'FAILED') op.fail(result.agent.stateReason ?? 'Setup failed.');
@@ -333,6 +340,11 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     // Nor one with a long operation not over (a move or import interrupted by
     // a restart, or held for its owner): the rebuild would start it.
     { const onDisk = store.activeOperationFor(agentId); if (onDisk && onDisk.id !== opts.resume?.opId) return false; }
+    if (!opts.resume && agent.state === 'FAILED' && agent.rebuildOnStart && agent.gatewayHandover
+      && !agent.webOnly && !store.getChannelForAgent(agentId) && dockerHoldOf(store, agentId)?.here) {
+      kickProvision(agentId);
+      return true;
+    }
     const startedAt = Date.now();
     // Queued on disk (operations.ts): a restart keeps its place — re-queued
     // at boot, judged by staleRebuild then as now. Its own steps are never

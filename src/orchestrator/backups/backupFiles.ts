@@ -1,3 +1,4 @@
+import { classifyAdoptedGateway, savedGatewayMatches } from '../provisioning/adoptedGateway.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { envSettings } from '../../config/envCatalog.js';
 import { serviceEnvironment } from '../../config/liveSettings.js';
@@ -838,6 +839,7 @@ export async function restoreAgentFromBackup(
   }, { requestedBy: deps.requestedBy });
   deps.onOperation?.(op.id);
   try {
+    await classifyAdoptedGateway(store, deps.provider, agent, 'before-restore');
     return await restoreSteps(deps, op, agentId, runtimeRef, date, file, wasRunning, safetyFile);
   } catch (err) {
     rethrowIfCrash(err);
@@ -1180,7 +1182,13 @@ async function applyCurrentSettingsOver(deps: RestoreDeps, agentId: string, runt
     const res = await inChannelConfigTurn(store, agentId, () => provider.execShellOnVolume(runtimeRef, allowlistScrubScript(targets)));
     if (res.code !== 0) throw new Error(`removing people again failed: ${res.stderr.slice(-200)}`);
   }
+  if (!await currentGatewayOnVolume(deps, agentId, runtimeRef)) throw new Error('The restored gateway settings do not match the current credential.');
   return undone;
+}
+
+async function currentGatewayOnVolume({ store, provider }: RestoreDeps, id: string, ref: string): Promise<boolean> {
+  const token = store.getAgent(id)?.gatewayToken;
+  return !token || savedGatewayMatches(provider, ref, token).catch(() => false);
 }
 
 /**
@@ -1270,7 +1278,9 @@ export async function resumeBackupRestore(deps: RestoreDeps, opId: string): Prom
     op.rolledBack(`The restore from the ${date} backup was interrupted by a restart before anything was changed — ${startErr ? 'its memory is as it was.' : 'it is as it was.'}${notStartedAgain(startErr)}`);
     return;
   }
-  if (step === 'reapplied') {
+  // An older writer may already have replaced the only copy that could classify its console.
+  await classifyAdoptedGateway(deps.store, deps.provider, agent, 'unavailable');
+  if (step === 'reapplied' && await currentGatewayOnVolume(deps, agent.id, agent.runtimeRef)) {
     await completeRestore(deps, op, agent.id, agent.runtimeRef, date, p.wasRunning === true, p.safetyFile, []);
     return;
   }
@@ -1316,6 +1326,7 @@ export async function recoverBackupRestore(deps: RestoreDeps, opId: string, acti
         'Try again in a moment; if its machine is asleep or off, wake it first.',
     );
   }
+  await classifyAdoptedGateway(deps.store, deps.provider, agent, 'unavailable');
   if (action === 'put-back') {
     if (!p.safetyFile || !existsSync(p.safetyFile)) {
       throw new RestoreError('The copy from before the restore is no longer on disk, so it cannot be put back. Finish the restore, or restore another backup.');

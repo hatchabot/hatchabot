@@ -152,7 +152,7 @@ describe('export recovers from packing failures (HB-1502)', () => {
     });
     else vi.spyOn(w.store, 'setAgentExportedAt').mockImplementation(() => { throw error; });
     const start = vi.spyOn(w.provider, 'start');
-    await expect(exportAgent(w.deps, 'a1')).rejects.toBe(error);
+    await expect(exportAgent(w.deps, 'a1', { purpose: 'run-elsewhere' })).rejects.toBe(error);
     expect(start).toHaveBeenCalledExactlyOnceWith(w.runtimeRef);
     expect(w.store.getAgent('a1')?.state).toBe('RUNNING');
     expect((await w.provider.status(w.runtimeRef)).phase).toBe('running');
@@ -175,7 +175,7 @@ describe('export recovers from packing failures (HB-1502)', () => {
       const save = w.store.setAgentExportedAt.bind(w.store);
       vi.spyOn(w.store, 'setAgentExportedAt').mockImplementation((id, at) => { save(id, at); throw error; });
     } else w.deps.log = (event, detail) => { w.store.recordEvent('a1', event, detail); throw error; };
-    await expect(w.copies.download(w.store.getAgent('a1')!)).rejects.toBe(error);
+    await expect(w.copies.download(w.store.getAgent('a1')!, false, 'run-elsewhere')).rejects.toBe(error);
     expect(start).not.toHaveBeenCalled();
     expect((await w.provider.status(w.runtimeRef)).phase).toBe('stopped');
     expect(isBusy('a1')).toBe(false);
@@ -234,7 +234,7 @@ describe('export recovers from packing failures (HB-1502)', () => {
   it('keeps a successful export stopped without attempting recovery', async () => {
     const w = await exportWorld();
     const start = vi.spyOn(w.provider, 'start');
-    await expect(w.copies.download(w.store.getAgent('a1')!)).resolves.toMatchObject({ data: expect.any(Buffer) });
+    await expect(w.copies.download(w.store.getAgent('a1')!, false, 'run-elsewhere')).resolves.toMatchObject({ data: expect.any(Buffer) });
     expect(start).not.toHaveBeenCalled();
     expect(w.store.getAgent('a1')).toMatchObject({ state: 'STOPPED', exportedAt: expect.any(String) });
     expect((await w.provider.status(w.runtimeRef)).phase).toBe('stopped');

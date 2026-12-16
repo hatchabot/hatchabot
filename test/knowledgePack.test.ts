@@ -214,6 +214,13 @@ describe('docs/troubleshooting.md', () => {
   });
 });
 
+it('the switch inventory describes the surviving Off decision, volatile targets and missing-mark fallback', () => {
+  const row = read('docs/architecture.md').split('\n').find(line => line.startsWith('| `switching`'));
+  expect(row).toMatch(/mark.*keeps public access off.*confirmed On/i);
+  expect(row).toMatch(/cleanup targets.*memory/i);
+  expect(row).toMatch(/without a mark.*saved setting.*reopen/i);
+});
+
 describe('docs/architecture-map.md', () => {
   // The index's head and every section file it names, as the search and the Hatchabot agent read them.
   const doc = mapText('.') ?? '';
@@ -223,6 +230,12 @@ describe('docs/architecture-map.md', () => {
     expect(doc.match(/^## /gm)?.length ?? 0).toBeGreaterThanOrEqual(8);
     expect(mapAreas('.').filter((f) => !existsSync(f)), `${ARCHITECTURE_MAP} names section files that are not there`).toEqual([]);
     if (mapAreas('.').length) expect(doc.match(/^## /gm)!.length, `each file of docs/architecture-map/ is one "## " section, linked from ${ARCHITECTURE_MAP}`).toBe(mapAreas('.').length);
+  });
+
+  it('maps restore deadlines and pre-admission cancellations to the code that decides them', () => {
+    const moves = read('docs/architecture-map/moves-import-and-export.md').split('\n').flatMap(refs);
+    expect(moves).toContainEqual({ path: 'src/orchestrator/transfer/migrate.ts', symbols: expect.arrayContaining(['postRestore', 'destinationHasAgent']) });
+    expect(moves).toContainEqual({ path: 'src/store/moveReceiptStore.ts', symbols: expect.arrayContaining(['offerMove', 'moveStatus', 'move_cancellations']) });
   });
 
   it('every file it names exists, and every symbol after a file is in it', () => {

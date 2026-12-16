@@ -1,15 +1,17 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { classifyAdoptedGateway, confirmGatewayReplacement, owesGatewayRenewal, savedGatewayMatches, seedOutputCanBeMasked, settleGatewayReplacement, stageGatewayReplacement } from './adoptedGateway.js';
 import { checkCapabilities } from '../health/capabilities.js';
 /**
  * A rebuild: a new container from the current image and config on the
  * same volume, and the steps after it answers, finished after a restart
  * that cut one off. (HB-1620: this was in lifecycle/provision.ts.)
  */
-import { CommandNotStartedError, type RuntimeInfo } from '../../providers/provider.js';
+import { CommandNotStartedError, type GatewayHealthCredential, type RuntimeInfo } from '../../providers/provider.js';
 import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { sampleAgentUsage } from '../usage/sourceUsage.js';
 import { whileBusy, type Reservation } from '../coordination/busy.js';
 import { noteFilesReplacing, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
-import { DockerHeldError, dockerHoldLeft, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
+import { DockerHeldError, dockerHoldOf, dockerHoldLeft, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
 import { notifyAgentChat } from '../../channels/notify.js';
 import { autoSnapshot } from '../files/snapshots.js';
 import { syncModelReviewCron } from '../usage/modelReview.js';
@@ -28,16 +30,16 @@ import { judgedImageHeld } from '../coordination/judgedImage.js';
 import { buildRuntimeSpec, recordApplied, forgetEmbedDecision } from './runtimeSpec.js';
 import { clearRenderRefused, noteRenderRefused } from '../coordination/renderRefusals.js';
 import { reindexMemoryIfSwitched } from './memoryIndex.js';
-import { runRebuildHook, waitForSkillsSettled, waitForHealthy } from './readiness.js';
+import { supersedeOwedHook, runRebuildHook, waitForSkillsSettled, waitForHealthy } from './readiness.js';
 import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
 import { effectiveModel } from '../../domain/modelRefs.js';
 import { SUBSCRIPTION_MIN_OPENCLAW, subscriptionModelProblem } from '../../openclaw/modelCompatibility.js';
 
-export function unidentifiedRebuild(store: Pick<ProvisionDeps['store'], 'getAgent' | 'transact' | 'setRebuildOnStart' | 'setAgentState'>, agentId: string, op: OpHandle): Agent {
-  const reason = 'The container at this name could not be identified. Try again rebuilds the agent on its saved volume.';
+export function unidentifiedRebuild(store: Pick<ProvisionDeps['store'], 'getAgent' | 'transact' | 'setRebuildOnStart' | 'setAgentState'>, agentId: string, op: OpHandle | undefined,
+  reason = 'The container at this name could not be identified. Try again rebuilds the agent on its saved volume.'): Agent {
   return store.transact(() => {
     if (!store.getAgent(agentId)?.rebuildOnStart) store.setRebuildOnStart(agentId, new Date().toISOString());
-    op.fail(reason);
+    op?.fail(reason);
     return store.setAgentState(agentId, 'FAILED', reason);
   }, 'immediate');
 }
@@ -83,21 +85,39 @@ function imageNotJudged(a: Agent, profile: AIProfile, now: RuntimeInfo, judged?:
  * answered (finishInterruptedRebuild, with the boot's judge).
  */
 async function markRebuilt(
-  deps: ProvisionDeps, agentId: string, runtimeRef: string, log: (event: string, detail: Record<string, unknown>) => void, op?: OpHandle, afterRestart = false,
+  deps: ProvisionDeps, agentId: string, runtimeRef: string, log: (event: string, detail: Record<string, unknown>) => void, op?: OpHandle, afterRestart = false, credential?: GatewayHealthCredential,
 ): Promise<{ agent: Agent; live: boolean }> {
   const { store, provider } = deps;
   const keep = deps.keepRunning;
-  if (op) {
-    const actual = await provider.status(runtimeRef, true);
+  const params = op?.get().params;
+  if (op && params && (params.gatewayAuth === 'token' || params.gatewayAuth === 'password')) {
+    const value = store.getAgent(agentId)?.gatewayToken;
+    if (!value || typeof params.replacementRef !== 'string') return { agent: unidentifiedRebuild(store, agentId, op), live: false };
+    credential = { instanceRef: params.replacementRef, mode: params.gatewayAuth, value };
+  }
+  if (op || credential) {
+    let actual = await provider.status(runtimeRef, true, credential);
+    for (let retry = 0; credential && actual.phase === 'unknown' && retry < 2; retry++) {
+      await (deps.sleep ?? defaultSleep)(1000);
+      actual = await provider.status(runtimeRef, true, credential);
+    }
     if (actual.phase === 'unknown' || actual.phase === 'starting') throw new Error('The replacement could not be checked. Hatchabot will check again.');
-    const revision = op.get().params.buildRevision;
-    if (!revision || actual.phase !== 'running' || !actual.healthy || actual.buildRevision !== revision || actual.instanceRef !== op.get().params.replacementRef) {
+    if (op && (!params?.buildRevision || actual.phase !== 'running' || actual.buildRevision !== params.buildRevision || actual.instanceRef !== params.replacementRef)) {
       return { agent: unidentifiedRebuild(store, agentId, op), live: false };
     }
+    const authenticated = actual.phase === 'running' && actual.instanceRef === credential?.instanceRef && actual.gatewayAuthenticated;
+    if (credential && (!authenticated || !await savedGatewayMatches(provider, runtimeRef, credential.value, credential.mode))) {
+      await stopAndConfirm(provider, credential.instanceRef);
+      const reason = authenticated ? 'The saved gateway settings changed during Rebuild. Choose Try again to rebuild it.'
+        : 'The rebuilt gateway did not accept its new credential. Choose Try again to rebuild it.';
+      return { agent: unidentifiedRebuild(store, agentId, op, reason), live: false };
+    }
+    if (op && (actual.phase !== 'running' || !actual.healthy)) return { agent: unidentifiedRebuild(store, agentId, op), live: false };
   }
   // The operation keeps the verified result in the same commit as the state.
   // If writing its final operation outcome fails, a retry needs no runtime call.
   const record = (state: 'RUNNING' | 'STOPPED', rebuildOutcome: string): Agent => {
+    if (credential) confirmGatewayReplacement(store, agentId, credential.value);
     const agent = store.setAgentState(agentId, state);
     if (op?.get().params.hookOutcomeUnknown) rebuildOutcome += " The hook’s outcome is unknown. Recovery skipped it. Check the hook’s effects before choosing Rebuild again.";
     op?.step('rebuilt', { rebuildOutcome, ...(op.get().params.recoverOn ? { contextPending: true } : {}) });
@@ -114,7 +134,7 @@ async function markRebuilt(
     if (err instanceof UnconfirmedStop) return false;
     throw err;
   });
-  log('budget.resume_called_off', { agentId, stopped, rebuilt: true, ...(afterRestart ? { afterRestart } : {}) });
+  log('budget.resume_called_off', { agentId, stopped, rebuilt: true, ...(op?.get().params.hookOutcomeUnknown ? { hookOutcomeUnknown: true } : {}), ...(afterRestart ? { afterRestart } : {}) });
   const outcome = stopped
     ? `${finished}, and ${afterRestart ? 'it was ' : ''}stopped again: its budget pause is in force again.`
     : "Rebuilt, but its budget pause is in force again and it could not be stopped: its budget's next check stops it.";
@@ -182,6 +202,8 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   clearRenderRefused(agentId);
   const source = store.getAIProfile(agent.aiProfileId);
   if (source?.kind === 'subscription' && SUBSCRIPTION_MIN_OPENCLAW[effectiveModel(agent, source)] && !(await readForRender())) return store.getAgent(agentId)!;
+  if (owesGatewayRenewal(agent)) await settleGatewayReplacement(store, provider, agent, true);
+  await classifyAdoptedGateway(store, provider, agent, dockerHoldOf(store, agentId)?.here ? 'unavailable' : 'original');
   const snapshot = await readForRender();
   if (!snapshot) return store.getAgent(agentId)!;
   let checkpointResult: { ok: boolean; detail?: string } | undefined;
@@ -219,7 +241,8 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   // door token, which the old container must not keep using, so it stops
   // first as before.
   let early: Awaited<ReturnType<typeof buildRuntimeSpec>> | undefined;
-  const render = () => buildRuntimeSpec(deps, agentId, undefined, snapshot);
+  const replacement = owesGatewayRenewal(snapshot.agent) ? randomBytes(16).toString('hex') : undefined;
+  const render = () => buildRuntimeSpec(deps, agentId, undefined, { ...snapshot, gatewayToken: replacement });
   const renderedEarly = async (): Promise<boolean> => {
     try {
       early = await render();
@@ -272,8 +295,10 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   }
   let runtimeRef: string;
   let verifiedRef: string | undefined;
+  let credential: GatewayHealthCredential | undefined;
   try {
-    if (!retryOwed && (!op || predecessor)) await provider.stop(predecessor ?? agent.runtimeRef).catch(() => {}); // may already be stopped
+    if (replacement && (!op || removalRef)) await stopAndConfirm(provider, removalRef ?? agent.runtimeRef);
+    else if (!retryOwed && (!op || predecessor)) await provider.stop(predecessor ?? agent.runtimeRef).catch(() => {}); // may already be stopped
     const spec = early ?? (await render());
     // Deletion may have started while we were stopping. Re-creating the
     // container now would resurrect a purged agent as an orphan.
@@ -291,12 +316,26 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
       spec.buildRevision = op.id;
       spec.predecessorRef = removalRef ?? null;
     }
-    const made = await provider.provision(spec);
-    runtimeRef = made.runtimeRef;
-    if (op) {
-      if (!made.instanceRef) return unidentifiedRebuild(store, agentId, op);
-      op.step('replacing', { replacementRef: made.instanceRef });
+    const gatewayAuth = spec.workspace.configPatch.console ? 'password' : 'token';
+    if (replacement) {
+      spec.omitSeedOutput = !await seedOutputCanBeMasked(provider, agent.runtimeRef, snapshot.agent.gatewayToken!);
+      if (!op) spec.buildRevision = randomUUID();
+      store.transact(() => {
+        stageGatewayReplacement(store, snapshot.agent, replacement);
+        op?.step('replacing', { gatewayAuth });
+      }, 'immediate');
     }
+    const made = await provider.provision(spec);
+    if (replacement) await settleGatewayReplacement(store, provider, snapshot.agent, false);
+    runtimeRef = made.runtimeRef;
+    if (op && !made.instanceRef) return unidentifiedRebuild(store, agentId, op);
+    store.transact(() => {
+      // A refusal before replacement may have restored the old hook's due value.
+      // A refusal after this commit can no longer restore it onto this container.
+      // Read when written: some callers build their deps without the recorder.
+      supersedeOwedHook(store, agentId, (event, detail) => deps.operations.journal(event, detail));
+      op?.step('replacing', { replacementRef: made.instanceRef, hookDue: store.getAgent(agentId)?.rebuildHookDue ?? null });
+    }, 'immediate');
     volumeMade(store, agentId); // an empty-here hold goes once the volume is made (HB-1733)
     // Made on the image it judged: the switch's kept image is let go (only that one, HB-1772).
     if (snapshot.kept) store.clearAgentHold(agentId, 'judged-image', snapshot.kept.raw);
@@ -309,6 +348,10 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
     // whole history to load, and 30s used to fail exactly the agents that had
     // been used the most.
     const healthy = await waitForHealthy(provider, runtimeRef, sleep, 120);
+    if (replacement && !op) {
+      if (!made.instanceRef) throw new Error('The rebuilt gateway could not be identified.');
+      credential = { instanceRef: made.instanceRef, mode: gatewayAuth, value: replacement };
+    }
     verifiedRef = healthy.instanceRef;
     if (op) {
       if (healthy.buildRevision !== op.id || !verifiedRef || verifiedRef !== made.instanceRef) return unidentifiedRebuild(store, agentId, op);
@@ -318,7 +361,14 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
     await finishRebuild(deps, agent, verifiedRef ?? runtimeRef, log, op);
   } catch (err) {
     rethrowIfCrash(err);
+    if (replacement) await settleGatewayReplacement(store, provider, snapshot.agent, true);
     if (op && verifiedRef) {
+      if (err instanceof CommandNotStartedError) {
+        const current = await provider.status(agent.runtimeRef, true);
+        if ((current.phase === 'running' || current.phase === 'stopped') && current.instanceRef && current.instanceRef !== verifiedRef) {
+          return unidentifiedRebuild(store, agentId, op);
+        }
+      }
       const paused = await pauseAfterLostHook(deps, agentId, verifiedRef, op);
       if (paused) return paused;
       throw err;
@@ -341,11 +391,14 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
       } else ref = undefined;
     }
     if (ref) await provider.stop(ref).catch(() => {});
-    store.setAgentState(agentId, 'FAILED', reason);
+    store.transact(() => {
+      if (replacement && !store.getAgent(agentId)?.rebuildOnStart) store.setRebuildOnStart(agentId, new Date().toISOString());
+      store.setAgentState(agentId, 'FAILED', reason);
+    }, 'immediate');
     return store.getAgent(agentId)!;
   }
   // Its container is healthy. A refused result write leaves it for recovery.
-  const { agent: done, live } = await markRebuilt(deps, agentId, runtimeRef, log, op);
+  const { agent: done, live } = await markRebuilt(deps, agentId, runtimeRef, log, op, false, credential);
   if (live) void explainFailedCheckpoint();
   return done;
 }
@@ -389,7 +442,7 @@ async function finishRebuild(deps: ProvisionDeps, agent: Agent, runtimeRef: stri
       store.afterCommit(() => deps.operations.journal('rebuild_hook.interrupted', { agentId }));
     }, 'immediate');
   } else if (previous?.step !== 'hook-finished') {
-    const owed = previous?.step === 'hook-pending' ? previous.params.hookDue : agent.rebuildHookDue;
+    const owed = previous && 'hookDue' in previous.params ? previous.params.hookDue : agent.rebuildHookDue;
     const claimed = op && store.transact(() => {
       // A hook owed from moving while stopped now belongs to this attempt.
       const due = typeof owed === 'string' && store.getAgent(agentId)?.rebuildHookDue === owed ? owed : undefined;
@@ -423,15 +476,33 @@ async function finishRebuild(deps: ProvisionDeps, agent: Agent, runtimeRef: stri
   store.dropCarriedMemorySeed(agentId); // on the volume now (see provision)
 }
 
-// A replacement may have run its hook while the budget pause was reinstated.
-async function pauseAfterLostHook(deps: ProvisionDeps, id: string, verifiedRef: string, op: OpHandle): Promise<Agent | undefined> {
+/** Persist the budget stop, its Activity event and the result together before a later Start can rebuild. */
+export function deferBudgetRebuild(deps: Pick<ProvisionDeps, 'store' | 'operations'>, agentId: string, op: OpHandle, afterRestart: boolean) {
+  const { store } = deps;
+  return store.transact(() => {
+    const attempt = op.get();
+    const unknown = attempt.step === 'hook-attempted' || attempt.params.hookOutcomeUnknown === true;
+    const previous = store.getAgent(agentId)?.rebuildOnStart;
+    if (afterRestart || !previous) {
+      const next = Math.max(Date.now(), (Date.parse(previous ?? '') || 0) + 1);
+      store.setRebuildOnStart(agentId, new Date(next).toISOString());
+    }
+    const outcome = unknown
+      ? 'Stopped again under its budget pause. The hook’s outcome is unknown and it may have taken effect. Check its effects before the next Start, which rebuilds and runs the hook again.'
+      : 'Interrupted by a restart; its budget pause is in force again, so it stays stopped, and it is rebuilt at its next start.';
+    const detail = { agentId, stopped: true, rebuilt: true, ...(afterRestart ? { afterRestart } : {}), ...(unknown ? { hookOutcomeUnknown: true } : {}) };
+    const agent = store.setAgentState(agentId, 'STOPPED');
+    op.step('rebuilt', { rebuildOutcome: outcome, ...(unknown ? { hookOutcomeUnknown: true } : {}) });
+    store.recordEvent(agentId, 'budget.resume_called_off', detail);
+    store.afterCommit(() => deps.operations.journal('budget.resume_called_off', detail));
+    return { agent, outcome };
+  }, 'immediate');
+}
+
+async function pauseAfterLostHook(deps: ProvisionDeps, id: string, verifiedRef: string, op: OpHandle, afterRestart = false): Promise<Agent | undefined> {
   if (op.get().step !== 'hook-attempted' || !deps.keepRunning || deps.keepRunning()) return;
   await stopAndConfirm(deps.provider, verifiedRef);
-  return deps.store.transact(() => {
-    if (!deps.store.getAgent(id)?.rebuildOnStart) deps.store.setRebuildOnStart(id, new Date().toISOString());
-    op.step('rebuilt', { rebuildOutcome: 'Stopped again under its budget pause. Its next Start rebuilds it and runs its hook.' });
-    return deps.store.setAgentState(id, 'STOPPED');
-  }, 'immediate');
+  return deferBudgetRebuild(deps, id, op, afterRestart).agent;
 }
 
 /**
@@ -460,15 +531,15 @@ export async function finishInterruptedRebuild(
       rethrowIfCrash(err);
       if (opts.op?.get().step === 'hook-pending') throw err;
       if (opts.op?.get().step === 'hook-attempted') {
-        const paused = opts.verifiedRef && await pauseAfterLostHook(deps, agentId, opts.verifiedRef, opts.op);
+        const paused = opts.verifiedRef && await pauseAfterLostHook(deps, agentId, opts.verifiedRef, opts.op, true);
         if (paused) return paused;
         throw err;
       }
       const reason = userMessageFor(err);
       log('rebuild.failed', { agentId, reason, error: String(err) });
       await deps.provider.stop(opts.verifiedRef ?? agent.runtimeRef).catch(() => {});
-      deps.store.setAgentState(agentId, 'FAILED', reason);
-      return deps.store.getAgent(agentId);
+      if (owesGatewayRenewal(agent)) return unidentifiedRebuild(deps.store, agentId, opts.op, reason);
+      return deps.store.setAgentState(agentId, 'FAILED', reason);
     }
     return (await markRebuilt(deps, agentId, agent.runtimeRef, log, opts.op, true)).agent;
   };

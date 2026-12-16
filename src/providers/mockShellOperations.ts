@@ -296,7 +296,7 @@ const operations = {
       .map(value => [createHash('sha256').update(salt).update(value).digest('hex'), value.length]);
     return success(JSON.stringify({ salt, keys }));
   }),
-  rebuildHook: operation('container', "[ -x \"/home/node/.openclaw/on-rebuild.sh\" ] || exit 0; set -o pipefail; timeout 300 bash \"/home/node/.openclaw/on-rebuild.sh\" 2>&1 | tail -c 8193"),
+  rebuildHook: operation('container', "rc=0; if [ -x \"/home/node/.openclaw/on-rebuild.sh\" ]; then timeout --kill-after=10 300 bash -c 'trap : TERM; set -o pipefail; bash \"$1\" 2>&1 | (trap \"\" TERM; exec tail -c 8193)' _ \"/home/node/.openclaw/on-rebuild.sh\" || rc=$?; fi; echo HB_HOOK_STATUS=$rc >&2", () => ({ code: 0, stdout: '', stderr: 'HB_HOOK_STATUS=0' })),
   readWorkspaceText: operation('container', /^cat "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+" 2>\/dev\/null \|\| true$/),
   readWorkspaceBytes: operation('container', /^cat "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+" 2>\/dev\/null \| base64$/),
   removeWorkspaceFile: operation('either', /^rm -f "\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.\/-]+"$/),
@@ -326,11 +326,16 @@ const operations = {
   launchRecordedRecovery: operation('container', record('receipt=', "41d98804e5adcb2684e298df", /(?<=recovered-turns\/)[a-f0-9]{64}|(?<=--agent )[a-z0-9_-]+|(?<=echo )[A-Za-z0-9+\/=]+(?= \| base64)/g)),
   launchRecovery: operation('container', record("nohup ", "43b3c7a96723dd39d1f3a76c", /(?<=--agent )[a-z0-9_-]+|(?<=echo )[A-Za-z0-9+\/=]+/g)),
   probeCronSession: operation('container', record("node ", "4d4e4307d86a566d3b2367c2", /(?<=\/agents\/)[a-z0-9_-]+(?=\/)|(?<=\.get\("agent:)[\w:-]+/g)),
+  adoptedGateway: operation('volume', record('exec /usr/bin/env', '451cd5c3bf1314675f8a2e17'), (mock, _script, ref) => {
+    const patch = mock.runtimes.get(ref)?.spec.workspace.configPatch;
+    const token = patch?.gatewayToken;
+    return success(JSON.stringify({ mode: patch?.console ? 'trusted-proxy' : token ? 'token' : 'missing',
+      maskable: !!token, hash: token ? createHash('sha256').update(token).digest('hex') : '' }));
+  }),
   readOwnerAllowFrom: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(JSON.stringify(c?.commands?.ownerAllowFrom||[]))'"),
   readTimezone: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(String(c.agents?.defaults?.userTimezone||\"\"))'"),
   readChannelCaps: operation('container', record("node ", "c0c6718560b6134e716c6365", /(?<=\x27 )channels\.(telegram|slack|discord)\.mediaMaxMb \1(?: channels\.(telegram|slack|discord)\.mediaMaxMb \2)*$/g)),
   readCloneMemory: operation('container', record("cd ", "a8dac1a6c5714d8ccb2f8bac", agentSlugInPath)),
-  measureTransfer: operation('volume', record("s=$(du ", "3fcf883b3f48c11242b05f0f", /(?<=-le )\d+/g)),
   rewriteImportedPaths: operation('container', record("PAIRS=", "53135781f2fc1812a3e23f6e", rewriteInputs)),
   inspectWorkspace: operation('volume', record("if ", "d054d79f957db8c46d68320d", agentSlugInPath)),
   inspectFile: operation('volume', /^\[ -e '(\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.-]+)' \] \|\| exit 3; head -c \d+ '\1'$/),

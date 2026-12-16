@@ -4,7 +4,7 @@
 // what this file and the ones before it declare (scripts/check-web.mjs).
 /* offers: agentChannelLinks, chanIcon, httpsUrl, renderV2, V2_CHAN_LABEL, V2_MARK_SVG, V2_NEW_GROUP,
    V2_PALETTE, V2_VIEWS, v2CanChat, v2ChannelKinds, v2ColorFor, v2DockerHeld, v2EmptyHereStop, v2Find,
-   v2IconHTML, v2Mine, v2Money, v2PlaceInGroup, v2RenderWho, v2SectionsNow, v2Sort, v2Status, v2View, v2ViewKey */
+   gatewayHandoverNotice, v2IconHTML, v2Mine, v2Money, v2PlaceInGroup, v2RenderWho, v2SectionsNow, v2Sort, v2Status, v2View, v2ViewKey */
 
 // ---- the home screen (v2) -----------------------------------------------------
 // The icon home screen: agents as icons in groups, a click opens the agent to
@@ -23,6 +23,12 @@ function v2ColorFor(name) {
 }
 const V2_ARCHIVE = '__archived__', V2_NEW_GROUP = '__new__';
 const v2Mine = (a) => (a.role ? a.role === 'owner' : true);
+const gatewayHandoverNotice = a => {
+  if (!v2Mine(a)) return '';
+  if (a.gatewayTokenAwaitingVerification) return 'Rebuild issued a new gateway token. Its verification is still pending.';
+  if (a.gatewayTokenPredatesAdoption) return 'Its gateway token predates the change of owner; Rebuild issues a new one.';
+  return a.gatewayTokenMayPredateAdoption ? 'Its gateway token may predate the change of owner. Rebuild issues a new one.' : '';
+};
 const v2Find = (id) => agents.find(x => x.id === id);
 /** Held while Hatchabot's Docker has none of this machine's agents (HB-1733): Start and Retry are refused, "Rebuild here, empty" offered. */
 const v2DockerHeld = (a) => !!a.dockerHold && !a.dockerHold.emptyHere;
@@ -556,9 +562,10 @@ function renderV2() {
         ${s.items.length ? s.items.map(({ a, child }) => {
           const st = v2Status(a);
           const prev = v2PreviewOf(a);
+          const notice = gatewayHandoverNotice(a);
           const cost = v2CostChip(a) ? (!v2Costs.period || v2Costs.period === '1w' ? `, about ${v2Money(v2CostOf(a).weekly)} a week at API prices` : `, about ${v2Money(v2CostOf(a).cost)} in ${v2CostWindow()} at API prices`) : '';
           return html`<button class="v2agent v2st-${st.cls}${child ? ' v2child' : ''}" data-v2id="${a.id}"${child || !v2Mine(a) || a.ops ? html` data-v2fixed="1"` : ''}
-            aria-label="${a.name}${a.ops ? ` (${V2_OPS_TIP})` : ''} — ${st.label}${v2Unread(a) ? ', new messages' : ''}${cost}${prev ? `. ${prev}` : ''}">${v2IconHTML(a, st, { cost: true })}<span class="v2name">${a.name}</span></button>`;
+            aria-label="${a.name}${a.ops ? ` (${V2_OPS_TIP})` : ''} — ${st.label}${v2Unread(a) ? ', new messages' : ''}${cost}${notice ? `. ${notice}` : ''}${prev ? `. ${prev}` : ''}">${v2IconHTML(a, st, { cost: true })}<span class="v2name">${a.name}</span>${notice ? html`<small>${notice}</small>` : ''}</button>`;
         }) : s.key === 'archived' ? html`<span class="sub" style="grid-column:1/-1">Drag an agent here to archive it — its memory is kept. By keyboard: open the agent, then Archive at the foot of its Overview.</span>` : ''}
       </div>
     </section>`);
@@ -1180,9 +1187,10 @@ function v2RenderHub() {
   // ring, badge, tooltip and click all behave identically. Only the size differs.
   const face = hub.querySelector('.v2face');
   const st = ops && v2Status(ops);
+  const notice = ops && gatewayHandoverNotice(ops);
   const faceHtml = ops
     ? html`<button class="v2agent v2hubagent v2st-${st.cls}" data-v2id="${ops.id}" data-v2fixed="1" ${onAction('click', 'v2Open', [`${ops.id ?? ''}`])}
-         aria-label="${ops.name} — ${st.label}${v2Unread(ops) ? ', new messages' : ''}">${v2IconHTML(ops, st)}<span class="v2name">${ops.name}</span></button>`
+         aria-label="${ops.name} — ${st.label}${v2Unread(ops) ? ', new messages' : ''}${notice ? `. ${notice}` : ''}">${v2IconHTML(ops, st)}<span class="v2name">${ops.name}</span>${notice ? html`<small>${notice}</small>` : ''}</button>`
     : '🐣';
   if (face.__html !== String(faceHtml)) {
     face.__html = String(faceHtml);

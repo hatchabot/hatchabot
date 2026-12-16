@@ -8,7 +8,8 @@
 # backup tool trusts the disk before it trusts a database it could not read.
 # The other way round too: a volume an agent on this machine uses that docker
 # does not have is MISSING, and a set without it is incomplete — never
-# complete, and never a reason to prune (issue #2, 2026-10-08). Agents on a
+# complete. Ordinary missing volumes stop pruning. A volume already reported
+# missing by reconcile keeps its newest backup under normal retention. Agents on a
 # runner are archived over its connection (below), also when this machine has
 # no agent volumes of its own (issue #3).
 #
@@ -239,6 +240,7 @@ failed=0
 # Named in "replacing" too, and kept in failedVolumes, so a reader from before
 # the list reads the set as before (HB-1205).
 replacing_n=0
+reconciled_missing_n=0
 replacing_list=""
 failed_list=""
 missing_list=""
@@ -507,7 +509,9 @@ fi
 #                         and one whose own first setup purged its volume
 #                         (agent_holds `setup-purged`), whatever its state
 #                         since: its Retry waiting on its bot (review 1)
-#   remote <vol> <host> <state>
+#   reconciled <vol>      FAILED because reconcile lost its runtime: report a
+#                         missing volume, but keep normal per-agent retention
+#   remote <vol> <host> <group>
 #                         an agent on a runner, read over `docker -H <host>`
 #   id     <vol> <agent>  whose volume it is (replacing, below)
 #   deleted <vol>         an agent that was deleted (the retention below)
@@ -525,12 +529,14 @@ registry="$(node -e '
     if (n.startsWith(P + "-") || n.startsWith("agentclaw-")) return n + "-vol";
     return (P === "hatchabot" ? "agentclaw" : P) + "-vol-" + n.slice(0, 12);
   };
+  const columns = db.prepare("PRAGMA table_info(agents)").all().map(c => c.name);
   const runners = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get("table", "hosts")
-    && db.prepare("PRAGMA table_info(agents)").all().some((c) => c.name === "host_id");
+    && columns.includes("host_id");
+  const reason = columns.includes("state_reason") ? "a.state_reason" : "NULL";
   const q = runners
-    ? "SELECT a.id id, a.runtime_ref ref, a.state st, h.kind kind, h.settings s FROM agents a LEFT JOIN hosts h ON h.id = a.host_id" +
+    ? `SELECT a.id id, a.runtime_ref ref, a.state st, ${reason} reason, h.settings s FROM agents a LEFT JOIN hosts h ON h.id = a.host_id` +
       " WHERE a.state != ? AND a.runtime_ref IS NOT NULL"
-    : "SELECT id, runtime_ref ref, state st, NULL kind, NULL s FROM agents WHERE state != ? AND runtime_ref IS NOT NULL";
+    : `SELECT id, runtime_ref ref, state st, ${reason} reason, NULL s FROM agents a WHERE state != ? AND runtime_ref IS NOT NULL`;
   const holds = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get("table", "agent_holds");
   const kind = (k) => new Set(holds ? db.prepare("SELECT agent_id FROM agent_holds WHERE kind = ?").all(k).map((h) => h.agent_id) : []);
   const held = kind("docker-elsewhere"), purged = kind("setup-purged");
@@ -538,11 +544,16 @@ registry="$(node -e '
     const v = vol(r.ref);
     console.log("known\t" + v);
     console.log("id\t" + v + "\t" + r.id);
-    // No host row (or kind local): this machine — the safe side, since an
-    // expected volume can only hold a set back from pruning.
-    if (r.kind == null || r.kind === "local") { console.log(((r.st === "FAILED" || purged.has(r.id)) && !held.has(r.id) ? "failed" : "local") + "\t" + v); continue; }
-    let host; try { host = JSON.parse(r.s || "{}").dockerHost; } catch {}
-    if (host) console.log("remote\t" + v + "\t" + host + "\t" + r.st);
+    let endpoint;
+    try { endpoint = JSON.parse(r.s).dockerHost; } catch { /* no settings: local Docker */ }
+    const host = typeof endpoint === "string" ? endpoint.trim() : "";
+    let group = "local";
+    if (!held.has(r.id) && (r.st === "FAILED" || purged.has(r.id))) {
+      // RUNTIME_MISSING_REASON, as localAgentVolumes in doctor reads it.
+      group = !purged.has(r.id) && r.reason === "The agent runtime is missing — tap Retry to rebuild it." ? "reconciled" : "failed";
+    }
+    if (host) console.log(["remote", v, host, group].join("\t"));
+    else console.log(group + "\t" + v);
   }
   for (const r of db.prepare("SELECT runtime_ref ref FROM agents WHERE state = ? AND runtime_ref IS NOT NULL").all("DELETED"))
     console.log("deleted\t" + vol(r.ref));
@@ -552,16 +563,18 @@ known=""
 deleted_vols=""
 expected=""
 expected_failed=""
+expected_reconciled=""
 remote=""
 agent_ids=""
-while IFS=$'\t' read -r what rvol rhost rstate; do
+while IFS=$'\t' read -r what rvol rhost rgroup; do
   case "$what" in
     known) known="$known$rvol"$'\n' ;;
     deleted) deleted_vols="$deleted_vols$rvol"$'\n' ;;
     id) agent_ids="$agent_ids$rvol"$'\t'"$rhost"$'\n' ;;
     local) expected="$expected $rvol" ;;
+    reconciled) expected_reconciled="$expected_reconciled $rvol" ;;
     failed) expected_failed="$expected_failed $rvol" ;;
-    remote) remote="$remote$rhost"$'\t'"$rvol"$'\t'"$rstate"$'\n' ;;
+    remote) remote="$remote$rhost"$'\t'"$rvol"$'\t'"$rgroup"$'\n' ;;
     ok) registry_read=1 ;;
   esac
 done <<<"$registry"
@@ -580,7 +593,7 @@ if [ -z "$vols" ]; then
   # database alone, and complete (NOTHING_TO_TAKE, below). It goes on to the
   # retention: it ended here, and with its last agent gone an install kept
   # every older set, the deleted agents' data in them, for good (HB-1110).
-  if [ -z "$expected$expected_failed$remote" ]; then
+  if [ -z "$expected$expected_reconciled$expected_failed$remote" ]; then
     echo "No agents yet — database backed up, no volumes to capture."
   fi
 fi
@@ -673,7 +686,7 @@ while IFS= read -r vol; do
   # taken, and a restore rolled the agent's memory back to the move
   # (2026-10-09). Only the registry's word that the agent is HERE takes a
   # volume; the runner's copy is read below.
-  if [ -n "$known" ] && [[ " $expected $expected_failed " != *" $vol "* ]]; then
+  if [ -n "$known" ] && [[ " $expected $expected_reconciled $expected_failed " != *" $vol "* ]]; then
     echo "  • $vol: its agent lives on another machine now — this machine's copy is left from before the move, not backed up (docker volume rm $vol once you have looked)"
     orphan_list="$orphan_list $vol"
     continue
@@ -766,9 +779,10 @@ EOF
 # not list made a set that said complete and pruned that agent's older sets
 # (issue #2): now it is named, counted as failed, and nothing is pruned.
 # This run's own captures: one whole from this morning is no answer to a volume docker no longer has.
-for vol in $expected; do
+for vol in $expected $expected_reconciled; do
   case " $this_run $failed_list " in *" $vol "*) continue ;; esac
   echo "  ✗ $vol: an agent on this machine uses it, but docker has no ${PREFIX}-* volume by that name (removed, or HATCHABOT_PREFIX set wrong?) — not in this set" >&2
+  case " $expected " in *" $vol "*) ;; *) reconciled_missing_n=$((reconciled_missing_n + 1)) ;; esac
   missing_list="$missing_list $vol"
   failed=$((failed + 1))
   failed_list="$failed_list $vol"
@@ -794,7 +808,7 @@ if [ -n "$remote" ]; then
   # -k: a docker client that passes the TERM on and waits is killed.
   T="${TO:+$TO -k 10}"
   down_hosts=" "
-  while IFS=$'\t' read -r rhost vol rstate; do
+  while IFS=$'\t' read -r rhost vol rgroup; do
     [ -n "$vol" ] || continue
     if [[ "$down_hosts" == *" $rhost "* ]] || ! ${T:+$T 30} docker -H "$rhost" $(tls_args "$rhost") version </dev/null >/dev/null 2>&1; then
       if [[ "$down_hosts" != *" $rhost "* ]]; then
@@ -820,12 +834,13 @@ if [ -n "$remote" ]; then
     rc=0
     inspect="$(${T:+$T 60} docker -H "$rhost" $(tls_args "$rhost") volume inspect --format '{{.Name}}' "$vol" </dev/null 2>&1)" || rc=$?
     if [ "$rc" -ne 0 ]; then
-      if [ "$rstate" = FAILED ] && [[ "$inspect" == *"o such volume"* ]]; then
+      if [ "$rgroup" = failed ] && [[ "$inspect" == *"o such volume"* ]]; then
         echo "  • $vol: its agent failed to start and has no volume — nothing to back up"
         continue
       fi
       if [[ "$inspect" == *"o such volume"* ]]; then
         echo "  ✗ $vol: an agent on ${rhost#*://} uses it, but that runner has no volume by that name — not in this set" >&2
+        if [ "$rgroup" = reconciled ]; then reconciled_missing_n=$((reconciled_missing_n + 1)); fi
         missing_list="$missing_list $vol"
       else
         echo "  ✗ $vol on ${rhost#*://}: could not look it up (exit $rc) — not in this set" >&2
@@ -884,6 +899,7 @@ fi
 # restore can last days, and nothing on the install was pruned while it did
 # (review of HB-0922). The retention below keeps each agent's newest copy
 # however old, that agent's among them; the set still says incomplete.
+# The same retention applies to a FAILED runtime already missing at reconcile.
 # A set with no volume to take is the database alone, and complete: the
 # registry read, no agent on this machine or a runner but those whose failed
 # first start left no volume (said above). Those are known, so the retention
@@ -891,7 +907,9 @@ fi
 # agents pruned nothing, night after night (review of HB-1110).
 NOTHING_TO_TAKE=""
 [ -z "$registry_read" ] || [ -n "$expected$remote" ] || NOTHING_TO_TAKE=1
-if [ "$((failed - replacing_n))" -gt 0 ] || { [ "$count" -eq 0 ] && [ -z "$NOTHING_TO_TAKE" ]; }; then
+# A reachable runner with only reconciled losses also keeps normal retention.
+if [ "$reconciled_missing_n" -gt 0 ] && [ -z "$skipped_list" ] && [ "$failed" -eq "$reconciled_missing_n" ]; then NOTHING_TO_TAKE=1; fi
+if [ "$((failed - replacing_n - reconciled_missing_n))" -gt 0 ] || { [ "$count" -eq 0 ] && [ -z "$NOTHING_TO_TAKE" ]; }; then
   if [ "$count" -eq 0 ] && [ "$failed" -eq 0 ] && [ -n "$skipped_list" ]; then
     echo "✗ No volume captured: every runner was asleep — incomplete backup, nothing pruned." >&2
   else
@@ -966,6 +984,10 @@ while IFS= read -r set; do
   for tgz in "$set"/*.tgz; do if [ -e "$tgz" ]; then newer_vols="$newer_vols$(basename "$tgz" .tgz) "; fi; done
 done < <(find "$BASE" -mindepth 1 -maxdepth 1 -type d -name '20??-??-??' | sort -r)
 retention_ran=1
+if [ "$reconciled_missing_n" -gt 0 ]; then
+  echo "✗ $reconciled_missing_n volume(s) missing after reconcile, $count succeeded — incomplete backup; older sets pruned as usual, each agent’s newest copy kept." >&2
+  exit 1
+fi
 if [ "$replacing_n" -gt 0 ]; then
   echo "✗ $replacing_n volume(s) left out while their files were being replaced, $count succeeded — incomplete backup; older sets pruned as usual, each agent's newest copy kept." >&2
   exit 1

@@ -1111,7 +1111,7 @@ Goodbyes are best effort. Every outstanding invite for that agent expires,
 including web-chat invites. You can keep talking to it in the app.
 Memory is untouched either way. A bot-less agent's backups and shared copies
 work as usual; moving one to *another Hatchabot server* needs a bot, so use
-Download copy and import it there instead.
+Download copy → **A copy to run elsewhere** and import it there.
 
 To create an agent, tap **+** in the web app: name it, optionally answer
 "What is it for?" (that text becomes its persona), pick an AI source, and —
@@ -1329,9 +1329,27 @@ Five distinct verbs, for five intents:
 - **Import** (New agent → *open a .hatchabot file*) — opens any `.hatchabot` file and auto-detects it: a
   full backup is restored as the *same* agent; a template becomes a *fresh*
   one.
-- **Download copy** (the agent's Advanced tab) — a complete private copy to a file (bot
-  token, members, memory) for your own keeping; restore it anywhere with
-  `hatchabot restore`. Don't share it.
+- **Download copy** (the agent's Advanced tab) saves a private file with the
+  agent's members and memory. Both
+  choices leave the agent stopped here.
+
+  - **A copy to keep** is the default for a backup. Restore starts web-only on
+    this or another Hatchabot. To connect Telegram, choose a pool bot or paste
+    a new token after restoring. Archive or Delete can
+    return Telegram to the pool and make Discord and Slack available to another
+    agent here. A backup preserves any earlier record of a copy running elsewhere.
+  - **A copy to run elsewhere** carries an eligible Telegram bot. Only the
+    machine owner can export a shared house bot. The download tells you which
+    channels stayed behind. Archive or Delete leaves Telegram out of the source
+    pool. Archive keeps Discord and Slack for this agent's restore alone.
+    Delete forgets their tokens here. Keep the source stopped while the copy runs.
+  - Use `hatchabot download <agent>` for a backup. Add `--run-elsewhere` when
+    moving by file, then use `hatchabot restore <file>` on the other machine.
+    API clients can pass `?purpose=keep` or `?purpose=run-elsewhere` to
+    `GET /v1/agents/:id/backup`. Omitting the purpose selects a backup. The server confirms the choice in the
+    `X-Hatchabot-Copy-Purpose` response header. If the CLI reports that the
+    server did not confirm the choice, keep the source stopped while the copy runs elsewhere.
+
 - **Move…** (the agent's Advanced tab, shown when more than one host exists) — relocate the agent
   to another **runner in this cluster**: it stops, its volume is copied to
   the target host, and it starts there. Same agent record, same bot, same
@@ -1813,7 +1831,7 @@ be parked ahead of time too (paste its token there; the machine owner can
 share one with everyone), re-checked with Discord, or deleted. An agent's
 Set up… offers a parked bot before asking for a token, so moving a bot
 between agents is Remove on one and pick it on the other. An archived
-agent's bot is kept for its Unarchive; if a downloaded copy of it, or its
+agent's bot is kept for its Unarchive; if a copy downloaded to run elsewhere, or its
 container on another Docker, may still answer on that bot, nobody is told
 it stopped answering, and no other agent can take it: it is listed as kept
 for that agent's restore alone, until the agent is restored or deleted. A bot taken from
@@ -2199,6 +2217,8 @@ People you trust can talk to one of your agents from Hatchabot's own page, with 
 They are in straight away: no pairing, no waiting window. Someone who already talks to the agent in a chat app and signs in here can also be given web chat from the Members list (**Allow web chat…**). A member who joined without signing in has no way to reach this page as themselves, so send them a web chat invite instead. An install with one shared password has no accounts, so it doesn't offer web chat. The invite page has the app's look and follows its light or dark setting.
 
 **What they can do.** They open Hatchabot, tap the agent and press **💬 Chat**. On an agent rebuilt with this release that opens **OpenClaw's own chat** — the same console you use, in a window over the app — cut down to them: only the conversations they started are listed or can be opened, and the owner's pages (Automations, Systems, Plugins, settings, logs, the list of people) answer "not available to guests of this agent". They can start more conversations of their own, attach files, and see the agent work (tool calls, answers streaming in). On an agent not rebuilt yet — or on a plain `http://` address, where the console can't run — they get Hatchabot's simpler chat instead, with a line saying why. Either way each person's conversations are their own. The agent's memory is shared, just as it is for chat-app members: what they tell it may be remembered and used with the others. A sleeping agent wakes when they write. In the simpler chat the agent is told who is writing ("[Sam via the web app]") and they can send up to `HATCHABOT_WEB_CHAT_PER_HOUR` messages an hour (60 by default), one at a time; in OpenClaw's chat the agent sees them by name (the one they joined with) and OpenClaw's own queueing applies.
+
+When the first family account takes ownership of an agent with a token-mode console, its home card and Overview show a gateway-token notice. Anyone who saved the old token and can reach that gateway can still use it until Rebuild. Choose **Rebuild** on Overview to issue a new token. Older installations can show “may predate” when their records cannot date the token. After Rebuild issues the new token, the notice says verification is pending until the gateway accepts it and the configuration it will load at its next start matches. Reopen the console from the agent’s page.
 
 **How the console knows who is who.** OpenClaw tells people apart by a name a trusted proxy gives it. For each rebuilt agent Hatchabot's console proxy is that proxy: it names you and each guest to the agent's gateway (an unguessable name derived from the agent's own secret — never anything the browser sent), and the gateway admits only those names. Your name has the owner role (every conversation, full rights, as before); everyone else's is a guest (their own conversations only, no admin rights, this agent only). A guest's connection is also read by the proxy: requests a chat doesn't need (the log, the audit trail, the settings, tools called directly, messages to other chats) are refused before they reach the agent, and other people are taken out of what comes back (who is online, recent conversations). You, the owner, see everyone's conversations in your console, named after the member.
 
@@ -2711,9 +2731,8 @@ it is busy or idle. **Archive** (the foot of the agent's Overview, or drag its i
 agent is kept whole — container, volume, memory, members, settings — and stops,
 but its bot goes back in the pool for another agent to lease. A pasted,
 hand-minted token is parked in the pool too; it burns the same BotFather slot,
-so it is just as worth recycling. The exception is an agent with a downloaded
-copy, stopped since: its bot is left to the copy, and the dialog and the
-message after say so. A web-only agent has no bot, and they say nothing of one.
+so it is just as worth recycling. When the agent has stayed stopped since a download to run elsewhere,
+its bot is left to the copy. The dialog and the message after say so. A web-only agent has no bot, and they say nothing of one.
 
 The one thing archiving does not preserve is the **chat address**. Members are
 told so in the chat, by the old bot, before it is renamed:

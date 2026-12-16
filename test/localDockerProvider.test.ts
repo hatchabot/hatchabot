@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi, afterEach, onTestFinished } from 'vitest';
 import { mkdtempSync, mkdirSync, statSync, watch, readdirSync, symlinkSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { ChildProcess, execFile, execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -17,7 +17,7 @@ import { firstThen, heldPort, listenOnFreePort } from './helpers/ports.js';
 import { GATEWAY_TOKEN } from './support/fixtures.js';
 import { seedRunningAgent } from './support/world.js';
 import { runProvisionSteps } from '../src/orchestrator/provisioning/setup.js';
-import { runRebuildHook } from '../src/orchestrator/provisioning/readiness.js';
+import { runOwedRebuildHook, runRebuildHook } from '../src/orchestrator/provisioning/readiness.js';
 import { archiveAgent, ArchiveError } from '../src/orchestrator/lifecycle/archive.js';
 import { setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
 import { dirs, worlds, world, tempDir } from './helpers/trackedWorlds.js';
@@ -30,11 +30,12 @@ import { quietOperations } from './helpers/quietOperations.js';
 const procs = vi.hoisted(() => ({ files: [] as Array<{ argv: readonly string[]; timeout: number | undefined; done: Promise<unknown> }>, spawned: [] as Array<readonly string[]> }));
 let runnerFixture: { file: string; shell: ReturnType<typeof fixtureShell> };
 function dockerOptions(file: unknown, opts: { env?: NodeJS.ProcessEnv }) {
-  if (file !== runnerFixture?.file) return opts;
+  const shell = file === stub ? localShell : file === runnerFixture?.file ? runnerFixture.shell : undefined;
+  if (!shell) return opts;
   if (Object.values(opts.env ?? {}).some(value => /(?:guest|owner)-[a-f0-9]{24}@hatchabot[.]invalid/i.test(value ?? ''))) {
     throw new Error('Fixture identity in Docker environment');
   }
-  return { ...opts, env: runnerFixture.shell.env, cwd: runnerFixture.shell.cwd };
+  return { ...opts, env: shell.env, cwd: shell.cwd };
 }
 vi.mock('node:child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:child_process')>();
@@ -42,7 +43,13 @@ vi.mock('node:child_process', async (importOriginal) => {
   const execFile = ((...a: unknown[]) => (real.execFile as (...b: unknown[]) => unknown)(...a)) as unknown as typeof real.execFile;
   Object.assign(execFile, {
     [promisify.custom]: (file: string, argv: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
-      const done = (promisify(real.execFile) as (...b: unknown[]) => Promise<unknown>)(file, argv, dockerOptions(file, opts));
+      const launch = dockerOptions(file, opts);
+      if (file === stub || file === runnerFixture?.file) {
+        const shell = file === stub ? localShell : runnerFixture.shell;
+        expect(launch).toMatchObject({ cwd: shell.cwd, env: { HOME: shell.cwd, PATH: shell.env.PATH } });
+        expect(launch.env).not.toHaveProperty('BASH_ENV');
+      }
+      const done = (promisify(real.execFile) as (...b: unknown[]) => Promise<unknown>)(file, argv, launch);
       procs.files.push({ argv, timeout: (opts as { timeout?: number })?.timeout, done });
       return done;
     },
@@ -66,6 +73,7 @@ const dir = mkdtempSync(join(tmpdir(), 'acl-docker-'));
 const LOG = join(dir, 'argv.log');
 const seedInput = join(dir, 'seed.json.gz');
 
+const localShell = fixtureShell(dir, ['bash', 'cat']);
 const stub = join(dir, 'docker');
 writeFileSync(
   stub,
@@ -1009,6 +1017,37 @@ describe('a running container is judged by the gateway\'s HTTP health (2026-09-2
     const down = new LocalDockerProvider({ volumeEvent: () => {}, docker: inspectStub('running 172.18.0.25 ').st, image: 'test-image:latest', fetchImpl: (async () => new Response('', { status: 503 })) as never });
     expect(await down.status('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper')).toEqual({ phase: 'running', healthy: false });
   });
+  it('checks a replacement credential over stdin on the identified container and withholds it from another instance', async () => {
+    const name = 'docker://hatchabot-garden';
+    const ref = name + '#' + 'a'.repeat(64);
+    const dir = tempDir('hb-gateway-health-');
+    const docker = join(dir, 'fixture-docker');
+    const log = join(dir, 'exec');
+    const input = join(dir, 'stdin');
+    const accept = join(dir, 'accept');
+    writeFileSync(docker, `#!/bin/sh
+case "$1" in
+  inspect) echo 'running |||replacement|${'a'.repeat(64)}' ;;
+  exec) echo "$*" >> ${JSON.stringify(log)}
+        cat > ${JSON.stringify(input)}
+        if test -f ${JSON.stringify(accept)}; then cat ${JSON.stringify(accept)} | { read code; exit "$code"; }; else exit 255; fi ;;
+esac
+`, { mode: 0o755 });
+    const get = vi.fn();
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'fixture', env: fixtureShell(dir, ['cat']).env, fetchImpl: get });
+    const credential = { mode: 'token' as const, value: 'fixture replacement', instanceRef: ref };
+    expect(await p.status(name, true, { ...credential, instanceRef: name + '#' + 'b'.repeat(64) })).toMatchObject({ healthy: false });
+    expect(existsSync(log)).toBe(false);
+    expect(await p.status(name, true, credential)).toEqual({ phase: 'unknown' });
+    writeFileSync(accept, '42\n');
+    expect(await p.status(name, true, credential)).toMatchObject({ healthy: false });
+    expect(readFileSync(log, 'utf8').trim().split('\n').at(-1)).toBe('exec -i ' + 'a'.repeat(64) + ' /bin/bash -p -s');
+    expect(readFileSync(input, 'utf8')).toContain('"token":"fixture replacement"');
+    writeFileSync(accept, '0\n');
+    expect(await p.status(name, true, credential)).toMatchObject({ healthy: true, gatewayAuthenticated: true });
+    expect(get).not.toHaveBeenCalled();
+  });
+
   it('falls back to the CLI when the address is unreachable or absent', async () => {
     const noIp = inspectStub('running |||replacement');
     const p = new LocalDockerProvider({ volumeEvent: () => {}, docker: noIp.st, image: 'test-image:latest', fetchImpl: (async () => { throw new Error('never called'); }) as never });
@@ -1072,11 +1111,36 @@ fi
 
   it.each([false, true])('passes the hook deadline to the Docker process (SSH %s)', async ssh => {
     const call = ssh ? remote : provider;
+    const before = procs.files.length;
     const { store, secrets } = await world();
     await runRebuildHook({ provider: call, store, secrets }, 'garden', 'docker://garden', () => {});
-    expect(procs.files.at(-1)).toMatchObject({
-      argv: [...(ssh ? ['-H', HOST] : []), 'exec', call.containerName('docker://garden'), 'bash', '-c', expect.stringContaining('timeout 300 bash')], timeout: 330_000,
+    expect(procs.files.slice(before).at(-1)).toMatchObject({
+      argv: [...(ssh ? ['-H', HOST] : []), 'exec', call.containerName('docker://garden'), 'bash', '-c', expect.stringMatching(/timeout --kill-after=([1-9]|1[0-9]|2[0-9]) 300 bash/)], timeout: 330_000,
     });
+  });
+
+  it.each(['lost SSH reply', 'stopped container', 'restarting container', 'unconfirmed zero'])('settles a move hook from the Docker reply (%s)', async failure => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    w.store.setRebuildHookDue(id, 'owed');
+    const docker = join(rdir, 'hook-refused');
+    const originalFixture = runnerFixture;
+    runnerFixture = { ...originalFixture, file: docker };
+    onTestFinished(() => { runnerFixture = originalFixture; });
+    const refused = failure.endsWith(' container');
+    const diagnostic = failure === 'restarting container' ? 'Error response from daemon: container is restarting'
+      : refused ? 'Error response from daemon: container garden is not running'
+      : 'error during connect: command [ssh ...] has exited with exit status 255';
+    writeFileSync(docker, `#!/bin/sh\ncase "$*" in *HB_HOOK_KEYS*) echo '{"salt":"garden","keys":[]}';; *"300 bash"*) ${refused ? '' : 'echo fixture-partial-output;'} echo '${diagnostic}' >&2; exit ${failure === 'unconfirmed zero' ? 0 : 1};; esac\n`, { mode: 0o700 });
+    const p = new LocalDockerProvider({ volumeEvent: () => {}, docker, image: 'fixture', host: HOST, reachProbe: async () => true });
+    vi.spyOn(p, 'status').mockResolvedValue({ phase: 'running', healthy: true, instanceRef: 'docker://garden' });
+    const log = vi.fn();
+    await runOwedRebuildHook({ ...w, provider: p }, id, ref, log);
+    expect(w.store.getAgent(id)?.rebuildHookDue).toBe(refused ? 'owed' : undefined);
+    expect(w.store.listEvents([id]).filter(e => e.event === 'rebuild_hook.interrupted')).toHaveLength(refused ? 0 : 1);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('fixture-partial-output');
+    expect(log.mock.calls.map(([event]) => event)).not.toContain('rebuild_hook.failed');
   });
 
   it.each(['stdout', 'stderr'])('flags an incomplete Docker %s capture', async stream => {
@@ -1460,9 +1524,9 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
     expect(argv()).toMatch(/^volume inspect /m);
     expect(argv()).toMatch(/^run .*:\/vol:ro alpine tar cz/m);
     expect(argv()).not.toContain('--exclude=./.openclaw/openclaw.json*');
-    await provider.exportState('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper', { omitBotConfig: true });
-    expect(argv()).toContain('--exclude=./.openclaw/openclaw.json*');
-    expect(argv()).toContain('--exclude=./openclaw.json*');
+    await provider.exportState('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper', { slug: 'kitchen-helper', registrationOnly: true });
+    expect(argv()).toMatch(/--entrypoint node /);
+    expect(argv()).toContain('/vol write ');
   });
 });
 

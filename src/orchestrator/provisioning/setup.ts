@@ -14,7 +14,7 @@ import { telegramPoolAllowsSetup } from '../../channels/telegramSpare.js';
 import { type ProvisionedChannel, ChannelSetupRequired } from '../../channels/channel.js';
 import { whileBusy, type Reservation } from '../coordination/busy.js';
 import { noteFilesReplacing } from '../coordination/operations.js';
-import { DockerHeldError, dockerHoldLeft, SETUP_PURGED, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
+import { DockerHeldError, dockerHoldOf, dockerHoldLeft, SETUP_PURGED, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
 import { syncModelReviewCron } from '../usage/modelReview.js';
 import { syncContextCap } from '../memory/compaction.js';
 import { clearStaleRuntimePins } from '../sources/runtimePins.js';
@@ -45,6 +45,7 @@ export interface CreateAgentInput {
 }
 
 export interface ProvisionResult {
+  readyForEmptyRebuild?: boolean;
   agent: Agent;
   deepLink?: string;
   /** Set when the channel needs a human step before we can continue. */
@@ -345,6 +346,11 @@ async function runProvisionStepsInner(
       else if (await channel.waitingFor?.(agentId).catch(() => false)) await channel.discardPending?.(agentId);
     }
 
+    // After a failed setup released its bot, reacquire it before the confirmed
+    // empty Rebuild. Keep the durable Retry marker across the queue handoff.
+    if (agent.runtimeRef && agent.rebuildOnStart && agent.gatewayHandover && dockerHoldOf(store, agentId)?.here) {
+      return { agent: store.setAgentState(agentId, 'FAILED', 'Ready to rebuild on this machine.'), readyForEmptyRebuild: true };
+    }
     // Step 5: render config + workspace.
     const spec = await buildRuntimeSpec(deps, agentId);
 

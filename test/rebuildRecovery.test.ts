@@ -13,6 +13,7 @@ import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import * as connections from '../src/orchestrator/google/googleConnections.js';
 import * as readiness from '../src/orchestrator/provisioning/readiness.js';
 import { dayKey, machineTz, monthKey } from '../src/orchestrator/usage/budgets.js';
+import { onShell } from './helpers/modelCommands.js';
 import { deferred } from './helpers/agentRoutesWorld.js';
 import { createTrace } from '../src/orchestrator/coordination/trace.js';
 import { quietOperations } from './helpers/quietOperations.js';
@@ -285,7 +286,7 @@ it.each(['before the hook', 'during syncing', 'after the hook'])('a different he
       expect(syncTarget).toBe(op.params.replacementRef);
       expect(calls.mock.calls[0]![2]).toBe(syncTarget);
       const imports = shell.mock.calls.filter(([, script, opts]) => opts?.secret && script.includes('IMPORTED'));
-      const hooks = shell.mock.calls.filter(([, script]) => script.includes('timeout 300 bash'));
+      const hooks = shell.mock.calls.filter(([, script]) => script.includes('300 bash'));
       expect(imports.map(([target]) => target)).toEqual([syncTarget]);
       expect(hooks.map(([target]) => target)).toEqual([syncTarget]);
       expect((await w.provider.status(syncTarget!)).phase).toBe('absent');
@@ -363,13 +364,30 @@ it.each([0, 7])('masks both console identities before taking the hook output tai
     w.db!.prepare('UPDATE agents SET gateway_token = ? WHERE id = ?').run('@hatchabot.invalid/private-suffix', id);
     const event = code ? 'rebuild_hook.failed' : 'rebuild_hook.ran';
     const info = vi.spyOn(w.f.log, 'info');
-    answerRebuildHook(w, { code, stdout: `${guest} ${owner}/private-suffix${tail}`, stderr: '' });
+    answerRebuildHook(w, { code: 0, stdout: `${guest} ${owner}/private-suffix${tail}`, stderr: `HB_HOOK_STATUS=${code}` });
     const queue = w.routes!.services.lifecycle.queue;
     expect(queue.kickRebuild(id)).toBe(true);
     await queue.inFlight(id);
     const expected = { agentId: id, redacted: true, output: `<redacted> <redacted>${tail}`, ...(code ? { code } : {}) };
     expect(info).toHaveBeenCalledWith(expected, event);
     expect(w.store.listEvents([id]).find(e => e.event === event)?.detail).toEqual(expected);
+  } finally { await w.f.close(); }
+});
+
+it.each([124, 137])('a hook deadline (%i) logs the masked complete line and discards the credential fragment', async code => {
+  const w = await makeWorld();
+  try {
+    const id = await seedRunningAgent(w);
+    const full = 'made-up-garden-value';
+    w.db!.prepare('UPDATE agents SET gateway_token = ? WHERE id = ?').run(full, id);
+    const info = vi.spyOn(w.f.log, 'info');
+    answerRebuildHook(w, { code: 0, stdout: `complete ${full}\nmade-up-gard`, stderr: `HB_HOOK_STATUS=${code}` });
+    const queue = w.routes!.services.lifecycle.queue;
+    expect(queue.kickRebuild(id)).toBe(true);
+    await queue.inFlight(id);
+    const detail = { agentId: id, redacted: true, output: 'complete ***\n', code };
+    expect(info).toHaveBeenCalledWith(detail, 'rebuild_hook.failed');
+    expect(w.store.listEvents([id]).filter(e => e.event === 'rebuild_hook.failed').map(e => e.detail)).toEqual([detail]);
   } finally { await w.f.close(); }
 });
 
@@ -439,7 +457,7 @@ it.each(['offline', 'missing client'])('keeps a confirmed undispatched hook owed
     await retryHeldOperations(context(w));
     expect(w.store.getOperation(op.id)?.status).toBe('interrupted');
     expect(w.store.getAgent(id)?.rebuildHookDue).toBe(due);
-    answerRebuildHook(w, { code: 0, stdout: 'garden ready', stderr: '' });
+    answerRebuildHook(w, { code: 0, stdout: 'garden ready', stderr: 'HB_HOOK_STATUS=0' });
     const trace = createTrace({ store: w.store, info: () => {} });
     const ctx = { ...context(w), logFor: () => trace(id) };
     await retryHeldOperations(ctx);
@@ -451,7 +469,7 @@ it.each(['offline', 'missing client'])('keeps a confirmed undispatched hook owed
   } finally { await w.f.close(); }
 });
 
-it.each(['write failure', 'lost reply', 'signal', 'timeout'])('a reopened rebuild reports an unknown hook outcome and skips a second run after %s', async cut => {
+it.each(['write failure', 'lost reply', 'SSH 255', 'signal', 'timeout'])('a reopened rebuild reports an unknown hook outcome and skips a second run after %s', async cut => {
   const w = await makeWorld();
   const dir = mkdtempSync(join(tmpdir(), 'hb-hook-'));
   let db: Database.Database | undefined;
@@ -468,6 +486,7 @@ it.each(['write failure', 'lost reply', 'signal', 'timeout'])('a reopened rebuil
       if (owedAtInvocation.length === 1 && cut === 'lost reply') throw new Error('fixture lost reply');
       await hook(...args);
     });
+    if (cut === 'SSH 255') answerRebuildHook(w, { code: 255, stdout: '', stderr: 'Connection lost' });
     if (cut === 'signal' || cut === 'timeout') answerRebuildHook(w, { code: 1, signalled: cut === 'signal', timedOut: cut === 'timeout', stdout: '', stderr: '' });
     if (cut === 'write failure') w.db!.exec(`CREATE TEMP TRIGGER lose_hook_result BEFORE UPDATE OF step ON operations WHEN NEW.step='hook-finished'
       BEGIN SELECT RAISE(ABORT,'fixture hook result write failed'); END`);
@@ -482,7 +501,7 @@ it.each(['write failure', 'lost reply', 'signal', 'timeout'])('a reopened rebuil
     const ctx = context(w, new Store(db));
     const newerDue = '2026-01-02T00:00:00.000Z';
     ctx.store.setRebuildHookDue(id, newerDue);
-    if (cut === 'signal') answerRebuildHook(w, { code: 0, stdout: '', stderr: '' });
+    if (cut === 'signal') answerRebuildHook(w, { code: 0, stdout: '', stderr: 'HB_HOOK_STATUS=0' });
     newBootForTests();
     await resumeOperations(ctx);
     await retryHeldOperations(ctx);
@@ -492,6 +511,241 @@ it.each(['write failure', 'lost reply', 'signal', 'timeout'])('a reopened rebuil
     expect(owedAtInvocation).toEqual([undefined]);
     expect(ctx.store.getOperation(op.id)?.outcome).toMatch(/hook.*outcome.*unknown.*skipped/i);
   } finally { db?.close(); await w.f.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('a stopped move records the due value and verified instance before dispatch, and a reopened store skips that attempt', async () => {
+  const w = await makeWorld();
+  const dir = mkdtempSync(join(tmpdir(), 'hb-owed-hook-'));
+  let db: Database.Database | undefined;
+  try {
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!, due = '2026-01-01T00:00:00.000Z';
+    const verified = w.provider.runtimes.get(ref)!.instanceRef;
+    w.store.setRebuildHookDue(id, due);
+    const path = join(dir, 'at-dispatch.sqlite');
+    let runs = 0;
+    const shell = w.provider.execShell.bind(w.provider);
+    onShell(w.provider, async (...args) => {
+      if (args[1].includes('set -o pipefail') && args[1].includes('on-rebuild.sh')) {
+        expect(args[0]).toBe(verified);
+        if (++runs === 1) await w.db!.backup(path);
+      }
+      return shell(...args);
+    });
+    await readiness.runOwedRebuildHook(w, id, ref, () => {});
+    db = new Database(path);
+    const store = new Store(db);
+    expect(JSON.parse(store.agentHold(id, 'owed-hook-attempt') ?? '{}')).toMatchObject({ due, instanceRef: verified });
+    expect(store.getAgent(id)?.rebuildHookDue).toBeUndefined();
+    newBootForTests();
+    await resumeOperations(context(w, store));
+    await readiness.runOwedRebuildHook({ ...w, store }, id, ref, () => {});
+    await resumeOperations(context(w, store));
+    expect(runs).toBe(1);
+    expect(store.listEvents([id]).filter(e => e.event === 'rebuild_hook.interrupted')).toHaveLength(1);
+    expect(store.agentHold(id, 'owed-hook-attempt')).toBeUndefined();
+  } finally { db?.close(); await w.f.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+it.each(['claim', 'completion'] as const)('reopens after SQLite refuses the second write at move hook %s', async cut => {
+  const w = await makeWorld(), dir = mkdtempSync(join(tmpdir(), 'hb-hook-commit-'));
+  let reopened: Database.Database | undefined;
+  try {
+    const id = await seedRunningAgent(w), ref = w.store.getAgent(id)!.runtimeRef!;
+    w.store.setRebuildHookDue(id, 'owed');
+    const trigger = cut === 'claim' ? 'BEFORE UPDATE OF rebuild_hook_due ON agents'
+      : "BEFORE DELETE ON agent_holds WHEN OLD.kind='owed-hook-attempt'";
+    w.db!.exec(`CREATE TEMP TRIGGER refuse ${trigger} BEGIN SELECT RAISE(ABORT,'fixture full'); END`);
+    answerRebuildHook(w, { code: 0, stdout: 'completed', stderr: 'HB_HOOK_STATUS=0' });
+    const journal = vi.fn();
+    await expect(readiness.runOwedRebuildHook(w, id, ref, journal)).rejects.toThrow('fixture full');
+    const path = join(dir, 'interrupted.sqlite');
+    await w.db!.backup(path);
+    reopened = new Database(path);
+    const store = new Store(reopened);
+    const calls = w.provider.execLog.filter(([kind, script]) => kind === 'sh' && script?.includes('300 bash'));
+    expect(calls).toHaveLength(cut === 'claim' ? 0 : 1);
+    expect(store.getAgent(id)?.rebuildHookDue).toBe(cut === 'claim' ? 'owed' : undefined);
+    expect(!!store.agentHold(id, 'owed-hook-attempt')).toBe(cut === 'completion');
+    expect(journal.mock.calls).toEqual([]);
+    expect(store.listEvents([id]).some(e => e.event === 'rebuild_hook.ran')).toBe(false);
+    newBootForTests();
+    await resumeOperations(context(w, store));
+    expect(store.listEvents([id]).filter(e => e.event === 'rebuild_hook.interrupted')).toHaveLength(cut === 'completion' ? 1 : 0);
+    if (cut === 'claim') {
+      const trace = createTrace({ store, info: (detail, event) => journal(event, detail) });
+      await readiness.runOwedRebuildHook({ ...w, store }, id, ref, trace(id, 'journal'));
+      expect(store.listEvents([id]).filter(e => e.event === 'rebuild_hook.ran')).toHaveLength(1);
+      expect(store.agentHold(id, 'owed-hook-attempt')).toBeUndefined();
+    }
+  } finally { reopened?.close(); await w.f.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('a receipt whose Activity write fails leaves boot free to recover others and is retried after storage recovers', async () => {
+  const w = await makeWorld();
+  try {
+    const first = await seedRunningAgent(w);
+    const second = await seedRunningAgent(w, { id: 'garden', slug: 'garden', accountId: 'gardenbot' });
+    for (const id of [first, second]) w.store.setAgentHold(id, 'owed-hook-attempt', '{"bootId":"previous"}');
+    w.db!.exec(`CREATE TEMP TRIGGER refuse BEFORE INSERT ON agent_events WHEN NEW.agent_id='a1'
+      AND NEW.event='rebuild_hook.interrupted' BEGIN SELECT RAISE(ABORT,'fixture full'); END`);
+    w.store.setAgentState(second, 'STOPPED');
+    w.store.setAgentHold(second, 'download-stop', 'owed');
+    const startStopped = vi.fn(async () => ({ ok: true }));
+    const ctx = { ...context(w), startStopped };
+    await resumeOperations(ctx);
+    expect(startStopped).toHaveBeenCalledWith(second, expect.objectContaining({ ownerAsked: false }));
+    const warnings = (id: string) => w.store.listEvents([id]).filter(e => e.event === 'rebuild_hook.interrupted');
+    expect(warnings(second)).toHaveLength(1);
+    expect(warnings(first)).toHaveLength(0);
+    expect(w.store.agentHold(first, 'owed-hook-attempt')).toBeDefined();
+    w.db!.exec('DROP TRIGGER refuse');
+    await retryHeldOperations(ctx);
+    await retryHeldOperations(ctx);
+    expect(warnings(first)).toHaveLength(1);
+    expect(warnings(second)).toHaveLength(1);
+    expect(w.store.agentHold(first, 'owed-hook-attempt')).toBeUndefined();
+  } finally { await w.f.close(); }
+});
+
+it('a replacement write failure preserves the old receipt when SQLite reopens', async () => {
+  const w = await makeWorld();
+  try {
+    const id = await seedRunningAgent(w);
+    const receipt = JSON.stringify({ bootId: 'previous', due: 'first', instanceRef: 'old' });
+    w.store.setAgentHold(id, 'owed-hook-attempt', receipt);
+    const rejected = vi.fn(() => 1);
+    w.db!.function('attempted_replacement', rejected);
+    w.db!.exec(`CREATE TEMP TRIGGER refuse BEFORE UPDATE ON operations
+      WHEN json_extract(NEW.params, '$.replacementRef') IS NOT NULL
+      BEGIN SELECT attempted_replacement(); SELECT RAISE(ABORT,'fixture replacement write failed'); END`);
+    const queue = w.routes!.services.lifecycle.queue;
+    expect(queue.kickRebuild(id)).toBe(true);
+    await queue.inFlight(id);
+    const reopened = new Database(w.db!.serialize());
+    try {
+      const store = new Store(reopened);
+      expect(rejected).toHaveBeenCalledOnce();
+      expect(store.agentHold(id, 'owed-hook-attempt')).toBe(receipt);
+      expect(store.listOperations([id])[0]?.params.replacementRef).toBeUndefined();
+      expect(store.listEvents([id]).filter(e => e.event === 'rebuild_hook.interrupted')).toHaveLength(0);
+    } finally { reopened.close(); }
+  } finally { await w.f.close(); }
+});
+
+it('Stop then Start during an outstanding hook retries a delayed refusal and reports its success once', async () => {
+  const w = await makeWorld(), entered = deferred(), finish = deferred();
+  try {
+    const id = await seedRunningAgent(w);
+    w.store.setRebuildHookDue(id, 'first');
+    const journal = vi.spyOn(w.f.log, 'info');
+    const shell = w.provider.execShell.bind(w.provider);
+    let hooks = 0;
+    onShell(w.provider, async (...args) => {
+      if (!args[1].includes('300 bash')) return shell(...args);
+      if (++hooks === 1) {
+        entered.resolve();
+        await finish.promise;
+        throw new CommandNotStartedError('fixture stopped', 'Stopped');
+      }
+      return { code: 0, stdout: 'garden ready', stderr: 'HB_HOOK_STATUS=0' };
+    });
+    const action = async (verb: string) => {
+      const r = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/${verb}`, headers: as() });
+      expect(r.statusCode, r.body).toBe(200);
+    };
+    await action('stop');
+    await action('start');
+    await entered.promise;
+    await action('stop');
+    await action('start');
+    finish.resolve();
+    await vi.waitFor(() => expect(w.store.listEvents([id]).filter(e => e.event === 'rebuild_hook.ran')).toHaveLength(1));
+    expect(journal.mock.calls.filter(([, event]) => event === 'rebuild_hook.ran')).toHaveLength(1);
+    expect(hooks).toBe(2);
+    expect(w.store.getAgent(id)?.rebuildHookDue).toBeUndefined();
+  } finally { finish.resolve(); await w.f.close(); }
+});
+
+it.each(['rebuild', 'confirmed exit after replacement', 'refusal during replacement', 'new obligation'])('a late refusal belongs only to the old container after a %s', async replacement => {
+  const w = await makeWorld(), entered = deferred(), finish = deferred();
+  const id = await seedRunningAgent(w), ref = w.store.getAgent(id)!.runtimeRef!;
+  w.store.setRebuildHookDue(id, 'first');
+  const shell = w.provider.execShell.bind(w.provider);
+  let hooks = 0;
+  onShell(w.provider, async (...args) => {
+    if (args[1].includes('300 bash') && ++hooks === 1) {
+      entered.resolve();
+      await finish.promise;
+      if (replacement === 'confirmed exit after replacement') return { code: 0, stdout: 'old garden', stderr: 'HB_HOOK_STATUS=7' };
+      throw new CommandNotStartedError('stopped', 'Stopped');
+    }
+    return shell(...args);
+  });
+  const first = readiness.runOwedRebuildHook(w, id, ref, () => {});
+  try {
+    await entered.promise;
+    await retryHeldOperations(context(w));
+    expect(w.store.agentHold(id, 'owed-hook-attempt')).toBeDefined(); // still in flight this boot
+    let next;
+    if (replacement !== 'new obligation') {
+      if (replacement === 'refusal during replacement') {
+        const provision = w.provider.provision.bind(w.provider);
+        vi.spyOn(w.provider, 'provision').mockImplementationOnce(async spec => {
+          finish.resolve();
+          await first;
+          expect(w.store.getAgent(id)?.rebuildHookDue).toBe('first');
+          return provision(spec);
+        });
+      }
+      const queue = w.routes!.services.lifecycle.queue;
+      expect(queue.kickRebuild(id)).toBe(true);
+      await queue.inFlight(id);
+    } else {
+      w.store.setRebuildHookDue(id, 'second');
+      next = readiness.runOwedRebuildHook(w, id, ref, () => {});
+    }
+    finish.resolve();
+    await Promise.all([first, next]);
+    expect(w.store.getAgent(id)?.rebuildHookDue).toBeUndefined();
+    if (replacement === 'confirmed exit after replacement') {
+      const events = w.store.listEvents([id]);
+      expect(events.filter(e => e.event === 'rebuild_hook.failed').map(e => e.detail)).toEqual([
+        expect.objectContaining({ code: 7, output: 'old garden', due: 'first' }),
+      ]);
+      expect(events.filter(e => e.event === 'rebuild_hook.interrupted')).toHaveLength(0);
+    }
+    expect(hooks).toBe(2);
+  } finally { finish.resolve(); await first; await w.f.close(); }
+});
+
+it.each([false, true])('a confirmed undispatched move hook is retryable and preserves a newer obligation (%s)', async newer => {
+  const w = await makeWorld();
+  try {
+    const id = await seedRunningAgent(w), ref = w.store.getAgent(id)!.runtimeRef!;
+    w.store.setRebuildHookDue(id, 'first');
+    const entered = deferred(), finish = deferred();
+    const shell = w.provider.execShell.bind(w.provider);
+    let first = true;
+    onShell(w.provider, async (...args) => {
+      if (!first || !args[1].includes('300 bash')) return shell(...args);
+      first = false;
+      entered.resolve();
+      await finish.promise;
+      throw new CommandNotStartedError('fixture offline', 'Offline');
+    });
+    const attempt = readiness.runOwedRebuildHook(w, id, ref, () => {});
+    await entered.promise;
+    if (newer) w.store.setRebuildHookDue(id, 'second');
+    finish.resolve();
+    await attempt;
+    expect(w.store.getAgent(id)?.rebuildHookDue).toBe(newer ? 'second' : 'first');
+    expect(w.store.agentHold(id, 'owed-hook-attempt')).toBeUndefined();
+    answerRebuildHook(w, { code: 0, stdout: '', stderr: 'HB_HOOK_STATUS=0' });
+    await readiness.runOwedRebuildHook(w, id, ref, () => {});
+    expect(w.store.getAgent(id)?.rebuildHookDue).toBeUndefined();
+    expect(w.store.listEvents([id]).some(e => e.event === 'rebuild_hook.interrupted')).toBe(false);
+  } finally { await w.f.close(); }
 });
 
 it.each(['before stop', 'after start'])('reopens a live queue checkpoint %s with the same container name', async cut => {
@@ -551,7 +805,7 @@ it.each(['while syncing', 'after completion'])('an after-start waiter waking %s 
     const queue = w.routes!.services.lifecycle.queue;
     try { expect(queue.kickRebuild(id)).toBe(true); await queue.inFlight(id); }
     finally { release.resolve(); await waiter; }
-    expect(w.provider.execLog.filter(c => c[0] === 'sh' && c[1]?.includes('timeout 300 bash'))).toHaveLength(1);
+    expect(w.provider.execLog.filter(c => c[0] === 'sh' && c[1]?.includes('300 bash'))).toHaveLength(1);
   } finally { await w.f.close(); }
 });
 

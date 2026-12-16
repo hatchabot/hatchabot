@@ -442,7 +442,7 @@
   .v2seg button { background:none; border:0; border-radius:0; padding:4px 10px; font:inherit; font-size:12.5px; color:var(--dim); cursor:pointer }
   .v2seg button[aria-pressed="true"], .v2seg button[aria-checked="true"] { background:var(--accent); color:var(--accent-ink); font-weight:600 }
   .v2popsep { height:1px; background:var(--line); margin:4px 2px }
-  .v2ver { color:var(--dim); font-size:11.5px; padding:4px 10px 2px; font-variant-numeric:tabular-nums }
+  .v2pop > button.v2ver { color:var(--dim); font-size:11.5px; padding:4px 10px 2px; font-variant-numeric:tabular-nums }
   @media (max-width:560px) {
     .v2btn .lbl { display:none }
     .v2btn { padding:0 11px }
@@ -634,7 +634,11 @@
   .v2actsteps { margin:4px 0 2px 18px; padding:0; font-size:12px; color:var(--dim) }
   .v2actsteps li { margin:1px 0 }
   .v2machine { display:flex; gap:6px 18px; flex-wrap:wrap; font-size:12px; color:var(--dim); padding:4px 4px 12px }
-  .v2foothelp { padding:0 4px 16px } .v2foothelp .v2more { color:var(--dim) !important; font-weight:500; margin:0 } .v2foothelp .v2more:hover { color:var(--accent-text) !important }
+  #releaseNotesBody { overflow-wrap:anywhere; line-height:1.55 }
+  #releaseNotesBody article + article { border-top:1px solid var(--line); margin-top:1.5rem; padding-top:1rem }
+  #releaseNotesBody ul { padding-inline-start:1.4rem }
+  #releaseNotesBody li + li { margin-top:.45em }
+  .v2foothelp { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 16px; padding:0 4px 16px } .v2foothelp .v2more { color:var(--dim) !important; font-weight:500; margin:0 } .v2foothelp .v2more:hover { color:var(--accent-text) !important }
   .v2machine .warn { color:var(--warn); font-weight:600 }
   .v2group { margin-bottom:16px; border:1px solid color-mix(in srgb, var(--line) 70%, transparent); border-radius:16px;
              padding:12px 14px 6px; background:color-mix(in srgb, var(--panel) 45%, transparent) }
@@ -1162,7 +1166,7 @@
         <div class="v2popsep"></div>
         <button role="menuitem" class="v2signout" data-on-click="signOut">Sign out or switch account</button>
         <button role="menuitem" id="v2SignOutAll" data-on-click="v2CloseAccount signOutEverywhere" data-on-click-args="[[],[]]" title="Ends your sessions on every phone, tablet and computer, this one included, and your command-line sign-ins">Sign out on every device</button>
-        <div class="v2ver" id="v2Ver"></div>
+        <button type="button" role="menuitem" class="v2ver" id="v2Ver" disabled title="What’s new" data-on-click="v2CloseAccount openReleaseNotes" data-on-click-args="[[],[]]"></button>
       </div>
     </div>
   </header>
@@ -1231,11 +1235,19 @@
       <div class="v2actlist" id="v2ActList"></div>
     </section>
     <div class="v2machine" id="v2Machine" hidden aria-label="This Hatchabot's machines, backups and runtime"></div>
-    <div class="v2foothelp"><button type="button" class="v2more" id="v2ReportLink" disabled data-on-click="openReport">Something not working? Report a problem</button></div>
+    <div class="v2foothelp"><button type="button" class="v2more" id="v2ReportLink" disabled data-on-click="openReport">Something not working? Report a problem</button>
+      <button type="button" class="v2more" id="footerVersion" disabled title="What’s new" data-on-click="openReleaseNotes"></button>
+    </div>
   </div>
 </div>
 <div class="v2tip" id="v2Tip" hidden data-untrusted></div>
 <div class="v2menu" id="v2Menu" role="menu" tabindex="-1" hidden></div>
+
+<dialog id="releaseNotesDlg" aria-labelledby="releaseNotesTitle">
+  <h2 id="releaseNotesTitle">What’s new</h2>
+  <p class="sub">The three most recent releases in this installation.</p>
+  <div id="releaseNotesBody" data-untrusted></div>
+</dialog>
 
 <dialog id="v2AgentDlg" class="v2sheet" aria-label="Agent settings">
   <div class="v2sbar" id="v2AgentBar"></div>
@@ -3128,6 +3140,7 @@
 <script src="app/home.js"></script>
 <script src="app/sheet.js"></script>
 <script src="app/channels.js"></script>
+<script src="app/release-notes.js"></script>
 <script src="app/start.js"></script>
 <script src="app/pwa.js"></script>
 </body>

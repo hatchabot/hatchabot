@@ -1,4 +1,4 @@
-import { setLiveSetting } from '../../config/liveSettings.js';
+import { readSetting, setLiveSetting } from '../../config/liveSettings.js';
 import { envSettings } from '../../config/envCatalog.js';
 import type { Socket } from 'node:net';
 import { PUBLIC_SETTINGS, verifyPublicSettingsOff } from '../../ops/publicSettings.js';
@@ -17,7 +17,7 @@ import { funnelOff, funnelOn, funnelPreflight, funnelStatus, targetsPort, unsetE
 import { clearPublicIntent, keepCleanupRecord, readCleanupRecord, readPublicIntent, releaseCleanupRecord, writePublicIntent, switchErrorCode, switchTargets, type CleanupTarget, type PublicIntent, type SwitchTarget } from '../../ops/publicIntent.js';
 import type { PublicCleanupStore } from '../../store/publicCleanupStore.js';
 import { proxyPort } from '../proxyListener.js';
-import { clearUnkeptOffMarks, markUnkeptOff } from '../../ops/publicOffMark.js';
+import { clearUnkeptOffMarks, markUnkeptOff, offMarkPath, unkeptOffMarks } from '../../ops/publicOffMark.js';
 import { underWay } from '../../util/queues.js';
 import { remainingCleanupMs, type AppShutdown } from '../../util/appShutdown.js';
 
@@ -60,6 +60,7 @@ export const GUESTS_CONFIRM_TEXT = 'This lets chat-only guests use the public ad
 
 /** What a start (or a status check) found left over from a switch that died, and took back. */
 export interface PublicRecovery {
+  blockPrivate?: boolean;
   /** "On" had begun and never finished: all of it was taken back. */
   rolledBack?: boolean;
   /** A Funnel entry pointed at the public port while public access was off: removed. */
@@ -100,28 +101,63 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
    * setting still says on (HB-1722: a full disk). This process holds it, every
    * target and which were verified gone, and tries again at each status look
    * (recover) and at its stop (below), until the store or the settings take
-   * it; from then on the next start reads public access off. Lost only with a
-   * process that dies first, as Off's answer says.
+   * it. The empty mark keeps the decision across a crash even though it has
+   * no room for the targets.
    */
   let unkept: CleanupTarget[] | undefined;
-  /**
-   * The doctor's mark follows `unkept` (HB-1726): written while this process
-   * holds such an Off, tried again at each pass while it could not be, and
-   * removed once the Off is kept. A stop that kept nothing leaves it: the
-   * doctor then says the Off went with the process, and the next start
-   * removes it, saying so.
-   */
-  const offMark = records.file();
+  const configuredDb = records.file();
+  const offMark = configuredDb && records.canonicalFile;
+  // The instance lock belongs to this start. A predecessor's mark holds Off
+  // regardless of PID reuse, the wall clock, or whether settings are writable.
+  let inherited: string[] | undefined;
   let markWritten = false;
+  let maskedSettings: [string, string | undefined][] | undefined;
+  const inspectMarks = (): string | undefined => {
+    if (inherited) return;
+    try {
+      const own = markWritten && offMark ? offMarkPath(offMark) : undefined;
+      inherited = configuredDb ? unkeptOffMarks(configuredDb, offMark).map(mark => mark.path).filter(path => path !== own) : [];
+    } catch (err) {
+      return `Cannot check the database folder for a held-Off mark (${switchErrorCode(err)}). Restore read access and reopen Reach settings.`;
+    }
+  };
+  const heldOffReason = () => inherited?.length
+    ? 'Hatchabot stopped before it could finish turning public access off. To restore it, choose Turn on public access at the private address.'
+    : undefined;
+  // The saved On, as it was before a mark masked it: read when recovery needs it, not while
+  // the routes are built (HB-1619). Masked settings keep the saved values; otherwise the live
+  // setting is still the saved one.
+  const resumePublic = (): boolean => {
+    if (!maskedSettings) return api.config().on;
+    const raw = (maskedSettings.find(([key]) => key === 'HATCHABOT_PUBLIC_ACCESS')?.[1] ?? '').trim().toLowerCase();
+    return !['', 'off', '0', 'no', 'false'].includes(raw);
+  };
+  const markWarning = inspectMarks();
+  if (markWarning || inherited?.length) {
+    if (markWarning) maskedSettings = PUBLIC_SETTINGS.map(key => [key, readSetting(key)]);
+    for (const key of PUBLIC_SETTINGS) setLiveSetting(key, undefined);
+    app.log.warn({ marks: inherited?.length }, 'public.off_held: ' + (markWarning ?? heldOffReason()));
+  }
+  const holdsOffMark = () => markWritten || !!inherited?.length;
+  // Called under the switch lock after the final safeguards. The note protects even the last unlink.
+  const releaseInheritedOff = () => {
+    if (markWritten && offMark) clearUnkeptOffMarks([offMarkPath(offMark)]);
+    clearUnkeptOffMarks(inherited!);
+    markWritten = false;
+    inherited = [];
+    maskedSettings = undefined;
+  };
   const syncMark = () => {
     if (!offMark) return;
-    if (unkept && !markWritten) markWritten = markUnkeptOff(offMark);
-    else if (!unkept && markWritten) markWritten = !clearUnkeptOffMarks(offMark, [process.pid]).length;
+    if (unkept && !markWritten && !inherited?.length) markWritten = markUnkeptOff(offMark);
+    else if (!unkept && markWritten) {
+      try { clearUnkeptOffMarks([offMarkPath(offMark)]); markWritten = false; }
+      catch { /* Retry at the next Off or stop. */ }
+    }
   };
-  if (offMark) {
-    const left = clearUnkeptOffMarks(offMark);
-    if (left.length) app.log.warn({ pids: left }, 'public.off_unkept_lost: the last Hatchabot stopped holding an Off of public access that nothing could keep; this start reads public access from the saved settings');
-  }
+  const restartAdvice = () => markWritten || inherited?.length
+    ? 'The mark beside the database means a restart keeps public access off.'
+    : 'Until hatchabot reach off succeeds, a restart can turn public access back on.';
   const inTests = !!process.env.VITEST && !process.env.HATCHABOT_TAILSCALE_BIN?.trim();
   const retry = 'hatchabot reach off';
   const incomplete = (operation: string, code: string, advice = '', command = retry): PublicRecovery => ({
@@ -156,6 +192,7 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
   };
 
   const undo = async (note: ReturnType<typeof readNote>, answering?: Socket): Promise<PublicRecovery> => {
+    maskedSettings = undefined;
     api.suspendAdmission();
     const { port, funnelPort } = api.config();
     const today = { port, funnelPort };
@@ -187,7 +224,7 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     let journaled = false;
     if ((!note || saved) && targets.length > recorded) {
       const next: PublicIntent = { ...marked(targets[0]!), additionalTargets: targets.slice(1).map(marked), ...(untouched ? { beforeFunnel: true } : {}) };
-      try { writePublicIntent(next, envPath(), saved); expected = next; noteHoldsAll = true; journaled = true; }
+      try { writePublicIntent(next, envPath(), saved); expected = { ...saved, ...next }; noteHoldsAll = true; journaled = true; }
       catch (err) { unjournaled = incomplete('Write switch note', switchErrorCode(err)); }
     }
     // What the note cannot hold, the store beside the data does (HB-1707): the
@@ -264,9 +301,9 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     unkept = undefined;
     if (!decisionKept && !settingsOff && issue.warning) {
       unkept = next;
-      issue = { ...issue, warning: `${issue.warning} Nothing could keep this decision: until ${retry} succeeds, a restart can turn public access back on.` };
     }
     syncMark();
+    if (unkept) issue = { ...issue, warning: `${issue.warning} Nothing could keep this decision in the settings or cleanup record. ${restartAdvice()}` };
     return issue;
   };
 
@@ -294,12 +331,55 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
    * 3. An Off nothing could keep (HB-1722), at a status look: Off again, as
    *    for a held one, so a disk freed meanwhile takes the decision.
    */
-  const recover = async (when: 'startup' | 'status', answering?: Socket, inspected?: (pending: boolean) => void): Promise<PublicRecovery> => {
+  const recover = async (when: 'startup' | 'status', answering?: Socket, inspected?: (pending: boolean) => void, bindings?: { main: number; proxy: number }): Promise<PublicRecovery> => {
     if (switching.has()) return {};
     const intent = readNote();
     // An Off the settings folder could not keep counts as a note (HB-1707).
     const record = readRecord();
-    inspected?.(!!intent || !!record);
+    const markIssue = inspectMarks();
+    inspected?.(!!intent || !!record || !!markIssue || !!inherited?.length);
+    let markedRecovery: PublicRecovery | undefined;
+    const markedNote = intent && (!('port' in intent) || intent.verifyPrivate);
+    if (when === 'startup' && (markIssue || inherited?.length || markedNote)) {
+      try {
+        const ports = Object.values({ ...api.privatePorts(), ...bindings });
+        // Its dedicated listener stays closed during an inconclusive listing. Preserve the saved forward.
+        if (!markIssue || !resumePublic() || intent || record) ports.push(api.config().port);
+        const status = await funnelStatus();
+        if (!status.readable) throw new Error('Cannot read Tailscale Funnel status.');
+        const published = ports.filter(port => status.entries.some(e => targetsPort(e, port)));
+        for (const port of published) {
+          const left = await removeFunnel({ port, funnelPort: api.config().funnelPort }, true);
+          if (left.warning) throw new Error(left.warning);
+        }
+        // After several removals, judge the whole configuration together. A port
+        // assigned later by the kernel cannot be ruled out while a forward remains.
+        const final = published.length ? await funnelStatus() : status;
+        if (!final.readable || final.entries.some(e => ports.some(port => port === 0 || targetsPort(e, port)))) {
+          throw new Error('Funnel may still forward to a Hatchabot listener.');
+        }
+        markedRecovery = published.length ? { leftoverRemoved: true } : {};
+      } catch (err) {
+        return { blockPrivate: true, warning: `Cannot verify held-Off startup. ${(err as Error).message} Check tailscale funnel status and remove forwards to Hatchabot before restarting.` };
+      }
+    }
+    // A directory that becomes readable and contains no predecessor's mark
+    // resumes the original settings through the normal listener checks.
+    if (maskedSettings && inherited?.length === 0 && !intent && !record && !unkept) {
+      const release = switching.enter();
+      try {
+        if (resumePublic()) {
+          const cfg = api.config();
+          const st = await funnelStatus();
+          if (!st.readable || !st.entries.some(e => e.port === cfg.funnelPort && targetsPort(e, cfg.port))) {
+            return { warning: 'The saved public address could not be verified. Check tailscale funnel status, choose Retry cleanup at the private address, then turn on public access again.' };
+          }
+        }
+        for (const [key, value] of maskedSettings) setLiveSetting(key, value);
+        maskedSettings = undefined;
+        if (when === 'status' && api.config().on) await api.syncListener();
+      } finally { release(); }
+    }
     const cfg = api.config();
     // An Off nothing could keep is retried as a held one is (HB-1722): its first write that succeeds hands it to the note or the store.
     if (intent || record || unkept) {
@@ -318,6 +398,8 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
         return left.warning ? left : { rolledBack: true };
       } finally { held(); }
     }
+    if (markIssue) return { warning: markIssue };
+    if (markedRecovery) return markedRecovery;
     // Under a test runner nothing reads this machine's real Tailscale; tests name their own stand-in.
     if (cfg.on || inTests) return {};
     const release = switching.enter();
@@ -370,18 +452,18 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     const reserve = stopReserveMs(shutdown.deadlineMs, left);
     const readLeft = () => left - reserve - (performance.now() - began);
     if (await settingsCleared(Math.min(shutdown.deadlineMs / 2, left - reserve), readLeft)) { unkept = undefined; return; }
-    app.log.error({ targets: unkept }, `public.off_unkept: nothing could keep turning public access off; until ${retry} succeeds, a restart can turn public access back on`);
+    app.log.error({ targets: unkept }, `public.off_unkept: could not finish turning public access off. ${restartAdvice()}`);
   });
   // After that last try (the disposals run in turn): its mark goes if it kept the Off, and stays if it did not.
   if (shutdown) shutdown.onDispose('public access off mark', syncMark);
   /** An Off this process holds because nothing could keep it (HB-1722): On is refused while it is. */
   const unkeptOff = (): CleanupTarget[] | undefined => unkept;
-  return { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff };
+  return { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff, inspectMarks, heldOffReason, holdsOffMark, releaseInheritedOff };
 }
 
 export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publicSwitch: ReturnType<typeof createPublicSwitch>): void {
   if (!publicSwitch) return;
-  const { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff } = publicSwitch;
+  const { api, inTests, recover, switching, undo, readNote, readRecord, unkeptOff, inspectMarks, heldOffReason, releaseInheritedOff } = publicSwitch;
   const { store, secrets, security } = deps;
   const mainPort = deps.mainPort ?? envSettings.appPort.read;
 
@@ -441,6 +523,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
     return {
       on: st.on, serving: st.serving, listening: st.listening,
       provider: 'funnel',
+      heldOffReason: heldOffReason(),
       url: st.url ?? null,
       port: st.port, funnelPort: st.funnelPort,
       invitedOnly: api.config().invitedOnly,
@@ -524,6 +607,8 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
         return reply.code(409).send({ error: Array.isArray(pending) || 'port' in pending ? 'Public cleanup is incomplete. Run hatchabot reach off.' : pending.warning });
       }
 
+      const markIssue = inspectMarks();
+      if (markIssue) return reply.code(409).send({ error: markIssue });
       // 1. Every safeguard, judged now. The answer names each one that is off.
       const failing = (await api.evaluate()).filter((c) => !c.ok);
       if (failing.length) {
@@ -542,10 +627,11 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
       //    says so, and a cleanup from it leaves whatever Funnel publishes on
       //    that HTTPS port alone (HB-1707).
       const cfg = { port: api.config().port, funnelPort: api.config().funnelPort };
-      const note: PublicIntent = { ...cfg, beforeFunnel: true };
+      const note: PublicIntent = { ...cfg, beforeFunnel: true, ...(publicSwitch.holdsOffMark() ? { verifyPrivate: true } : {}) };
       try { writePublicIntent(note, envPath()); }
       catch (err) { return reply.code(409).send({ error: `Write switch note (${switchErrorCode(err)}), so nothing was changed.` }); }
       switchStarted = true;
+      const releaseAdmission = api.holdAdmission();
       // 4. The listener, then Funnel pointed at it and at nothing else.
       setLiveSetting('HATCHABOT_PUBLIC_ACCESS', 'funnel');
       const listen = await api.syncListener();
@@ -569,15 +655,21 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
       }
       // 6. Judged again with the public address known (a passkey counts only if it was made for this host).
       const after = (await api.evaluate()).filter((c) => !c.ok);
-      if (after.length || !api.status().serving) {
+      if (after.length || !api.readyToServe()) {
         const left = await undo(readNote());
         return reply.code(409).send({ error: 'Public access failed its final safeguard check.', failing: after, ...left });
+      }
+      try { releaseInheritedOff(); }
+      catch (err) {
+        const left = await undo(readNote());
+        return reply.code(409).send({ error: `Remove held-Off mark (${switchErrorCode(err)}). Check write access to the database folder, then turn public access on again.`, ...left });
       }
       const status = await statusBody({ evaluated: true });
       security.record('public.on', req.principal?.ownerId, { url: fun.url, provider: 'funnel' });
       deps.trace('public.on', { url: fun.url });
       clearPublicIntent(envPath(), cfg);
-      return { ...status, turnedOn: true };
+      releaseAdmission();
+      return { ...status, serving: api.status().serving, turnedOn: true };
     } catch (err) {
       // A step threw instead of answering: the same undo as a step that failed.
       const left = switchStarted ? await undo(readNote()) : {};

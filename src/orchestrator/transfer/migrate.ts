@@ -1,3 +1,4 @@
+import { envSettings } from '../../config/envCatalog.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { runningVersionForMove } from '../machines/buildInputs.js';
 import { moveCrossesDown, versionBehind } from '../../openclaw/compatibility.js';
@@ -10,7 +11,7 @@ import { existsSync } from 'node:fs';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
 import { whileBusy } from '../coordination/busy.js';
-import { beginOperation, currentBootId, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
+import { beginOperation, currentBootId, handleFor, recordUnexpectedOperationError, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
 import { randomUUID } from 'node:crypto';
 import { pinnedPeerFetch, type PeerFetch, type PeerRequestInit } from '../../util/peerAddress.js';
 
@@ -250,6 +251,71 @@ async function peerFetch(
   });
 }
 
+/** Even the peer's agent list is bounded. Count bytes as they arrive, before parsing any proof. */
+async function readPeerJson(res: Response, controller: AbortController) {
+  if (!res.body) return undefined;
+  const reader = res.body.getReader();
+  const { signal } = controller;
+  const cancel = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  if (signal.aborted) cancel();
+  else signal.addEventListener('abort', cancel, { once: true });
+  try {
+    let bytes = 0;
+    let text = '';
+    const decoder = new TextDecoder();
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) return signal.aborted ? undefined : JSON.parse(text + decoder.decode());
+      bytes += value.byteLength;
+      if (bytes > 1024 * 1024) {
+        controller.abort(new Error('The destination reply exceeds 1 MiB.'));
+        return undefined;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    return undefined;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
+}
+
+/** Bound the wait for both headers and JSON, even if the transport ignores abort. */
+async function boundedPeerJson(
+  deps: Pick<MigrateDeps, 'secrets' | 'peerFetch'>, peer: Peer, path: string, init: PeerRequestInit, deadlineMs = 20_000,
+) {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error('The destination did not finish answering before its deadline.');
+      controller.abort(error);
+      reject(error);
+    }, deadlineMs);
+  });
+  try {
+    const reply = peerFetch(deps, peer, path, { ...init, signal: controller.signal })
+      .then(async res => {
+        // Only a restore uses the destination's refusal body. Release an
+        // unsuccessful poll at its headers, including a legacy peer's 404.
+        if (!res.ok && init.method !== 'POST') {
+          controller.abort();
+          return { res, body: undefined };
+        }
+        return { res, body: await readPeerJson(res, controller) };
+      });
+    return await Promise.race([reply, expired]);
+  } finally { clearTimeout(timer); }
+}
+
+/** Five minutes for import plus the time to send the actual archive at the configured rate. */
+function postRestore(deps: MigrateDeps, peer: Peer, path: string, headers: Record<string, string>, archive: Uint8Array) {
+  const rate = envSettings.moveUploadKiBPerSecond.read();
+  const deadlineMs = 5 * 60_000 + Math.ceil(archive.byteLength * 1000 / (rate * 1024));
+  return boundedPeerJson(deps, peer, path, { method: 'POST', headers, body: archive }, deadlineMs);
+}
+
 /**
  * The header a move's restore request carries: an id the destination records
  * from the request's first moment (receiveMove), so the mover can later ask
@@ -342,14 +408,14 @@ async function askAboutMove(
   try {
     const askedAt = Date.now();
     const started = performance.now();
-    const res = await peerFetch(deps, peer, `/v1/moves/${encodeURIComponent(moveId)}`, {
-      method: cancel ? 'DELETE' : 'GET', signal: AbortSignal.timeout(20_000),
+    const { res, body } = await boundedPeerJson(deps, peer, `/v1/moves/${encodeURIComponent(moveId)}`, {
+      method: cancel ? 'DELETE' : 'GET',
       ...(ownerId ? { headers: { [MOVE_OWNER_HEADER]: ownerId } } : {}),
     });
     // The route answers every id it is asked about, so a 404 is a server without it.
     if (res.status === 404) return 'unsupported';
     if (!res.ok) return undefined;
-    const answer = await res.json() as { move?: unknown; ownerId?: unknown; state?: unknown; closedForMs?: unknown };
+    const answer = body as { move?: unknown; ownerId?: unknown; state?: unknown; closedForMs?: unknown };
     if (answer?.state === 'landed' && ((answer.move !== undefined && answer.move !== moveId)
       || (ownerId !== undefined && answer.ownerId !== undefined && answer.ownerId !== ownerId))) return 'mismatch';
     const matches = !!ownerId && answer?.move === moveId && answer.ownerId === ownerId;
@@ -407,9 +473,9 @@ export async function destinationHasAgent(
     try {
       // Bounded: a server that is down must not hold the question (or a
       // restart's recovery) for a whole TCP timeout.
-      const res = await peerFetch(deps, peer, '/v1/agents', { method: 'GET', signal: AbortSignal.timeout(20_000) });
+      const { res, body } = await boundedPeerJson(deps, peer, '/v1/agents', { method: 'GET' });
       if (!res.ok) continue;
-      agents = await res.json() as typeof agents;
+      agents = body as typeof agents;
     } catch {
       continue;
     }
@@ -701,7 +767,8 @@ async function migrateAgentInner(
     return await migrateSteps(deps, op, agent, peer, p, channel.accountId, profile?.vendor, imageChoice, opts.aiProfileId, opts.machineOwner);
   } catch (err) {
     rethrowIfCrash(err);
-    if (op.get().status === 'running') op.fail(err);
+    const row = op.get();
+    if (row.status === 'running') recordUnexpectedOperationError(deps.operations, row, err);
     throw err;
   }
 }
@@ -772,7 +839,7 @@ async function migrateSteps(
   op.step('preflight-ok', { moveId: p.moveId, legacySend: p.legacySend, noReceipts: p.noReceipts, destinationOwnerId: p.destinationOwnerId });
 
   // 2. Export — this STOPS the source, so from here nothing is polling the bot.
-  const { data } = await exportAgent(deps, agentId, { version: sourceVersion, image }, machineOwner);
+  const { data } = await exportAgent(deps, agentId, { source: { version: sourceVersion, image }, machineOwner, purpose: 'run-elsewhere' });
   log('migrate.exported', { agentId, bytes: data.length });
   // From here a restart asks the other server before anything is started
   // again here (resumeMigrate): the two-pollers case.
@@ -828,21 +895,19 @@ async function migrateSteps(
   };
 
   // 3. Import on the destination.
-  let res: Response;
+  let reply: Awaited<ReturnType<typeof postRestore>>;
   try {
     const query = new URLSearchParams({ ...(imageChoice ? { image: imageChoice } : {}), ...(aiProfileId ? { aiProfileId } : {}) }).toString();
-    res = await peerFetch(deps, peer, `/v1/agents/restore${query ? `?${query}` : ''}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/octet-stream', ...(p.moveId ? { [MOVE_HEADER]: p.moveId } : {}),
-        ...(p.destinationOwnerId ? { [MOVE_OWNER_HEADER]: p.destinationOwnerId } : {}) },
-      body: new Uint8Array(data),
-    });
+    reply = await postRestore(deps, peer, `/v1/agents/restore${query ? `?${query}` : ''}`, {
+      'content-type': 'application/octet-stream', ...(p.moveId ? { [MOVE_HEADER]: p.moveId } : {}),
+      ...(p.destinationOwnerId ? { [MOVE_OWNER_HEADER]: p.destinationOwnerId } : {}),
+    }, new Uint8Array(data));
   } catch (err) {
     rethrowIfCrash(err);
     // NO answer from the destination — which is not the same as "it failed".
     return settleUnanswered(String(err));
   }
-  const body = (await res.json().catch(() => undefined)) as any;
+  const { res, body } = reply;
   if (!res.ok) {
     const status = `${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
     if (!isDefiniteRefusal(res.status, body)) {
@@ -865,7 +930,7 @@ async function migrateSteps(
     undone.end(e);
     throw e;
   }
-  if (!body || typeof body.state !== 'string') {
+  if (!body || typeof body !== 'object' || !('state' in body) || typeof body.state !== 'string') {
     // A success status with no agent in it (a proxy's page, a cut-off body):
     // the import may have committed, so this is no answer either.
     return settleUnanswered(`HTTP ${res.status} without an agent in the body`, `${res.status} with no agent in the reply`);
@@ -951,19 +1016,21 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
       throw err;
     }
   }
+  const afterRestart = row.bootId !== currentBootId();
+  const interrupted = afterRestart ? 'interrupted by a restart' : 'interrupted';
   const settledHere = handedOff || authority === 'isolated' || (row.status !== 'held' && matching && currentClosure(authority));
   const landed = settledHere ? authority : peer ? await destinationHasAgent(deps, peer, p.slug, attempts, p.moveId, p) : 'unknown';
   if (landed === 'yes') {
     await settleArrived(deps, agent.id, name, p.accountId);
-    deps.log?.('migrate.done', { agentId: agent.id, peer: name, afterRestart: true });
-    op.done(`Moved to ${name} (a restart interrupted it; ${name} says it is running there). This copy stays stopped, marked as moved.`);
+    deps.log?.('migrate.done', { agentId: agent.id, peer: name, afterRestart });
+    op.done(`Moved to ${name} (${name} says it is running there). This copy stays stopped, marked as moved.`);
     return;
   }
   if (landed === 'isolated' || typeof landed === 'object') {
     const back = await undoSource(deps, agent.id, p, `interrupted; not on ${name}`, op, landed, peer);
     if (back === 'pending') return;
     op.rolledBack(
-      `The move to ${name} was interrupted by a restart and it did not arrive there — it stays here` +
+      `The move to ${name} was ${interrupted} and it did not arrive there — it stays here` +
         (p.wasRunning ? (back ? ' and was running again when the move was undone.' : ', but it did not start again — Start it.') : '.'),
     );
     return;
@@ -973,7 +1040,7 @@ export async function resumeMigrate(deps: MigrateDeps, opId: string, attempts = 
     ? `${name} hasn't said whether it arrived. This copy stays stopped so two copies never answer the same bot. Hatchabot asks ${name} again every 10 minutes.`
     : `${name} is no longer among this machine's servers, so it can't be asked whether the agent arrived. This copy stays stopped.`;
   op.hold(
-    `The move to ${name} was interrupted by a restart, and ${reason} ${checkDestination(name)}${peerDetail(p)}`,
+    `The move to ${name} was ${interrupted}, and ${reason} ${checkDestination(name)}${peerDetail(p)}`,
     unsettledChoices(name, !!peer),
   );
 }

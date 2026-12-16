@@ -185,7 +185,7 @@ it('keeps environment writes outside config at zero and direct reads under a fal
   expect.soft([...portFiles], 'Read PORT through the catalogue').toEqual([]);
   expect.soft(directReaders, 'Read settings in migrated folders through the catalogue').toEqual([]);
   expect.soft(writes, 'Set live settings through the reader').toEqual([]);
-  const ceiling = 145;
+  const ceiling = 143;
   expect(reads).toBeLessThanOrEqual(ceiling);
   expect(reads, `Lower the ceiling to ${reads}`).toBe(ceiling);
 });
@@ -242,7 +242,6 @@ it('reads the settings that have a typed entry through the catalogue: the direct
     `${at('api', 'principal.ts')}: HATCHABOT_ALLOW_OWNER_HEADER`,
     `${at('api', 'proxyListener.ts')}: HATCHABOT_EMBED_PORT`,
     `${at('api', 'publicAccess.ts')}: HATCHABOT_ALLOW_OWNER_HEADER`,
-    `${at('api', 'publicAccess.ts')}: HATCHABOT_EMBED_PORT`,
     `${at('api', 'signIn', 'auth.ts')}: HATCHABOT_ALLOWED_EMAILS`,
     `${at('api', 'signIn', 'auth.ts')}: HATCHABOT_ALLOWED_EMAILS`,
     `${at('api', 'signIn', 'auth.ts')}: HATCHABOT_ALLOWED_EMAILS`,

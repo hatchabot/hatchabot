@@ -159,6 +159,12 @@
         ok('the listener is closed', $('reachStatus').textContent.includes('closed'));
         reachRender({ ...off, recovered: { warning: cleanup } });
         ok('Off can finish cleanup', !$('reachOffBtn').hidden && $('reachOnBtn').disabled);
+        const heldOffReason = 'Hatchabot stopped during Off. Choose Turn on public access to restore it.';
+        reachRender({ ...off, heldOffReason, recovered: { warning: cleanup } });
+        ok('a cleanup warning keeps the explanation and retry', $('reachStatus').textContent.includes(heldOffReason) && !$('reachOffBtn').hidden);
+        reachRender({ ...off, heldOffReason });
+        ok('Reach explains the held Off and how to restore access', $('reachStatus').textContent.includes(heldOffReason));
+        ok('a recovered Off allows a confirmed On', !$('reachOnBtn').disabled && !$('reachOnBtn').hidden);
         reachRender(off);
         eq('and is gone when it is', $('reachErr').textContent, '');
       } finally { window.__answer = {}; delete window.__override['/v1/public-access']; $('reachErr').textContent = ''; }

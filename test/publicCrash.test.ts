@@ -7,7 +7,7 @@ import { changing, closeAfterEach, ctx, envNow, turnOn, world, type World } from
 import type { AccountStore } from '../src/store/accountStore.js';
 import { publicAccessFacts, publicAccessLines } from '../src/doctor.js';
 import { publicIntentPath, readPublicIntent, writePublicIntent } from '../src/ops/publicIntent.js';
-import { funnelOff, parseFunnelStatus } from '../src/ops/tailnet.js';
+import { parseFunnelStatus } from '../src/ops/tailnet.js';
 
 /**
  * A crash between turning Funnel on and writing the setting must not leave a
@@ -265,71 +265,25 @@ exec '${w.shim.bin}' "$@"
     expect(w.shim.config().Web).toEqual(otherAt8443);
   }, 60_000);
 
-  it('the doctor removes only what lands on the public listener: another service at Hatchabot\'s HTTPS port stays (HB-1723)', async () => {
+  it('the doctor reports forwards and switch notes while leaving cleanup to the service', async () => {
     const shim = tailscaleShim();
     const dir = mkdtempSync(join(tmpdir(), 'hb-doctor-'));
     ctx.cleanups.push(() => { shim.cleanup(); rmSync(dir, { recursive: true, force: true }); delete process.env.HATCHABOT_TAILSCALE_BIN; });
-    const envPath = join(dir, '.env');
-    writeFileSync(envPath, 'HATCHABOT_AUTH=accounts\n');
+    const envPath = join(dir, 'settings');
+    writeFileSync(envPath, '');
     process.env.HATCHABOT_TAILSCALE_BIN = shim.bin;
-    // Public access off; its listener's port is 8092 and its HTTPS port 8443, as nothing says otherwise.
-    shim.setConfig(leftoverBesideOther(8092));
-    const facts = await publicAccessFacts({ HATCHABOT_AUTH: 'accounts' }, join(dir, 'absent.sqlite'), 8080,
-      { autoUpgrade: async () => ({ ok: true }), funnel: async () => parseFunnelStatus(JSON.stringify(shim.config())), funnelOff, envPath });
-    expect(facts.leftover).toEqual({ removed: true });
-    expect(changing(shim)).toEqual(['funnel --https=10000 off']);
-    expect(shim.config().Web).toEqual(otherAt8443);
-    expect(shim.config().AllowFunnel).toEqual({ [`${SHIM_DNS}:8443`]: true });
-    expect(publicAccessLines(facts).some((l) => l.level === 'warn' && l.text.includes('has been removed'))).toBe(true);
-  }, 60_000);
-
-  it('the doctor removes a leftover entry too, but never during a switch that is under way; an unfinished switch is a failure it names', async () => {
-    const shim = tailscaleShim();
-    const dir = mkdtempSync(join(tmpdir(), 'hb-doctor-'));
-    ctx.cleanups.push(() => { shim.cleanup(); rmSync(dir, { recursive: true, force: true }); delete process.env.HATCHABOT_TAILSCALE_BIN; });
-    const envPath = join(dir, '.env');
-    writeFileSync(envPath, 'HATCHABOT_AUTH=accounts\n');
-    process.env.HATCHABOT_TAILSCALE_BIN = shim.bin;
-    const entry = () => shim.setConfig(funnelEntry(8092));
-    const facts = (env: Record<string, string> = {}) => publicAccessFacts({ HATCHABOT_AUTH: 'accounts', ...env }, '/nonexistent.sqlite', 8080,
-      { autoUpgrade: async () => ({ ok: true }), funnel: async () => parseFunnelStatus(JSON.stringify(shim.config())), funnelOff, envPath });
-    // Off, an entry on the public port, no switch under way: removed, and said.
-    entry();
-    const a = await facts();
-    expect(a.leftover).toEqual({ removed: true });
-    expect(shim.config().AllowFunnel ?? {}).toEqual({});
-    expect(publicAccessLines(a).some((l) => l.level === 'warn' && l.text.includes('has been removed'))).toBe(true);
-    // A switch began seconds ago (the app may be in the middle of it): hands off.
-    entry();
+    const config = leftoverBesideOther(8092);
+    shim.setConfig(config);
+    const lines = async () => publicAccessLines(await publicAccessFacts({}, join(dir, 'absent.sqlite'), 8080,
+      { autoUpgrade: async () => ({ ok: true }), envPath }));
+    expect(await lines()).toContainEqual(expect.objectContaining({ text: expect.stringContaining('still points'), fix: expect.stringContaining('reach off') }));
     writePublicIntent({ port: 8092, funnelPort: 8443 }, envPath);
-    const b = await facts();
-    expect(b.leftover).toBeUndefined();
-    expect(b.pending).toMatchObject({ stale: false });
-    expect(Object.keys(shim.config().AllowFunnel ?? {})).toHaveLength(1);
-    expect(publicAccessLines(b).some((l) => l.level === 'warn' && l.text.includes('public switch began recently'))).toBe(true);
-    // The same note ten minutes old is a switch that died: a failure, with what to do; and the entry goes.
-    writeFileSync(publicIntentPath(envPath), JSON.stringify({ at: new Date(Date.now() - 10 * 60_000).toISOString(), port: 8092, funnelPort: 8443, pid: 1 }));
-    const c = await facts();
-    expect(c.pending).toMatchObject({ stale: true });
-    expect(c.leftover).toEqual({ removed: true });
-    expect(publicAccessLines(c).find((l) => l.level === 'fail')!.text).toContain('never finished');
-    expect(publicAccessLines(c).find((l) => l.level === 'fail')!.fix).toContain('hatchabot reach off');
-    // A note with malformed JSON still counts as one (and as stale).
-    writeFileSync(publicIntentPath(envPath), 'not json');
-    expect(() => readPublicIntent(envPath)).toThrow(expect.objectContaining({ code: 'EINVAL' }));
-    expect((await facts()).pending).toEqual({ readErrorCode: 'EINVAL' });
-    // With public access ON, the entry is the public address: the doctor leaves it.
-    rmSync(publicIntentPath(envPath));
-    entry();
-    const d = await facts({ HATCHABOT_PUBLIC_ACCESS: 'funnel' });
-    expect(d.leftover).toBeUndefined();
-    expect(Object.keys(shim.config().AllowFunnel ?? {})).toHaveLength(1);
-    // Tailscale refuses: the doctor says so, with the command.
-    shim.failOff(true);
-    const e = await facts();
-    expect(e.leftover).toMatchObject({ removed: false, command: 'tailscale funnel --https=8443 off' });
-    expect(publicAccessLines(e).find((l) => l.text.includes('still points'))).toMatchObject({ level: 'warn', fix: 'tailscale funnel --https=8443 off' });
-  }, 60_000);
+    expect(await lines()).toContainEqual(expect.objectContaining({ text: expect.stringContaining('public switch began recently') }));
+    writeFileSync(publicIntentPath(envPath), JSON.stringify({ at: new Date(0).toISOString(), port: 8092, funnelPort: 8443 }));
+    expect(await lines()).toContainEqual(expect.objectContaining({ text: expect.stringContaining('never finished'), fix: expect.stringContaining('reach off') }));
+    expect(changing(shim)).toEqual([]);
+    expect(shim.config()).toEqual(config);
+  });
 
   it('the doctor reports a pending switch read error and leaves the Funnel entry alone', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hb-doctor-'));
@@ -337,12 +291,10 @@ exec '${w.shim.bin}' "$@"
     const envPath = join(dir, 'settings');
     // Reading a directory as a marker fails even when the process runs as root.
     mkdirSync(publicIntentPath(envPath));
-    const remove = vi.fn(async () => ({ ok: true }));
     const facts = await publicAccessFacts({}, join(dir, 'absent.sqlite'), 8080, {
       envPath, funnel: async () => parseFunnelStatus(JSON.stringify(funnelEntry(8092))),
-      funnelOff: remove, autoUpgrade: async () => ({ ok: true }),
+      autoUpgrade: async () => ({ ok: true }),
     });
-    expect(remove).not.toHaveBeenCalled();
     expect(publicAccessLines(facts)).toContainEqual({
       level: 'fail', text: expect.stringContaining('EINVAL'), fix: expect.stringContaining('pending-switch file'),
     });

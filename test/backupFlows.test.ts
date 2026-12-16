@@ -304,6 +304,11 @@ describe('Backups restore — POST /v1/backups/restore', () => {
   it('a re-apply that fails leaves no build decision for a later model change to stamp (2026-10-09)', async () => {
     const w = await makeWorld();
     await seedRunningAgent(w, { id: 'a1', memory: 'current' });
+    // Its key was set at its first build, and its volume (so the backup) holds it: a restore checks so (HB-1824).
+    // Nothing listens: no gateway is opened, the port is only recorded.
+    const { token } = w.store.ensureGatewayAccess('a1');
+    const made = w.provider.runtimes.get(w.store.getAgent('a1')!.runtimeRef!)!.spec.workspace!;
+    made.configPatch = { ...made.configPatch, gatewayToken: token };
     writeSet('2026-08-20', w, ['a1']);
     expect(w.store.getAgent('a1')!.appliedEmbedMode).toBeUndefined();
     const provision = w.provider.provision.bind(w.provider);

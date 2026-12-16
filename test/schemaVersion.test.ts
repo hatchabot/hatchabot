@@ -167,6 +167,13 @@ const RECORDED = `
 133 fa1073a7b47e
 134 c50dbe08ac1c
 135 57b808e447d8
+136 781aeda23490
+137 127b404eaf7f
+138 9c51613079b1
+139 d91f39eae7d5
+140 b2d3724412dd
+141 2d299226ea5c
+142 ba0fd136c94f
 `;
 
 type Db = Database.Database;
@@ -207,7 +214,8 @@ const TABLES_SINCE_2_190 = ['adopt_carried_tasks', 'adoption_recovery', 'agent_h
  *   - 120: connection_cleanups.given_up_at, a revoke the pass gave up, kept as its owner's notice (HB-1336).
  *   - 121: practice_usage.refused, the calls a practice run's source refused (HB-1497).
  */
-const onTableSince2190 = (s: SchemaStep) => TABLES_SINCE_2_190.some((t) => new RegExp(`^\\s*ALTER\\s+TABLE\\s+${t}\\s`, 'i').test(s.sql));
+const onTableSince2190 = (s: SchemaStep) => TABLES_SINCE_2_190.some((t) =>
+  new RegExp(`^\\s*(?:ALTER TABLE|CREATE INDEX IF NOT EXISTS \\w+ ON)\\s+${t}\\b`, 'i').test(s.sql));
 const STEPS_SINCE_2_190 = SCHEMA_STEPS.filter((s) => s.n > 112 && !onTableSince2190(s));
 /** v2.190.0's schema on disk, with the steps since run on it: what every database comes to. */
 const sinceV2190 = (db: Db): Db => { for (const s of STEPS_SINCE_2_190) db.exec(s.sql); return db; };
@@ -337,6 +345,46 @@ describe('a database from before the schema had a number', () => {
         for (const t of TABLES_SINCE_2_190) expect(colsOf(upgraded, t), t).toEqual(colsOf(db, t));
       } finally { upgraded.close(); }
     } finally { db.close(); legacy.close(); }
+  });
+});
+
+describe('gateway key history across releases', () => {
+  const before = '2026-11-01', after = '2026-11-03', owner = 'garden-owner';
+  const insert = (db: Db, id: string, user: string, created: string, token: string | null) =>
+    db.prepare(`INSERT INTO agents (id, name, slug, owner_id, state, persona, ai_profile_id, host_id, created_at, updated_at, gateway_token)
+      VALUES (?, ?, ?, ?, 'STOPPED', '', 'profile', 'machine', ?, ?, ?)`).run(id, id, id, user, created, created, token);
+
+  it('uses pre-handover key evidence and distinguishes an undated key from a later agent', () => {
+    const db = new Database(':memory:');
+    try {
+      new Store(db, SCHEMA_STEPS.slice(0, 132));
+      db.prepare('INSERT INTO first_account VALUES (1, ?, ?, ?)').run(owner, '2026-11-02', '2026-11-02');
+      for (const id of ['known', 'uncertain', 'later']) insert(db, id, owner, id === 'later' ? after : before, 'fixture');
+      db.prepare("INSERT INTO agent_events (agent_id, at, event) VALUES ('known', ?, 'runtime.seeding')").run(before);
+      db.prepare("INSERT INTO agent_events (agent_id, at, event) VALUES ('uncertain', ?, 'runtime.seeding')").run(after);
+      insert(db, 'other', 'another-owner', before, 'another fixture');
+      const store = new Store(db);
+      expect(store.getAgent('other')?.gatewayHandover).toBeUndefined();
+      expect(store.getAgent('known')?.gatewayHandover).toBe('check');
+      expect(store.getAgent('uncertain')?.gatewayHandover).toBe('historical-check');
+      expect(store.getAgent('later')?.gatewayHandover).toBeUndefined();
+    } finally { db.close(); }
+  });
+
+  it('remembers the credential present at an older writer’s adoption after rollback, even if setup issues another agent’s first key later', () => {
+    const db = new Database(':memory:');
+    try {
+      new Store(db);
+      new Store(db, SCHEMA_STEPS.slice(0, 138));
+      insert(db, 'inherited', 'dev-owner', before, 'fixture');
+      insert(db, 'late-key', 'dev-owner', before, null);
+      // The two columns the older adoption writer changed on a transferred row.
+      db.prepare("UPDATE agents SET owner_id = ?, transferred_local_owner = 1 WHERE owner_id = 'dev-owner'").run(owner);
+      db.prepare("UPDATE agents SET gateway_token = 'issued later' WHERE id = 'late-key'").run();
+      const store = new Store(db);
+      expect(store.getAgent('inherited')?.gatewayHandover).toBe('check');
+      expect(store.getAgent('late-key')?.gatewayHandover).toBeUndefined();
+    } finally { db.close(); }
   });
 });
 

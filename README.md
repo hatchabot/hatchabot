@@ -264,7 +264,7 @@ hatchabot servers add Desktop http://desktop:8080 <token-from-that-server>
 hatchabot rehost "Kitchen Helper" Desktop
 
 # or move it by file
-hatchabot download "Kitchen Helper" -o kitchen.hatchabot
+hatchabot download "Kitchen Helper" --run-elsewhere -o kitchen.hatchabot
 hatchabot --url http://desktop:8080 restore kitchen.hatchabot
 
 # to a runner of this Hatchabot; moves and restores run on the server

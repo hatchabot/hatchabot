@@ -535,3 +535,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** keep the tab open and sign back in as the account that requested the codes. The fixed page holds codes returned for that owner until the account returns. If the tab was reloaded or closed, make new codes in **Settings → You**.
 - **Fixed in:** — (unreleased, HB-1842).
 - **Code:** `web/app/signin.js` — `sfKeepIssuedCodes`, `acctRecoverSubmit`, `pageSecretLater`, `pageSecretsBack`.
+
+### “Confirm it is you” stays open after closing an agent sheet or console
+
+- **Check:** at the public address, a move or restore asked for a second factor. Its sheet has closed or switched agents, the same person is signed in, and no other action is waiting for verification. A console can also ask after you close it or select a different shared chat. After a refused snapshot restore, reopening the editor can leave Save disabled.
+- **Cause:** the browser kept the verification prompt for the whole account after its requesting sheet closed. The console credential read could also outlive its opening, and cancelling a restore prompt lost the original refusal.
+- **Fix:** cancel the stale prompt or passkey picker. Reopen the agent sheet to start the action again. With the fix, closing a sheet ends its wait immediately. The picker and prompt close and the unused code is erased when the last waiting action leaves. A routine pairing refresh keeps a confirmed move on its pane until the server answers, including during verification and retry. Closing during verification of a refused restore leaves the file editable after it reloads.
+- **Fixed in:** — (unreleased, HB-1849).
+- **Code:** `web/app/signin.js` — `askSecondFactor`, `signInFailure`, `sfFetch`, `sfUsePasskey`. `web/app/sheetstate.js` — `AgentSheetSession`. `web/app/console.js` — `openGateway`, `nextConsoleOpening`.
+
+### An agent says its gateway token predates the change of owner
+
+- **Check:** Sign in as the account that took over the household’s agents. Look for the gateway-token notice on the agent’s home card or in Overview. For an older install, the agent’s machine must be reachable so Hatchabot can check its saved console mode. A stopped agent can be checked without starting it.
+- **Cause:** The agent used a token-mode console under the shared household login. Anyone who saved that token and can reach the gateway can still use it after the handover.
+- **Fix:** Choose **Rebuild** on the agent’s Overview. An older installation may say the token *may* predate the change when its history is incomplete. A notice that the new token awaits verification means Rebuild issued it and still needs to check the running gateway and its saved configuration. Hatchabot checks the file selected by the gateway’s configuration path or state directory. A restore that cannot verify the key rolls back. For an interrupted restore held at this check, **Put back the copy from before** restores the safety copy. Open the console again from the agent’s page. If Rebuild was interrupted, check its outcome in the Setup log and use **Try again** if offered.
+- **Fixed in:** — (unreleased, HB-1824).
+- **Code:** `src/orchestrator/provisioning/adoptedGateway.ts` — `classifyAdoptedGateway`, `settleGatewayReplacement`, `confirmGatewayReplacement`. `src/orchestrator/provisioning/rebuild.ts` — `markRebuilt`.

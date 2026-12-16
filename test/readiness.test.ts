@@ -90,7 +90,7 @@ afterEach(async () => {
 describe('the rebuild hook says when it failed (audit #088)', () => {
   /** The generated shell, run for real against a made-up hook in a sandbox. */
   const embed = 'made-up-garden-embedding-value-A';
-  const runWith = async (body: string, gatewayToken?: string) => {
+  const runWith = async (body: string, gatewayToken?: string, shortenDeadline = false) => {
     const root = tempDir('hook-');
     const hook = join(root, 'on-rebuild.sh');
     writeFileSync(hook, `#!/bin/bash\n${body}\n`);
@@ -98,10 +98,14 @@ describe('the rebuild hook says when it failed (audit #088)', () => {
     const provider = new MockProvider();
     mkdirSync(join(root, '.openclaw'));
     writeFileSync(join(root, '.openclaw/openclaw.json'), JSON.stringify({ memorySearch: { remote: { apiKey: embed } } }));
-    const shell = fixtureShell(resolve(root), ['bash', 'timeout', 'tail', 'node']);
+    const shell = fixtureShell(resolve(root), ['bash', 'timeout', 'tail', 'node', 'sleep']);
     shell.env.PATH = './bin';
     onShell(provider, async (_ref, script) => {
-      const r = spawnSync('/bin/bash', ['-c', script.replaceAll('/home/node/.openclaw/on-rebuild.sh', './on-rebuild.sh')], { ...shell, encoding: 'utf8' });
+      let command = script.replaceAll('/home/node/.openclaw/on-rebuild.sh', './on-rebuild.sh');
+      if (shortenDeadline) command = command.replace('300 bash', '0.2 bash').replace('--kill-after=10 ', '--kill-after=0.1 ');
+      const r = spawnSync('/bin/bash', ['-c', command], { ...shell, encoding: 'utf8' });
+      // Docker discards an exec reply ending in 255 because SSH can lose the result.
+      if (r.status === 255) return { code: 255, incomplete: true, stdout: '', stderr: 'Docker output was incomplete.' };
       return { code: r.status ?? -1, stdout: r.stdout, stderr: r.stderr };
     });
     const events: Array<[string, Record<string, unknown>]> = [];
@@ -158,10 +162,10 @@ exit 7`);
     try {
       let timeout = 0;
       onShell(provider, async (_ref, script, options) => {
-        if (!script.includes('timeout 300 bash')) return { code: 0, stdout: JSON.stringify({ salt: 'garden', keys: [] }), stderr: '' };
+        if (!script.includes('300 bash')) return { code: 0, stdout: JSON.stringify({ salt: 'garden', keys: [] }), stderr: '' };
         timeout = options?.timeoutMs ?? 60_000;
         await new Promise(resolve => setTimeout(resolve, Math.min(70_000, timeout)));
-        return { code: 0, timedOut: timeout <= 70_000, stdout: 'garden ready', stderr: '' };
+        return { code: 0, timedOut: timeout <= 70_000, stdout: 'garden ready', stderr: 'HB_HOOK_STATUS=0' };
       });
       const running = runRebuildHook({ provider, store, secrets }, 'garden', 'garden-ref', log);
       await vi.advanceTimersByTimeAsync(70_000);
@@ -169,6 +173,20 @@ exit 7`);
       expect(log).toHaveBeenCalledWith('rebuild_hook.ran', expect.objectContaining({ output: 'garden ready' }));
       expect(timeout).toBeGreaterThan(300_000);
     } finally { vi.useRealTimers(); await f.close(); db.close(); }
+  });
+
+  it('kills a hook that keeps running after TERM', async () => {
+    // A finite fallback keeps even the broken wrapper bounded.
+    const { events } = await runWith("trap '' TERM; until (( SECONDS >= 2 )); do :; done", undefined, true);
+    expect(events).toEqual([['rebuild_hook.failed', expect.objectContaining({ code: 137 })]]);
+  });
+
+  it('times out the output pipeline when a finished hook leaves a helper holding stdout', async () => {
+    const credential = 'made-up-garden-value';
+    const { events, timeline } = await runWith("(printf made-up-garden; sleep 2; echo '-value') &", credential, true);
+    const detail = { agentId: 'agent-a', code: 124, redacted: true, output: '' };
+    expect(events).toEqual([['rebuild_hook.failed', detail]]);
+    expect(timeline).toEqual([['agent-a', 'rebuild_hook.failed', detail]]);
   });
 
   it('runs the hook with a relative TMPDIR containing a colon', async () => {
@@ -184,6 +202,12 @@ exit 7`);
     expect(events[0]![1]).toMatchObject({ code: 7, output: expect.stringContaining('made-up package install failed') });
   });
 
+  it.each(['silent', 'with output'])('preserves a shell-confirmed exit 255 over a transport that reserves 255 for a lost reply (%s)', async mode => {
+    const { events } = await runWith(mode === 'silent' ? 'exit 255' : 'echo garden-diagnostic; exit 255', 'made-up-garden-value');
+    const output = mode === 'silent' ? '' : 'garden-diagnostic\n';
+    expect(events).toEqual([['rebuild_hook.failed', { agentId: 'agent-a', code: 255, redacted: true, output }]]);
+  });
+
   it('a silent failure is logged too, and a silent success is not', async () => {
     expect((await runWith('exit 3')).events.map(([e, d]) => [e, d.code])).toEqual([['rebuild_hook.failed', 3]]);
     expect((await runWith('exit 0')).events).toEqual([]);
@@ -197,24 +221,34 @@ exit 7`);
  * once, the second while the first waited for the gateway (HB-1768).
  */
 describe('an owed rebuild hook runs once per start, however often it is asked for (HB-1768)', () => {
-  it('only the current container consumes the obligation when a waiting agent moves', async () => {
+  it.each(['first', 'second'])('only the destination consumes the obligation when a waiting agent moves (due %s)', async due => {
     const provider = new MockProvider();
-    let due: string | undefined = '2026-12-01T08:00:00.000Z';
-    const store = { getAgent: () => ({ rebuildHookDue: due, runtimeRef: 'mock://agent-a-moved' }), setRebuildHookDue: (_id: string, at: string | null) => { due = at ?? undefined; } };
-    const hooksRun = () => provider.execLog.filter(([kind, script]) => kind === 'sh' && script!.includes('timeout 300 bash')).length;
-    // The first gateway looked at is still starting, and its wait ends only once let go: both asks of it are under way together.
+    const { store, secrets, db, f } = testWorld();
+    store.insertAgent({ id: 'agent-a', ownerId: 'garden-owner', name: 'Garden', slug: 'garden', state: 'RUNNING',
+      aiProfileId: 'garden-model', hostId: 'garden-host', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+    const ref = 'mock://agent-a';
+    store.setAgentRuntimeRef('agent-a', ref);
+    store.setRebuildHookDue('agent-a', 'first');
+    const target = new MockProvider();
     let answer!: () => void;
-    const answered = new Promise<void>((resolve) => { answer = resolve; });
-    const sleep = () => answered;
-    let looks = 0;
-    provider.status = async ref => (looks++ === 0 ? { phase: 'starting', healthy: false } : { phase: 'running', healthy: true, instanceRef: ref }) as never;
-    const deps = { store, provider, sleep } as never;
-    const one = runOwedRebuildHook(deps, 'agent-a', 'mock://agent-a', () => {});
-    const two = runOwedRebuildHook(deps, 'agent-a', 'mock://agent-a', () => {});
-    const other = runOwedRebuildHook(deps, 'agent-a', 'mock://agent-a-moved', () => {});
-    answer();
-    await Promise.all([one, two, other]);
-    // One due value was consumed by the first waiter to see a healthy container.
-    expect(hooksRun()).toBe(1);
+    const waiting = new Promise<void>(resolve => { answer = resolve; });
+    provider.status = async () => { await waiting; return { phase: 'running', healthy: true, instanceRef: ref }; };
+    await target.provision({ agentId: 'agent-a', slug: 'garden', workspace: { files: {}, configPatch: { agentId: 'garden', authMode: 'api-key' } }, env: {} });
+    await target.start(ref);
+    const deps = { store, provider, secrets, sleep: noSleep };
+    const source = runOwedRebuildHook(deps, 'agent-a', ref, () => {});
+    store.setAgentHost('agent-a', 'other-host');
+    store.setRebuildHookDue('agent-a', due);
+    try {
+      await runOwedRebuildHook(deps, 'agent-a', ref, () => {}, 'garden-host'); // a late handoff from the source
+      const start = () => runOwedRebuildHook({ ...deps, provider: target }, 'agent-a', ref, () => {}, 'other-host');
+      await Promise.all([start(), start()]);
+      const hooks = (p: MockProvider) => p.execLog.filter(([kind, script]) => kind === 'sh' && script!.includes('300 bash'));
+      expect(hooks(target)).toHaveLength(1);
+      answer();
+      await source;
+      expect(hooks(provider)).toHaveLength(0);
+      expect(store.getAgent('agent-a')?.rebuildHookDue).toBeUndefined();
+    } finally { answer(); await source; await f.close(); db.close(); }
   });
 });

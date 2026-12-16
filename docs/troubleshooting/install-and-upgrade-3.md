@@ -213,7 +213,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** A line of the settings file (`.env`) changed by hand, or by another Hatchabot command, has its old value again after a setting was saved from the app at about the same time: the public-access switch or its guest and invited-only switches, Settings → Hosts → Defaults or Automatic rebuilds, the restore drill, memory search's default, the tailnet address. For example `HATCHABOT_PUBLIC_ACCESS=funnel` is back after it was emptied by hand while the guest switch was saved, so the next restart opens public access.
 - **Check:** The saved setting's line is in the file with its new value, and the line changed by hand has the value it had before that save. A save that refused answers "The settings file kept changing while this was being saved: left as it is. Try again." (`EAGAIN`).
 - **Cause:** Each save read the file, wrote its changed copy beside it and renamed the copy over the file. The lock it takes orders only this process's saves; a change by hand or by another process takes none, and one made between the read and the rename was written over with the file as the save had read it.
-- **Fix:** Upgrade. A save now looks at the file again once its copy is written and puts the copy in place only if the file is still as it read it; otherwise it reads the file again and makes its change on what is there, by the same rules (a value somebody chose is still not written over), and after three tries leaves the file as it is and says so. On an older release, make the hand change again after the save. Only a change made in the instant between that look and the rename is still lost.
+- **Fix:** Upgrade. A save now looks at the file again once its copy is written and puts the copy in place only if the file is still as it read it; otherwise it reads the file again and makes its change on what is there, by the same rules (a value somebody chose is still not written over), and after three tries leaves the file as it is and says so. On an older release, make the hand change again after the save. An independent editor can still save between the final read and the rename. If both saves overlapped, reopen the file after the app answers and reapply any missing line.
 - **Fixed in:** — (unreleased, HB-1758).
 - **Code:** `src/ops/tailnet.ts` — `writeEnvVar`, `unsetEnvVar`, `editSettings`, `setLine`, `EDIT_TRIES`; `src/config/envFile.ts` — `replaceEnvFile`.
 
@@ -225,3 +225,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Upgrade: empty is the default everywhere, as the scripts' `${HATCHABOT_PREFIX:-hatchabot}` reads it, so the start, its local provider, the doctor and the backup name the same containers and volumes. On an older release, take the empty line out of `.env` (or comment it), or set it to the default, and restart.
 - **Fixed in:** — (unreleased, HB-1731).
 - **Code:** `src/config/envCatalog.ts` — `envSettings`, `nameOrDefault`; `src/index.ts` — `createInstallProviders`, `agentVolumes`.
+
+### What’s new shows an older release or keeps the New marker after reading
+
+- **Check:** compare the version in the footer with the version and date at the top of the installed CHANGELOG.md. Check whether the release has a suffix such as `-rc.2`, the tab stayed open through a rollback, or the browser has run out of storage.
+- **Cause:** the panel skipped prerelease headings. The footer could keep the version from the original page or read an old marker after a storage write failed. Opening the panel during the first account lookup could also leave it loading.
+- **Fix:** reload the page after an upgrade or rollback. With the fix, the footer becomes available once the account is known. It shows the running version returned with the notes, orders numbered prereleases like the upgrade script, and remembers a successful read in this tab even when storage is full.
+- **Fixed in:** — (unreleased, HB-1851).
+- **Code:** `src/api/machine/releaseNotesRoutes.ts` — `registerReleaseNotesRoutes`. `web/app/release-notes.js` — `renderReleaseVersion`, `openReleaseNotes`.

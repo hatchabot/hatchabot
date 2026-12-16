@@ -1599,7 +1599,7 @@
     downloadRefused: async () => {
       openV2Agent('a1', 'advanced');
       window.__answer = { 'GET /v1/agents/a1/backup': [{ status: 409, body: { error: 'Another operation is already running on this agent.' } }] };
-      await downloadAgent('a1', 'Homework Helper');
+      await downloadWithChoice('a1', 'Homework Helper');
       await until(() => document.getElementById('toastBox').textContent.includes('Another operation'));
       ok('the app is still here', !!document.getElementById('v2groups'));
       v2Close(); window.__answer = {};

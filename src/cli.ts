@@ -175,9 +175,11 @@ Commands:
   unarchive <agent>            Bring an archived agent back (the web app calls
                                this Restore). It gets a NEW bot — send members
                                the new link.
-  download <agent> [-o <file>] Download a complete private copy (.hatchabot) — for
-                               your own keeping (contains its bot token, so treat
-                               as a secret; the agent is left STOPPED)
+  download <agent> [-o <file>] [--run-elsewhere]
+                               Save a private backup (.hatchabot) and leave the
+                               agent stopped. Restore starts web-only. Use
+                               --run-elsewhere to carry an eligible Telegram bot
+                               and reserve it on source archive or delete.
   restore <file> [--profile <aiProfileId>] [--host <id>] [--build-image|--drop-pin] [--no-wait]
                                Restore an agent from a downloaded copy and boot it.
                                Pinned to an image this machine lacks: shows its
@@ -211,7 +213,7 @@ Commands:
                                its own bot); prompts for the template's setup
                                fields ({{key}} placeholders) and prints what it
                                still needs. --no-telegram: web-only, no bot
-                               (a template only: a full copy brings its own bot)
+                               (templates only; a full copy uses the channels in its file)
   clone <agent> [new name] [--no-telegram]
                                Duplicate an agent here — a faithful copy (MEMORY.md,
                                its daily notes and USER.md) with its own bot and name.
@@ -869,7 +871,7 @@ export function pairingTargets<T extends { state?: string; role?: string; botUse
   return list.filter((a) => a.state === 'RUNNING' && (!a.role || a.role === 'owner') && (!!a.botUsername || !!a.otherChannels?.length));
 }
 
-const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'print-id', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'publisher-copy-matches']);
+const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'print-id', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'run-elsewhere', 'publisher-copy-matches']);
 const VALUE_FLAGS = new Set(['ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort']);
 
 export function parseArgs(argv: string[]) {
@@ -3248,7 +3250,7 @@ async function main() {
     }
     case 'download':
     case 'backup': { // 'backup' kept as an alias
-      const a = await resolveAgent(ctx, rest[0] ?? fail('usage: hatchabot download <agent> [-o file]'));
+      const a = await resolveAgent(ctx, rest[0] ?? fail('usage: hatchabot download <agent> [-o file] [--run-elsewhere]'));
       // A Discord or Slack bot does not travel (its token is this machine's
       // pool): say so BEFORE the export stops the agent, and ask.
       const leftBehind = ((a as { otherChannels?: Array<{ kind: string }> }).otherChannels ?? []).map((c) => c.kind);
@@ -3261,18 +3263,21 @@ async function main() {
       // readable by other accounts on the machine (the note below says as much).
       const out = userPath(flags.get('out') ?? `${a.slug}.hatchabot`);
       const save = await saveTarget(out, 'nothing was stopped');
-      let droppedHeader: string | null;
+      const elsewhere = flags.has('run-elsewhere');
+      let confirmed: boolean, droppedHeader: string | null;
       try {
-        const res = await api(ctx, `/v1/agents/${a.id}/backup`);
+        const res = await api(ctx, `/v1/agents/${a.id}/backup${elsewhere ? '?purpose=run-elsewhere' : ''}`);
+        confirmed = res.headers.get('x-hatchabot-copy-purpose') === (elsewhere ? 'run-elsewhere' : 'keep');
         droppedHeader = res.headers.get('x-hatchabot-dropped');
         await save.file.writeFile(Buffer.from(await res.arrayBuffer()));
         await save.commit();
       } catch (e) { await save.discard(); throw e; }
       console.log(`backed up to ${out}`);
-      if (droppedHeader) console.log(`note: NOT in the file — its ${droppedHeader.split(',').join(' and ')} bot and the people linked there (they stay on this machine).`);
+      if (!confirmed) console.log('note: the server did not confirm the copy purpose. This file may contain the original bot.');
+      if (droppedHeader) console.log(`note: channels left out of this file: ${droppedHeader.split(',').join(', ')}.`);
       if (budgetSwitchNote(a)) console.log(budgetSwitchNote(a));
-      console.log('note: the file is a complete private copy — it contains the bot token, treat it like a password.');
-      console.log(`note: "${a.name}" is now STOPPED here; keep it stopped once restored elsewhere.`);
+      console.log('note: the file contains private settings and memory. Treat it like a password.');
+      console.log(`note: "${a.name}" is now STOPPED here.${elsewhere || !confirmed ? ' Once the copy runs elsewhere, keep it stopped here.' : ''}`);
       return;
     }
     case 'restore': {

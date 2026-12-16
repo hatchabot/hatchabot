@@ -248,6 +248,46 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.158.1` for the empty-list case. Duplicate delivery, restart recovery, definitive failure and receipt reuse — unreleased (HB-1774, HB-1775, HB-1785, HB-1786, HB-1793, HB-1795–HB-1798).
 - **Code:** `src/orchestrator/transfer/migrate.ts` — `destinationHasAgent`, `receiveMove`, `moveState`; `src/store/moveReceiptStore.ts` — `insertMoveReceipt`, `linkMoveOperation`, `attachMoveOperation`, `setMoveOutcome`, `endInterruptedMoveLeases`
 
+### Repeated move preflights fill the destination database or an older move id is refused
+
+- **Check:** Look for repeated successful move preflights for one destination account. On an older destination its unused offers can accumulate for 90 days. On an updated destination a restore with an older id may answer “This move ID cannot accept this delivery.”
+- **Cause:** Each successful preflight requesting a move id creates an offer. The destination now keeps up to 16 for each account when it issues an offer. It drops unusable offers first, then the oldest unused ones, so repeated preflights can still obtain usable ids.
+- **Fix:** Upgrade the destination to bound new offers. If an older id was evicted, check Alerts on the source and settle that move before starting a fresh one. A restore already admitted keeps its receipt.
+- **Fixed in:** — unreleased (HB-1847).
+- **Code:** `src/store/moveReceiptStore.ts` — `offerMove`, `insertMoveReceipt`.
+
+### New move ids for one destination account keep getting refused
+
+- **Check:** Look for repeated first deliveries or cancellations on that account. Each first delivery can leave a receipt even when the import was refused before it created an agent.
+- **Cause:** The destination keeps up to 128 receipts and 128 cancellation proofs per account on new admissions. At the receipt limit it refuses a first delivery with HTTP 409. At the cancellation limit a new cancellation answers `unknown`. An upgrade preserves existing records, including accounts already over a limit.
+- **Fix:** Settle the outstanding move in Alerts. Fresh admissions have room again as records expire after 90 days. An active delivery keeps its receipt until it finishes. Existing proofs remain available when an account is full.
+- **Fixed in:** — unreleased (HB-1847).
+- **Code:** `src/store/moveReceiptStore.ts` — `insertMoveReceipt`, `moveStatus`.
+
+### A move stops the source and waits indefinitely for the restore reply
+
+- **Check:** Activity on the source still shows the move running after export. Alerts offers no settlement choices. Check the destination's Activity to see whether it is still importing.
+- **Cause:** The destination could hold the connection open before sending headers or partway through its reply. The source waited indefinitely before checking whether the agent arrived.
+- **Fix:** Upgrade the source. By default it allows five minutes for the restore plus upload time at 256 KiB per second of archive data. Each subsequent receipt check, agent search and cancellation has 20 seconds to answer, including the response body. The source stops reading any of these replies after 1 MiB. A timeout or an oversized restore reply sends it through the same checks. It asks for cancellation if the destination reports an unknown move and an empty search. If the outcome is still uncertain, the source stays stopped and Alerts offers the owner settlement choices.
+- **Fixed in:** — unreleased (HB-1844).
+- **Code:** `src/orchestrator/transfer/migrate.ts` — `postRestore`, `destinationHasAgent`.
+
+### Moves across a slow link repeatedly time out during upload
+
+- **Check:** Compare the archive size in the source log's `migrate.exported` event with the link's sustained upload speed. For a 128 MiB archive at 128 KiB/s the upload alone takes 1,024 seconds. The default deadline for that archive is 812 seconds. Check the destination's Activity for an import before retrying.
+- **Cause:** The source budgets upload time at 256 KiB/s by default. A healthy slower link can still be transmitting when the restore deadline expires.
+- **Fix:** Settle the current move in Alerts. Before the next move, set `HATCHABOT_MOVE_UPLOAD_KIB_PER_SECOND=128` on the source for a 128 KiB/s link, or choose a lower value for more time. Restart Hatchabot after editing its settings file. At 128 KiB/s that archive gets 1,324 seconds for upload and import together.
+- **Fixed in:** — unreleased (HB-1844).
+- **Code:** `src/orchestrator/transfer/migrate.ts` — `postRestore`. `src/config/envCatalog.ts` — `envSettings`.
+
+### Alerts says Hatchabot could not record the move outcome
+
+- **Check:** Look for a database write error on the source after the archive was sent. Check Activity on the destination for an import or a running copy.
+- **Cause:** The source could not save the settlement. Earlier releases could mark the move failed and allow Start while the destination was still importing.
+- **Fix:** Resolve the source database write error. Use **Check the destination again** in Alerts. Hatchabot also retries a held move every ten minutes. If the database also refused the fallback write, the move can still show as running. The next ten-minute pass checks it once its worker has released the agent and SQLite accepts writes. Leave the source stopped while waiting.
+- **Fixed in:** — unreleased (HB-1844 review).
+- **Code:** `src/orchestrator/coordination/operations.ts` — `recordUnexpectedOperationError`. `src/orchestrator/transfer/migrate.ts` — `resumeMigrate`.
+
 ### A timed-out or refused move stays stopped while the destination looks empty
 
 - **Check:** Open Alerts on the source agent. On the destination, check for the agent and for an import still in progress. A proxy or a paused server can deliver the file after the source has finished checking.
@@ -296,7 +336,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the export set aside 8 KB for everything but the state, but an agent may have 64 environment values of 8 KB each. Near the limit, the file came out over the 256 MB an import reads back. Since v2.178.0 the export builds the rest of the file (environment values, bot token, settings) before it stops the agent and measures it, so a state that would not fit beside it is refused while the agent keeps running, and the state is held to the same measure after the copy.
 - **Fix:** upgrade the machine you export from, then trim old sessions or move bulk data to a shared folder, and export again. A file made before cannot be imported. When the environment values alone come near the 268 MB a file can hold, the refusal says so, with their size ("settings and environment values alone come to about … MB"): remove the largest of them. Before the eleventh review it said "the limit is about 0 MB". With no room left at all (under 1 MB) it is refused at once, before the agent's volume is measured (twelfth review: it ran a trial compress of the whole volume only to refuse it).
 - **Fixed in:** `v2.178.0`
-- **Code:** `src/orchestrator/transfer/transfer.ts` — `stateAllowance`, `estimateStateBytes`, `exportAgent`, `tooLarge`, `NO_ROOM_BYTES`
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `stateAllowance`, `exportAgent`, `tooLarge`, `NO_ROOM_BYTES`
 
 ### After a move or an imported download, the agent has no setup fields, its app has no Update or Stop app, or its browser and event-triggered tasks are off
 - **Check:** the copy was made by a release before `v2.168.0`; on the source the agent had setup fields (Setup), an app (Apps), or the browser or event-triggered tasks switched on.
@@ -459,10 +499,26 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.165.0`
 - **Code:** `src/orchestrator/transfer/transfer.ts` — `ExportedDataSource`, `exportAgent`, `importAgent`; `src/orchestrator/transfer/migrate.ts` — the preflight's `sharedPaths`
 
+### After keeping a backup, Archive or Delete left the Telegram bot to the copy
+
+- **Check:** the source stayed stopped after Download copy. Archive or Delete said the bot was left to a downloaded copy, even though you kept the file only as a backup.
+- **Cause:** older releases marked every portable download as a copy that might answer on the bot elsewhere.
+- **Fix:** upgrade and choose **A copy to keep** for a backup. Restore starts web-only, even if the original bot has since gone to another agent. To add Telegram, choose a pool bot or paste a fresh token. A later archive or delete can return Telegram to the pool and make Discord and Slack available here. Choose **A copy to run elsewhere** when moving by file. It carries an eligible Telegram bot. Only the machine owner can export a shared house bot. The download names the channels left behind. Archive or Delete then leaves Telegram out of the pool, Archive keeps Discord and Slack for this agent's restore alone, and Delete forgets their tokens here. If the CLI says the server did not confirm the purpose, keep the source stopped while that file runs elsewhere. Upgrade the source server and download a fresh copy for a web-only backup. Files downloaded before upgrading can still contain the original credentials, and their sources keep their earlier mark. If the source still exists and you know no copy is using its bots, starting the source again clears that mark.
+- **Fixed in:** — (unreleased, HB-1782)
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `exportAgent`; `src/orchestrator/coordination/dockerHold.ts` — `copyElsewhere`; `src/orchestrator/lifecycle/agentRecords.ts` — `remove`; `src/orchestrator/channels/botChanges.ts` — `parkArchivedChannels`
+
+### A downloaded file still contained messaging credentials for a channel left behind
+
+- **Check:** check which server version made the file and whether the source had Telegram, Slack or Discord configured. The download's channel list describes the intended connections. On older releases the volume could also carry their credentials in the OpenClaw configuration or its backups.
+- **Cause:** the portable export included the original configuration files in the volume even when it omitted the channel from the manifest.
+- **Fix:** make a new copy after upgrading the source. The exporter writes the selected configuration at the standard restore path and skips the raw configuration backups. It removes omitted channels and the environment variables they reference. If Download names a config include, inline its settings in the selected configuration before retrying. A custom state directory requires migration to the standard OpenClaw home before Download. An eligible Telegram bot keeps its proxy and matching token environment binding on a move. When the agent borrows a shared Telegram bot, only its workspace registration travels in the configuration. Existing downloads still have their original contents.
+- **Fixed in:** — (unreleased, HB-1782)
+- **Code:** `src/providers/portableConfig.ts` — `portableArchiveArgs`; `src/orchestrator/transfer/transfer.ts` — `exportAgent`
+
 ### After Download copy, the deleted source's bot answered for a new agent here
 - **Check:** the agent was downloaded (or moved by file), the copy runs elsewhere, the stopped source was deleted here, and a new agent made here took the same @bot from the pool; messages flip-flop between the two.
 - **Cause:** deleting the source parked its bot in this machine's pool by default, as any delete does; the copy was still talking on it.
-- **Fix:** on the new agent here, its Telegram tab → Change bot; then remove the parked bot from the pool. Since the fix, deleting a stopped agent whose copy was downloaded leaves the bot alone (`?recycleBot=1` on the delete parks it on purpose).
+- **Fix:** on the new agent here, its Telegram tab → Change bot; then remove the parked bot from the pool. Since the fix, deleting a stopped agent whose copy was downloaded to run elsewhere leaves the bot alone (`?recycleBot=1` on the delete parks it on purpose).
 - **Fixed in:** `v2.165.0`
 - **Code:** `src/api/agents/lifecycleRoutes.ts` — the `'/v1/agents/:id'` delete route; `src/store/store.ts` — `setAgentExportedAt`; `src/orchestrator/lifecycle/agentRecords.ts` — `bot.not_parked`
 
@@ -774,7 +830,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** **Download copy** was pressed on a running agent, Hatchabot restarted or was upgraded while the copy was being made, and the download failed in the browser (the app shows the browser's network error, such as "Failed to fetch"). The agent then stays **Stopped**.
 - **Check:** the agent's timeline has no "exported" after the download began, and the service restarted at that time (an upgrade, a restart of the service, or the machine rebooting). From v2.193.0 the timeline says "started again: a restart cut off its download, and no file was made" once the next start has run.
 - **Cause:** a download stops a running agent for its copy and starts it again only when the copy fails in the same process. A restart in the copy lost that.
-- **Fix:** before upgrading, press **Start**, then download again. After upgrading, the next start starts it again by itself, unless its file was made, or its owner started or stopped it, or its runner was drained, since. One with a rebuild queued is left to the rebuild, which starts it ("its rebuild starts it"). If the timeline says it "could not be started again", press **Start**.
+- **Fix:** before upgrading, press **Start**, then download again. After upgrading, the next start starts it again by itself, unless its file was made (including by a successful retry before recovery), or its owner started or stopped it, or its runner was drained, since. One with a rebuild queued is left to the rebuild, which starts it ("its rebuild starts it"). If the timeline says it "could not be started again", press **Start**.
 - **Fixed in:** `v2.193.0` (HB-1479).
 - **Code:** `src/orchestrator/transfer/copies.ts` — `download`; `src/orchestrator/transfer/transfer.ts` — `startCutOffDownloads`; `src/orchestrator/lifecycle/operationsResume.ts` — `startResumeOperations`
 

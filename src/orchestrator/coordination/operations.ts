@@ -1,3 +1,4 @@
+import { boundedOperationOutcome, redactConsoleRecord } from '../../domain/consoleIdentityShape.js';
 import { trackedWork } from '../../util/appShutdown.js';
 import { randomUUID } from 'node:crypto';
 import type { OpKind } from '../../domain/types.js';
@@ -347,7 +348,7 @@ export function handleFor(operations: OperationRecorder, id: string): OpHandle {
     const was = store.getOperation(id);
     // Tests: a death after the last step, before the outcome is written.
     if (stepHook && was) stepHook(was, `#${status}`);
-    const op = store.updateOperation(id, { status, outcome: outcome.slice(0, 600), recovery, finishedAt: over ? now : null })!;
+    const op = store.updateOperation(id, { status, outcome: boundedOperationOutcome(outcome), recovery, finishedAt: over ? now : null })!;
     notify(id);
     // Held again with the same words (the 10-minute question to another
     // server): one line in the timeline, not one every ten minutes.
@@ -565,6 +566,16 @@ export async function operationsOverFor(store: Store, agentId: string, signal?: 
   }
 }
 
+/** The archive may have landed after export. Only the mover can establish a
+ * terminal outcome then, even when its attempt to save that outcome failed. */
+export function recordUnexpectedOperationError(operations: OperationRecorder, row: Operation, err: unknown): void {
+  const op = handleFor(operations, row.id);
+  if (row.kind === 'migrate' && stepReached(row.kind, row.step, 'exported')) {
+    op.hold('Hatchabot could not record the move outcome. Check the destination again before starting this copy.',
+      { actions: [{ action: 'retry', label: 'Check the destination again' }], recommended: 'retry' });
+  } else op.fail(err);
+}
+
 export type Background<T> =
   /** The operation began (and reached `readyAt`): the request answers 202 now; the work goes on. */
   | { started: true; opId: string; done: Promise<T | undefined> }
@@ -582,8 +593,7 @@ export type Background<T> =
  *
  * After `started`, the work goes on in this process. What it throws is the
  * operation's outcome (the orchestrators record it); one that escapes without
- * an outcome — a bug — is recorded as failed here, so the row never stays
- * "running" in a process that is no longer running it. A simulated death
+ * an outcome is recorded here. A move past export is held for reconciliation. A simulated death
  * (tests) records nothing, as a dead process would not.
  */
 export function runInBackground<T>(
@@ -636,7 +646,10 @@ export function runInBackground<T>(
         }
         if (err instanceof SimulatedCrash) return;
         const row = opId ? store.getOperation(opId) : undefined;
-        if (row && (row.status === 'running' || row.status === 'queued') && row.bootId === currentBootId()) handleFor(operations, row.id).fail(err);
+        if (row && (row.status === 'running' || row.status === 'queued') && row.bootId === currentBootId()) {
+          try { recordUnexpectedOperationError(operations, row, err); }
+          catch (writeError) { opts.onError?.(writeError, row.id); return; }
+        }
         opts.onError?.(err, opId!);
       },
     );
@@ -691,7 +704,7 @@ export function settleOwedStart(store: Pick<Store, 'getOperation' | 'updateOpera
   const op = store.getOperation(opId);
   if (!op || startOwedIn(op) === undefined) return;
   const { startOwed: _paid, ...params } = op.params as Record<string, unknown>;
-  store.updateOperation(opId, { params, ...(words ? { outcome: `${op.outcome ?? ''} ${words}`.trim().slice(0, 600) } : {}) });
+  store.updateOperation(opId, { params, ...(words ? { outcome: boundedOperationOutcome(`${op.outcome ?? ''} ${words}`.trim()) } : {}) });
   notify(opId);
 }
 
@@ -754,7 +767,7 @@ export function publicOperation(op: Operation | undefined, opts: { recovery?: bo
   const status = op.status === 'running' && op.bootId !== currentBootId() ? 'interrupted' : op.status;
   const titles = operationTitles(op.kind, op.params);
   const result = !ACTIVE.includes(op.status) ? operationResult(op) : undefined;
-  return {
+  return redactConsoleRecord({
     id: op.id,
     agentId: op.agentId,
     kind: op.kind,
@@ -774,7 +787,7 @@ export function publicOperation(op: Operation | undefined, opts: { recovery?: bo
     finishedAt: op.finishedAt,
     ...(result ? { result } : {}),
     ...(opts.recovery === false ? {} : { recovery: op.recovery ?? undefined }),
-  };
+  });
 }
 
 /**

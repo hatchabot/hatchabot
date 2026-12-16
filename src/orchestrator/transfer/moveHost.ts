@@ -1,3 +1,5 @@
+import { classifyAdoptedGateway } from '../provisioning/adoptedGateway.js';
+import { boundedOperationOutcome } from '../../domain/consoleIdentityShape.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Agent } from '../../domain/types.js';
@@ -7,11 +9,15 @@ import { whileBusy } from '../coordination/busy.js';
 import { beginOperation, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
 import { buildRuntimeSpec, forgetEmbedDecision, recordApplied } from '../provisioning/runtimeSpec.js';
 import { reindexMemoryIfSwitched } from '../provisioning/memoryIndex.js';
-import { runRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisioning/readiness.js';
+import { runOwedRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisioning/readiness.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { scrubRemovedDataSources } from '../apps/gitDataSources.js';
 import { TransferError } from './transfer.js';
 import { dropMoveCopy, newMoveCopy } from '../backups/backupFiles.js';
+
+function moveErrorExcerpt(err: unknown, limit: number): string {
+  return boundedOperationOutcome(String(err instanceof Error ? err.message : err), limit);
+}
 
 /**
  * Move an agent to another host on THIS control plane (local ⇄ runner, or
@@ -99,6 +105,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   if (deps.sourceHostId && agent.hostId !== deps.sourceHostId) {
     throw new TransferError('It moved to another machine meanwhile. Look again, then move it from there.');
   }
+  await classifyAdoptedGateway(store, source, agent);
   const sourceHost = store.getHost(agent.hostId);
   const targetHost = store.getHost(targetHostId);
   if (!sourceHost || !targetHost) throw new TransferError('Unknown host.');
@@ -120,7 +127,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   } catch (err) {
     throw new TransferError(
       `Couldn't verify the two hosts are different machines, so the move was cancelled ` +
-        `(a Docker daemon didn't answer). (${String(err instanceof Error ? err.message : err).slice(0, 200)})`,
+        `(a Docker daemon didn't answer). (${moveErrorExcerpt(err, 200)})`,
     );
   }
   if (sourceDaemon === targetDaemon) {
@@ -213,16 +220,14 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
     // Not "nothing was changed" about an agent the move stopped (HB-0416).
     if (!cameBack) {
       store.markNotStarted(agentId, notStartedReason(p));
-      const e = new TransferError(`The move to ${targetHost.name} failed (its state could not be read), and it did not start again on ${sourceHost.name}. ${NOT_STARTED} (${String(err instanceof Error ? err.message : err).slice(0, 300)})`);
+      const e = new TransferError(`The move to ${targetHost.name} failed (its state could not be read), and it did not start again on ${sourceHost.name}. ${NOT_STARTED} (${moveErrorExcerpt(err, 300)})`);
       op.fail(e);
       throw e;
     }
     const e = new TransferError(
       isDiskFull(err)
         ? "This machine's disk is too full to hold a copy of the agent for the move — the move was cancelled and nothing was changed. Free some space, then try again."
-        : `Couldn't read the agent's state — the move was cancelled. (${String(
-          err instanceof Error ? err.message : err,
-        ).slice(0, 300)})`,
+        : `Couldn't read the agent's state — the move was cancelled. (${moveErrorExcerpt(err, 300)})`,
     );
     op.rolledBack(e.userMessage);
     throw e;
@@ -269,14 +274,12 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
     }
     log('move.rolled_back', { agentId, to: targetHostId, error: String(err) });
     if (r.sourceStartFailed) {
-      const e = new TransferError(`The move to ${targetHost.name} failed and was undone, and it did not start again on ${sourceHost.name}. ${NOT_STARTED} (${String(err instanceof Error ? err.message : err).slice(0, 300)})`);
+      const e = new TransferError(`The move to ${targetHost.name} failed and was undone, and it did not start again on ${sourceHost.name}. ${NOT_STARTED} (${moveErrorExcerpt(err, 300)})`);
       op.fail(e);
       throw e;
     }
     const e = new TransferError(
-      `Move failed and was rolled back — the agent stays on ${sourceHost.name}. (${String(
-        err instanceof Error ? err.message : err,
-      ).slice(0, 300)})`,
+      `Move failed and was rolled back — the agent stays on ${sourceHost.name}. (${moveErrorExcerpt(err, 300)})`,
     );
     op.rolledBack(e.userMessage);
     throw e;
@@ -335,33 +338,41 @@ async function completeOnTarget(
   const sleep = tdeps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const newRef = p.newRef ?? p.oldRef;
   const agent = store.getAgent(agentId)!;
-  const respec = await buildRuntimeSpec(tdeps, agentId);
-  await target.provision(respec);
-  store.setAgentRuntimeRef(agentId, newRef);
-  recordApplied(store, agentId, respec);
-  // A removed repo whose deploy key was still to be scrubbed rode the copied
-  // volume: scrubbed there before it can start. Only a start or wake retried
-  // it, and the move ran neither, so the moved agent could still use the key
-  // (HB-0317). Nothing is recorded yet: a rollback restarts the source, whose
-  // volume still holds the key, and its next start must still scrub it.
-  if (store.dataSourceRemovals(agentId).length) {
-    await scrubRemovedDataSources(tdeps, agentId, newRef, false, log, { settle: false }).catch(() => false);
+  // Once a running destination has a hook receipt, keep the container it belongs to on recovery.
+  const savedRef = op.get().params.moveHookRef;
+  const startedRef = typeof savedRef === 'string' ? savedRef : undefined;
+  if (!startedRef) {
+    const respec = await buildRuntimeSpec(tdeps, agentId);
+    await target.provision(respec);
+    store.setAgentRuntimeRef(agentId, newRef);
+    recordApplied(store, agentId, respec);
+    // A removed repo whose deploy key was still to be scrubbed rode the copied
+    // volume: scrubbed there before it can start. Only a start or wake retried
+    // it, and the move ran neither, so the moved agent could still use the key
+    // (HB-0317). Nothing is recorded yet: a rollback restarts the source, whose
+    // volume still holds the key, and its next start must still scrub it.
+    if (store.dataSourceRemovals(agentId).length) {
+      await scrubRemovedDataSources(tdeps, agentId, newRef, false, log, { settle: false }).catch(() => false);
+    }
+    op.step('target-configured');
   }
-  op.step('target-configured');
   // Left stopped, it is not started to run its rebuild hook: the hook is
   // owed to this new container's first start instead. It ran only for a
   // running agent, and a stopped one lost the tools it puts back (audit #087).
   if (!p.wasRunning) store.setRebuildHookDue(agentId, new Date().toISOString());
   if (p.wasRunning) {
     progress.targetMayRun = true;
-    await target.start(newRef);
-    op.step('target-started');
+    await target.start(startedRef ?? newRef);
     // Cold image / imported sessions: give it the import path's 2 minutes.
-    await waitForHealthy(target, newRef, sleep, 120);
+    const healthy = await waitForHealthy(target, startedRef ?? newRef, sleep, 120);
+    if (!startedRef) store.transact(() => {
+      if (!store.getAgent(agentId)?.rebuildHookDue) store.setRebuildHookDue(agentId, new Date().toISOString());
+      op.step('target-started', { moveHookRef: healthy.instanceRef });
+    }, 'immediate');
     // $HOME rode the volume, but tools the agent installed OUTSIDE it (apt,
     // /usr/local) come from the image — re-run its on-rebuild hook on the new
     // host to reconstitute them, as rebuild does (audit 2026-09-08).
-    await runRebuildHook(tdeps, agentId, newRef, log);
+    await runOwedRebuildHook(tdeps, agentId, newRef, tdeps.operations.journal, p.to, healthy);
     // Settle skills/gateway before RUNNING so an early message doesn't start a
     // fresh session and archive the moved conversation (audit 2026-09-08).
     await waitForSkillsSettled(target, newRef, agent.slug, sleep, log);
@@ -614,11 +625,11 @@ export async function resumeMoveHost(deps: MoveResumeDeps, opId: string): Promis
       }
       log('move.rolled_back', { agentId, to: p.to, error: String(err) });
       if (r.sourceStartFailed) {
-        op.fail(`The move to ${p.toName} could not be finished after a restart and was undone, and it did not start again on ${p.fromName}. ${NOT_STARTED} (${String(err instanceof Error ? err.message : err).slice(0, 200)})`);
+        op.fail(`The move to ${p.toName} could not be finished after a restart and was undone, and it did not start again on ${p.fromName}. ${NOT_STARTED} (${moveErrorExcerpt(err, 200)})`);
         await tellNotStarted(deps, agent, p);
         return;
       }
-      op.rolledBack(`The move to ${p.toName} could not be finished after a restart and was undone — it stays on ${p.fromName}. (${String(err instanceof Error ? err.message : err).slice(0, 200)})`);
+      op.rolledBack(`The move to ${p.toName} could not be finished after a restart and was undone — it stays on ${p.fromName}. (${moveErrorExcerpt(err, 200)})`);
       return;
     }
   }

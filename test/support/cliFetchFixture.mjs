@@ -43,5 +43,5 @@ globalThis.fetch = async (url, init = {}) => {
   if (!hit) throw new Error('Unexpected fixture request: ' + method + ' ' + path);
   const answer = hit.replies ? (hit.replies.length > 1 ? hit.replies.shift() : hit.replies[0]) : hit;
   if (answer.reject) throw new TypeError('fetch failed', { cause: Object.assign(new Error(`made-up ${answer.reject}`), { code: answer.reject }) });
-  return new Response(JSON.stringify(answer.reply ?? {}), { status: answer.status ?? 200, headers: { 'content-type': 'application/json' } });
+  return new Response(answer.base64 ? Buffer.from(answer.base64, 'base64') : JSON.stringify(answer.reply ?? {}), { status: answer.status ?? 200, headers: { 'content-type': 'application/json', ...answer.headers } });
 };

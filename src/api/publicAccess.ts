@@ -15,6 +15,7 @@ import { safeEqual } from '../util/safeEqual.js';
 import type { createConsoleSessionEvents } from './console/consoleSessionEvents.js';
 import type { PrincipalFromCookieHeader } from './principal.js';
 import { adminAccounts, evaluateSafeguards, failingSafeguards, hostOf, publicConfig as readPublicConfig, usableFactors, type PublicConfig, type SafeguardCheck } from './safeguards.js';
+import { opsPort } from '../ops/opsServer.js';
 import { proxyPort } from './proxyListener.js';
 
 /**
@@ -125,6 +126,9 @@ export interface PublicAccessApi {
   /** Open (or close) the public listener to match the configuration. */
   syncListener(port?: 0): Promise<{ listening: boolean; port?: number; error?: string }>;
   suspendAdmission(): void;
+  holdAdmission(): () => void;
+  readyToServe(): boolean;
+  privatePorts(): { main: number; ops: number; embed: number; proxy: number };
   stopListener(answering?: import('node:net').Socket): Promise<void>;
   /** A session was handed out (sessionCookie.ts): at the public address, hand out the pass with it. */
   sessionMinted(req: FastifyRequest, reply: FastifyReply, sessionValue: string): void;
@@ -320,7 +324,9 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
   };
   let checks: SafeguardCheck[] = [];
   let checkedAt: string | undefined;
-  let serving = false;
+  let eligible = false;
+  let admissionHeld = false;
+  const serving = () => eligible && !admissionHeld;
   /** What the log last said about serving; undefined until the first judgement with public access on. */
   let announcedServing: boolean | undefined;
   let warnedForAll = false;
@@ -328,6 +334,9 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
   let timer: NodeJS.Timeout | undefined;
 
   const mainPort = opts.mainPort ?? envSettings.appPort.read;
+
+  const privatePorts = () => ({ main: mainPort(), ops: opsPort(), embed: envSettings.embedPort.read(), proxy: proxyPort() });
+  const readyToServe = () => eligible && !!server?.listening;
 
   const rpId = (): string | undefined => hostOf(publicConfig().url) ?? hostOf(probes.appUrl()) ?? hostOf(process.env.HATCHABOT_PUBLIC_URL);
   const origins = (): string[] => {
@@ -372,7 +381,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
       admins: admins(),
       invitedOnly: cfg.invitedOnly,
       ownerHeader: process.env.HATCHABOT_ALLOW_OWNER_HEADER === '1',
-      ports: { main: mainPort(), public: cfg.port, ops: Number(process.env.HATCHABOT_OPS_PORT ?? 8091), embed: Number(process.env.HATCHABOT_EMBED_PORT ?? 8093), proxy: proxyPort() },
+      ports: { ...privatePorts(), public: cfg.port },
       autoUpgrade,
       funnelOnPrivatePort,
       publicOn: cfg.on,
@@ -383,16 +392,16 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     const failing = failingSafeguards(next);
     checks = next;
     checkedAt = new Date().toISOString();
-    serving = cfg.on && !cfg.unknownProvider && !!store && opts.mode !== 'password' && failing.length === 0;
+    eligible = cfg.on && !cfg.unknownProvider && !!store && opts.mode !== 'password' && failing.length === 0;
     // Said once: someone who set the old opt-in to "off" expects it to do something. It does not.
     if (cfg.on && cfg.forAllIgnored !== undefined && !warnedForAll) {
       warnedForAll = true;
       app.log.warn({ value: cfg.forAllIgnored }, 'HATCHABOT_PUBLIC_SECOND_FACTOR_FOR_ALL is ignored: a second factor is required of every password account at the public address');
     }
     if (!cfg.on) announcedServing = undefined;
-    else if (announcedServing !== serving) {
-      announcedServing = serving;
-      if (serving) { if (server?.listening) app.log.warn({ url: cfg.url }, 'public.serving'); }
+    else if ((!admissionHeld || !eligible) && announcedServing !== serving()) {
+      announcedServing = serving();
+      if (serving()) { if (server?.listening) app.log.warn({ url: cfg.url }, 'public.serving'); }
       else {
         dropUpgraded(); // open console sockets do not outlive the safeguard
         // Fail closed, and say why: in the log and on the record.
@@ -406,7 +415,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
 
   const status = (): PublicStatus => {
     const cfg = publicConfig();
-    return { on: cfg.on, serving: serving && !!server?.listening, listening: !!server?.listening, url: cfg.url, port: cfg.port, funnelPort: cfg.funnelPort, checks, failing: failingSafeguards(checks), checkedAt };
+    return { on: cfg.on, serving: serving() && !!server?.listening, listening: !!server?.listening, url: cfg.url, port: cfg.port, funnelPort: cfg.funnelPort, checks, failing: failingSafeguards(checks), checkedAt };
   };
 
   // ---- the pass ------------------------------------------------------------
@@ -733,7 +742,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
   let toldNoAddress = false;
   app.addHook('onRequest', async (req, reply) => {
     if (!isPublic(req)) return;
-    if (!serving) return reply.code(503).header('retry-after', '300').send({ error: NOT_SERVING });
+    if (!serving()) return reply.code(503).header('retry-after', '300').send({ error: NOT_SERVING });
     const visitor = publicClientAddress(req);
     if (visitor === 'unknown' && !toldNoAddress) {
       toldNoAddress = true;
@@ -849,7 +858,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
 
   const refuseSession = (rawReq: IncomingMessage, ownerId: string, o: { acceptingWebChat?: boolean } = {}): string | undefined => {
     if (!isPublic(rawReq)) return undefined;
-    if (!serving) return 'public access is not serving';
+    if (!serving()) return 'public access is not serving';
     const headers = rawReq.headers as Record<string, string | string[] | undefined>;
     const pass = passOf({ headers }, sessionValue({ headers, socket: rawReq.socket }));
     if (!pass) return 'no public pass';
@@ -893,7 +902,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
   };
 
   const refuseOpenSocket = (cookie: string | undefined, ownerId: string, lastActive: number): string | undefined => {
-    if (!serving) return 'public access is not serving';
+    if (!serving()) return 'public access is not serving';
     const headers = { cookie };
     // The public listener is HTTPS by definition (sessionCookie.ts requestIsHttps).
     const pass = boundPass({ headers }, readSessionCookie(cookie, true)?.value);
@@ -945,7 +954,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     for (const s of upgraded) s.destroy();
     upgraded.clear();
   }
-  const suspendAdmission = (): void => { serving = false; dropUpgraded(); };
+  const suspendAdmission = (): void => { eligible = false; dropUpgraded(); };
   const stopListener = async (drain = false, answering?: import('node:net').Socket): Promise<void> => {
     announcedServing = undefined;
     if (timer) { clearInterval(timer); timer = undefined; }
@@ -954,7 +963,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     if (drain && shutdown?.stopping) {
       if (s) {
         await closeHttpListener(s, sockets, shutdown);
-        if (!server) serving = false;
+        if (!server) eligible = false;
       }
       return;
     }
@@ -974,7 +983,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     if (!timer) {
       timer = setInterval(servicePass(shutdown, async () => {
         saveUnsaved(Date.now(), true);
-        await evaluate().catch((err: unknown) => { serving = false; app.log.error({ err: String(err) }, 'public.evaluate_failed'); });
+        await evaluate().catch((err: unknown) => { eligible = false; app.log.error({ err: String(err) }, 'public.evaluate_failed'); });
       }), 60_000);
       timer.unref();
     }
@@ -994,7 +1003,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     // The console's WebSocket: handed to the app's own upgrade handler, which
     // sees a public socket and asks refuseUpgrade. Anything else is dropped.
     s.on('upgrade', (req, socket, head) => {
-      if (!serving || !CONSOLE_PATH.test(req.url ?? '') || app.server.listenerCount('upgrade') === 0) { socket.destroy(); return; }
+      if (!serving() || !CONSOLE_PATH.test(req.url ?? '') || app.server.listenerCount('upgrade') === 0) { socket.destroy(); return; }
       // Sockets count against the request ceilings like anything else.
       if (overCeiling(publicClientAddress(req as never))) { socket.destroy(); return; }
       upgraded.add(socket as never);
@@ -1011,7 +1020,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
         s.listen(port ?? cfg.port, '127.0.0.1', () => { s.off('error', reject); resolve(); });
       });
     } catch (err) {
-      serving = false;
+      eligible = false;
       const error = `Open public listener (${switchErrorCode(err)})`;
       app.log.error({ port: cfg.port }, error);
       return { listening: false, error };
@@ -1019,7 +1028,7 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
     server = s;
     if (shutdown?.stopping) { await stopListener(true); return { listening: false }; }
     const bound = (s.address() as { port: number }).port;
-    app.log.warn({ port: bound, serving }, 'public.listener_open');
+    app.log.warn({ port: bound, serving: serving() }, 'public.listener_open');
     return { listening: true, port: bound };
   };
   shutdown?.onStop('public listener', () => stopListener(true));
@@ -1028,6 +1037,8 @@ export function registerPublicAccess(app: FastifyInstance, opts: PublicAccessOpt
   const api: PublicAccessApi = {
     config: publicConfig, status, evaluate, subscribeConsoles: opts.consoleEvents.subscribe,
     setProbes: (p) => { probes = { ...probes, ...p }; },
+    privatePorts, readyToServe,
+    holdAdmission: () => { admissionHeld = true; dropUpgraded(); return () => { admissionHeld = false; }; },
     syncListener, suspendAdmission, stopListener: answering => stopListener(false, answering), sessionMinted, sessionCleared, secondFactorPassed, secondFactorsChanged, secondFactorNeed, secondFactorGiven, hasOwnerRights,
     refuseSession, factorRefusal, refuseOpenSocket, stepUpRefusal, rpId, origins, afterSignIn, throttle: opts.throttle, secret,
   };

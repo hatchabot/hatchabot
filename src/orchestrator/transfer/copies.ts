@@ -13,7 +13,7 @@ import { receiveMove } from './migrate.js';
 import { beginOperation, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { exportTemplate, importTemplate, LEGACY_TEMPLATE_FORMAT, readCloneMemory, readTemplate, TEMPLATE_FORMAT } from './template.js';
-import { exportAgent, importAgent, ownersModel, peekFormat, undoShareImport, TemplateTaskRefused, TransferError } from './transfer.js';
+import { type CopyPurpose, exportAgent, importAgent, ownersModel, peekFormat, undoShareImport, TemplateTaskRefused, TransferError } from './transfer.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
 /**
@@ -47,7 +47,7 @@ export const imageChoice = (q: string | undefined, mayBuild: boolean) => ({
  */
 export interface Copies {
   /** The whole agent as a file, under its busy flag for the whole read (exportAgent). */
-  download(agent: Agent, machineOwner?: boolean): Promise<{ filename: string; data: Buffer; dropped: string[] }>;
+  download(agent: Agent, machineOwner?: boolean, purpose?: CopyPurpose): Promise<{ filename: string; data: Buffer; dropped: string[] }>;
   /** Its template, with what it mentions (`personal`) and the files changed outside the editor (`edited`). */
   template(agent: Agent, includeMemory: boolean): ReturnType<typeof exportTemplate>;
   /** What a template would mention, without making it. */
@@ -266,19 +266,23 @@ export function createCopies(deps: CopiesDeps): Copies {
     // It stops a running agent for the copy and starts it again when the
     // copy fails. A restart in the copy left it stopped with no file: kept
     // from before the stop, the next start starts it again (HB-1479).
-    download: (agent, machineOwner) => whileBusy(agent.id, 'download', async () => {
+    download: (agent, machineOwner, purpose) => whileBusy(agent.id, 'download', async () => {
       const current = store.getAgent(agent.id);
       if (current) requireSettledClass(store, current);
-      const kept = current?.state === 'RUNNING' ? randomUUID() : undefined;
-      if (kept) store.setAgentHold(agent.id, 'download-stop', kept);
+      const newHold = current?.state === 'RUNNING' ? randomUUID() : undefined;
+      // A stopped source can still owe a start to a download interrupted before boot recovery.
+      const downloadHold = newHold ?? store.agentHold(agent.id, 'download-stop');
+      if (newHold) store.setAgentHold(agent.id, 'download-stop', newHold);
       try {
         return await exportAgent(
           { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel, opsDoor: NO_OPS_DOOR,
             log: trace(agent.id), afterStart: deps.afterStart },
-          agent.id, undefined, machineOwner,
+          agent.id, { machineOwner, purpose, downloadHold },
         );
-      } finally {
-        if (kept) store.clearAgentHold(agent.id, 'download-stop', kept);
+      } catch (err) {
+        rethrowIfCrash(err);
+        if (newHold) store.clearAgentHold(agent.id, 'download-stop', newHold);
+        throw err;
       }
     }),
 

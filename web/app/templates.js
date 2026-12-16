@@ -158,7 +158,7 @@ async function peekImportTemplate(file, cap = IMPORT_PEEK_BYTES) {
 }
 
 // Import = open any .hatchabot file. The server sniffs it: a full backup is
-// restored as the SAME agent (its bot and members ride along); a shared
+// restored with its members and any bot in the file; a shared
 // template stands up a FRESH agent that you give your own bot.
 let importLifetime = new AbortController();
 async function importAgentFile(file) {
@@ -183,7 +183,7 @@ async function importAgentFile(file) {
       type = IMPORT_WITH_VALUES;
     }
     // A template is a new agent, so it starts without Telegram (2026-11-07); a full copy
-    // brings its own bot back, and the server refuses "no Telegram" for one.
+    // uses the channels in its file.
     const noBot = ['hatchabot-template', 'agentclaw-template'].includes(tpl?.format) ? 'telegram=0' : '';
     const send = async (q) => {
       const qs = [noBot, q].filter(Boolean).join('&');
@@ -486,11 +486,11 @@ async function saveFromServer(url, fallbackName, check, signal) {
 async function downloadAgent(id, name) {
   const session = sheetSession;
   if (!session || session.id !== id) return;
-  let requested = false;
+  let requested = false, purpose;
   await session.run('backup', async signal => {
     requested = true;
     toast('Preparing the copy…', 20000);
-    const res = await sfFetch(`/v1/agents/${id}/backup`, { signal });
+    const res = await sfFetch(`/v1/agents/${id}/backup${purpose === 'run-elsewhere' ? '?purpose=run-elsewhere' : ''}`, { signal });
     signal.throwIfAborted();
     if (!res.ok) {
       const reason = await res.json().catch(() => ({}));
@@ -503,9 +503,21 @@ async function downloadAgent(id, name) {
     const link = Object.assign(document.createElement('a'), { href: url, download: file });
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-    toast(`Saved ${file}. "${name}" is stopped here now — keep it stopped once it runs elsewhere.`, 8000);
+    const dropped = (res.headers.get('x-hatchabot-dropped') || '').split(',').map(k => V2_CHAN_LABEL[k.trim()]).filter(Boolean);
+    const omissions = dropped.length ? ` Left out of this file: ${dropped.join(', ')}.` : '';
+    toast(`Saved ${file}.${omissions} "${name}" is stopped here.${purpose === 'run-elsewhere' ? ' Keep it stopped here while the copy runs elsewhere.' : ''}`, 8000);
   }, {
-    question: signal => askConfirm(`Download "${name}"?${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\nIt's a complete private copy — it includes the agent's bot token and members, so treat the file like a password (don't share it). The agent is STOPPED here afterwards, so the copy you Restore elsewhere is the only one talking to Telegram.`, { signal }),
+    question: async signal => {
+      const agent = v2Find(id);
+      const keep = agent?.exportedAt && agent.state !== 'RUNNING'
+        ? 'An earlier copy may run elsewhere. Keeping another backup preserves that copy’s bot reservations.'
+        : 'For a backup, archive or delete can return Telegram to the pool and make Discord and Slack available to another agent here.';
+      purpose = await askChoice(`Download "${name}"?`,
+        `The agent will be stopped here. The file contains members, memory and private settings. Keep it private.${channelsLostOnExport(id)}${budgetSwitchLostOnExport(id)}\n\n` +
+        `For a copy to keep, Restore starts web-only. You can then choose a pool bot or paste a new token. ${keep}\n\nA copy to run elsewhere can carry its Telegram bot. Only the machine owner can include a shared house bot. Archive or Delete leaves Telegram out of the pool here. Archive keeps Discord and Slack for this agent’s restore alone. Delete forgets the Discord and Slack tokens here.`,
+        [['run-elsewhere', 'A copy to run elsewhere'], ['keep', 'A copy to keep', true]], signal);
+      return !!purpose;
+    },
     failed: e => toast(e.message, 8000),
   });
   if (requested) setTimeout(() => refresh(false), 500);

@@ -74,7 +74,7 @@ const TAKES_OVER: ReadonlySet<Purpose> = new Set<Purpose>(['start', 'stop', 'bud
  * any more (its owner started or stopped the agent meanwhile); `leftOwed`, one
  * deferred by a cut-off budget pause or shutdown while waiting for a holder: still owed, for the next boot, as a death leaves it.
  */
-export interface StartResult { ok: boolean; rebuilding?: boolean; agent?: Agent; error?: string; notOwed?: true; leftOwed?: true }
+export interface StartResult { ok: boolean; heldFor?: Purpose; rebuilding?: boolean; agent?: Agent; error?: string; notOwed?: true; leftOwed?: true }
 export interface StartOptions { ownerAsked?: boolean; stillOwed?: () => boolean; authorized?: (at?: 'rebuilt') => boolean; pause?: BudgetPauseRow }
 const NO_LONGER_AUTHORIZED = 'Its budget pause is in force again.';
 
@@ -168,7 +168,7 @@ export function createPower(deps: PowerDeps): Power {
         }
       }
       if (pausePending()) return { ok: false, leftOwed: true };
-      return { ok: false, error: why };
+      return { ok: false, error: why, ...(opts.stillOwed && holder && { heldFor: holder }) };
     };
     if (pausePending()) return { ok: false, leftOwed: true };
     { const why = startRefusal(agent); if (why) return refused(why, why === BUSY_MESSAGE ? heldFor(agent.id) : undefined); }

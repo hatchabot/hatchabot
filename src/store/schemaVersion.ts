@@ -426,6 +426,24 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   { n: 134, additive: true, sql: `CREATE INDEX IF NOT EXISTS agent_classes_owner_id ON agent_classes (owner_id, id)` },
   // Older writers retained the admission date when closing a failed move.
   { n: 135, additive: true, sql: `UPDATE move_receipts SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE closed = 1` },
+  { n: 136, additive: true, sql: `CREATE INDEX IF NOT EXISTS move_offers_owner ON move_offers (owner_id)` },
+  { n: 137, additive: true, sql: `CREATE INDEX IF NOT EXISTS move_receipts_owner_age ON move_receipts (owner_id, created_at)` },
+  { n: 138, additive: true, sql: `ALTER TABLE operations ADD COLUMN outcome_masked INTEGER NOT NULL DEFAULT 0` },
+  { n: 139, additive: true, sql: `ALTER TABLE agents ADD COLUMN gateway_handover TEXT`,
+    backfill: `UPDATE agents SET gateway_handover = 'check' WHERE transferred_local_owner = 1 AND gateway_token IS NOT NULL AND state NOT IN ('DELETING','DELETED')` },
+  { n: 140, additive: true, sql: `ALTER TABLE agents ADD COLUMN pending_gateway_token TEXT` },
+  // Observe the key at the ownership write, including when a compatible older release does the adoption.
+  { n: 141, additive: true, sql: `CREATE TRIGGER IF NOT EXISTS gateway_key_at_handover AFTER UPDATE OF owner_id ON agents
+      WHEN OLD.owner_id = 'dev-owner' AND NEW.owner_id != OLD.owner_id AND NEW.transferred_local_owner = 1
+        AND OLD.gateway_token IS NOT NULL AND NEW.gateway_token = OLD.gateway_token AND NEW.state NOT IN ('DELETING','DELETED')
+      BEGIN UPDATE agents SET gateway_handover = 'check' WHERE id = NEW.id; END`,
+    // The allocation preceded runtime.seeding. A later event alone cannot date a key: old events may have been pruned.
+    backfill: `UPDATE agents SET gateway_handover = 'historical-check' WHERE gateway_handover = 'check' AND NOT EXISTS (
+      SELECT 1 FROM first_account f JOIN agent_events e ON e.agent_id = agents.id
+      WHERE f.owner_id = agents.owner_id AND e.event = 'runtime.seeding' AND julianday(e.at) < julianday(f.at))` },
+  { n: 142, additive: true, sql: `UPDATE agents SET gateway_handover = NULL
+      WHERE gateway_handover IS NOT NULL AND pending_gateway_token IS NULL
+        AND EXISTS (SELECT 1 FROM first_account f WHERE f.owner_id != agents.owner_id)` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];

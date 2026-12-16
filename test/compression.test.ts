@@ -372,6 +372,7 @@ describe('the console proxy and what the gateway itself compresses (HB-0043)', (
     expect(media.headers['content-encoding']).toBe('gzip');
     expect(media.headers['content-security-policy']).toBe('sandbox');
     expect(gw.asked()['accept-encoding']).toBe('gzip, br');
+    expect(media.rawPayload).toEqual(gzipSync(BIG_HTML));
     expect(gunzipSync(media.rawPayload).toString('utf8')).toBe(BIG_HTML);
   });
 

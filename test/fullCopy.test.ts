@@ -4,14 +4,27 @@
  * layer (#005), the installed app's record (#006) and the runtime switches
  * provisioning writes into its config (#007).
  */
-import { describe, expect, it, afterEach, vi } from 'vitest';
+import { describe, expect, it, afterEach, onTestFinished, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
+import type { PortableCopyConfig } from '../src/providers/provider.js';
+import { fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import Database from 'better-sqlite3';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
+import { migrateAgent } from '../src/orchestrator/transfer/migrate.js';
+import { exportAgent, importAgent, MAX_STATE_BYTES } from '../src/orchestrator/transfer/transfer.js';
 import { parseManifest } from '../src/orchestrator/apps/apps.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
-import { MemSecrets, type World, seedRunningAgent, as } from './support/world.js';
+import { MemSecrets, makeWorld, type World, seedRunningAgent, as } from './support/world.js';
+import { discordConnector } from '../src/channels/discord.js';
+import { slackConnector } from '../src/channels/slack.js';
+import { offline } from './helpers/testWorld.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { ranOnAnEarlierSource } from '../src/orchestrator/usage/usageReadings.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
@@ -19,6 +32,45 @@ import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
 import { worlds, world } from './helpers/trackedWorlds.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+
+function portableVolume(layout: 'modern' | 'legacy') {
+  const dir = mkdtempSync(join(tmpdir(), 'garden-volume-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const volume = join(dir, 'volume'), bin = join(dir, 'bin');
+  mkdirSync(layout === 'modern' ? join(volume, '.openclaw') : volume, { recursive: true });
+  mkdirSync(bin);
+  const path = fixtureToolPath(bin, ['tar', 'gzip']);
+  const docker = join(bin, 'docker');
+  writeFileSync(docker, `#!/bin/bash
+set -eu
+[[ "$1" = volume && "$2" = inspect ]] && exit 0
+if [[ "$1" = inspect ]]; then echo 'fixture-running-image'; exit 0; fi
+[[ "$1" = run ]]
+while [[ "$1" != --entrypoint ]]; do shift; done
+[[ "$2" = node && "$3" = fixture-running-image && "$4" = -e ]]
+script=$5; shift 5
+[[ "$1" = /vol ]]; shift
+export TMPDIR=${shellWord(dir)} HOME=${shellWord(dir)} PATH=${shellWord(path)}
+exec ${shellWord(process.execPath)} -e "$script" ${shellWord(volume)} "$@"
+`, { mode: 0o700 });
+  const local = new LocalDockerProvider({ docker, image: 'missing-fleet-default', volumeEvent: () => {} });
+  const ref = 'docker://hatchabot-kitchen-helper-df918a55';
+  const tar = (args: string[]) => promisify(execFile)(join(bin, 'tools', 'tar'), args, { env: scriptEnv(dir, path), encoding: 'buffer' });
+  return {
+    primary: layout === 'modern' ? '.openclaw/openclaw.json' : 'openclaw.json',
+    write: (name: string, data: string) => writeFileSync(join(volume, name), data),
+    rawArchive: async () => (await tar(['czf', '-', '-C', volume, '.'])).stdout,
+    entry: async (data: Buffer, name: string) => {
+      const archive = join(dir, 'copy.tar.gz');
+      writeFileSync(archive, data);
+      return (await tar(['xOzf', archive, name])).stdout.toString();
+    },
+    useDocker(w: World) {
+      w.provider.exportState = (_ref: string, options?: PortableCopyConfig) => local.exportState(ref, options);
+      w.provider.inspectPortableState = (_ref, options) => local.inspectPortableState(ref, options);
+    },
+  };
+}
 
 async function installation(owner: string, sourceId = 'p1') {
   const store = new Store(new Database(':memory:'));
@@ -125,7 +177,7 @@ describe('a full copy keeps what manages the agent, not only its volume', () => 
 
 afterEach(async () => { vi.restoreAllMocks(); for (const w of worlds.splice(0)) await w.f.close(); });
 
-describe('a downloaded copy keeps its bot when the stopped original is deleted or archived (audit #099)', () => {
+describe('download purpose decides which bots archive and delete can reuse', () => {
   const deps = (w: World) => ({ afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, secrets: w.secrets, provider: w.provider, channel: w.channel, sleep: async () => {} });
   /** The real pool behind the world's channel; every call to Telegram is recorded, none is made. */
   function realPool(w: World) {
@@ -139,8 +191,8 @@ describe('a downloaded copy keeps its bot when the stopped original is deleted o
     w.channel.provision = (req: unknown) => pool.provision(req as never);
     return { pool, calls };
   }
-  async function movedByFile(kind: 'pool' | 'pasted') {
-    const source = await world(), target = await world();
+  async function stoppedSource(kind: 'pool' | 'pasted', fixture?: World) {
+    const source = fixture ?? await world();
     const id = await seedRunningAgent(source, { accountId: 'kitchenfixturebot' });
     const { pool, calls } = realPool(source);
     if (kind === 'pool') {
@@ -149,14 +201,282 @@ describe('a downloaded copy keeps its bot when the stopped original is deleted o
       source.store.deleteChannelForAgent(id);
       source.store.insertChannel({ id: 'pooled', agentId: id, kind: 'telegram', accountId: chan.accountId, secretRef: chan.secretRef, deepLink: chan.deepLink, createdAt: 'now' });
     }
-    const copy = await exportAgent(deps(source), id);
-    const remote = await importAgent(deps(target), copy.data, { afterStart: () => {}, ownerId: target.owner });
-    expect(remote.state).toBe('RUNNING');
-    expect(source.store.getAgent(id)).toMatchObject({ state: 'STOPPED', exportedAt: expect.any(String) });
-    calls.length = 0;
+    const ref = source.store.getAgent(id)!.runtimeRef!;
+    await source.provider.stop(ref);
+    source.store.setAgentState(id, 'STOPPED');
     return { source, id, pool, calls, bot: kind === 'pool' ? 'kitchenpoolbot' : 'kitchenfixturebot' };
   }
+  function download(source: World, id: string, query = '') {
+    return source.f.inject({ method: 'GET', url: `/v1/agents/${id}/backup${query}`, headers: as() });
+  }
+  async function movedByFile(kind: 'pool' | 'pasted') {
+    const w = await stoppedSource(kind);
+    const { source, id } = w;
+    const copy = await download(source, id, '?purpose=run-elsewhere');
+    expect(copy.statusCode).toBe(200);
+    const target = await world();
+    const remote = await importAgent(deps(target), copy.rawPayload, { afterStart: () => {}, ownerId: target.owner });
+    expect(remote.state).toBe('RUNNING');
+    expect(source.store.getAgent(id)).toMatchObject({ state: 'STOPPED', exportedAt: expect.any(String) });
+    w.calls.length = 0;
+    return w;
+  }
   const nextLease = (w: World, pool: TelegramPoolProvisioner) => pool.provision({ agentId: 'next', agentName: 'Next', slug: 'next', ownerId: w.owner });
+
+  it.each([
+    ['archive', ''], ['delete', '?purpose=keep'],
+  ])('a kept copy followed by %s returns Telegram and leaves Discord and Slack reusable', async (action, query) => {
+    const credentials = { discord: 'garden-discord-value', slack: JSON.stringify({ botToken: 'garden-bot-value', appToken: 'garden-app-value' }) };
+    const connectors = { discord: discordConnector(offline), slack: slackConnector(offline) };
+    for (const kind of ['discord', 'slack'] as const) {
+      const connector = connectors[kind];
+      vi.spyOn(connector, 'verify').mockImplementation(async fields => {
+        expect(fields).toEqual(kind === 'discord' ? { token: credentials.discord } : JSON.parse(credentials.slack));
+        return { accountId: `garden-${kind}`, displayName: 'Garden', deepLink: '', settings: {}, warnings: [] };
+      });
+      vi.spyOn(connector, 'secretValue').mockReturnValue(credentials[kind]);
+    }
+    const fixture = await makeWorld(undefined, 0, { connectors });
+    worlds.push(fixture);
+    const { source, id, pool, bot } = await stoppedSource('pool', fixture);
+    for (const kind of ['discord', 'slack'] as const) {
+      const secretRef = `channel/${id}/${kind}`;
+      await source.secrets.put(secretRef, credentials[kind]);
+      source.store.insertChannel({ id: kind, agentId: id, kind, accountId: `garden-${kind}`, secretRef, deepLink: '', createdAt: 'now' });
+    }
+    const copy = await download(source, id, query);
+    expect(copy.statusCode).toBe(200);
+    expect(JSON.parse(gunzipSync(copy.rawPayload).toString()).agent.name).toBe('Kitchen');
+    const archived = action === 'archive';
+    const done = await source.f.inject({ method: archived ? 'POST' : 'DELETE', url: `/v1/agents/${id}${archived ? '/archive' : ''}`, headers: as() });
+    expect(done.statusCode, done.body).toBe(200);
+    expect((await nextLease(source, pool)).accountId).toBe(bot);
+    const other = await seedRunningAgent(source, { id: 'a2', slug: 'other', accountId: 'otherbot' });
+    await source.provider.stop(source.store.getAgent(other)!.runtimeRef!);
+    source.store.setAgentState(other, 'STOPPED');
+    for (const kind of ['discord', 'slack'] as const) {
+      const spares = await source.f.inject({ method: 'GET', url: kind === 'discord' ? '/v1/discord-bots' : '/v1/slack-apps', headers: as() });
+      const spare = spares.json().bots.find((b: { applicationId: string }) => b.applicationId === `garden-${kind}`);
+      expect(spare).toBeDefined();
+      expect(spare.restoreOnly).toBeFalsy();
+      const attach = await source.f.inject({ method: 'POST', url: `/v1/agents/${other}/channels/${kind}`, headers: as(), payload: { pooled: spare.applicationId } });
+      expect(attach.statusCode, attach.body).toBe(202);
+      const assigned = source.store.getChannelForAgent(other, kind)!;
+      expect(assigned.accountId).toBe(spare.applicationId);
+      expect(await source.secrets.get(assigned.secretRef)).toBe(credentials[kind]);
+    }
+    expect(source.store.getAgent(id)?.exportedAt).toBeUndefined();
+  });
+
+  it.each([
+    ['keep', 'own', 'modern'], ['keep', 'own', 'legacy'], ['run-elsewhere', 'own', 'modern'], ['run-elsewhere', 'own', 'legacy'],
+    ['run-elsewhere', 'none', 'legacy'], ['run-elsewhere', 'house', 'modern'],
+  ] as const)('%s with Telegram %s exports the selected %s workspace and eligible settings', async (purpose, bot, layout) => {
+    const w = await world();
+    const owner = bot === 'house' ? 'garden-member' : w.owner;
+    const id = await seedRunningAgent(w, { owner, accountId: 'kitchenfixturebot' });
+    if (bot === 'house') {
+      realPool(w);
+      w.store.rawDb().prepare('INSERT INTO telegram_pool (username, secret_ref, leased_to) VALUES (?, ?, ?)').run('kitchenfixturebot', `chan/${id}`, id);
+    }
+    const tokens = { telegram: 'garden-telegram-value', discord: 'garden-discord-value', slack: 'garden-slack-value' };
+    if (bot !== 'none') await w.secrets.put(`chan/${id}`, tokens.telegram);
+    else {
+      w.store.deleteChannelForAgent(id);
+      w.store.setAgentWebOnly(id, true);
+    }
+    for (const kind of ['discord', 'slack'] as const) {
+      w.store.insertChannel({ id: kind, agentId: id, kind, accountId: kind, secretRef: kind, deepLink: '', createdAt: 'now' });
+    }
+    const customPath = layout === 'modern' && purpose === 'keep';
+    for (const [name, value] of Object.entries({ ...(layout === 'modern' ? { TELEGRAM_BOT_TOKEN: tokens.telegram } : {}), GARDEN_KEY: tokens.slack,
+      ...(customPath ? { OPENCLAW_CONFIG_PATH: '/home/node/garden.json' } : {}) })) {
+      await w.secrets.put('env/' + name, value);
+      w.store.insertAgentEnv({ id: name, agentId: id, name, secretRef: 'env/' + name, createdAt: 'now' });
+    }
+    const fixture = portableVolume(layout);
+    const workspace = bot === 'house' ? '/home/node/.openclaw/agents/kitchen/agent' : '/home/node/garden-' + layout;
+    const config = { agents: { entries: { kitchen: { workspace } } },
+      channels: { telegram: { botToken: '${TELEGRAM_BOT_TOKEN}', proxy: 'http://proxy.example.invalid',
+          accounts: { kitchenfixturebot: { timeoutSeconds: 75, botToken: tokens.telegram } } },
+        discord: { token: tokens.discord }, slack: { accounts: { garden: { appToken: layout === 'legacy' ? { source: 'env', provider: 'default', id: 'GARDEN_KEY' } : '${GARDEN_KEY}' } } } },
+      env: { vars: { TELEGRAM_BOT_TOKEN: tokens.telegram, GARDEN_KEY: tokens.slack, GARDEN_NOTE: bot === 'house' ? tokens.telegram : 'mint' } },
+      bindings: [{ agentId: 'kitchen', match: { channel: 'discord' } }] };
+    fixture.write(fixture.primary, JSON.stringify(customPath ? { agents: {}, channels: { telegram: { botToken: tokens.telegram } } } : config));
+    fixture.write(fixture.primary + '.bak.1', JSON.stringify(config));
+    if (customPath) fixture.write('garden.json', JSON.stringify(config));
+    fixture.write('MEMORY.md', 'Save the garden notes');
+    fixture.useDocker(w);
+    const copy = await w.f.inject({ method: 'GET', url: `/v1/agents/${id}/backup?purpose=${purpose}`, headers: as(owner) });
+    expect(copy.statusCode, copy.statusCode === 200 ? '' : copy.body).toBe(200);
+    const manifest = JSON.parse(gunzipSync(copy.rawPayload).toString());
+    const archive = Buffer.from(manifest.state, 'base64');
+    const tar = gunzipSync(archive).toString();
+    const carries = bot === 'own' && purpose === 'run-elsewhere';
+    expect(tar).toContain('Save the garden notes');
+    for (const token of Object.values(tokens)) expect(tar.includes(token)).toBe(false);
+    expect(tar).not.toContain('openclaw.json.bak');
+    expect(tar).not.toContain('GARDEN_KEY');
+    expect(manifest.envVars).toEqual(carries ? [{ name: 'TELEGRAM_BOT_TOKEN', value: tokens.telegram }] : []);
+    const restoredConfig = JSON.parse(await fixture.entry(archive, fixture.primary));
+    expect(restoredConfig.agents.entries.kitchen.workspace).toBe(config.agents.entries.kitchen.workspace);
+    expect(restoredConfig.env?.vars?.GARDEN_NOTE).toBe(bot === 'house' ? undefined : 'mint');
+    if (carries) {
+      expect(restoredConfig.channels.telegram).toMatchObject({ proxy: config.channels.telegram.proxy, timeoutSeconds: 75 });
+      const dst = await installation('importer');
+      const imported = await importAgent(dst.deps, copy.rawPayload, { afterStart: () => {}, ownerId: 'importer' });
+      expect(dst.store.getChannelForAgent(imported.id)?.accountId).toBe('kitchenfixturebot');
+      const binding = dst.store.listAgentEnv(imported.id).find(e => e.name === 'TELEGRAM_BOT_TOKEN');
+      expect(await dst.secrets.get(binding!.secretRef)).toBe(tokens.telegram);
+      expect(JSON.parse(await fixture.entry(dst.provider.stateStore.get(imported.runtimeRef!)!, fixture.primary)).channels.telegram.proxy).toBe(config.channels.telegram.proxy);
+    } else {
+      expect(manifest.channel).toBeUndefined();
+      expect(restoredConfig.channels?.telegram).toBeUndefined();
+    }
+    expect(copy.headers['x-hatchabot-dropped']?.toString().split(',').sort()).toEqual(
+      bot === 'house' || (bot === 'own' && purpose === 'keep') ? ['discord', 'slack', 'telegram'] : ['discord', 'slack']);
+  });
+
+  it('rehosts with the source container image after its fleet default tag is gone', async () => {
+    const f = portableVolume('modern');
+    f.write(f.primary, JSON.stringify({ channels: { telegram: { proxy: 'http://proxy.example.invalid' } } }));
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    await w.secrets.put('garden-peer', 'fixture-peer-value');
+    let received: Buffer | undefined;
+    const result = await migrateAgent({ ...deps(w), peerFetch: async (url, init) => {
+      if (url.endsWith('/preflight')) return Response.json({ ok: true, reasons: [], ownerId: 'garden-owner' });
+      if (url.includes('/v1/moves/')) return Response.json({ state: 'unknown' });
+      if (url.endsWith('/restore')) {
+        if (!init?.body || typeof init.body === 'string') throw Error('Expected the portable file in the restore request.');
+        received = Buffer.from(init.body);
+        return Response.json({ id: 'garden-copy', state: 'RUNNING' }, { status: 201 });
+      }
+      throw Error('Unexpected peer request');
+    } }, id, { id: 'garden', name: 'Garden', url: 'https://garden.example.invalid', secretRef: 'garden-peer' });
+    expect(result.remoteAgentId).toBe('garden-copy');
+    const manifest = JSON.parse(gunzipSync(received!).toString());
+    expect(manifest.channel.accountId).toBe('kitchenbot');
+    expect(JSON.parse(await f.entry(Buffer.from(manifest.state, 'base64'), f.primary)).channels.telegram.proxy).toBe('http://proxy.example.invalid');
+  });
+
+  it('a kept download of an older imported mock volume sanitizes the active config and retains memory', async () => {
+    const f = portableVolume('modern');
+    f.write(f.primary, JSON.stringify({ channels: { telegram: { botToken: 'old-garden-value' } } }));
+    f.write('MEMORY.md', 'garden memory');
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    await w.provider.importState(w.store.getAgent(id)!.runtimeRef!, await f.rawArchive());
+    const copy = await download(w, id);
+    expect(copy.statusCode, copy.statusCode === 200 ? '' : copy.body).toBe(200);
+    const archive = Buffer.from(JSON.parse(gunzipSync(copy.rawPayload).toString()).state, 'base64');
+    expect(gunzipSync(archive).toString()).not.toContain('old-garden-value');
+    expect(JSON.parse(await f.entry(archive, f.primary)).channels.telegram).toBeUndefined();
+    expect(gunzipSync(archive).toString()).toContain('garden memory');
+  });
+
+  it('refuses a config selected through a nonstandard state directory before stopping', async () => {
+    const f = portableVolume('modern');
+    f.write(f.primary, JSON.stringify({}));
+    const w = await world(), id = await seedRunningAgent(w);
+    await w.secrets.put('env/state', '/home/node/garden');
+    w.store.insertAgentEnv({ id: 'garden-state', agentId: id, name: 'OPENCLAW_STATE_DIR', secretRef: 'env/state', createdAt: 'now' });
+    f.useDocker(w);
+    const stop = vi.spyOn(w.provider, 'stop');
+    const refusal = await download(w, id);
+    expect(refusal.statusCode).toBeGreaterThanOrEqual(400);
+    expect(refusal.body).toContain('nonstandard OpenClaw state directory');
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unresolved config include before stopping the source', async () => {
+    const f = portableVolume('modern');
+    f.write(f.primary, JSON.stringify({ channels: { $include: 'garden.json' } }));
+    f.write('.openclaw/garden.json', JSON.stringify({ telegram: { botToken: 'old-garden-value' } }));
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    const stop = vi.spyOn(w.provider, 'stop');
+    const refusal = await download(w, id);
+    expect(refusal.statusCode).toBeGreaterThanOrEqual(400);
+    expect(refusal.body).toContain('Inline the OpenClaw $include');
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('counts the sanitized config that takes a near-limit download over its allowance before stopping', async () => {
+    const f = portableVolume('modern');
+    // Incompressible settings and memory each fit the 1.1 MB allowance, together they exceed it.
+    const noise = () => randomBytes(700_000).toString('base64');
+    f.write(f.primary, JSON.stringify({ agents: { defaults: { notes: noise() } } }));
+    f.write('MEMORY.md', noise());
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    const stop = vi.spyOn(w.provider, 'stop');
+    const length = Buffer.byteLength;
+    const size = vi.spyOn(Buffer, 'byteLength').mockImplementation((body, enc) =>
+      typeof body === 'string' && body.includes('"envVars"') && body.includes('"state":""')
+        ? MAX_STATE_BYTES - 1_500_000 : length(body, enc));
+    try {
+      const copy = await download(w, id);
+      expect(copy.body).toMatch(/too large to move/);
+      expect(stop).not.toHaveBeenCalled();
+    } finally { size.mockRestore(); }
+  });
+
+  it('restores the kept file web-only locally and on another installation after Telegram has a new wearer', async () => {
+    const { source, id, bot, pool } = await stoppedSource('pool');
+    const copy = await download(source, id);
+    expect(copy.statusCode).toBe(200);
+    expect((await source.f.inject({ method: 'DELETE', url: `/v1/agents/${id}`, headers: as() })).statusCode).toBe(200);
+    expect((await nextLease(source, pool)).accountId).toBe(bot);
+    for (const target of [source, await world()]) {
+      const start = vi.spyOn(target.provider, 'start');
+      const provision = vi.spyOn(target.provider, 'provision');
+      const restored = await target.f.inject({ method: 'POST', url: '/v1/agents/restore', headers: { ...as(), 'content-type': 'application/octet-stream' }, payload: copy.rawPayload });
+      expect(restored.statusCode, restored.body).toBe(201);
+      const agent = target.store.getAgent(restored.json().id)!;
+      expect(agent).toMatchObject({ state: 'RUNNING', webOnly: true });
+      expect(target.store.getChannelForAgent(agent.id)).toBeUndefined();
+      expect(start).toHaveBeenCalledWith(agent.runtimeRef);
+      for (const [spec] of provision.mock.calls) {
+        expect(spec.workspace.configPatch.telegram).toBeUndefined();
+        expect(JSON.stringify(spec)).not.toContain('fixture-pool-bot-value');
+      }
+    }
+    expect(pool.list().find(entry => entry.username === bot)?.leasedTo).toBe('next');
+  });
+
+  it.each([
+    ['keep', 'keep', 'run-elsewhere', 'run-elsewhere'],
+    ['run-elsewhere', 'run-elsewhere', 'keep', 'default'],
+  ])('preserves reservations across real downloads in order %s, %s, %s, %s', async (...purposes) => {
+    const { source, id, pool } = await stoppedSource('pool');
+    let mark: string | undefined;
+    for (const purpose of purposes) {
+      const file = await download(source, id, purpose === 'default' ? '' : '?purpose=' + purpose);
+      expect(file.statusCode).toBe(200);
+      expect(file.headers['x-hatchabot-copy-purpose']).toBe(purpose === 'default' ? 'keep' : purpose);
+      const manifest = JSON.parse(gunzipSync(file.rawPayload).toString());
+      if (purpose === 'run-elsewhere') expect(manifest.channel.botToken).toBe('fixture-pool-bot-value');
+      else expect(manifest.channel).toBeUndefined();
+      const at = source.store.getAgent(id)?.exportedAt;
+      if (purpose !== 'run-elsewhere') expect(at).toBe(mark);
+      else expect(at).toEqual(expect.any(String));
+      mark = at;
+    }
+    expect((await source.f.inject({ method: 'DELETE', url: `/v1/agents/${id}`, headers: as() })).statusCode).toBe(200);
+    await expect(nextLease(source, pool)).rejects.toThrow(/exhausted/);
+  });
+
+  it.each([['GET', 'typo', 400], ['HEAD', 'run-elsewhere', 404]] as const)('%s with purpose %s has no download side effects', async (method, purpose, status) => {
+    const source = await world();
+    const id = await seedRunningAgent(source);
+    const stop = vi.spyOn(source.provider, 'stop');
+    const res = await source.f.inject({ method, url: `/v1/agents/${id}/backup?purpose=${purpose}`, headers: as() });
+    expect(stop).not.toHaveBeenCalled();
+    expect(source.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(source.store.getAgent(id)?.exportedAt).toBeUndefined();
+    expect(res.statusCode).toBe(status);
+  });
 
   it('delete: a pool bot leaves the pool quietly instead of going to the next agent', async () => {
     const { source, id, pool, calls, bot } = await movedByFile('pool');

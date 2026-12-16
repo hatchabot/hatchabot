@@ -117,7 +117,8 @@ describe('HB-0066: a copy of a volume leaves out what the agent rebuilds by itse
   it('exportState and the export estimate use it', async () => {
     const { readFileSync, writeFileSync } = await import('node:fs');
     const { LocalDockerProvider } = await import('../src/providers/localDockerProvider.js');
-    const { estimateStateBytes } = await import('../src/orchestrator/transfer/transfer.js');
+    const { portableArchiveArgs } = await import('../src/providers/portableConfig.js');
+    const { STATE_CACHE_EXCLUDES } = await import('../src/providers/volumeCopy.js');
     const d = tmp();
     const log = join(d, 'argv.log');
     const stub = join(d, 'docker');
@@ -125,8 +126,9 @@ describe('HB-0066: a copy of a volume leaves out what the agent rebuilds by itse
     await new LocalDockerProvider({ volumeEvent: () => {}, docker: stub }).exportState('kitchen-helper-df918a55');
     const tarLine = readFileSync(log, 'utf8').split('\n').find((l) => l.includes(' tar cz '))!;
     expect(tarLine).toContain('tar cz --exclude=./.openclaw/cache/control-ui-assets --exclude=./.openclaw/tmp --exclude=./.npm --exclude=./.cache/pip -C /vol .');
-    let estimate = '';
-    await estimateStateBytes({ execShellOnVolume: async (_r: string, s: string) => { estimate = s; return { code: 0, stdout: '1\n', stderr: '' }; } } as never, 'kitchen-helper-df918a55');
-    expect(estimate).toContain('tar cz --exclude=./.openclaw/cache/control-ui-assets');
+    for (const measure of [true, false]) {
+      const args = portableArchiveArgs('/vol', { slug: 'kitchen', registrationOnly: false }, measure);
+      expect(args.slice(-STATE_CACHE_EXCLUDES.length)).toEqual(STATE_CACHE_EXCLUDES);
+    }
   });
 });

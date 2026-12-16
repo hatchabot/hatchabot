@@ -330,7 +330,8 @@ describe('audit 2026-09-11 follow-ups', () => {
     store.insertChannel({ id: 'c-a1', agentId: 'a1', kind: 'telegram', accountId: 'bot_a1', secretRef: 'chan/a1', deepLink: 'https://t.me/bot_a1', createdAt: 'now' });
     await secrets.put('ai/p1', 'k'); await secrets.put('ai/p2', 'k'); await secrets.put('chan/a1', '123:tok');
     await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {}, syncDisplayName: async () => {} } as never });
-    provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
+    // Only the transcript read answers with the conversation count; the rebuild hook gets its own reply.
+    provider.shellAnswers.set('recoverTranscript', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
     const res = await f.inject({ method: 'POST', url: '/v1/ai-profiles/p2/adopt-agents', headers: as, payload: { apply: ['a1'], rebuild: true, recoverAfter: true } });
     expect(res.json()).toMatchObject({ switched: 1, rebuilding: 1 });
     const deadline = Date.now() + 12000;

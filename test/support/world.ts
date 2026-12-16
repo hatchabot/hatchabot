@@ -28,7 +28,7 @@ export const OWNER = 'user-owner';
 /** Auth header for a given principal (defaults to the local-host owner). */
 export const as = (owner: string = OWNER) => ({ 'x-hatchabot-owner': owner });
 
-type WorldTransports = Pick<import('../../src/api/routes.js').ApiDeps, 'oauthFetch' | 'peerFetch' | 'searchFetch'>;
+type WorldTransports = Pick<import('../../src/api/routes.js').ApiDeps, 'oauthFetch' | 'peerFetch' | 'searchFetch' | 'connectors'>;
 
 type WorldOptions = WorldTransports & { closeDatabase?: boolean; accountSecret?: Buffer };
 
@@ -119,8 +119,8 @@ export async function crashWorld(w: World): Promise<World> {
 
 async function nextWorld(w: World, db: Database.Database): Promise<World> {
   const world = testWorld({ db, machine: w });
-  const { oauthFetch, peerFetch, searchFetch } = w;
-  return registerWorld(world, w.owner, { oauthFetch, peerFetch, searchFetch, accountSecret: w.accountSecret, closeDatabase: Boolean(w.reopenDatabase) });
+  const { oauthFetch, peerFetch, searchFetch, connectors } = w;
+  return registerWorld(world, w.owner, { oauthFetch, peerFetch, searchFetch, connectors, accountSecret: w.accountSecret, closeDatabase: Boolean(w.reopenDatabase) });
 }
 
 export interface SeedOpts {

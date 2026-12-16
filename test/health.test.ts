@@ -312,6 +312,21 @@ describe('GET /v1/agents/:id/health', () => {
     expect(res.json()).toMatchObject({ status: 'healthy', reachable: true });
   });
 
+  it('keeps owner diagnostics around masked gateway identities', async () => {
+    const { provider, f } = await world();
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    healthReply(provider, JSON.stringify({
+      eventLoop: { degraded: true, reasons: [identity + ' delayed'] },
+      channels: { telegram: { connected: false, lastError: 'refused ' + identity } },
+    }));
+    try {
+      const res = await f.inject({ url: '/v1/agents/a1/health', headers: as });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({ status: 'degraded', telegram: { lastError: 'refused <redacted>' },
+        eventLoop: { reasons: ['<redacted> delayed'] } });
+    } finally { await f.close(); }
+  });
+
   it('409s when the agent is not RUNNING', async () => {
     const { f } = await world('STOPPED');
     const res = await f.inject({ method: 'GET', url: '/v1/agents/a1/health', headers: as });
@@ -341,7 +356,11 @@ it('Check all receives only normalized health and keeps independent findings aft
       'plugin.memory-core', 'plugin.telegram', 'tool.gog']);
     return { code: 0, stdout: out.stdout, stderr: '' };
   });
+  const identity = ['guest-' + 'b'.repeat(24), 'hatchabot.invalid'].join('@');
+  const finding = { checkId: 'fixture/' + identity, severity: 'warning', message: 'Check the connection' };
+  answerCommand(provider, 'doctor --lint --json --non-interactive', JSON.stringify({ findings: [finding] }));
   const res = await f.inject({ url: '/v1/agents/a1/health?doctor=1', headers: as });
+  expect(res.json().doctor.findings).toEqual([{ ...finding, checkId: 'fixture/<redacted>' }]);
   expect(res.json()).toMatchObject({ reachable: true, status: 'degraded', telegram: { connected: true, lastError: 'Telegram reported an error' },
     pluginErrors: ['active-memory', 'Plugin error', 'telegram'], eventLoop: { reasons: ['Event loop warning'] },
     capabilityAlerts: expect.arrayContaining(["Automatic memory recall isn't loaded", "Telegram isn't connected"]) });

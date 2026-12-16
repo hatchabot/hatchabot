@@ -44,6 +44,7 @@ account GET /v1/problem-reports
 account GET /v1/proposals
 account GET /v1/recent
 account GET /v1/recommendations
+account GET /v1/release-notes
 account GET /v1/resources
 account GET /v1/runtime
 account GET /v1/security/posture

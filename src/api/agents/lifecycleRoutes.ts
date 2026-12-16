@@ -338,7 +338,9 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
       return reply.code(400).send({ error: 'Say yes in the body ({ "confirm": true }): its next setup or rebuild makes a new, empty volume here, and what was in its volume is not brought back.' });
     }
     if (!allowEmptyHere(agent.id)) return reply.code(409).send({ error: 'It is not held: Hatchabot\'s Docker has its volume, or it was never held. Use Retry or Rebuild.' });
-    const kicked = agent.state === 'RUNNING' || agent.state === 'STOPPED' ? kickRebuild(agent.id)
+    const renewFailed = agent.state === 'FAILED' && agent.runtimeRef && agent.gatewayHandover;
+    if (renewFailed) oweRebuild(agent.id);
+    const kicked = agent.state === 'RUNNING' || agent.state === 'STOPPED' || renewFailed ? kickRebuild(agent.id)
       : agent.state === 'FAILED' || agent.state === 'PROVISIONING' ? (kickProvision(agent.id), true) : false;
     const now = ownedAgent(req, agent.id);
     if (!now) return reply.code(404).send({ error: 'Not found' });

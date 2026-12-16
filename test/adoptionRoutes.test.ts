@@ -162,13 +162,13 @@ it('Download finishes with its machine authority while a slug collision keeps th
   vi.spyOn(w.provider, 'exportState').mockImplementationOnce(async (...args) => {
     await waitAt(pause); return original(...args);
   });
-  const r = await handover(w, pause, w.ask({ url: '/v1/agents/a1/backup' }));
+  const r = await handover(w, pause, w.ask({ url: '/v1/agents/a1/backup?purpose=run-elsewhere' }));
   expect(r.statusCode, r.statusMessage).toBe(200);
   expect(w.store.getAgent('a1')?.ownerId).toBe(LOCAL_OWNER);
   expect(JSON.parse(gunzipSync(r.rawPayload).toString()).channel.botToken).toBe(fixtureAnswer);
   const newCredential = 'New household credential';
   await w.secrets.put(ch.secretRef, newCredential);
-  const retry = await w.ask({ url: '/v1/agents/a1/backup' });
+  const retry = await w.ask({ url: '/v1/agents/a1/backup?purpose=run-elsewhere' });
   expect(retry.statusCode).toBe(200);
   expect(JSON.parse(gunzipSync(retry.rawPayload).toString()).channel).toBeUndefined();
   expect(gunzipSync(retry.rawPayload).toString()).not.toContain(newCredential);

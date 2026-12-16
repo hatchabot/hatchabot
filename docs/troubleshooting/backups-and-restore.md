@@ -71,9 +71,17 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A backup set says incomplete: an agent's volume is missing
 - **Check:** the newest set's `backup-status.json` lists the volume under `missing` (and in `failedVolumes`), and the run's log says an agent on this machine uses it but Docker has no volume by that name; `docker volume ls` does not show it.
 - **Cause:** an agent on this machine has no Docker volume under its expected name: removed by hand, or `HATCHABOT_PREFIX` differs from the one the volumes were made with. Before v2.152.0 such a run reported complete and pruned that agent's older backup sets.
-- **Fix:** find the volume (`docker volume ls`) and correct `HATCHABOT_PREFIX` in `.env`; if it is gone, restore the agent from its newest backup set (nothing prunes while the volume is missing) or delete the agent; then run `scripts/backup-volumes.sh` again. An agent whose first start failed (no volume) is noted, not counted.
+- **Fix:** find the volume (`docker volume ls`) and correct `HATCHABOT_PREFIX` in `.env`; if it is gone, restore the agent from its newest backup set (the newest copy is kept) or delete the agent; then run `scripts/backup-volumes.sh` again. An agent whose first start failed (no volume) is noted, not counted.
 - **Fixed in:** `v2.152.0`
 - **Code:** `scripts/backup-volumes.sh` — `missing_list`
+
+### The backup and doctor disagree about a failed agent’s missing volume
+
+- **Check:** The agent is FAILED with “The agent runtime is missing — tap Retry to rebuild it.” For a local Docker endpoint, doctor counts its volume as missing. For a runner, check the backup report while that runner is reachable. On older releases the nightly backup could still report a complete set.
+- **Cause:** The backup treated every failed agent without a volume as a failed first setup.
+- **Fix:** Upgrade and run the backup again. Its report now names the missing volume and marks the set incomplete. Normal retention keeps the newest available archive for that volume. Locate the volume on its Docker or restore that archive. A first setup that purged its own volume still has nothing to back up. While the volume is missing, scheduled restore drills skip each new incomplete set and keep drilling the newest older complete set. If none remains, the drill reports `no-complete-set`. To check the archives a particular night captured, run `./scripts/restore-drill.sh /path/to/backups/YYYY-MM-DD` with that set’s directory.
+- **Fixed in:** — pending release (HB-1740).
+- **Code:** `scripts/backup-volumes.sh`, `src/doctor.ts` — `localAgentVolumes`.
 
 ### Backups stop with "no hatchabot-* volumes found" when every agent is on a runner
 - **Check:** all agents live on runners, this machine has no `hatchabot-*` volumes, and the nightly run stops with "HATCHABOT_PREFIX mismatch? — refusing to prune"; no runner archives are in the set.
@@ -92,8 +100,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A backup set says incomplete: a runner agent's volume failed or is missing
 - **Check:** the set's `backup-status.json` lists the volume in `failedVolumes` (and in `missing` if the runner has no volume by that name); the run's log says "on <runner> failed (exit N)" or "that runner has no volume by that name".
 - **Cause:** the runner answered but its archive failed (tar error, torn gzip, no `alpine` image), or the agent's volume is not on that runner. Before v2.153.0 the first was recorded as skipped and the set said complete; the second made an empty archive and an empty volume on the runner.
-- **Fix:** check the runner (`docker -H <host> volume ls`, `docker -H <host> pull alpine`), then run `scripts/backup-volumes.sh` again. If the volume is gone, rebuild the agent, which makes a new, empty volume, then restore it from its newest set (nothing is pruned while it is missing).
-- **Fixed in:** `v2.153.0`
+- **Fix:** check the runner (`docker -H <host> volume ls`, `docker -H <host> pull alpine`), then run `scripts/backup-volumes.sh` again. If the volume is gone, rebuild the agent, which makes a new, empty volume, then restore it from the newest set that holds its volume. An ordinary missing volume suspends pruning for the run. If runtime reconcile already marked the agent FAILED because its runtime disappeared and the runner confirms the volume is gone, the set still names it as missing. Normal retention continues when the rest of the run permits it and keeps the newest copy of that volume, even past its expiry.
+- **Fixed in:** `v2.153.0` for runner archive failures. Retention for a reconciled loss is pending release (HB-1740).
 - **Code:** `scripts/backup-volumes.sh` — `failed_list`, `missing_list`
 
 ### An old backup set is still there past the retention ("kept <date> past N days")

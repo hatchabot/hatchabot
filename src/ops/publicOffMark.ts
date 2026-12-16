@@ -1,71 +1,70 @@
-import { readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
-import { writerAlive } from '../domain/processAlive.js';
+import { readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { realPlace } from '../store/instanceLock.js';
+import { machineBootId, writerAlive } from '../domain/processAlive.js';
 
-/**
- * The mark of an Off of public access that nothing could keep (HB-1726): an
- * empty file beside the database, named for the process that holds the Off
- * in memory (`unkept` in src/api/machine/reachRoutes.ts, HB-1722), written
- * and removed with it. `hatchabot doctor` reads the saved settings, the
- * database and Tailscale; without the mark it said public access was on, and
- * advised `hatchabot reach on`, which the service refuses while it holds the
- * Off.
- *
- * A file, not a question to the running service: the service has no door the
- * doctor may knock at (the ops door is the management agent's, and lets only
- * a doorman in), and what the doctor reads of it without signing in, the
- * home page, anyone on the network reads too. Beside the database, not the
- * settings file: such an Off is held because the switch note beside the
- * settings file could not be written, nor the database's row. Empty, with
- * the process's id in its name: a full disk that refuses the note and the
- * row usually still makes an empty file (it takes a directory entry and no
- * data). When even that is refused, the doctor says what it said before.
- * The start removes a mark it finds: the process that wrote it is gone, and
- * its Off with it.
- */
+/** An empty directory entry can still fit when the switch note and the database row cannot. */
 export const OFF_MARK = '.public-off-unkept.';
+const markName = /^([1-9]\d*)(?:\.(unknown|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))?$/;
+export const offMarkPath = (dbPath: string, pid = process.pid): string => `${realPlace(dbPath)}${OFF_MARK}${pid}.${machineBootId()}`;
 
-/** The mark of process `pid` beside the database at `dbPath`. */
-export const offMarkPath = (dbPath: string, pid = process.pid): string => `${dbPath}${OFF_MARK}${pid}`;
-
-/** Write this process's mark: false when it could not be written. */
 export function markUnkeptOff(dbPath: string, pid = process.pid): boolean {
-  try { writeFileSync(offMarkPath(dbPath, pid), '', { mode: 0o600 }); return true; }
+  try { writeFileSync(offMarkPath(dbPath, pid), '', { mode: 0o600, flag: 'wx' }); return true; }
   catch { return false; }
 }
 
-/** The processes whose mark is beside the database at `dbPath`. */
-export function unkeptOffMarks(dbPath: string): number[] {
-  const prefix = `${basename(dbPath)}${OFF_MARK}`;
-  let names: string[];
-  try { names = readdirSync(dirname(dbPath)); } catch { return []; }
-  return names.filter((f) => f.startsWith(prefix) && /^[1-9]\d*$/.test(f.slice(prefix.length))).map((f) => Number(f.slice(prefix.length)));
+// Only an absent path rules out a migration link. Permission and I/O failures must reach the caller.
+function existingPlace(path: string): string | undefined {
+  try { return realpathSync(path); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw err;
+  }
 }
 
-/**
- * The marks beside the database at `dbPath`, each with whether the process
- * that wrote it still runs: not when the mark was last written before this
- * machine started, whatever runs with its id now (`writerAlive`). A mark
- * removed meanwhile is left out: its process let go of the Off. One whose
- * time cannot be read goes by the process id alone.
- */
+/** Include PID-only marks from earlier releases. A service must be able to inspect its database folder. */
+export function unkeptOffMarks(dbPath: string, canonical = realPlace(dbPath)) {
+  const folders = new Set([realPlace(dirname(dbPath)), dirname(canonical)]);
+  // migrate-rename-host leaves the original database symlink in the old checkout.
+  // A PID-only mark written there by an older release can predate this canonical naming.
+  const home = homedir();
+  if (canonical === existingPlace(join(home, 'hatchabot-data', 'hatchabot.sqlite'))) {
+    for (const checkout of ['agentclaw-prod', 'agentclaw']) {
+      const legacy = join(home, checkout, 'data', 'agentclaw.sqlite');
+      if (existingPlace(legacy) === canonical) folders.add(realpathSync(dirname(legacy)));
+    }
+  }
+  const marks: { path: string; pid: number; bootId?: string }[] = [];
+  for (const folder of folders) {
+    for (const name of readdirSync(folder)) {
+      const split = name.lastIndexOf(OFF_MARK);
+      if (split < 1) continue;
+      const match = markName.exec(name.slice(split + OFF_MARK.length));
+      if (!match) continue;
+      const database = resolve(folder, name.slice(0, split));
+      if (database !== canonical && existingPlace(database) !== canonical) continue;
+      marks.push({ path: join(folder, name), pid: Number(match[1]), bootId: match[2] });
+    }
+  }
+  return marks;
+}
+
 export function unkeptOffHolders(dbPath: string): { pid: number; running: boolean }[] {
   const out: { pid: number; running: boolean }[] = [];
-  for (const pid of unkeptOffMarks(dbPath)) {
+  for (const { path, pid, bootId } of unkeptOffMarks(dbPath)) {
     let writtenMs: number | undefined;
-    try { writtenMs = statSync(offMarkPath(dbPath, pid)).mtimeMs; }
+    try { writtenMs = statSync(path).mtimeMs; }
     catch (err) { if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue; }
-    out.push({ pid, running: writerAlive(pid, writtenMs) });
+    out.push({ pid, running: writerAlive(pid, writtenMs, bootId) });
   }
   return out;
 }
 
-/** Remove the marks of `pids` (all of them unless given): the processes whose mark is gone now. */
-export function clearUnkeptOffMarks(dbPath: string, pids: number[] = unkeptOffMarks(dbPath)): number[] {
-  const gone: number[] = [];
-  for (const pid of pids) {
-    try { unlinkSync(offMarkPath(dbPath, pid)); gone.push(pid); }
-    catch (err) { if ((err as NodeJS.ErrnoException).code === 'ENOENT') gone.push(pid); }
+/** A failed unlink leaves the decision in force. ENOENT also completes a retry after a partial removal. */
+export function clearUnkeptOffMarks(paths: string[]): void {
+  for (const path of paths) {
+    try { unlinkSync(path); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err; }
   }
-  return gone;
 }

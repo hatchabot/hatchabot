@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { releaseLabels } from './fixtures/openclawReleases.js';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
@@ -527,6 +528,45 @@ describe('migrateAgent', () => {
     } finally { await dst.f.close(); }
   });
 
+  it('a move can use a retained preflight after the oldest offer was dropped', async () => {
+    const src = await world(), dst = await makeWorld(), empty = await makeWorld();
+    try {
+      const issue = async () => {
+        const response = await dst.f.inject({ method: 'POST', url: '/v1/agents/preflight', headers: as(dst.owner),
+          payload: { offerMove: true, slug: 'kitchen', accountId: 'kitchenbot' } });
+        expect(response.json()).toMatchObject({ ok: true, moveId: expect.any(String) });
+        return response.json().moveId as string;
+      };
+      const cancel = async (server: typeof dst, id: string) => {
+        const other = 'other-owner';
+        const res = await server.f.inject({ method: 'DELETE', url: '/v1/moves/' + id,
+          headers: { ...as(other), 'x-hatchabot-move-owner': other } });
+        return { status: res.statusCode, body: res.body };
+      };
+      const oldest = await issue();
+      const missing = await cancel(empty, oldest);
+      expect(missing.status).toBe(200);
+      expect(JSON.parse(missing.body)).toEqual({ move: oldest, ownerId: 'other-owner', state: 'unknown' });
+      expect(await cancel(dst, oldest)).toEqual(missing);
+      for (let i = 1; i < 15; i++) await issue();
+      const retained = await issue();
+      await issue(); // A repeat preflight may race the mover using its previous answer.
+      const { data } = await exportAgent({ ...src.deps, opsDoor: NO_OPS_DOOR }, 'a1');
+      const restore = (id: string) => dst.f.inject({ method: 'POST', url: '/v1/agents/restore', headers: {
+        ...as(dst.owner), 'content-type': 'application/octet-stream', 'x-hatchabot-move': id, 'x-hatchabot-move-owner': dst.owner,
+      }, payload: data });
+      expect(await cancel(dst, oldest)).toEqual(missing);
+      expect(JSON.parse((await cancel(dst, retained)).body).state).toBe('unknown');
+      expect(dst.store.rawDb().prepare('SELECT count(*) FROM move_cancellations').pluck().get()).toBe(0);
+      expect((await restore(oldest)).statusCode).toBe(409);
+      expect(dst.store.moveReceipts.moveStatus(oldest, dst.owner, true)).toEqual({ state: 'unknown' });
+      const arrived = await restore(retained);
+      expect(arrived.statusCode).toBe(201);
+      expect(arrived.json().state).toBe('RUNNING');
+      expect(dst.store.moveReceipts.moveState(retained, dst.owner)).toBe('landed');
+    } finally { await dst.f.close(); await empty.f.close(); }
+  });
+
   it.each(['x-hatchabot-move', 'x-hatchabot-move-owner'])('file import refuses the %s header on its own', async header => {
     const dst = await makeWorld();
     try {
@@ -538,7 +578,7 @@ describe('migrateAgent', () => {
     } finally { await dst.f.close(); }
   });
 
-  it('cancelling an unseen delivery first blocks only the requesting account', async () => {
+  it('cancelling an unseen delivery first requires its owner, including with a legacy foreign cancellation', async () => {
     const src = await world(), dst = await makeWorld('destination-owner');
     try {
       const preflight = await dst.f.inject({ method: 'POST', url: '/v1/agents/preflight', headers: as(dst.owner),
@@ -547,7 +587,10 @@ describe('migrateAgent', () => {
       const cancel = (owner: string) => dst.f.inject({ method: 'DELETE', url: '/v1/moves/' + id,
         headers: { ...as(owner), 'x-hatchabot-move-owner': owner } });
       expect(() => receiveMove(dst.store, id, 'third-owner')).toThrow(/keep your copy/i);
-      expect((await cancel('other-owner')).json().state).toBe('failed');
+      expect((await cancel('other-owner')).json().state).toBe('unknown');
+      // Older destinations could record this row. It belongs only to its caller.
+      dst.store.rawDb().prepare('INSERT INTO move_cancellations (owner_id, move_id, closed_at) VALUES (?, ?, ?)')
+        .run('other-owner', id, Date.now());
       expect(() => receiveMove(dst.store, id, 'other-owner')).toThrow(/keep your copy/i);
       const { data } = await exportAgent({ ...src.deps, opsDoor: NO_OPS_DOOR }, 'a1');
       const arrival = await dst.f.inject({ method: 'POST', url: '/v1/agents/restore', headers: {
@@ -783,6 +826,201 @@ describe('migrateAgent', () => {
     expect(cancellations).toBe(2);
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'held', outcome: expect.stringMatching(/revoke.*token.*queued/i) });
     expect(w.store.getAgent('a1')?.state).toBe('STOPPED');
+  });
+
+  it.each([
+    ['headers', 'offered'], ['body', 'offered'], ['headers', 'legacy'],
+  ])('a restore stalled before the %s reaches its deadline and leaves settlement to the owner (%s id)', async (stall, kind) => {
+    const w = await world();
+    const start = vi.spyOn(w.provider, 'start');
+    const cancel = vi.fn();
+    let reached!: (bytes: number) => void;
+    const restoring = new Promise<number>(resolve => { reached = resolve; });
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    let signal: AbortSignal | undefined;
+    const offered = kind === 'offered' ? w.store.moveReceipts.offerMove('destination-owner') : undefined;
+    let moveId: string | undefined;
+    const rate = stall === 'body' ? 64 : 256;
+    vi.stubEnv('HATCHABOT_MOVE_UPLOAD_KIB_PER_SECOND', stall === 'body' ? String(rate) : undefined);
+    w.provider.stateStore.set(w.store.getAgent('a1')!.runtimeRef!, randomBytes(1024 * 1024));
+    const restores: string[] = [];
+    let releaseHeaders!: () => void;
+    const headers = new Promise<void>(resolve => { releaseHeaders = resolve; });
+    let reading = false;
+    const peerFetch = async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/preflight')) return Response.json({ ok: true, reasons: [], ownerId: 'destination-owner', moveId: offered });
+      if (url.endsWith('/restore')) {
+        signal = init?.signal ?? undefined;
+        restores.push(new Headers(init?.headers).get('x-hatchabot-move')!);
+        const bytes = (init?.body as Uint8Array).byteLength;
+        reached(bytes);
+        // Even a transport that ignores abort must release the mover's wait.
+        if (stall === 'headers') await stalled;
+        else await headers;
+        return new Response(new ReadableStream({
+          async pull(controller) { reading = true; await stalled; controller.close(); },
+        }, { highWaterMark: 0 }));
+      }
+      if (url.endsWith('/v1/agents')) return Response.json([]);
+      if (url.includes('/v1/moves/')) {
+        moveId ??= url.split('/').at(-1);
+        if (!url.endsWith('/' + moveId)) throw new Error('Unexpected move id');
+        if (init?.method === 'DELETE') cancel();
+        return Response.json({ state: 'unknown', move: moveId, ownerId: 'destination-owner' });
+      }
+      throw new Error('Unexpected peer request');
+    };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const result = migrateAgent({ ...w.deps, peerFetch, opsDoor: NO_OPS_DOOR }, 'a1', PEER).catch(err => err);
+    try {
+      const bytes = await restoring;
+      expect(bytes).toBeGreaterThan(1024 * 1024);
+      const deadline = 5 * 60_000 + Math.ceil(bytes * 1000 / (rate * 1024));
+      await vi.advanceTimersByTimeAsync(deadline - 1);
+      expect(w.store.listOperations(['a1'])[0]?.status).toBe('running');
+      releaseHeaders();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reading).toBe(stall === 'body');
+      expect(signal?.aborted).toBe(false);
+      expect(cancel).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal?.aborted).toBe(true);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(await result).toBeInstanceOf(MigrateError);
+      expect(w.store.listOperations(['a1'])[0]).toMatchObject({
+        status: 'held', recovery: { actions: [{ action: 'retry' }, { action: 'arrived' }, { action: 'start-here' }] },
+      });
+      expect(w.store.getAgent('a1')?.state).toBe('STOPPED');
+      if (offered) expect(moveId).toBe(offered);
+      else expect(moveId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(restores).toEqual([moveId]);
+      expect(start).not.toHaveBeenCalled();
+      expect(isBusy('a1')).toBe(false);
+    } finally { releaseHeaders(); release(); vi.useRealTimers(); vi.unstubAllEnvs(); await result; }
+  });
+
+  it.each([
+    ['all', 'headers'], ['all', 'body'], ['cancellation', 'headers'], ['cancellation', 'body'],
+  ])('each reconciliation call has its own deadline when %s replies stall before %s', async (which, phase) => {
+    const w = await world();
+    const start = vi.spyOn(w.provider, 'start');
+    const moveId = w.store.moveReceipts.offerMove('destination-owner');
+    const unknown = { state: 'unknown', move: moveId, ownerId: 'destination-owner' };
+    const rate = 256;
+    vi.stubEnv('HATCHABOT_MOVE_UPLOAD_KIB_PER_SECOND', String(rate));
+    let sent = false, restoreDeadline = 0;
+    let finishing = false;
+    let reached!: () => void, release!: () => void;
+    const waiting = new Promise<void>(resolve => { reached = resolve; });
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    const calls: Array<{ path: string; signal?: AbortSignal | null; headers: () => void; reading: boolean }> = [];
+    const peerFetch = async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/preflight')) return Response.json({ ok: true, ownerId: unknown.ownerId, moveId });
+      if (!sent && url.includes('/moves/')) return Response.json(unknown);
+      if (url.endsWith('/restore')) {
+        sent = true;
+        if (which === 'all') {
+          restoreDeadline = 5 * 60_000 + Math.ceil((init!.body as Uint8Array).byteLength * 1000 / (rate * 1024));
+          reached();
+          await stalled;
+        }
+        return new Response(null, { status: 504 });
+      }
+      const list = url.endsWith('/agents');
+      if (!finishing && (which === 'all' || init?.method === 'DELETE')) {
+        let headers!: () => void;
+        const lateHeaders = new Promise<void>(resolve => { headers = resolve; });
+        const call = { path: list ? 'list' : init!.method!, signal: init?.signal, headers, reading: false };
+        calls.push(call);
+        reached();
+        if (phase === 'headers') await stalled;
+        else {
+          await lateHeaders;
+          return new Response(new ReadableStream({
+            async pull(controller) { call.reading = true; await stalled; controller.close(); },
+          }, { highWaterMark: 0 }));
+        }
+      }
+      return Response.json(list ? [] : unknown);
+    };
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const result = migrateAgent({ ...w.deps, peerFetch, opsDoor: NO_OPS_DOOR }, 'a1', PEER).catch(err => err);
+    try {
+      await waiting;
+      if (restoreDeadline) await vi.advanceTimersByTimeAsync(restoreDeadline);
+      const expected = which === 'all' ? Array.from({ length: 12 }, () => ['GET', 'list']).flat() : ['DELETE'];
+      for (const [i, path] of expected.entries()) {
+        await vi.advanceTimersByTimeAsync(19_999);
+        expect(calls).toHaveLength(i + 1);
+        const call = calls[i]!;
+        expect(call.path).toBe(path);
+        call.headers();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(call.reading).toBe(phase === 'body');
+        expect(call.signal?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(call.signal?.aborted).toBe(true);
+      }
+      expect(await result).toBeInstanceOf(MigrateError);
+      expect(w.store.listOperations(['a1'])[0]).toMatchObject({
+        status: 'held', recovery: { actions: [{ action: 'retry' }, { action: 'arrived' }, { action: 'start-here' }] },
+      });
+      expect(isBusy('a1')).toBe(false);
+      expect(w.store.getAgent('a1')?.state).toBe('STOPPED');
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      finishing = true;
+      release();
+      for (const call of calls) call.headers();
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      await result;
+    }
+  });
+
+  it.each(['restore', 'receipt', 'list', 'cancellation'])('an oversized %s reply stops reading and leaves the move uncertain', async which => {
+    const w = await world();
+    const start = vi.spyOn(w.provider, 'start');
+    const moveId = w.store.moveReceipts.offerMove('destination-owner');
+    const ownerId = 'destination-owner';
+    const aborted: AbortSignal[] = [];
+    const cancelled = vi.fn();
+    const tail = vi.fn();
+    let sent = false;
+    const peerFetch = async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/preflight')) return Response.json({ ok: true, moveId, ownerId });
+      const path = url.endsWith('/restore') ? 'restore' : url.endsWith('/agents') ? 'list'
+        : init?.method === 'DELETE' ? 'cancellation' : 'receipt';
+      if (path === 'restore') sent = true;
+      if (sent && path === which) {
+        const proof = path === 'restore' ? { id: 'remote', state: 'RUNNING' }
+          : path === 'list' ? [{ ...ownedKitchen, ownerId }]
+          : path === 'receipt' ? { state: 'landed', move: moveId, ownerId }
+          : { state: 'failed', move: moveId, ownerId, closedForMs: 86_400_000 };
+        aborted.push(init!.signal!);
+        let chunks = 0;
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (++chunks <= 2) controller.enqueue(Buffer.alloc(512 * 1024, 32));
+            else if (chunks === 3) controller.enqueue(Buffer.from(' '));
+            else { tail(); controller.enqueue(Buffer.from(JSON.stringify(proof))); controller.close(); }
+          },
+          cancel: cancelled,
+        }, { highWaterMark: 0 }));
+      }
+      if (path === 'restore') return new Response(null, { status: 504 });
+      if (path === 'list') return Response.json([]);
+      return Response.json({ move: moveId, ownerId, state: 'unknown' });
+    };
+    await expect(migrateAgent({ ...w.deps, opsDoor: NO_OPS_DOOR, peerFetch }, 'a1', PEER)).rejects.toThrow(/couldn't confirm/);
+    expect(aborted.length).toBeGreaterThan(0);
+    expect(aborted.every(signal => signal.aborted)).toBe(true);
+    expect(cancelled).toHaveBeenCalledTimes(aborted.length);
+    expect(tail).not.toHaveBeenCalled();
+    expect(w.store.activeOperationFor('a1')).toMatchObject({ status: 'held', recovery: { recommended: 'retry' } });
+    expect(w.store.getAgent('a1')?.state).toBe('STOPPED');
+    expect(start).not.toHaveBeenCalled();
   });
 
   it('never restarts the source when it cannot confirm the agent did not land', async () => {
@@ -1457,6 +1695,10 @@ it('stale stopped record is quiesced before migration',async()=>{
  const ref=src.store.getAgent(id)!.runtimeRef!;
  src.store.setAgentState(id,'STOPPED');
  await src.secrets.put('fixture-peer','fixture-credential');
+ for (const kind of ['discord', 'slack'] as const) {
+  await src.secrets.put(kind, kind === 'slack' ? JSON.stringify({ botToken: 'fixture-bot', appToken: 'fixture-app' }) : 'fixture-discord');
+  src.store.insertChannel({ id: kind, kind, agentId: id, accountId: kind, secretRef: kind, deepLink: '', createdAt: 'now' });
+ }
  let targetRef='';
  const spy=vi.spyOn(globalThis,'fetch').mockImplementation(async(u,init)=>{
   const path=new URL(String(u)).pathname;
@@ -1473,6 +1715,13 @@ it('stale stopped record is quiesced before migration',async()=>{
   expect(src.store.getAgent(id)!.migratedTo).toBeTruthy();
   expect(await src.provider.status(ref)).toMatchObject({phase:'stopped'});
   expect(await dst.provider.status(targetRef)).toMatchObject({phase:'running'});
+  expect(src.store.getAgent(id)?.exportedAt).toEqual(expect.any(String));
+  const removed = await src.f.inject({ method: 'DELETE', url: `/v1/agents/${id}`, headers: as() });
+  expect(removed.statusCode, removed.body).toBe(200);
+  for (const kind of ['discord', 'slack'] as const) {
+    expect(src.store.getDiscordBot(kind)).toBeUndefined();
+    expect(src.secrets.map.has(kind)).toBe(false);
+  }
  } finally {spy.mockRestore();await src.f.close();await dst.f.close();}
 });
 

@@ -357,17 +357,21 @@ it('a held legacy import run again by each pass logs its failure when its words 
   w.store.setAgentState('draft', 'DELETING');
   w.store.setAgentState('draft', 'DELETED');
   const logged: unknown[] = [];
-  const refused = vi.spyOn(w.secrets, 'delete').mockRejectedValue(new Error('storage offline (made up)'));
+  const identity = ['guest-' + 'f'.repeat(24), 'hatchabot.invalid'].join('@');
+  const first = 'x'.repeat(185);
+  const middle = 'y'.repeat(50);
+  const refused = vi.spyOn(w.secrets, 'delete').mockRejectedValue(new Error(first + identity + middle + identity));
+  const masked = first + '<redacted>' + middle + '<redacted>';
   const pass = { afterStart: () => {}, store: w.store, operations: quietOperations(w.store), opsDoor: NO_OPS_DOOR, providerForHost: vi.fn(() => undefined), secrets: w.secrets, channel: w.channel as never,
     logFor: () => (event: string, detail: Record<string, unknown>) => { if (event === 'op.resume_failed') logged.push(detail.error); } };
   await retryHeldOperations(pass);
   await retryHeldOperations(pass);
   await retryHeldOperations(pass);
-  expect(w.store.getOperation(old.id)).toMatchObject({ status: 'held', outcome: 'Putting it right after a restart failed: storage offline (made up)' });
-  expect(logged).toEqual(['Error: storage offline (made up)']);
+  expect(w.store.getOperation(old.id)).toMatchObject({ status: 'held', outcome: 'Putting it right after a restart failed: ' + masked.slice(0, 200) });
+  expect(logged).toEqual(['Error: ' + masked]);
   refused.mockRejectedValue(new Error('storage busy (made up)'));
   await retryHeldOperations(pass);
-  expect(logged).toEqual(['Error: storage offline (made up)', 'Error: storage busy (made up)']);
+  expect(logged).toEqual(['Error: ' + masked, 'Error: storage busy (made up)']);
   refused.mockRestore();
   await retryHeldOperations(pass);
   expect(w.store.getOperation(old.id)).toMatchObject({ status: 'rolled_back',

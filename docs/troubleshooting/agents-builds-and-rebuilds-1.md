@@ -147,6 +147,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** — pending release (HB-1838).
 - **Code:** `src/orchestrator/provisioning/readiness.ts` — `runRebuildHook`. `src/orchestrator/provisioning/rebuild.ts` — `finishRebuild`.
 
+### A rebuild hook’s outcome is unknown after losing a runner connection or restarting Hatchabot
+
+- **Check:** Activity records a hook interruption or a budget stop warning that the hook may have taken effect. A completed hook that exits 255 appears as a failure with that exit code.
+- **Cause:** The runner connection or service stopped before Hatchabot saved the result. The hook may already have changed the agent’s files.
+- **Fix:** Inspect the changes the hook normally makes before asking for another rebuild. A hook owed after moving a stopped agent is recorded against its verified container before it runs. On restart, Hatchabot reports the interruption and skips that attempt. If Activity could not be written, the periodic recovery pass retries the warning once storage is writable. If Docker refuses exec because the container is stopped or restarting, the next Start retries it, including a Start already waiting on that reply. A running move claims its destination hook before dispatch. A later rebuild can replace the container while the reply is in transit. Activity records a confirmed reply against the original attempt. If a budget pause stopped the replacement and the operation says the next Start rebuilds it, inspect the files before that Start. The five-minute deadline includes the output pipe, even when a helper keeps it open. Activity and the journal omit the unfinished last line at the deadline and mask completed lines. Processes that ignore TERM get ten more seconds before KILL.
+- **Fixed in:** — pending release (HB-1848).
+- **Code:** `src/orchestrator/provisioning/readiness.ts` — `runOwedRebuildHook`, `recoverOwedHookAttempts`. `src/orchestrator/provisioning/rebuild.ts` — `deferBudgetRebuild`.
+
 ### A rebuild finishes, then a restart asks for another rebuild or reports a budget stop
 
 - **Check:** Open the agent’s **Alerts**. A held result write shows its outcome and **Try again**. The service journal shows the operation’s result-write error. A runtime.rebuilt event in the setup log says the runtime steps finished.

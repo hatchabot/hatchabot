@@ -68,7 +68,7 @@ async function seedSourceAgent(src: Awaited<ReturnType<typeof installation>>) {
 it('the local import token and channel claim commit under the same pool check and write lock', async () => {
   const src = await installation();
   await seedSourceAgent(src);
-  const { data } = await exportAgent(src.deps, 'a1');
+  const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
   const dir = mkdtempSync(join(tmpdir(), 'hb-import-channel-'));
   const path = join(dir, 'store.sqlite');
   const db = new Database(path);
@@ -135,7 +135,7 @@ it.each(['data-source/', 'agent-env/'])('restart removes an external %s secret w
 it('a separate backend retains import cleanup until its channel token is deleted', async () => {
   const src = await installation();
   await seedSourceAgent(src);
-  const { data } = await exportAgent(src.deps, 'a1');
+  const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
   const dst = await installation('importer');
   const reads = vi.spyOn(dst.store, 'telegramPoolHas').mockReturnValueOnce(false).mockReturnValue(true);
   dst.secrets.before = call => {
@@ -244,7 +244,7 @@ describe('an imported bot token is checked (2026-09-25)', () => {
   it('the app\'s verifier must accept it and name the same bot; a file naming someone else\'s bot is refused and nothing is left behind', async () => {
     const src = await installation();
     await seedSourceAgent(src);
-    const { data } = await exportAgent(src.deps, 'a1');
+    const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
     const dst = await installation('importer');
     await expect(importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', verifyToken: async () => 'someone_elses_bot' })).rejects.toThrow(/belongs to @someone_elses_bot, not @kitchenbot/);
     expect(dst.store.listAllActiveAgents()).toHaveLength(0);
@@ -304,15 +304,11 @@ describe('export failure handling', () => {
     let tarred = false;
     src.provider.exportState = async () => { tarred = true; return { length: MAX_RAW_STATE_BYTES - 1000, toString: () => '' } as any; };
     // Under the limit for the state alone, over what the file can carry beside 512 KB of values.
-    src.provider.execResponses.set('sh-volume', { code: 0, stdout: `${MAX_RAW_STATE_BYTES - 1000}\n`, stderr: '' });
+    vi.spyOn(src.provider, 'inspectPortableState').mockResolvedValue({ bytes: MAX_RAW_STATE_BYTES - 1000, omittedEnv: [] });
     await expect(exportAgent(src.deps, 'a1')).rejects.toThrow(/too large to move as a single file \(the limit is about \d+ MB with its settings and environment values\)/);
     expect(tarred).toBe(false);
     expect(src.provider.runtimes.get(ref)!.phase).toBe('running'); // never stopped
     expect(src.store.getAgent('a1')!.state).toBe('RUNNING');
-    // The raw size answers only under what this agent may carry; past it, a trial compress decides.
-    const [, script] = src.provider.execLog.find(([k]) => k === 'sh-volume')!;
-    const threshold = Number(/-le (\d+)/.exec(script!)![1]);
-    expect(threshold).toBeLessThan(stateAllowance(64 * 8192)); // the values alone take that much room
   });
 
   it('with no room at all beside the settings and environment values, refused at once: the volume is never measured (twelfth review)', async () => {
@@ -320,6 +316,7 @@ describe('export failure handling', () => {
     const ref = await seedSourceAgent(src);
     // The manifest without its state measured as all but filling the file, without
     // building 256 MB of values: only that one measure is answered so.
+    const measure = vi.spyOn(src.provider, 'inspectPortableState');
     const realLength = Buffer.byteLength;
     const spy = vi.spyOn(Buffer, 'byteLength').mockImplementation(((s: string, enc?: BufferEncoding) =>
       typeof s === 'string' && s.includes('"envVars"') && s.includes('"state":""') ? MAX_STATE_BYTES - 1000 : realLength.call(Buffer, s, enc)) as typeof Buffer.byteLength);
@@ -328,7 +325,7 @@ describe('export failure handling', () => {
     try {
       await expect(exportAgent(src.deps, 'a1')).rejects.toThrow(/settings and environment values alone come to about \d+ MB, next to the \d+ MB a single file can hold, so there is no room for its saved state/);
     } finally { spy.mockRestore(); }
-    expect(src.provider.execLog.some(([k]) => k === 'sh-volume'), 'the volume measured').toBe(false);
+    expect(measure).not.toHaveBeenCalled();
     expect(tarred).toBe(false);
     expect(src.provider.runtimes.get(ref)!.phase).toBe('running'); // never stopped
     expect(src.store.getAgent('a1')!.state).toBe('RUNNING');
@@ -343,22 +340,21 @@ describe('export failure handling', () => {
     }
     let size = 1000;
     src.provider.exportState = async () => ({ length: size, toString: () => '', subarray: () => Buffer.alloc(0) } as any);
-    src.provider.execResponses.set('sh-volume', { code: 0, stdout: '1000\n', stderr: '' });
-    await exportAgent(src.deps, 'a1');
-    const threshold = () => Number(/-le (\d+)/.exec(src.provider.execLog.filter(([k]) => k === 'sh-volume').at(-1)![1]!)![1]);
-    const allowance = threshold();
+    const file = await exportAgent(src.deps, 'a1');
+    const manifest = JSON.parse(gunzipSync(file.data).toString());
+    manifest.state = '';
+    const allowance = stateAllowance(Buffer.byteLength(JSON.stringify(manifest)));
     // A state of exactly that is carried; one byte more is refused after the tar, by the same measure.
     size = allowance;
     await expect(exportAgent(src.deps, 'a1')).resolves.toMatchObject({ filename: expect.any(String) });
-    expect(threshold()).toBe(allowance);
     size = allowance + 1;
     await expect(exportAgent(src.deps, 'a1')).rejects.toThrow(/too large to move as a single file/);
     // A plain agent's file is small: the whole ceiling, none of it held back for a bound.
     const plain = await installation();
     await seedSourceAgent(plain);
-    plain.provider.execResponses.set('sh-volume', { code: 0, stdout: '1000\n', stderr: '' });
-    await exportAgent(plain.deps, 'a1');
-    expect(Number(/-le (\d+)/.exec(plain.provider.execLog.find(([k]) => k === 'sh-volume')![1]!)![1])).toBe(MAX_RAW_STATE_BYTES);
+    const small = JSON.parse(gunzipSync((await exportAgent(plain.deps, 'a1')).data).toString());
+    small.state = '';
+    expect(stateAllowance(Buffer.byteLength(JSON.stringify(small)))).toBe(MAX_RAW_STATE_BYTES);
   });
 });
 
@@ -686,7 +682,7 @@ describe('agent export/import', () => {
     const src = await installation();
     await seedSourceAgent(src);
 
-    const { filename, data } = await exportAgent(src.deps, 'a1');
+    const { filename, data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
     expect(filename).toBe('kitchen.hatchabot');
     // export leaves the source stopped — one poller per bot token
     expect(src.store.getAgent('a1')!.state).toBe('STOPPED');
@@ -777,7 +773,7 @@ describe('agent export/import', () => {
       });
       return readClass(id);
     });
-    const { data } = await exportAgent(src.deps, 'a1');
+    const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
     expect(interleave).toHaveBeenCalledWith(cls.id);
     expect(JSON.parse(gunzipSync(data).toString('utf8')).agent).toMatchObject({ memoryCap: '8g', swapAllowance: '1g' });
     expect(src.store.getAgent('a1')?.classId).toBeUndefined();
@@ -862,7 +858,7 @@ describe('agent export/import', () => {
     async function archiveWith(mutate: (m: any) => void): Promise<Buffer> {
       const src = await installation();
       await seedSourceAgent(src);
-      const { data } = await exportAgent(src.deps, 'a1');
+      const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
       const m = JSON.parse(gunzipSync(data).toString('utf8'));
       mutate(m);
       return gzipSync(Buffer.from(JSON.stringify(m), 'utf8'));
@@ -1003,10 +999,10 @@ describe('the 30th audit: an export says what it leaves behind', () => {
   it('a Discord bot beside the Telegram one is reported as dropped; a Telegram-only agent drops nothing', async () => {
     const src = await installation();
     await seedSourceAgent(src);
-    expect((await exportAgent(src.deps, 'a1')).dropped).toEqual([]);
+    expect((await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' })).dropped).toEqual([]);
     src.store.insertChannel({ id: 'c-d', agentId: 'a1', kind: 'discord', accountId: '100000000000000002', secretRef: 'chan/d', deepLink: 'https://discord.example/y', createdAt: 'now' });
     await src.provider.start(src.store.getAgent('a1')!.runtimeRef!); src.store.setAgentState('a1', 'RUNNING');
-    expect((await exportAgent(src.deps, 'a1')).dropped).toEqual(['discord']);
+    expect((await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' })).dropped).toEqual(['discord']);
   });
 });
 
@@ -1023,7 +1019,7 @@ describe('night review, 2026-09-27', () => {
   it('an import naming a bot that is a spare in this machine\'s pool is refused', async () => {
     const src = await installation();
     await seedSourceAgent(src);
-    const { data } = await exportAgent(src.deps, 'a1');
+    const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
     const dst = await installation('importer');
     const { TelegramPoolProvisioner } = await import('../src/channels/telegramPool.js');
     const pool = new TelegramPoolProvisioner((dst.store as any).db, dst.secrets, { fetchImpl: (async () => new Response('{"ok":true}')) as any });
@@ -1065,24 +1061,22 @@ describe('review, 2026-09-29: too-big and sleeping agents', () => {
     const ref = await seedSourceAgent(src);
     let tarred = false;
     src.provider.exportState = async () => { tarred = true; return Buffer.from('x'); };
-    src.provider.execResponses.set('sh-volume', { code: 0, stdout: `${400 * 1000 * 1000}\n`, stderr: '' });
+    vi.spyOn(src.provider, 'inspectPortableState').mockResolvedValue({ bytes: 400 * 1000 * 1000, omittedEnv: [] });
     await expect(exportAgent(src.deps, 'a1')).rejects.toThrow(/400 MB — too large to move/);
     expect(tarred).toBe(false);
     expect(src.provider.runtimes.get(ref)!.phase).toBe('running'); // never stopped
     expect(src.store.getAgent('a1')!.state).toBe('RUNNING');
-    const [, script] = src.provider.execLog.find(([k]) => k === 'sh-volume')!;
-    expect(script).toMatch(/du -sb/); // raw size first; a trial compress only past the limit
   });
 
-  it('a small measure, or none at all, lets the export go ahead', async () => {
+  it('a small measurement allows the export and an unreadable config costs no stop', async () => {
     const src = await installation();
     await seedSourceAgent(src);
-    src.provider.execResponses.set('sh-volume', { code: 0, stdout: '12345\n', stderr: '' });
+    vi.spyOn(src.provider, 'inspectPortableState').mockResolvedValueOnce({ bytes: 12345, omittedEnv: [] })
+      .mockRejectedValueOnce(new Error('cannot inspect configuration'));
     await expect(exportAgent(src.deps, 'a1')).resolves.toBeTruthy();
-    const other = await installation();
-    await seedSourceAgent(other);
-    other.provider.execResponses.set('sh-volume', { code: 1, stdout: '', stderr: 'no docker' });
-    await expect(exportAgent(other.deps, 'a1')).resolves.toBeTruthy();
+    const stop = vi.spyOn(src.provider, 'stop');
+    await expect(exportAgent(src.deps, 'a1')).rejects.toThrow('cannot inspect configuration');
+    expect(stop).not.toHaveBeenCalled();
   });
 });
 
@@ -1247,7 +1241,7 @@ describe("HB-0076: an imported agent's new owner is not left a pairing request t
   it('an importer this machine does not know yet: the owner watch starts, never for the previous owner', async () => {
     const src = await installation();
     await seedSourceAgent(src);
-    const { data } = await exportAgent(src.deps, 'a1');
+    const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
     const dst = await installation('importer');
     const watched: Array<{ agentId: string; accountId: string; excludeIds: string[] }> = [];
     const a = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', watchOwner: (agent, o) => { watched.push({ agentId: agent.id, ...o }); } });
@@ -1258,7 +1252,7 @@ describe("HB-0076: an imported agent's new owner is not left a pairing request t
   it('an importer whose Telegram this machine knows is seated with it at once, and nothing is watched', async () => {
     const src = await installation();
     await seedSourceAgent(src);
-    const { data } = await exportAgent(src.deps, 'a1');
+    const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
     const dst = await installation('importer');
     dst.store.insertMembership({ id: 'mx', agentId: 'earlier-agent', userId: 'importer', role: 'owner', status: 'active', channelUserId: '333', joinedAt: '2026-10-01T00:00:00.000Z' });
     const watched: string[] = [];
@@ -1270,7 +1264,7 @@ describe("HB-0076: an imported agent's new owner is not left a pairing request t
   it('a known id the file seats as somebody else is not given to the owner too', async () => {
     const src = await installation();
     await seedSourceAgent(src);
-    const { data } = await exportAgent(src.deps, 'a1');
+    const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
     const dst = await installation('importer');
     dst.store.insertMembership({ id: 'mx', agentId: 'earlier-agent', userId: 'importer', role: 'owner', status: 'active', channelUserId: '222', joinedAt: '2026-10-01T00:00:00.000Z' });
     const watched: string[] = [];

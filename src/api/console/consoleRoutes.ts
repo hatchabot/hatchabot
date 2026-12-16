@@ -520,19 +520,17 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
       setConsoleRelayHeaders(reply, {});
       if (upstream.status === 304) return reply.code(502).send();
       const location = consoleRedirect(upstream.headers.location, path + qs, target.addr.port, prefix, caller.role === 'guest', req.method, upstream.status);
+      if (location === null) return reply.code(upstream.status).send();
       if (!location) return reply.code(502).type('text/plain').send('The gateway redirect is outside the permitted console paths.');
       return reply.code(upstream.status).header('location', location).send();
     }
-    if (req.method === 'HEAD') {
-      setConsoleRelayHeaders(reply, upstream.headers);
-      const length = upstream.headers['content-length'];
-      if (length && /^\d+$/.test(length)) reply.header('content-length', length);
-      return reply.code(upstream.status).send();
-    }
-    const safe = await consoleRelayBody(upstream);
+    const head = req.method === 'HEAD';
+    const safe = await consoleRelayBody(upstream, head);
     if (!current()) return reply.code(404).send({ error: 'Not found' });
     setConsoleRelayHeaders(reply, safe.headers);
-    return reply.code(safe.status).send(safe.body);
+    const length = safe.headers['content-length'];
+    if (head && length && /^\d+$/.test(length)) reply.header('content-length', length);
+    return reply.code(safe.status).send(head ? undefined : safe.body);
   });
 
   // The Control UI opens a WebSocket for live updates; without it the page

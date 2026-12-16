@@ -57,7 +57,7 @@ async function moveHostAgent(id, name) {
   if (!host) return toast('No such host');
   if (!await request.confirm(`Move "${name}" to ${host.name}?\n\nIt stops, its memory is copied over, and it starts there. Same bot, same members — nothing else changes. If anything fails it stays where it is.`) || !request.ok()) return;
   try {
-    const r = await moveHostPost(id, host, name, request);
+    const r = await trackQuestion(request.openingSignal, moveHostPost(id, host, name, request));
     if (!request.ok()) return;
     // Since v2.156.0 the move goes on on the server (202): its tile shows the step, a toast the end.
     if (r?.operation?.id) {
@@ -124,9 +124,11 @@ async function rehostAgent(id, name) {
   // Waits only for the other server's yes (its preflight); the move then goes on on the server (202).
   toast(`Asking ${peer.name} whether it can take ${name}…`, 60000, 'progress');
   const body = { peerId: peer.id };
+  const post = payload => trackQuestion(request.openingSignal,
+    api(`/v1/agents/${id}/rehost`, { requestSession: request, method: 'POST', body: payload }));
   try {
     let res;
-    try { res = await api(`/v1/agents/${id}/rehost`, { requestSession: request, method: 'POST', body }); }
+    try { res = await post(body); }
     catch (e) {
       if (!request.ok()) return;
       // It would land on a source of another vendor while that server has one
@@ -136,7 +138,7 @@ async function rehostAgent(id, name) {
       if (!await request.confirm(`${e.message}\n\nMove "${name}" onto ${c.name} (${c.vendor}/${c.model}) on ${peer.name} instead?`)) { if (request.ok()) toast('Not moved.'); return; }
       if (!request.ok()) return;
       toast(`Asking ${peer.name} whether it can take ${name} onto ${c.name}…`, 60000, 'progress');
-      res = await api(`/v1/agents/${id}/rehost`, { requestSession: request, method: 'POST', body: { ...body, aiProfileId: c.id } });
+      res = await post({ ...body, aiProfileId: c.id });
     }
     if (!request.ok()) return;
     if (res?.operation?.id) {

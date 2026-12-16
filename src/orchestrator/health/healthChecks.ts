@@ -96,11 +96,11 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
       return { checks: result?.checks, search: result?.search, searchActivationUnreported: result?.searchActivationUnreported };
     }
     const aiSource = aiSourceHealth(store, agent);
-    if (!doctor) return { ...await agentHealth(provider, agent.runtimeRef!), aiSource };
+    if (!doctor) return redactConsoleRecord({ ...await agentHealth(provider, agent.runtimeRef!), aiSource });
     const result = await checkCapabilities(store, deps.secrets, provider, agent, 'doctor');
     const health = result?.health ?? { reachable: false, status: 'unreachable' };
-    return { ...health, aiSource, capabilityAlerts: result?.capabilityAlerts,
-      doctor: health.reachable ? await doctorLint(provider, agent.runtimeRef!) : undefined };
+    return redactConsoleRecord({ ...health, aiSource, capabilityAlerts: result?.capabilityAlerts,
+      doctor: health.reachable ? await doctorLint(provider, agent.runtimeRef!) : undefined });
   };
 
   // ---- security posture (config-risk check, runnable on demand) ------------

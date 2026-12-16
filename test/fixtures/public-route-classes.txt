@@ -161,6 +161,7 @@ signed-in GET /v1/rebuild-concurrency
 signed-in GET /v1/rebuild-policy
 signed-in GET /v1/recent
 signed-in GET /v1/recommendations
+signed-in GET /v1/release-notes
 signed-in GET /v1/resources
 signed-in GET /v1/runtime
 signed-in GET /v1/runtime/build

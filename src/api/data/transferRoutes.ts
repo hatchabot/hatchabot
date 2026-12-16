@@ -336,21 +336,26 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
 
   // ---- export & import (agent portability) ---------------------------------
 
-  // The archive contains the bot token — it IS the agent's identity — so the
+  // A run-elsewhere archive can carry the bot token, so the
   // download is a credential. The export leaves the agent STOPPED here: once
   // it's imported elsewhere, two pollers on one bot would flip-flop.
-  app.get<{ Params: { id: string } }>('/v1/agents/:id/backup', NO_COMPRESS, async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { purpose?: string } }>('/v1/agents/:id/backup', { ...NO_COMPRESS, exposeHeadRoute: false }, async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
     // A moved-away copy's archive carries the live bot token — refuse it.
     if (movedAway(agent, reply)) return reply;
     if (refuseAgentWork(agent, reply)) return reply;
+    const purpose = req.query.purpose ?? 'keep';
+    if (purpose !== 'keep' && purpose !== 'run-elsewhere') {
+      return reply.code(400).send({ error: 'Download purpose must be keep or run-elsewhere.' });
+    }
     try {
       // Under the busy flag for the whole export (copies.ts download).
       ownerReplyFor(req, agent.id);
-      const { filename, data, dropped } = await copies.download(agent, ctx.ownsLocalHost(req));
+      const { filename, data, dropped } = await copies.download(agent, ctx.ownsLocalHost(req), purpose);
       if (!ownedAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
-      // The channels the archive leaves behind, for a client that can read headers (the CLI).
+      // Tell the client which channels stayed on the source.
+      reply.header('x-hatchabot-copy-purpose', purpose);
       if (dropped.length) reply.header('x-hatchabot-dropped', dropped.join(','));
       return reply
         .type('application/octet-stream')
@@ -786,7 +791,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       try {
         // One button, two file kinds. A template stands up a FRESH agent (own
         // bot, importer as sole owner); anything else is a full copy (a Download)
-        // that restores the SAME agent, carrying its bot token and members.
+        // that restores the SAME agent with its members and any bot in the file.
         if (await copies.isTemplate(body)) {
           // ?telegram=0: web-only, as create's telegram: false — no pool bot taken.
           const { agent, needs } = await copies.importTemplateFile(host, body, { ownerId, aiProfileId: req.query.aiProfileId, name: req.query.name, values, onRow: () => capRowMade(req), webOnly: req.query.telegram === '0' });
@@ -799,7 +804,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         // it there): "no Telegram" was ignored and the bot came back anyway
         // (2026-10-09). Refused, so nobody is surprised by a bot they turned down.
         if (req.query.telegram === '0') {
-          return reply.code(400).send({ error: 'This file is a full copy (a Download): it brings the agent back with its own Telegram bot, so "no Telegram" does not apply. Import it without that option; to make a new agent without a bot from it, export it as a template instead.' });
+          return reply.code(400).send({ error: 'This file is a full copy (a Download): it restores the agent with its own Telegram bot if the file carries one. Import it without the template option. A copy to keep restores web-only.' });
         }
         // Not held while it runs, as the other import: a source deleted
         // meanwhile is refused where the agent is written (HB-0570).

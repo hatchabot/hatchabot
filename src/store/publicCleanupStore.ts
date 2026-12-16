@@ -1,3 +1,4 @@
+import { realPlace } from './instanceLock.js';
 import type Database from 'better-sqlite3';
 
 /**
@@ -12,7 +13,7 @@ import type Database from 'better-sqlite3';
  * (src/ops/publicIntent.ts, readCleanupRecord).
  */
 export class PublicCleanupStore {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: Database.Database, readonly canonicalFile = db.memory || !db.name ? undefined : realPlace(db.name)) {}
 
   /**
    * The database's file, beside which an Off nothing could keep leaves the

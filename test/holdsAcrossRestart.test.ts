@@ -22,9 +22,10 @@ import { dayKey, machineTz, monthKey, MACHINE, ownCheaperSwitches, runBudgets, s
 import { createMonthlyBudgets } from '../src/orchestrator/usage/monthlyBudgets.js';
 import { HOUR_FIELDS, type WindowModelStats } from '../src/orchestrator/usage/usage.js';
 import type { Agent } from '../src/domain/types.js';
-import { beginOperation, createOperationRecorder, handleFor, oweStart, startOwedIn } from '../src/orchestrator/coordination/operations.js';
+import { beginOperation, createOperationRecorder, SimulatedCrash, handleFor, oweStart, startOwedIn } from '../src/orchestrator/coordination/operations.js';
 import { createAiSources } from '../src/orchestrator/sources/aiSources.js';
 import { rollbackMarkPath, takeRollbackMark } from '../src/store/rollbackMark.js';
+import { createPower } from '../src/orchestrator/lifecycle/power.js';
 import { startCutOffDownloads } from '../src/orchestrator/transfer/transfer.js';
 import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
 import { resumeBootOperations } from '../src/orchestrator/lifecycle/bootRecovery.js';
@@ -1280,19 +1281,152 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect(w.store.agentHold(id, 'download-stop')).toBeUndefined();
     expect(w.store.listEvents([id]).map((e) => e.event)).toContain('export.cut_off');
 
-    // A download whose file was made, and the process ended before it let go: it stays stopped, as after any download.
+    // A keep download committed, then the process ended before any cleanup outside that transaction.
     const kept = w.store.clearAgentHold.bind(w.store);
-    w.store.clearAgentHold = (agentId, kind, onlyIf) => kind === 'download-stop' ? false : kept(agentId, kind, onlyIf);
+    w.store.clearAgentHold = (agentId, kind, onlyIf) => kind === 'download-stop' && !w.store.rawDb().inTransaction ? false : kept(agentId, kind, onlyIf);
     const done = await send(w, 'GET', `/v1/agents/${id}/backup`);
     expect(done.statusCode).toBe(200);
     expect(w.store.getAgent(id)?.state).toBe('STOPPED');
     w = await restartWorld(w);
     closers.push(() => w.f.close());
-    expect(w.store.agentHold(id, 'download-stop')).toBeDefined();
+    expect(w.store.getAgent(id)?.exportedAt).toBeUndefined();
     await w.routes!.resumeOperations();
     expect(w.store.getAgent(id)?.state).toBe('STOPPED');
     expect((await w.provider.status(ref)).phase).toBe('stopped');
     expect(w.store.agentHold(id, 'download-stop')).toBeUndefined();
+  });
+
+  it('a crash before the backup metadata commits leaves the runtime owed a start', async () => {
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    // Process death after the hold clear, before committing agent.exported.
+    vi.spyOn(w.f.log, 'info').mockImplementation((...args: unknown[]) => {
+      if (args[1] === 'agent.exported') throw new SimulatedCrash();
+    });
+    expect((await send(w, 'GET', `/v1/agents/${id}/backup`)).statusCode).toBe(500);
+    const next = await crashWorld(w);
+    closers.push(() => next.f.close());
+    expect(next.store.agentHold(id, 'download-stop')).toBeDefined();
+    expect(next.store.listEvents([id]).some(e => e.event === 'agent.exported')).toBe(false);
+    expect((await next.provider.status(ref)).phase).toBe('stopped');
+    await next.routes!.resumeOperations();
+    expect((await next.provider.status(ref)).phase).toBe('running');
+  });
+
+  it.each([false, true])('a successful backup retry settles the interrupted stop (recovery already checking: %s)', async checking => {
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    w.store.setAgentImage(id, 'fixture-image');
+    vi.spyOn(w.provider, 'exportState').mockImplementationOnce(() => new Promise(() => {}));
+    void send(w, 'GET', `/v1/agents/${id}/backup`).catch(() => undefined);
+    await settle(() => w.store.getAgent(id)?.state === 'STOPPED');
+    const next = await crashWorld(w);
+    closers.push(() => next.f.close());
+    clearBusy(id);
+    const hold = next.store.agentHold(id, 'download-stop');
+    expect(hold).toBeDefined();
+    // An unsuccessful retry still owes the original start.
+    vi.spyOn(next.provider, 'exportState').mockRejectedValueOnce(new Error('fixture read failure'));
+    expect((await send(next, 'GET', `/v1/agents/${id}/backup`)).statusCode).toBeGreaterThanOrEqual(400);
+    expect(next.store.agentHold(id, 'download-stop')).toBe(hold);
+    const entered = gate(), proceed = gate();
+    const info = next.provider.info.bind(next.provider);
+    if (checking) vi.spyOn(next.provider, 'info').mockImplementationOnce(async (...args) => {
+      entered.open(); await proceed.held; return info(...args);
+    });
+    const pass = checking ? next.routes!.resumeOperations() : undefined;
+    try {
+      if (checking) await entered.held;
+      expect((await send(next, 'GET', `/v1/agents/${id}/backup`)).statusCode).toBe(200);
+      expect(next.store.agentHold(id, 'download-stop')).toBeUndefined();
+    } finally { proceed.open(); await pass; }
+    if (!checking) await next.routes!.resumeOperations();
+    expect(next.store.getAgent(id)?.state).toBe('STOPPED');
+    expect((await next.provider.status(ref)).phase).toBe('stopped');
+  });
+
+  it('recovery finishes a start still owed when a concurrent backup retry fails', async () => {
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const ref = w.store.getAgent(id)!.runtimeRef!;
+    await w.provider.stop(ref);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.setAgentImage(id, 'fixture-image');
+    w.store.setAgentHold(id, 'download-stop', 'interrupted');
+    const checking = gate(), checked = gate(), copying = gate(), fail = gate();
+    const info = w.provider.info.bind(w.provider);
+    vi.spyOn(w.provider, 'info').mockImplementationOnce(async (...args) => {
+      checking.open(); await checked.held; return info(...args);
+    });
+    vi.spyOn(w.provider, 'exportState').mockImplementationOnce(async () => {
+      copying.open(); await fail.held; throw new Error('fixture read failure');
+    });
+    const pass = w.routes!.resumeOperations();
+    await checking.held;
+    const retry = send(w, 'GET', `/v1/agents/${id}/backup`);
+    await copying.held;
+    checked.open();
+    try {
+      await settle(() => busyWaiters(id) > 0 || !w.store.agentHold(id, 'download-stop'));
+    } finally { fail.open(); }
+    expect((await retry).statusCode).toBeGreaterThanOrEqual(400);
+    await pass;
+    expect((await w.provider.status(ref)).phase).toBe('running');
+    expect(w.store.agentHold(id, 'download-stop')).toBeUndefined();
+  });
+
+  it('rechecks the owed start when the download that refused it has already failed', async () => {
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    const agent = w.store.getAgent(id)!;
+    await w.provider.stop(agent.runtimeRef!);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.setAgentHold(id, 'download-stop', 'interrupted');
+    const copying = gate(), fail = gate();
+    vi.spyOn(w.provider, 'exportState').mockImplementationOnce(async () => {
+      copying.open(); await fail.held; throw new Error('fixture read failure');
+    });
+    const power = createPower({ store: w.store, isArchiving: () => false, isInFlight: () => false } as never);
+    let attempts = 0;
+    await startCutOffDownloads({ store: w.store, startStopped: async (_, opts) => {
+      if (++attempts === 1) {
+        const retry = send(w, 'GET', `/v1/agents/${id}/backup`);
+        await copying.held;
+        const refusal = await power.startStopped(w.store.getAgent(id)!, opts);
+        fail.open();
+        expect((await retry).statusCode).toBeGreaterThanOrEqual(400);
+        return refusal;
+      }
+      await w.provider.start(agent.runtimeRef!);
+      return { ok: true };
+    } });
+    expect(attempts).toBe(2);
+    expect((await w.provider.status(agent.runtimeRef!)).phase).toBe('running');
+    expect(w.store.agentHold(id, 'download-stop')).toBeUndefined();
+  });
+
+  it('keeps a completed download stopped when an older release left its hold behind', async () => {
+    const w = await makeWorld();
+    closers.push(() => w.f.close());
+    const id = await seedRunningAgent(w);
+    // The old release kept the hold through the commit and could crash before removing it.
+    const clear = w.store.clearAgentHold.bind(w.store);
+    w.store.clearAgentHold = (id, kind, onlyIf) => kind === 'download-stop' ? false : clear(id, kind, onlyIf);
+    const done = await send(w, 'GET', `/v1/agents/${id}/backup?purpose=run-elsewhere`);
+    expect(done.statusCode).toBe(200);
+    expect(w.store.agentHold(id, 'download-stop')).toBeDefined();
+    const next = await restartWorld(w);
+    closers.push(() => next.f.close());
+    await next.routes!.resumeOperations();
+    expect(next.store.getAgent(id)?.state).toBe('STOPPED');
+    expect((await next.provider.status(next.store.getAgent(id)!.runtimeRef!)).phase).toBe('stopped');
+    expect(next.store.agentHold(id, 'download-stop')).toBeUndefined();
   });
 
   it("HB-1479: two downloads cut off: one its owner started and stopped while the other's start was slow is not started again", async () => {
@@ -1468,7 +1602,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect(w.store.listEvents([id], 50).filter((e) => e.event === 'op.start_failed')).toEqual([]);
   });
 
-  it.each(['started', 'verified', 'succeeded'])('HB-1445: a bulk switch cut off at %s recovers its conversation once on the new source', async step => {
+  it.each(['started', 'hook-attempted', 'verified', 'succeeded'])('HB-1445: a bulk switch cut off at %s recovers its conversation once on the new source', async step => {
     let w = await makeWorld();
     closers.push(() => w.f.close());
     w.store.insertAIProfile({ id: 'p2', ownerId: OWNER, name: 'Other key', vendor: 'anthropic', kind: 'api_key', model: DEFAULT, secretRef: 'ai/p2', createdAt: 'now' });
@@ -1483,7 +1617,9 @@ describe('through the routes, as src/index.ts starts them', () => {
     const runtime = w.provider.runtimes.get(w.store.getAgent(id)!.runtimeRef!)!;
     runtime.spec.buildRevision = 'replacement';
     op.step('replacing', { replacementRef: runtime.instanceRef });
-    if (step !== 'started') {
+    if (step === 'hook-attempted') {
+      op.step('hook-attempted');
+    } else if (step !== 'started') {
       w.store.setAgentState(id, 'RUNNING');
       op.step('rebuilt', { rebuildOutcome: 'Rebuilt.', contextPending: true });
       if (step === 'succeeded') op.done('Rebuilt.');
@@ -1491,10 +1627,14 @@ describe('through the routes, as src/index.ts starts them', () => {
     w.store.updateOperation(op.id, { bootId: 'an-earlier-boot' });
     w = await restartWorld(w);
     closers.push(() => w.f.close());
-    w.provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
+    w.provider.shellAnswers.set('recoverTranscript', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
     w.provider.shellAnswers.set('launchRecordedRecovery', { code: 0, stderr: '', stdout: 'hatchabot-recovery 41 99' });
     await w.routes!.resumeOperations();
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'succeeded' });
+    if (step === 'hook-attempted') {
+      expect(w.store.getOperation(op.id)?.outcome).toMatch(/hook.*outcome.*unknown/i);
+      expect(w.provider.execLog.some(c => c[1]?.includes('on-rebuild.sh'))).toBe(false);
+    }
     const recovered = () => w.provider.execLog.find((c) => c[0] === 'sh' && String(c[1]).includes("MODE='recover'"));
     await settle(() => recovered() !== undefined);
     // Was: the rebuild was finished, and the recovery its switch asked for never came.
@@ -1502,6 +1642,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect(w.store.getOperation(op.id)?.params.contextTaken).toBe(true);
     await w.routes!.resumeOperations();
     expect(w.provider.execLog.filter(c => c[0] === 'sh' && String(c[1]).includes("MODE='recover'"))).toHaveLength(1);
+    expect(w.store.listEvents([id]).filter(e => e.event === 'rebuild_hook.interrupted')).toHaveLength(step === 'hook-attempted' ? 1 : 0);
     expect(String(recovered()?.[1])).toContain("INCLUDE_LIVE='1'");
   });
 
@@ -1534,7 +1675,7 @@ describe('through the routes, as src/index.ts starts them', () => {
       const app = testWorld({ store: new Store(db), machine: w });
       const routes = await app.register();
       try {
-        w.provider.execResponses.set('sh', { code: 0, stderr: '', stdout: '{"messages":5}' });
+        w.provider.shellAnswers.set('recoverTranscript', { code: 0, stderr: '', stdout: '{"messages":5}' });
         await routes.resumeOperations();
         await vi.waitFor(() => expect(w.provider.execLog.filter(c => c[1]?.includes('openclaw agent --agent') && c[1]?.includes('--deliver'))).toHaveLength(1));
         expect(app.store.getOperation(op.id)?.params.contextPending).toBe(true);
@@ -1568,7 +1709,6 @@ describe('through the routes, as src/index.ts starts them', () => {
     w.store.updateOperation(op2.id, { bootId: 'an-earlier-boot' });
     w = await restartWorld(w);
     closers.push(() => w.f.close());
-    w.provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
     await w.routes!.resumeOperations();
     for (let i = 0; i < 20; i++) await tick();
     expect(w.store.getOperation(op.id)).toMatchObject({ status: 'succeeded' });
@@ -1600,7 +1740,8 @@ describe('through the routes, as src/index.ts starts them', () => {
     await turn.held;
 
     w.provider.exec = exec;
-    w.provider.execResponses.set('sh', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
+    w.provider.shellAnswers.set('recoverTranscript', { code: 0, stderr: '', stdout: JSON.stringify({ conversations: 1, messages: 5 }) });
+    w.provider.shellAnswers.set('launchRecordedRecovery', { code: 0, stderr: '', stdout: 'hatchabot-recovery 41 99' });
     const [op] = w.store.listOperations([id]);
     expect(op).toMatchObject({ kind: 'rebuild', params: { recoverOn: 'p2' } });
     w.store.updateOperation(op!.id, { bootId: 'an-earlier-boot' }); // its process ended
@@ -1610,7 +1751,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     clearBusy(id);
     await w.routes!.resumeOperations();
     const recovered = () => w.provider.execLog.find((c) => c[0] === 'sh' && String(c[1]).includes("MODE='recover'"));
-    await settle(() => recovered() !== undefined);
+    await settle(() => w.store.getOperation(op!.id)?.params.contextTaken === true);
     // Was: the rebuild ran again, and the recovery chained to it in the first process's memory never came.
     expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', aiProfileId: 'p2', appliedProfileId: 'p2' });
     expect(String(recovered()?.[1])).toContain("INCLUDE_LIVE='1'");
