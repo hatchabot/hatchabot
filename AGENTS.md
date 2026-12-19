@@ -107,7 +107,8 @@ key that expired), not a bug. Say which it is.
   and the machines. After a release deploys to the main machine, run
   `node scripts/live.mjs due` and then `node scripts/live.mjs run <name>` for
   each test it lists; commit `docs/live-test-runs.md`. `scripts/promote.sh`
-  refuses while any is due. What each proves and needs: `docs/live-tests.md`.
+  refuses while any is due, but for one marked `notGating` (`telegram`). What
+  each proves and needs: `docs/live-tests.md`.
 - **Releasing:** `docs/releasing.md`. `scripts/release.sh X.Y.Z` tags the
   version commit in the dev repo; once the release is published,
   `scripts/promote.sh` moves a channel.

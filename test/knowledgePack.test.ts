@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fixtureShell, readerHome } from './helpers/scriptEnv.js';
 import { ARCHITECTURE_MAP, PLAYBOOK, mapAreas, mapText, playbookAreas, playbookText } from '../src/orchestrator/diagnostics/playbook.js';
 import { entryChunks } from '../src/orchestrator/diagnostics/headings.mjs';
 
@@ -101,6 +103,45 @@ describe('docs/troubleshooting.md', () => {
     expect(doc, 'docs/troubleshooting.md is missing').not.toBe('');
     expect(entries.length).toBeGreaterThanOrEqual(20);
     for (const f of files) expect(existsSync(f), `${f} is named by the index and missing`).toBe(true);
+  });
+
+  it('the timer recovery command targets only this install’s marker in its state directory (HB-1901)', () => {
+    const entry = entries.find(e => e.startsWith('One of two installs under the same user')) ?? '';
+    const command = /```sh\n([\s\S]*?)```/.exec(entry)?.[1];
+    expect(command).toBeTruthy();
+    const home = readerHome('hb-marker-');
+    try {
+      const sh = fixtureShell(home, ['bash', 'cksum', 'cut']);
+      // Capture the operands of the documented command, including any shell glob expansion.
+      writeFileSync(join(home, 'bin', 'rm'), '#!/bin/bash\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+      const cwd = join(home, 'install with spaces');
+      mkdirSync(cwd);
+      // Use the timer's actual assignment so a change to its key must update the playbook too.
+      const timerKey = read('scripts/follow-channel.sh').match(/^KEY=.+$/m)?.[0];
+      expect(timerKey).toBeTruthy();
+      const key = spawnSync('bash', ['-ec', `DIR="$PWD"\n${timerKey}\nprintf %s "$KEY"`], { ...sh, cwd, encoding: 'utf8' });
+      expect(key.error).toBeUndefined();
+      expect(key.status, key.stderr).toBe(0);
+      for (const override of ['', join(home, 'custom state')]) {
+        const folder = join(override || join(home, '.local', 'state'), 'hatchabot');
+        mkdirSync(folder, { recursive: true });
+        const own = join(folder, 'follow-channel-failed-' + key.stdout);
+        for (const marker of [own, join(folder, 'follow-channel-failed-42'), join(folder, 'follow-channel-failed')]) writeFileSync(marker, 'v1.0.0');
+        const env = { ...sh.env, XDG_STATE_HOME: override };
+        const result = spawnSync('bash', ['-ec', command!], { ...sh, env, cwd, encoding: 'utf8' });
+        expect(result.error).toBeUndefined();
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout.trimEnd().split('\n')).toEqual(['-f', own]);
+      }
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
+  it('gives the follow-latest recovery for both timer symptoms (HB-1901)', () => {
+    const timer = read('scripts/follow-latest.sh').match(/^FAILED="\$STATE\/([^"]+)"/m)![1];
+    for (const heading of ['The channel timer says a release "will not be retried"', 'The channel timer set a release aside after the disk']) {
+      const entry = entries.find(e => e.startsWith(heading));
+      expect(entry).toContain('rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/hatchabot/' + timer + '"');
+    }
   });
 
   it('points interrupted public-switch recovery to both the admission guard and the switch', () => {
@@ -252,4 +293,13 @@ describe('docs/architecture-map.md', () => {
   it('is public: no addresses', () => {
     for (const [re, what] of PUBLIC) expect(re.test(doc), `architecture-map.md has ${what}: ${re.exec(doc)?.[0]}`).toBe(false);
   });
+});
+
+it('the live Funnel checklist uses an explicit root and verifies the sibling publication', () => {
+  const checklist = read('docs/public-access.md').split('### The checklist')[1]!.split('\n## ')[0]!;
+  expect(checklist).toContain('--https=8443 --set-path=/ off');
+  expect(checklist).not.toMatch(/--https=8443 off/);
+  const afterOff = checklist.split('--https=8443 --set-path=/ off`')[1]!.split('\n2.')[0]!;
+  expect(afterOff).toContain('`/other` still answers externally');
+  expect(afterOff).toContain('`AllowFunnel` still lists that address');
 });

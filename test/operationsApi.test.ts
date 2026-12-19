@@ -5,8 +5,12 @@
  * Archive, Move, Rehost, Delete, Wake and Retry with the operation's line.
  */
 import { describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { Store } from '../src/store/store.js';
+import { SCHEMA_STEPS } from '../src/store/schemaVersion.js';
+import { testWorld } from './helpers/testWorld.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
-import { beginOperation, createOperationRecorder, oweStart, settleOwedStart } from '../src/orchestrator/coordination/operations.js';
+import { beginOperation, createOperationRecorder, operationTitles, oweStart, settleOwedStart } from '../src/orchestrator/coordination/operations.js';
 import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
@@ -34,6 +38,54 @@ async function heldMove(w: World, id: string) {
   });
   return op.id;
 }
+
+it('upgrades marked import and app rollback excerpts and preserves newly written diagnostics', async () => {
+  const db = new Database(':memory:');
+  const old = new Store(db, SCHEMA_STEPS.slice(0, 142));
+  const ownerId = 'user-garden';
+  old.insertAgent({ id: 'garden', ownerId, slug: 'garden', name: 'Garden', state: 'RUNNING', aiProfileId: 'profile', hostId: 'local',
+    persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
+  const cases = [
+    ['import', 'rolled_back', 'Import failed and was rolled back — fix the cause and import again. (', 500, ')'],
+    ['app-rollback', 'failed', 'Could not tell which release of garden is live (', 300, '), so nothing was changed. Try again.'],
+    ['app-rollback', 'held', '', 500, ''],
+  ] as const;
+  const rows = cases.map(([kind, status, head, limit, tail]) => {
+    const prefix = 'Cannot read volume on '.padEnd(limit - 10, '.');
+    return { kind, status, text: head + prefix + 'guest-cafe' + tail, safe: head + prefix + '<redacted>' + tail };
+  });
+  // Docker retained the last 500 stderr characters. The import then kept
+  // the first 500 characters of that error, including its command prefix.
+  const digits = 'd'.repeat(24);
+  const addressTail = digits + '@hatchabot.invalid';
+  const importHead = 'Import failed and was rolled back — fix the cause and import again. (';
+  const volumeError = ('volume import failed (1): ' + addressTail + ' volume offline '.padEnd(500, '.')).slice(0, 500);
+  rows.push({ kind: 'import', status: 'rolled_back', text: importHead + volumeError + ')',
+    safe: importHead + volumeError.replace(addressTail, '<redacted>') + ')' });
+  const appError = "Could not read the agent's scheduled tasks: " + 'volume offline '.padEnd(270, '.') + 'guest-' + digits;
+  rows.push({ kind: 'app-rollback', status: 'failed', text: appError + ' Still on abcdef.',
+    safe: appError.replace('guest-' + digits, '<redacted>') + ' Still on abcdef.' });
+  const stored = rows.map(({ kind, status, text, safe }) => {
+    const op = beginOperation(quietOperations(old), kind, 'garden', { shareId: 'garden-share' }, { requestedBy: ownerId });
+    db.prepare('UPDATE operations SET status = ?, finished_at = ?, outcome = ?, outcome_masked = 1 WHERE id = ?')
+      .run(status, new Date().toISOString(), text, op.id);
+    return { id: op.id, kind, text, safe };
+  });
+  const w = testWorld({ db });
+  const routes = await w.register();
+  try {
+    const activity = (await w.f.inject({ url: '/v1/events', headers: as(ownerId) })).json();
+    const inbox = activity.filter((e: { event: string }) => e.event === 'inbox.import_rolled_back');
+    for (const { safe } of stored.filter(row => row.kind === 'import')) expect(inbox).toContainEqual(expect.objectContaining({ label: safe }));
+    for (const row of stored) {
+      const read = async () => (await w.f.inject({ url: '/v1/operations/' + row.id, headers: as(ownerId) })).json().outcome;
+      expect(await read()).toBe(row.safe);
+      // Same words written after upgrade: a hostname exactly at the limit.
+      w.store.updateOperation(row.id, { outcome: row.text });
+      expect(await read()).toBe(row.text);
+    }
+  } finally { await routes.stop(); await w.f.close(); db.close(); }
+});
 
 it('masks operation outcomes before the journal and its cut, including an owed start and old API rows', async () => {
   const w = await makeWorld();
@@ -77,6 +129,17 @@ it('masks operation outcomes before the journal and its cut, including an owed s
       expect(await read()).toBe('Move undone (' + before + '<redacted>)');
     }
 
+    const restart = 'Putting it right after a restart failed: ';
+    const start = 'Moved. It could not be started (';
+    const end = '), so it is stopped: start it once that is put right.';
+    for (const [head, limit, tail] of [[restart, 200, ''], [start, 200, end], [start, 300, end]] as const) {
+      const before = 'x'.repeat(limit - 22);
+      seedLegacy(head + (before + identity).slice(0, limit) + tail);
+      expect(await read()).toBe(head + before + '<redacted>' + tail);
+    }
+    expect(operationTitles('move-host', { toName: 'x'.repeat(65) + identity }).done)
+      .toBe('Moved to ' + 'x'.repeat(65) + '<redacted>');
+
     op.hold('Held.', { actions: [{ action: 'retry', label: 'Retry for ' + identity }] });
     const held = await w.f.inject({ url: '/v1/operations/' + op.id, headers: as() });
     expect(held.json().recovery.actions).toEqual([{ action: 'retry', label: 'Retry for <redacted>' }]);
@@ -107,9 +170,32 @@ it.each([['throw', 200], ['refuse', 300]] as const)('masks an owed start that ca
       },
     });
     const safe = prefix + '<redacted>';
-    expect(log).toHaveBeenCalledWith('op.start_failed', { error: safe });
+    expect(log).toHaveBeenCalledWith('op.start_failed', { error: safe, errorMasked: true });
     expect(w.store.rawDb().prepare('SELECT outcome FROM operations WHERE id = ?').pluck().get(op.id))
       .toBe(`Moved. It could not be started (${safe}), so it is stopped: start it once that is put right.`);
+  } finally { await w.f.close(); }
+});
+
+it.each(['failed', 'held'] as const)('masks a %s app rollback in the reply, journal and raw outcome', async status => {
+  const w = await makeWorld();
+  try {
+    const agentId = await seedRunningAgent(w);
+    const manifest = { app: 'garden', name: 'Garden' };
+    w.store.setAgentApp({ agentId, app: 'garden', ref: 'HEAD', source: '/srv/garden', installedAt: 'now',
+      sha: 'a'.repeat(40), manifest, previousSha: 'b'.repeat(40), previousManifest: manifest });
+    const prefix = 'x'.repeat(status === 'held' ? 480 : 280);
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    const message = prefix + identity;
+    w.provider.shellAnswers.set('appCurrent', status === 'held' ? Object.assign(new Error(message), { held: true })
+      : { code: 1, stdout: '', stderr: message });
+    const journal = vi.spyOn(w.f.log, 'info');
+    const response = await w.f.inject({ method: 'POST', url: '/v1/agents/' + agentId + '/app/rollback', headers: as() });
+    expect(response.statusCode).toBe(status === 'held' ? 502 : 400);
+    const safe = prefix + '<redacted>';
+    expect(response.json().error).toContain(safe);
+    expect(journal).toHaveBeenCalledWith(expect.objectContaining({ outcome: expect.stringContaining(safe) }), 'op.' + status);
+    expect(w.store.rawDb().prepare("SELECT outcome FROM operations WHERE kind = 'app-rollback' AND status = ?").pluck().get(status))
+      .toContain(safe);
   } finally { await w.f.close(); }
 });
 

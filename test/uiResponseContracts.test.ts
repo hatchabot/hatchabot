@@ -94,6 +94,61 @@ it.each(contracts)('the real route and the click-through both supply %s', async 
   expect(await stub.json()).toMatchObject(shape);
 });
 
+it('the home card fixture matches named and ordinary knocks from the fleet route', async () => {
+  const { testWorld } = await import('./helpers/testWorld.js');
+  const { fresh } = await import('./helpers/oneAgentStore.js');
+  const pairing = testWorld({ store: fresh() });
+  const { store, provider, f } = pairing;
+  const registered = await pairing.register();
+  const { provisionRunning } = await import('./helpers/provisionRunning.js');
+  const { knocking } = await import('./helpers/knocking.js');
+  vi.stubEnv('HATCHABOT_ALLOW_OWNER_HEADER', '1');
+  try {
+    const agent = store.getAgent('a1')!;
+    const other = { ...agent, id: 'a2', name: 'Garden Notes', slug: 'garden', ownerId: 'other-owner', runtimeRef: 'mock://a2' };
+    store.insertAgent(other);
+    for (const a of [agent, other]) {
+      await provisionRunning(provider, { agentId: a.id, slug: a.slug, previousRef: a.runtimeRef!, env: {},
+        workspace: { files: {}, configPatch: { agentId: a.slug, authMode: 'api-key' } } });
+      store.insertChannel({ id: 'tg-' + a.id, agentId: a.id, kind: 'telegram', accountId: 'GardenBot' + a.id, secretRef: 's', deepLink: '', createdAt: 'now' });
+      store.setAllowKnocks(a.id, true);
+      const userId = a === agent ? 'u-rosa' : 'u-ben';
+      store.insertMembership({ id: 'seat-' + a.id, agentId: a.id, userId, role: 'user', displayName: a === agent ? 'Aunt Rosa' : 'Ben', status: 'active' });
+      store.openPairingWindow(a.id, new Date(Date.now() + 60_000).toISOString(), userId,
+        { kind: 'telegram', expect: 'invited_person', excludeIds: ['78'] });
+    }
+    // The ordinary member and guest both have seats on the other owner's agent. Only the guest has web chat alone.
+    for (const userId of [agent.ownerId, 'ordinary-member', 'chat-guest']) {
+      store.insertMembership({ id: 'shared-' + userId, agentId: other.id, userId, role: 'user', status: 'active' });
+    }
+    store.setMembershipWebChat(other.id, 'chat-guest', true);
+    expect(store.isChatOnlyGuest('chat-guest')).toBe(true);
+    expect(store.isChatOnlyGuest('ordinary-member')).toBe(false);
+    knocking(provider, [
+      { id: '77', code: 'K1', meta: { firstName: 'Rosa' } }, { id: '78', code: 'K2', meta: { firstName: 'Ben' } },
+    ]);
+    runInNewContext(toolkit + '\nnamedInviteKnocks(agent.id, agent.name)', { ...scenarioContext, agent });
+    const fixture = await (await window.fetch('/v1/pending')).json() as Array<Record<string, unknown>>;
+    expect(fixture[0]?.invitee).toEqual({ userId: 'u-rosa', name: 'Aunt Rosa' });
+    const pending = async (caller: string) => {
+      const response = await f.inject({ url: '/v1/pending', headers: { 'x-hatchabot-owner': caller } });
+      expect(response.statusCode).toBe(200);
+      return response.json();
+    };
+    expect(await pending(agent.ownerId)).toEqual(fixture);
+    expect(await pending(other.ownerId)).toEqual([
+      { ...fixture[0], agentId: other.id, agentName: other.name, invitee: { userId: 'u-ben', name: 'Ben' } },
+      { ...fixture[1], agentId: other.id, agentName: other.name },
+    ]);
+    expect(await pending('ordinary-member')).toEqual([]);
+    expect(await pending('chat-guest')).toEqual([]);
+  } finally {
+    vi.stubEnv('HATCHABOT_ALLOW_OWNER_HEADER', undefined);
+    delete window.__routes['GET /v1/pending'];
+    await closeWorld(pairing, registered);
+  }
+});
+
 it('the phone sweep answers its report, proposals, chat and channel setup reads as the routes do', async () => {
   const phone = readFileSync('scripts/ui/phone.js', 'utf8');
   runInNewContext(toolkit + phone + '\nphoneDialogReplies("Homework Helper")', { ...scenarioContext });

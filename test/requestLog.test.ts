@@ -1,4 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { Socket } from 'node:net';
+import { once } from 'node:events';
+import { testWorld } from './helpers/testWorld.js';
+import { markPublicSocket } from '../src/api/trust.js';
 import Fastify from 'fastify';
 import { redactUrlForLog } from '../src/api/requestLog.js';
 import { registerOriginCheck } from '../src/api/requestOrigin.js';
@@ -16,6 +20,10 @@ describe('request log', () => {
     expect(redactUrlForLog('/v1/agents/a1/invites/made-up-code/knock-window')).toBe('/v1/agents/a1/invites/…/knock-window');
     expect(redactUrlForLog('/v1/agents/a1/invites')).toBe('/v1/agents/a1/invites');
     expect(redactUrlForLog('/v1/agents')).toBe('/v1/agents');
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    for (const encoded of [identity, encodeURIComponent(identity), encodeURIComponent(encodeURIComponent(identity))]) {
+      expect(redactUrlForLog('/v1/agents/a1/ui/' + encoded + '?next=page')).toBe('/v1/agents/a1/ui/…?…');
+    }
     expect(redactUrlForLog(undefined)).toBe('');
   });
 });
@@ -38,4 +46,21 @@ describe('origin refusals in the log', () => {
     expect(JSON.parse(refused[1]!).path).toBe('/join/…');
     await f.close();
   });
+});
+
+it.each(['foreign', 'public'] as const)('masks the path in a %s console upgrade refusal', async kind => {
+  const { f, register } = testWorld();
+  const routes = await register({ sessions: { principalFromCookieHeader: () => ({ ownerId: 'user-garden', via: 'identity' }) } });
+  const warn = vi.spyOn(f.log, 'warn');
+  const socket = new Socket();
+  const closed = once(socket, 'close');
+  try {
+    if (kind === 'public') markPublicSocket(socket);
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    const url = '/v1/agents/a1/console-ui/' + encodeURIComponent(identity);
+    f.server.emit('upgrade', { url, socket, headers: kind === 'foreign' ? { 'sec-fetch-site': 'cross-site' } : {} }, socket, Buffer.alloc(0));
+    await closed;
+    expect(warn).toHaveBeenCalledWith({ path: '/v1/agents/a1/console-ui/…', why: kind === 'foreign' ? 'sec-fetch-site: cross-site' : 'no public gate' },
+      `console.${kind}_upgrade_refused`);
+  } finally { await routes.stop(); await f.close(); }
 });

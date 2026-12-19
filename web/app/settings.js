@@ -165,34 +165,34 @@ function initSettingsAdvanced() {
 
 /** What the server already has, so Save is offered only when there is something
  *  to save — a live button that does nothing reads as a failure. */
-let operatorSaved = null;
+let operatorSaved = null, operatorPending = null;
+let operatorWrites = Promise.resolve();
 function syncOperatorBtn() {
   const btn = $('operatorSaveBtn'); if (!btn) return;
-  const same = operatorSaved !== null && $('operatorText').value === operatorSaved;
+  const baseline = operatorPending ?? operatorSaved;
+  const same = baseline !== null && $('operatorText').value === baseline;
   btn.disabled = same;
-  btn.title = same ? 'Already applied to your agents — edit the text to save again.' : '';
+  btn.title = same && operatorPending === null ? 'Already applied to your agents — edit the text to save again.' : '';
 }
-/**
- * Saves of it not answered yet; each press of Save is a turn of latest('operatorSave'): a read that overlaps one is set
- * aside (HB-0898).
- */
-let operatorSaving = 0;
 async function loadOperator() {
   $('operatorErr').textContent = '';
-  const box = $('operatorText'), shown = box.value, saves = latest.now('operatorSave'), saving = operatorSaving;
+  const box = $('operatorText'), shown = box.value, saves = latest.now('operatorSave');
+  const readTurn = latest('operatorRead'), saving = operatorPending !== null;
   // A save under way when it was asked, or pressed since: the read may be of
   // the text from before the save, and put back over the saved text with
   // Save on, it was a press away from undoing the save. The save's own
   // answer says what is kept.
-  const overlapped = () => saving > 0 || !saves.ok();
+  const current = () => readTurn.ok() && !saving && saves.ok();
   try {
     const read = (await api('/v1/operator-profile')).content || '';
-    if (!overlapped()) {
+    if (current()) {
       operatorSaved = read;
       // Typed in while it was read: what is typed stays, an edit not saved yet (HB-0898).
       if (box.value === shown) box.value = read;
     }
-  } catch (e) { $('operatorErr').textContent = e.message; if (!overlapped()) operatorSaved = null; }
+  } catch (e) {
+    if (current()) { $('operatorErr').textContent = e.message; operatorSaved = null; }
+  }
   syncOperatorBtn();
 }
 async function saveOperator() {
@@ -201,14 +201,23 @@ async function saveOperator() {
   // the press is an edit of its own, not saved yet. Putting the saved text
   // back over it lost it without a word (HB-0898).
   const box = $('operatorText'), sent = box.value;
-  latest('operatorSave'); operatorSaving++;
+  const turn = latest('operatorSave'), session = pageRequest();
+  operatorPending = sent;
+  // Keep the session and draft from the press. Send the next write only once
+  // the preceding PUT has settled, even when its response was an error.
+  const writing = operatorWrites.then(() => api('/v1/operator-profile', {
+    method: 'PUT', body: { content: sent }, requestSession: session,
+  }));
+  operatorWrites = writing.catch(() => {});
   try {
-    const r = await api('/v1/operator-profile', { method: 'PUT', body: { content: sent } });
+    const r = await writing;
+    if (!session.ok()) return;
     operatorSaved = r.content;
+    if (!turn.ok()) return;
     if (box.value === sent) box.value = r.content;
     toast(`Saved — applying to ${r.pushing} running agent${r.pushing === 1 ? '' : 's'} in the background${r.pushing === 0 ? ' (stopped agents get it on next start)' : ''}.`, 7000);
-  } catch (e) { $('operatorErr').textContent = e.message; }
-  finally { operatorSaving--; syncOperatorBtn(); }
+  } catch (e) { if (session.ok() && turn.ok()) $('operatorErr').textContent = e.message; }
+  finally { if (turn.ok()) { operatorPending = null; syncOperatorBtn(); } }
 }
 
 // Status for Settings → Messaging → Telegram. Prefer the bot's own heartbeat (it says alive

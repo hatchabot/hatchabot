@@ -202,12 +202,12 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
         : [];
       rows.push({
         agentId: op.agentId, at: ended ?? op.updatedAt, event: STATUS_EVENT[String(pub.status)] ?? 'op.done',
-        detail: own ? { op: op.id, kind: op.kind, outcome: op.outcome ?? undefined } : undefined,
+        detail: own ? { op: op.id, kind: op.kind, outcome: pub.outcome ?? undefined } : undefined,
         agentName: names.get(op.agentId!),
         label: `${summary} · ${spanWords(ms)}`,
         op: {
           id: op.id, kind: op.kind, kindLabel: pub.kindLabel, status: pub.status, summary, durationMs: ms,
-          startedAt: op.requestedAt, finishedAt: ended, ...(own ? { outcome: op.outcome ?? undefined, steps } : {}),
+          startedAt: op.requestedAt, finishedAt: ended, ...(own ? { outcome: pub.outcome ?? undefined, steps } : {}),
         },
       });
     }

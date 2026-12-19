@@ -145,7 +145,9 @@ describe('an everyday write removes only one-shots known to write (HB-0509, sixt
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       const p = new LocalDockerProvider({ volumeEvent: (e, d) => warned.push([e, d]), docker: bin, image: 'test-image:latest', reapRetryMs: 10, listRetryMs: 400 });
-      for (const fails of ['echo "context deadline exceeded" >&2; exit 1', 'exit 125']) {
+      const reason = 'context deadline exceeded '.padEnd(130, '.');
+      const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+      for (const fails of [`echo "${reason + identity}" >&2; exit 1`, 'exit 125']) {
         resetVolumeWritersForTests();
         warned.length = 0;
         writeFileSync(LOG, '');
@@ -159,6 +161,7 @@ describe('an everyday write removes only one-shots known to write (HB-0509, sixt
         expect(lists(vol)).toBe(1);
         expect(argv().match(/^run /gm)).toHaveLength(3);
         expect(left()).toEqual(['hatchabot-io-0b0b0b0b0b0b']);
+        if (fails !== 'exit 125') expect(warned[0]?.[1].error).toContain(reason + '<redacted>');
         expect(warned).toEqual([['volume.writers_unlisted', expect.objectContaining({ volume: vol, error: expect.stringMatching(/how hatchabot-io-0b0b0b0b0b0b mount its files could not be read/) })]]);
       }
       // At the retry boundary Docker answers: the writer is found and removed.
@@ -259,7 +262,9 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
 
   it("a listing that fails: the write goes ahead, the agent's Activity says so, writes go ahead unlooked for a while, then one looks again and finds the leftover (HB-0509 review)", async () => {
     const { ref, vol } = AGENT;
-    stub({ ps: 'echo "error during connect" >&2; exit 1' });
+    const reason = 'error during connect '.padEnd(130, '.');
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    stub({ ps: `echo "${reason + identity}" >&2; exit 1` });
     const store = new Store(new Database(':memory:'));
     store.insertAgent({ id: 'a1', ownerId: 'u1', name: 'Kitchen Helper', slug: 'kitchen-helper', state: 'RUNNING', aiProfileId: 'p', hostId: 'h', runtimeRef: ref, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
     const warned: Array<[string, Record<string, unknown>]> = [];
@@ -275,7 +280,7 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
       expect(argv().match(/^run /gm)).toHaveLength(3);
       // Asked once, not three times, and not again by the writes right after it.
       expect(lists(vol)).toBe(1);
-      expect(warned).toEqual([['volume.writers_unlisted', { agentId: 'a1', runtimeRef: ref, volume: vol, error: expect.stringMatching(/could not be listed \(error during connect\)/) }]]);
+      expect(warned).toEqual([['volume.writers_unlisted', { agentId: 'a1', runtimeRef: ref, volume: vol, error: expect.stringContaining('could not be listed (' + reason + '<redacted>)') }]]);
       expect(store.lastEventFor('a1')).toMatchObject({ event: 'volume.writers_unlisted' });
       expect(eventLabel('volume.writers_unlisted', warned[0]![1])).toMatch(/could not be listed.*written anyway/);
       // A restore's own look still refuses on a failed listing.

@@ -309,6 +309,7 @@ async function openLogs(id, name) {
 
 let setupLogAgentId = null;
 async function openSetupLog(id, name) {
+  if (id !== setupLogAgentId) $('setupLogBody').textContent = 'Loading…';
   setupLogAgentId = id;
   $('setupLogAgent').textContent = name;
   $('setupLogDlg').showModal();

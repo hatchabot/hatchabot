@@ -5,8 +5,9 @@ import type { AddressInfo } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fixtureBin, fixtureToolPath, scriptEnv } from './helpers/scriptEnv.js';
 // @ts-expect-error — a plain .mjs script, no types
-import { LIVE_TESTS, committedRuns, dueFor, endedOn, planRun, readRuns, resultOf, runDueArgs, touches } from '../scripts/live.mjs';
+import { LIVE_TESTS, committedRuns, coreSearchWarning, dueFor, endedOn, planRun, readRuns, resultOf, runDueArgs, splitDue, touches } from '../scripts/live.mjs';
 
 /**
  * The live tests' register (scripts/live.mjs): every test names a script that
@@ -129,6 +130,69 @@ describe('when a live test is due', () => {
   const T1 = [{ name: 'alpha', cmd: ['node', 'a.mjs'], area: ['src/x.ts'] }];
   const run = (release: string, result = 'pass') => ({ date: '2026-10-08', test: 'alpha', result, release, minutes: 1, note: '' });
 
+  it('warns about skipped C1 coverage in release order and retains the last unresolved search failure', () => {
+    const dir = repo();
+    const row = (release: string, result: string, note: string) => ({ ...run(release, result), test: 'core-features', note });
+    const skipped = row('v2', 'pass', 'C1 skipped: brave refused the search: rate limit');
+    const history = [row('v2', 'fail', 'C1 failed'), skipped];
+    expect(coreSearchWarning('v2', history, dir)).toContain('No verified search is recorded');
+    history.push(row('v1', 'pass', 'OpenClaw fixture')); // a legacy pass recorded out of release order
+    const warning = coreSearchWarning('v2', history, dir);
+    expect(warning).toContain('C1 skipped: brave refused the search: rate limit');
+    expect(warning).toContain('Search was last verified on v1');
+    expect(warning).toContain('C1 failed on v2 and has not been verified since');
+    history.push(row('v3', 'pass', 'C1 verified'));
+    expect(coreSearchWarning('v2', history, dir)).toBe(warning);
+    expect(coreSearchWarning('v3', history, dir)).toBeUndefined();
+    history.push(row('v3', 'fail', 'C1 verified'), { ...skipped, release: 'v3' });
+    expect(coreSearchWarning('v3', history, dir)).toContain('Search was last verified on v3');
+    expect(coreSearchWarning('v3', history, dir)).not.toContain('C1 failed');
+  });
+
+  it('records the C1 skip reason and warns in due and gate until search is verified again', () => {
+    const dir = repo(), bin = fixtureBin(dir, dirs);
+    const env = scriptEnv(dir, fixtureToolPath(bin, ['git']), {
+      NODE_OPTIONS: '--require=./diagnostics.cjs',
+    });
+    const run = (args: string[], code = 0) => {
+      const r = spawnSync(process.execPath, ['scripts/live.mjs', ...args], { cwd: dir, env, encoding: 'utf8' });
+      expect(r.status, r.error?.message ?? r.stdout + r.stderr).toBe(code);
+      return r;
+    };
+    const git = (...args: string[]) => {
+      const r = spawnSync('git', args, { cwd: dir, env, encoding: 'utf8' });
+      expect(r.status, r.stderr).toBe(0);
+    };
+    mkdirSync(join(dir, 'docs')); mkdirSync(join(dir, 'scripts')); mkdirSync(join(dir, 'node_modules/.bin'), { recursive: true });
+    writeFileSync(join(dir, 'scripts/live.mjs'), readFileSync('scripts/live.mjs'));
+    writeFileSync(join(dir, 'diagnostics.cjs'), "global.fetch = async () => ({ json: async () => ({ version: 'v2', openclaw: 'fixture' }) });");
+    const record = join(dir, 'docs/live-test-runs.md');
+    const row = (name: string, release: string) => `| 2026-10-08 | ${name} | pass | ${release} | 1 | |\n`;
+    writeFileSync(record, tests.map(t => row(t.name, t.name === 'core-features' ? 'v1' : 'v2')).join(''));
+    const core = (line: string, exit: number) => {
+      writeFileSync(join(dir, 'node_modules/.bin/tsx'), `#!/bin/sh\nprintf '%s\\n' Summary '${line}' '  PASS  C2 page  (0s)'\nexit ${exit}\n`, { mode: 0o700 });
+      run(['run', 'core-features', '--note', 'fixture | run'], exit);
+      return readRuns(readFileSync(record, 'utf8')).at(-1);
+    };
+    expect(core('  FAIL  C1 search  (0s)', 1)).toMatchObject({ result: 'fail', note: 'C1 failed; OpenClaw fixture; fixture / run' });
+    expect(core('  Skipped  C1 search  — duckduckgo refused the search: automated-traffic refusal', 0)).toMatchObject({
+      result: 'pass', release: 'v2', note: 'C1 skipped: duckduckgo refused the search: automated-traffic refusal; OpenClaw fixture; fixture / run',
+    });
+    git('add', 'docs/live-test-runs.md'); git('commit', '-qm', 'record C1 skip');
+    for (const cmd of ['due', 'gate']) {
+      const r = run([cmd, 'v2']);
+      expect(r.stderr, cmd + ' ' + (r.error?.message ?? r.stdout)).toMatch(/Warning: core-features passed on v2 with C1 skipped: duckduckgo.*automated-traffic refusal/);
+      expect(r.stderr).toContain('Search was last verified on v1');
+      expect(r.stderr).toContain('C1 failed on v2 and has not been verified since');
+    }
+    expect(run(['due', 'v1']).stderr).not.toContain('C1 skipped');
+    expect(core('  PASS  C1 search  (0s)', 0)).toMatchObject({ note: 'C1 verified; OpenClaw fixture; fixture / run' });
+    expect(run(['due', 'v2']).stderr).not.toContain('C1 skipped');
+    expect(run(['gate', 'v2']).stderr).toContain('Search was last verified on v1');
+    git('add', 'docs/live-test-runs.md'); git('commit', '-qm', 'record verified search');
+    expect(run(['gate', 'v2']).stderr).not.toContain('C1 skipped');
+  });
+
   it('never passed: due', () => {
     expect(dueFor('v1', [], T1, repo())).toEqual([{ test: 'alpha', why: expect.stringMatching(/never passed/) }]);
   });
@@ -222,6 +286,21 @@ describe('when a live test is due', () => {
   });
   it('a test on hold is never due', () => {
     expect(dueFor('v1', [], [{ ...T1[0], onHold: 'Cloud is on hold' }], repo())).toEqual([]);
+  });
+  // The owner, 2026-12-17: the Telegram test gates nothing (Telegram is in daily use on the main machine).
+  it('a test that gates nothing is still due and still run by run-due, but the gate waits only on the others', () => {
+    const quiet = { ...T1[0], name: 'beta', notGating: 'in daily use' };
+    const due = dueFor('v1', [], [T1[0], quiet], repo());
+    expect(due).toEqual([
+      { test: 'alpha', why: expect.stringMatching(/never passed/) },
+      { test: 'beta', why: expect.stringMatching(/never passed/), notGating: 'in daily use' },
+    ]);
+    const plan = planRun(due, [T1[0], quiet]);
+    expect([...plan.parallel, ...plan.serial].sort()).toEqual(['alpha', 'beta']);
+    expect(splitDue(due)).toEqual({ due: [due[0]], manual: [], unheld: [due[1]] });
+    expect(splitDue(due.slice(1)).due).toEqual([]);
+    expect(splitDue([{ ...due[0], manual: 'elsewhere' }])).toEqual({ due: [], manual: [{ ...due[0], manual: 'elsewhere' }], unheld: [] });
+    expect(tests.filter((t) => (t as { notGating?: string }).notGating).map((t) => t.name)).toEqual(['telegram']);
   });
 });
 

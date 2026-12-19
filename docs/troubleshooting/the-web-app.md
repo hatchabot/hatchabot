@@ -48,6 +48,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.164.2`
 - **Code:** `web/app/connections.js` — `loadLogs`, `loadSetupLog`
 
+### Setup log opens with the previous agent’s events under the new heading
+
+- **Check:** let one agent’s Setup log finish loading. Close it and open another agent’s log. The heading changes immediately, but the previous rows stay visible until the second read finishes.
+- **Cause:** the dialog reused its event list when the selected agent changed.
+- **Fix:** wait for the selected log to load. With the fix, switching agents shows **Loading…** until the selected agent’s events or read error arrive.
+- **Fixed in:** — pending release (HB-1885).
+- **Code:** `web/app/connections.js` — `openSetupLog`, `loadSetupLog`.
+
 ### Asking for image help closes a security or recovery dialog
 - **Check:** trigger image help while entering a second factor, setting one up, displaying recovery codes or completing sign-in. The active dialog closes and its unfinished flow is lost.
 - **Cause:** the helper closed every open dialog before navigating to the management agent.

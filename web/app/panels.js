@@ -188,26 +188,35 @@ async function fleetResClear(agentId) {
     const r = await api(agentId ? `/v1/agents/${agentId}/resources/clear` : '/v1/resources/clear', { method: 'POST', body: {} });
     toast(agentId ? 'Peak and cap hits cleared — they count from now.' : `Peaks cleared on ${r.cleared} agent${r.cleared === 1 ? '' : 's'} — they count from now.`);
   } catch (e) { toast(e.message, 8000); return; }
-  // Redraw now rather than on the next 5 s tick. (It used to call a function
-  // that does not exist, so a successful clear always ended in an error toast.)
-  try { fleetResLast = await api('/v1/resources'); fleetResDraw(fleetResLast); } catch { /* the next tick redraws */ }
+  await readFleetResources(false);
+}
+async function readFleetResources(showError = true) {
+  clearTimeout(fleetResTimer);
+  const dialog = $('fleetResDlg');
+  if (!dialog.open) return;
+  const turn = latest('fleetResources'), lifetime = new AbortController();
+  const deadline = setTimeout(() => {
+    lifetime.abort();
+    if (turn.ok() && dialog.open) void readFleetResources(showError);
+  }, 30_000);
+  try {
+    const reading = await api('/v1/resources', { signal: lifetime.signal });
+    if (!turn.ok() || !dialog.open) return;
+    fleetResLast = reading;
+    fleetResDraw(reading);
+  } catch (e) {
+    if (!turn.ok() || !dialog.open) return;
+    if (showError) $('fleetResBody').innerHTML = html`<div class="sub">${e.message}</div>`;
+  } finally { clearTimeout(deadline); }
+  // A slow machine gets to finish before the next poll. Reopening or clearing
+  // peaks starts a new read immediately and takes over the polling timer.
+  fleetResTimer = setTimeout(readFleetResources, 5000);
 }
 async function openFleetResources() {
   $('fleetResDlg').showModal();
   const el = $('fleetResBody');
   if (!el.innerHTML) el.innerHTML = '<div class="sub">Measuring… (a second per machine)</div>';
-  const draw = async () => {
-    try { fleetResLast = await api('/v1/resources'); fleetResDraw(fleetResLast); }
-    catch (e) { el.innerHTML = html`<div class="sub">${e.message}</div>`; }
-  };
-  await draw();
-  clearInterval(fleetResTimer);
-  // Only while this view is the one showing: another Fleet tab, or a closed
-  // panel, must not keep `docker stats` running on every machine.
-  fleetResTimer = setInterval(() => {
-    const showing = $('fleetResDlg').open;
-    if (showing) draw(); else { clearInterval(fleetResTimer); fleetResTimer = null; }
-  }, 5000);
+  await readFleetResources();
 }
 
 function healthRow(label, ok, detail) {

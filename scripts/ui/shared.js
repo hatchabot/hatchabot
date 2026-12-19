@@ -114,6 +114,13 @@
   };
   // Register an exact method and path for this scenario, including repeat presses.
   const scenarioReply = (key, body, status = 200) => { window.__routes[key] = { body, status }; };
+  function namedInviteKnocks(agentId, agentName) {
+    const agent = { agentId, agentName, kind: 'telegram' };
+    scenarioReply('GET /v1/pending', [
+      { ...agent, code: 'K1', channelUserId: '77', telegramId: '77', firstName: 'Rosa', invitee: { userId: 'u-rosa', name: 'Aunt Rosa' } },
+      { ...agent, code: 'K2', channelUserId: '78', telegramId: '78', firstName: 'Ben' },
+    ]);
+  }
   function slackManifestReply(name) {
     scenarioReply('GET /v1/channels/slack/manifest?name=' + encodeURIComponent(name), {
       display_information: { name, description: name + ', a Hatchabot agent' },

@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { DROP_CHAT_ACCOUNTS_SCRIPT, setDmPolicy } from '../src/orchestrator/members/members.js';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync, statSync, lstatSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
@@ -14,6 +14,7 @@ import {
   restoreSafetyDir,
   RestoreError,
 } from '../src/orchestrator/backups/backupFiles.js';
+import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import { removeQueuedNow, syncConnections } from '../src/orchestrator/google/googleConnections.js';
@@ -153,6 +154,47 @@ describe('restoreAgentFromBackup', () => {
     provider.stateStore.set(runtimeRef, Buffer.from('current-memory'));
     return { store, provider, runtimeRef };
   }
+
+  it('masks a refused stop in the restore journal and reply while the runtime is still running', async () => {
+    const { store, provider, runtimeRef } = await runningAgent();
+    mkdirSync(join(rbase, '2026-08-20'), { recursive: true });
+    writeFileSync(join(rbase, '2026-08-20', agentArchiveName(runtimeRef)), 'backed-up-memory');
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    const docker = join(rbase, 'docker-stop');
+    const stderr = identity + ' volume busy'.padEnd(2000 - identity.length + 'guest-'.length, '.');
+    writeFileSync(docker, `#!/bin/sh\nif [ "$1" = stop ]; then printf '%s' '${stderr}' >&2; exit 1; fi\n`, { mode: 0o755 });
+    const local = new LocalDockerProvider({ docker, volumeEvent: () => {} });
+    provider.stop = () => local.stop('docker://garden');
+    const log = vi.fn();
+    const work = restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, log }, 'a1', '2026-08-20');
+    await expect(work).rejects.toThrow(/still running: docker stop failed: <redacted> volume busy/);
+    expect(log).toHaveBeenCalledWith('restore.not_stopped', { agentId: 'a1', phase: 'running',
+      error: expect.stringContaining('docker stop failed: <redacted> volume busy') });
+  });
+
+  it.each([['ps', 160, 'restore.volume_busy'], ['volume', 300, 'restore.safety_capture_failed']] as const)(
+    'masks the failed Docker %s check in the restore journal and reply', async (command, limit, event) => {
+      const { store, provider, runtimeRef } = await runningAgent();
+      mkdirSync(join(rbase, '2026-08-20'), { recursive: true });
+      writeFileSync(join(rbase, '2026-08-20', agentArchiveName(runtimeRef)), 'backed-up-memory');
+      const digits = 'd'.repeat(24);
+      const reason = 'volume offline '.padEnd(limit - 30, '.');
+      const stderr = reason + ['guest-' + digits, 'hatchabot.invalid'].join('@');
+      const docker = join(rbase, 'docker-check');
+      writeFileSync(docker, `#!/bin/sh\nif [ "$1" = ${command} ]; then printf '%s' '${stderr}' >&2; exit 1; fi\n`, { mode: 0o755 });
+      const local = new LocalDockerProvider({ docker, volumeEvent: () => {}, reapRetryMs: 1 });
+      provider.oneShots = local;
+      provider.exportStateToFile = (_ref, file) => local.exportStateToFile('docker://garden', file);
+      const log = vi.fn();
+      const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, log },
+        'a1', '2026-08-20').catch(e => e);
+      expect(err).toBeInstanceOf(RestoreError);
+      expect(err.userMessage).toContain(command === 'ps' ? reason + '<redacted>' : 'current state could not be copied');
+      expect(err.userMessage).not.toContain(digits);
+      expect(log).toHaveBeenCalledWith(event, expect.objectContaining({
+        [command === 'ps' ? 'detail' : 'error']: expect.stringContaining(reason + '<redacted>'),
+      }));
+    });
 
   it('overwrites the whole volume from the set and restarts a running agent', async () => {
     const { store, provider, runtimeRef } = await runningAgent();
@@ -415,13 +457,18 @@ describe('restoreAgentFromBackup', () => {
     }
   });
 
+  function failRestoreSetting(provider: MockProvider, operation: 'keepTelegramAccount' | 'disableRestoredChannels' | 'scrubAllowlist', stderr: string) {
+    provider.shellAnswers.set(operation, { code: 1, stdout: '', stderr });
+  }
+
   it('puts the agent back as it was when even that cannot be done', async () => {
     const { store, provider, runtimeRef } = await runningAgent();
     mkdirSync(join(rbase, '2026-08-23'), { recursive: true });
     writeFileSync(join(rbase, '2026-08-23', agentArchiveName(runtimeRef)), 'that-night');
-    provider.execResponses.set('sh-volume', { code: 1, stdout: '', stderr: 'disk full' });
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    failRestoreSetting(provider, 'keepTelegramAccount', identity + ' permission denied');
     await expect(restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, reapply: async () => { throw new Error('no build'); } }, 'a1', '2026-08-23'))
-      .rejects.toBeInstanceOf(RestoreError);
+      .rejects.toMatchObject({ userMessage: expect.stringMatching(/<redacted> permission denied.*left as it was/) });
     expect(provider.stateStore.get(runtimeRef)!.toString()).toBe('current-memory');
     expect(store.getAgent('a1')!.state).toBe('RUNNING');
   });
@@ -485,18 +532,28 @@ describe('restoreAgentFromBackup', () => {
     expect(existsSync(kept!)).toBe(true); // never deleted for them
   });
 
-  it('settings re-apply AND rollback fail: stays stopped and failed, keeps the copy (issue #12)', async () => {
+  it.each([
+    ['keepTelegramAccount', 'dropping the old bot failed'],
+    ['disableRestoredChannels', 'turning off Slack and Discord failed'],
+    ['scrubAllowlist', 'removing people again failed'],
+  ] as const)('settings re-apply (%s) AND rollback fail: stays stopped and failed, keeps the copy (issue #12)', async (operation, reason) => {
     const { store, provider, runtimeRef } = await runningAgent();
     mkdirSync(join(rbase, '2026-08-27'), { recursive: true });
     writeFileSync(join(rbase, '2026-08-27', agentArchiveName(runtimeRef)), 'that-night');
     tornImports(provider, runtimeRef, 2); // the restore lands; the rollback tears
-    provider.execResponses.set('sh-volume', { code: 1, stdout: '', stderr: 'disk full' });
+    const identity = ['owner-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    if (operation === 'scrubAllowlist') {
+      store.insertChannel({ id: 'c1', agentId: 'a1', kind: 'telegram', accountId: 'KitchenBot', secretRef: 'chan/a1', deepLink: 'x', createdAt: 'now' });
+      store.insertMembership({ id: 'm2', agentId: 'a1', userId: 'user-garden', role: 'user', channelUserId: '4242', status: 'active' });
+      store.revokeMembership('a1', 'user-garden');
+    }
+    failRestoreSetting(provider, operation, identity + ' permission denied'.padEnd(180, '.'));
     // A re-apply that started the container before failing.
     const reapply = async (ref: string) => { await provider.start(ref); throw new Error('no build'); };
     const err = await restoreAgentFromBackup({ afterStart: () => {}, store, operations: quietOperations(store), provider, reapply }, 'a1', '2026-08-27').catch((e) => e);
     expect(err).toBeInstanceOf(RestoreError);
     expect(err.userMessage).not.toMatch(/left as it was/);
-    expect(err.userMessage).toContain('dropping the old bot failed');
+    expect(err.userMessage).toContain(reason + ': <redacted> permission denied');
     expect(err.userMessage).toContain('simulated disk failure #2');
     const kept = /kept at (\S+\.tgz)/.exec(err.userMessage)?.[1];
     expect(readFileSync(kept!, 'utf8')).toBe('current-memory');

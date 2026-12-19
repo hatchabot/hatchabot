@@ -3,6 +3,9 @@ import { FUNNEL_PORTS, switchErrorCode } from './publicIntent.js';
 import { z } from 'zod';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { isIP } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
+import { networkInterfaces } from 'node:os';
 import { multilineSetting, replaceEnvFile, withEnvFileLock } from '../config/envFile.js';
 
 /**
@@ -343,59 +346,87 @@ export async function funnelPreflight(): Promise<FunnelPreflight> {
 }
 
 export interface FunnelEntry { hostPort: string; port: number; targets: string[] }
-export interface FunnelStatus { readable: boolean; entries: FunnelEntry[] }
+export interface FunnelStatus { readable: boolean; entries: FunnelEntry[]; privateAdvice?: string }
 
 // Tailscale can omit empty maps. Validate the fields we inspect before treating a configuration as empty.
-const webHandler = z.object({ Proxy: z.string().optional(), Path: z.string().optional(), Text: z.string().optional() });
+const webHandler = z.object({ Proxy: z.string().optional(), Path: z.string().optional(), Text: z.string().optional() }).passthrough();
+interface PublishedFunnelEntry extends FunnelEntry {
+  handlers: Record<string, z.infer<typeof webHandler>>;
+  tcpForward?: string;
+  foreground: boolean;
+  hasTcpListener: boolean;
+  webMode: 'http' | 'https' | 'unknown';
+  lastOnSharedListener: boolean;
+}
 const funnelConfig = z.object({
   AllowFunnel: z.record(z.string(), z.boolean()).nullish(),
   Web: z.record(z.string(), z.object({ Handlers: z.record(z.string(), webHandler).nullish() })).nullish(),
-  TCP: z.record(z.string(), z.object({ TCPForward: z.string().optional() })).nullish(),
+  TCP: z.record(z.string(), z.object({ TCPForward: z.string().optional(), HTTP: z.boolean().optional(), HTTPS: z.boolean().optional() })).nullish(),
 });
 const funnelWithSessions = funnelConfig.extend({ Foreground: z.record(z.string(), funnelConfig.nullable()).nullish() });
 
 /** `tailscale funnel status --json`: every host:port the internet can reach, including foreground sessions. */
-export function parseFunnelStatus(raw: string | undefined): FunnelStatus {
+export function parseFunnelStatus(raw: string | undefined): { readable: boolean; entries: PublishedFunnelEntry[] } {
   let cfg: z.infer<typeof funnelWithSessions>;
   // Empty output is no answer. `null` is how the CLI prints "nothing is configured".
   try { cfg = funnelWithSessions.parse(JSON.parse(raw ?? '') ?? {}); }
   catch { return { readable: false, entries: [] }; }
-  const entries: FunnelEntry[] = [];
-  const read = (c: z.infer<typeof funnelConfig>): void => {
+  const entries: PublishedFunnelEntry[] = [];
+  const read = (c: z.infer<typeof funnelConfig>, foreground: boolean): void => {
     for (const [hostPort, allowed] of Object.entries(c.AllowFunnel ?? {})) {
       if (!allowed) continue;
       const port = Number(hostPort.split(':').pop());
-      const targets = Object.values(c.Web?.[hostPort]?.Handlers ?? {}).map((h) => h.Proxy ?? (h.Path ? `path:${h.Path}` : 'text')).filter(Boolean);
-      const fwd = c.TCP?.[String(port)]?.TCPForward;
+      const handlers = c.Web?.[hostPort]?.Handlers ?? {};
+      const targets = Object.values(handlers).map((h) => h.Proxy || (h.Path ? `path:${h.Path}` : h.Text !== undefined ? 'text' : 'unknown')).filter(Boolean);
+      const tcp = c.TCP?.[String(port)];
+      const webMode = !tcp || (tcp.HTTPS && !tcp.HTTP) ? 'https' : tcp.HTTP && !tcp.HTTPS ? 'http' : 'unknown';
+      const fwd = tcp?.TCPForward;
       if (fwd) targets.push(`tcp://${fwd}`);
-      entries.push({ hostPort, port, targets });
+      // Removing this name's last handler can remove the port-wide TCP listener.
+      const lastOnSharedListener = Object.keys(handlers).length <= 1 && Object.keys(c.Web ?? {}).some(hp => hp !== hostPort && hp.endsWith(':' + port));
+      entries.push({ hostPort, port, targets, handlers, tcpForward: fwd, foreground, webMode, hasTcpListener: !!tcp, lastOnSharedListener });
     }
   };
-  read(cfg);
-  for (const fg of Object.values(cfg.Foreground ?? {})) if (fg && typeof fg === 'object') read(fg);
+  read(cfg, false);
+  for (const fg of Object.values(cfg.Foreground ?? {})) if (fg) read(fg, true);
   return { readable: true, entries };
 }
 
 /** Does a Funnel target land on this local port? */
-export function targetsPort(entry: FunnelEntry, localPort: number): boolean {
+function targetMatchesPort(target: string, localPort: number): boolean {
   // Whatever name this machine is called by (loopback, a LAN or tailnet address, its hostname): the port is what matters.
-  return entry.targets.some(target => {
-    if (/^\d+$/.test(target)) return Number(target) === localPort;
-    try {
-      const url = new URL(target.includes('://') ? target : 'tcp://' + target);
-      const port = url.port || (['https:', 'https+insecure:'].includes(url.protocol) ? '443' : url.protocol === 'http:' ? '80' : undefined);
-      return Number(port) === localPort;
-    } catch { return false; }
-  });
+  if (/^\d+$/.test(target)) return Number(target) === localPort;
+  try {
+    const url = new URL(target.includes('://') ? target : 'tcp://' + target);
+    const port = url.port || (['https:', 'https+insecure:'].includes(url.protocol) ? '443' : url.protocol === 'http:' ? '80' : undefined);
+    return Number(port) === localPort;
+  } catch { return false; }
 }
 
-export async function funnelStatus(): Promise<FunnelStatus> {
+export function targetsPort(entry: FunnelEntry, localPort: number): boolean {
+  return entry.targets.some(target => targetMatchesPort(target, localPort));
+}
+
+export async function funnelStatus(privateBindings?: ListenerBinding[]): Promise<FunnelStatus> {
   const bin = await firstBin();
   if (!bin) return { readable: false, entries: [] };
-  return parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
+  const status = parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
+  if (!privateBindings) return status;
+  const candidates = status.entries.filter(e => mayReachPrivateListener(e, privateBindings));
+  if (!candidates.length) return status;
+  const node = await funnelNode(bin).catch(() => undefined);
+  for (const e of candidates) {
+    const inspect = 'Inspect tailscale funnel status. ';
+    if (!e.targets.some(t => listenerOwns(t, privateBindings))) {
+      return { ...status, privateAdvice: inspect + 'The upstream address could not be matched to the private listener. Verify its binding first.' };
+    }
+    if (e.foreground) return { ...status, privateAdvice: inspect + 'Stop the foreground session that owns this mount.' };
+    if (!addressable(e, node)) return { ...status, privateAdvice: inspect + 'The CLI cannot select this node name. Resolve the name with the Tailscale administrator.' };
+  }
+  return status;
 }
 
-export interface FunnelResult { ok: boolean; error?: string; link?: string; url?: string; command?: string }
+export interface FunnelResult { ok: boolean; error?: string; link?: string; url?: string; command?: string; mountLeft?: true; siblingLost?: true; privateLeft?: boolean }
 
 /**
  * Point Funnel at the PUBLIC listener: `tailscale funnel --bg --https=<funnelPort>
@@ -420,7 +451,7 @@ export async function funnelOn(localPort: number, funnelPort: number, privatePor
   const stray = before.entries.find(onPrivate);
   if (stray) {
     const to = targetsPort(stray, privatePort) ? privatePort : proxyPort;
-    return { ok: false, command, error: `Funnel already publishes ${stray.hostPort} to the private port ${to}. Turn that off first (tailscale funnel --https=${stray.port} off): internet traffic there is treated as this machine.` };
+    return { ok: false, command, error: `Funnel already publishes ${stray.hostPort} to the private port ${to}. Remove the forward to that private port before turning on public access.` };
   }
   beforeChange?.();
   const run1 = await runFull(bin, ['funnel', '--bg', `--https=${funnelPort}`, `http://127.0.0.1:${localPort}`]);
@@ -438,34 +469,166 @@ export async function funnelOn(localPort: number, funnelPort: number, privatePor
   return { ok: true, command, url: `https://${host}${funnelPort === 443 ? '' : `:${funnelPort}`}` };
 }
 
+/** An unconfirmed bind (for example an automatically chosen bridge) is never grounds for removal. */
+export interface ListenerBinding { port: number; address?: string; unconfirmed?: boolean }
+export interface FunnelOffOptions { onlyTargeting?: boolean; privatePorts?: number[]; bindings?: ListenerBinding[] }
+
+function upstreamHost(target: string): string | undefined {
+  if (/^\d+$/.test(target)) return '127.0.0.1';
+  try {
+    const url = new URL(target.includes('://') ? target : 'tcp://' + target);
+    if (!['http:', 'https:', 'https+insecure:', 'tcp:'].includes(url.protocol)) return;
+    return url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch { return; }
+}
+
+function listenerOwns(target: string, bindings: ListenerBinding[]): boolean {
+  const host = upstreamHost(target);
+  if (!host) return false;
+  return bindings.some(({ port, address: bind, unconfirmed }) => {
+    if (unconfirmed || !bind || !targetMatchesPort(target, port)) return false;
+    if (isIP(host) && host === bind) return true;
+    if (bind !== '0.0.0.0' && bind !== '::') return false;
+    if (isIP(host) !== (bind === '0.0.0.0' ? 4 : 6)) return false;
+    if (host.startsWith('127.') || host === '::1') return true;
+    return Object.values(networkInterfaces()).some(list => list?.some(nic => nic.address === host));
+  });
+}
+
+// A definite match authorizes removal. A possible match only keeps verification pending.
+function mayReachBinding(target: string, { port, address }: ListenerBinding): boolean {
+  if (target === 'text' || target.startsWith('path:')) return false;
+  if (target === 'unknown') return true;
+  if (port !== 0 && !targetMatchesPort(target, port)) return false;
+  const host = upstreamHost(target);
+  if (!host || !isIP(host) || !address || !isIP(address)) return true;
+  // IPv6 wildcard sockets may also accept IPv4. Mapped addresses need the same caution.
+  if (address === '::' || host === '::' || host === '0.0.0.0' || address.includes('%')) return true;
+  if (address.toLowerCase().startsWith('::ffff:') || host.startsWith('::ffff:')) return true;
+  if (isIP(address) === 6 && isIP(host) === 6) return new URL('http://[' + address + ']').hostname === '[' + host + ']';
+  if (address === '0.0.0.0') return isIP(host) === 4;
+  return host === address;
+}
+
+export function mayReachPrivateListener(e: FunnelEntry, bindings: ListenerBinding[]): boolean {
+  return bindings.length > 0 && (!e.targets.length || e.targets.some(t => bindings.some(b => mayReachBinding(t, b))));
+}
+
+async function funnelNode(bin: string) {
+  const status = JSON.parse(await run(bin, ['status', '--json']) ?? 'null');
+  const dns = z.string().parse(status?.Self?.DNSName).replace(/\.$/, '');
+  return { dns };
+}
+
+function addressable(e: PublishedFunnelEntry, node?: { dns: string }): boolean {
+  return !!node?.dns && !e.foreground && e.hostPort === `${node.dns}:${e.port}`
+    && Number.isInteger(e.port) && e.port > 0 && e.port <= 65535;
+}
+
 /**
  * Take the public address down, and confirm from Tailscale's own configuration that nothing reaches the public listener any more.
- * `onlyTargeting`: for a target never handed to Funnel (HB-1707), turn off and verify only the ports whose
- * entry lands on the public listener, never another service's entry at `funnelPort` that points elsewhere.
+ * The CLI addresses a background handler by this node's DNS name, port and exact mount.
+ * Even the root needs --set-path=/ because omitting it selects every mount.
+ * At an unverified switch's HTTPS port, also take back forwards to private Hatchabot
+ * listeners and keep the switch pending if the published entry has no identifiable handler.
  */
-export async function funnelOff(localPort: number, funnelPort: number, { onlyTargeting = false }: { onlyTargeting?: boolean } = {}): Promise<FunnelResult> {
+export async function funnelOff(localPort: number, funnelPort: number, { onlyTargeting = false, privatePorts = [], bindings }: FunnelOffOptions = {}): Promise<FunnelResult> {
   const retry = 'hatchabot reach off';
-  const command = `tailscale funnel --https=${funnelPort} off`;
+  const command = `tailscale funnel --https=${funnelPort} --set-path=/ off`;
   if (changesRefusedInTests()) return { ok: false, error: 'Tests never change this machine\'s Tailscale (set HATCHABOT_TAILSCALE_BIN to a shim).', command: retry };
   const bin = await firstBin();
   if (!bin) return { ok: false, error: 'The tailscale command is not on this machine.', command: retry };
-  const before = parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
-  // Every published port that lands on the public listener, whichever port it was made on.
-  const ports = new Set<number>([...(onlyTargeting ? [] : [funnelPort]), ...before.entries.filter((e) => targetsPort(e, localPort)).map((e) => e.port)]);
-  let lastErr = '';
-  for (const p of ports) {
-    if (before.readable && !before.entries.some((e) => e.port === p)) continue; // nothing there to turn off
-    const r = await runFull(bin, ['funnel', `--https=${p}`, 'off']);
-    if (!r.ok) lastErr = r.out.split('\n').slice(0, 4).join(' ').slice(0, 400);
+  const readStatus = async () => parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
+  const before = await readStatus();
+  if (!before.readable) return { ok: false, command: retry, error: 'Cannot read Funnel configuration.' };
+  const matches = (e: FunnelEntry, target: string) => targetMatchesPort(target, localPort)
+    || (!onlyTargeting && e.port === funnelPort && privatePorts.some(p => p > 0 && targetMatchesPort(target, p)));
+  const publicListener = { port: localPort, address: '127.0.0.1' };
+  const listeners = bindings ?? [publicListener, ...privatePorts.map(port => ({ port }))];
+  const privateListeners = listeners.filter(b => privatePorts.includes(b.port));
+  const local = (target: string) => listenerOwns(target, listeners);
+  const forwardsHere = (e: FunnelEntry) => e.targets.some(target =>
+    matches(e, target) && listeners.some(b => mayReachBinding(target, b)));
+  const matching = before.entries.filter(forwardsHere);
+  const identity = async () => {
+    const self = await funnelNode(bin).catch(() => undefined);
+    return self && { ...self, local };
+  };
+  let node: Awaited<ReturnType<typeof identity>>;
+  // Since Tailscale 1.52, an explicit --set-path (including /) selects exactly one handler.
+  // Unknown clients keep a shared port intact until the owner verifies the operation.
+  const version = matching.length ? /^(\d+)\.(\d+)\.\d+\b/.exec(await run(bin, ['--version']) ?? '') : null;
+  const mountScoped = version?.[1] === '1' && Number(version[2]) >= 52;
+  const owned = (e: FunnelEntry, target: string) => matches(e, target) && node?.local(target);
+  const attempts: Array<{ hostPort: string; mount?: string; target: string; detail: string }> = [];
+  let current = before;
+  for (const original of matching) {
+    const mounts = original.tcpForward ? [undefined] : Object.keys(original.handlers);
+    for (const mount of mounts) {
+      // A previous removal may have waited on the daemon. Select the next mount from its readback.
+      const e = current.entries.find(entry => entry.hostPort === original.hostPort && entry.foreground === original.foreground);
+      if (!e) continue;
+      node = await identity();
+      if (!addressable(e, node) || e.lastOnSharedListener) continue;
+      let args: string[], target: string;
+      if (mount === undefined) {
+        if (!e.tcpForward || Object.keys(e.handlers).length || !owned(e, `tcp://${e.tcpForward}`)) continue;
+        args = ['funnel', `--tcp=${e.port}`, 'off'];
+        target = e.tcpForward;
+      } else {
+        const handler = e.handlers[mount];
+        if (e.tcpForward || !mount.startsWith('/') || !handler?.Proxy || !owned(e, handler.Proxy)) continue;
+        if (e.webMode !== 'https' || (!mountScoped && Object.keys(e.handlers).length > 1)) continue;
+        args = ['funnel', `--https=${e.port}`, `--set-path=${mount}`, 'off'];
+        target = handler.Proxy;
+      }
+      const result = await runFull(bin, args);
+      attempts.push({ hostPort: e.hostPort, mount, target,
+        detail: result.ok ? 'is still published after removal' : 'was refused: ' + (result.out.slice(0, 500) || 'no CLI output') });
+      current = await readStatus();
+      if (!current.readable) break;
+      const remaining = current.entries.find(next => next.hostPort === e.hostPort && !next.foreground);
+      const missing = Object.keys(e.handlers).find(path => {
+        if (path === mount) return false;
+        if (!remaining?.handlers[path] || remaining.webMode !== e.webMode || (e.hasTcpListener && !remaining.hasTcpListener)) return true;
+        // Another intended removal may have been repointed in the meantime. Judge it on its next turn.
+        const previous = e.handlers[path]!;
+        return !(previous.Proxy && owned(e, previous.Proxy)) && !isDeepStrictEqual(previous, remaining.handlers[path]);
+      });
+      if (missing !== undefined) return {
+        ok: false, command: retry, siblingLost: true, privateLeft: current.entries.some(next => mayReachPrivateListener(next, privateListeners)),
+        error: `Mount ${missing} on ${e.hostPort} is no longer published after removing ${mount}.`,
+      };
+    }
   }
-  const after = parseFunnelStatus(await run(bin, ['funnel', 'status', '--json']));
-  const left = after.entries.filter((e) => (!onlyTargeting && e.port === funnelPort) || targetsPort(e, localPort));
-  if (!after.readable) return { ok: false, command: retry, error: lastErr || 'Funnel\'s configuration could not be read back.' };
+  const after = current === before ? await readStatus() : current;
+  if (!after.readable) return { ok: false, command: retry, error: 'Funnel\'s configuration could not be read back.' };
+  const left = after.entries.filter(e => forwardsHere(e) || (!onlyTargeting && e.port === funnelPort && !e.targets.length)
+    || (!onlyTargeting && e.port === funnelPort && e.targets.includes('unknown')));
   if (left.length) {
+    const privateLeft = left.some(e => mayReachPrivateListener(e, privateListeners));
+    node = await identity();
     const known = left.every(e => e.port === funnelPort);
-    return { ok: false, command: known ? command : retry, error: lastErr || 'Funnel removal is incomplete.' };
+    const entry = left[0]!;
+    const proxy = entry.handlers['/']?.Proxy;
+    const root = left.length === 1 && addressable(entry, node) && !entry.lastOnSharedListener && entry.targets.length === 1 && entry.webMode === 'https' && proxy && owned(entry, proxy);
+    const [mount, handler] = Object.entries(entry.handlers).find(([, h]) => h.Proxy && matches(entry, h.Proxy))
+      ?? Object.entries(entry.handlers).find(([, h]) => !h.Proxy && !h.Path && h.Text === undefined) ?? [];
+    const attempted = attempts.find(a => left.some(e => e.hostPort === a.hostPort && !e.foreground
+      && (a.mount === undefined ? e.tcpForward : e.handlers[a.mount]?.Proxy) === a.target));
+    const reason = entry.foreground ? 'belongs to a foreground session'
+      : !addressable(entry, node) ? 'cannot be addressed under the current node name'
+      : entry.lastOnSharedListener ? 'shares its TCP listener with another node name'
+      : (!handler?.Proxy && !entry.tcpForward) ? 'has an unidentified destination'
+      : handler?.Proxy && !owned(entry, handler.Proxy) ? 'has an unconfirmed listener address'
+      : !entry.tcpForward && entry.webMode !== 'https' ? 'uses a web mode the Funnel CLI cannot remove separately'
+      : !mountScoped && Object.keys(entry.handlers).length > 1 ? 'needs a CLI with mount-scoped removal'
+      : 'was refused or is still published after removal';
+    return { ok: false, command: known && root ? command : retry, mountLeft: true, privateLeft,
+      error: attempted ? `Funnel forward ${attempted.hostPort}${attempted.mount ?? ''} ${attempted.detail}.`
+        : `Funnel forward ${entry.hostPort}${mount ?? ''} ${reason}.` };
   }
-  return { ok: true, command };
+  return { ok: true };
 }
 
 // ---- `tailscale serve` moved to the proxy's listener (HB-1239) ---------------
@@ -602,7 +765,7 @@ export async function serveStatus(): Promise<{ readable: boolean; handlers: Serv
  * on from the setup guide or by hand): each handler on this machine's
  * loopback at that port, keeping where it listens and its path, then read
  * back. Never a Funnel entry (internet traffic on a private port is refused
- * as it always was: tailscale funnel reset), nor one a foreground `tailscale
+ * by the safeguards), nor one a foreground `tailscale
  * serve` holds, nor a target elsewhere: those are said, with the command.
  * Run at every start; nothing to do is the usual answer. Never onto a
  * listener that did not open (`listener`, this process's): then nothing is

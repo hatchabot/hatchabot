@@ -9,11 +9,12 @@
  *   node scripts/live.mjs list
  *   node scripts/live.mjs due [<tag>]               what is due for that release (default: what the live install runs)
  *   node scripts/live.mjs run <name> [--note <text>] [-- <the test's own arguments>]
- *   node scripts/live.mjs gate <tag>                exit 1 when anything is due (promote.sh)
+ *   node scripts/live.mjs gate <tag>                exit 1 when anything that gates is due (promote.sh)
  *
  * A test is due for a release when it has never passed, when a file in its
  * area changed between the release it last passed on and that one, or when a
- * run since that pass, up to that release, failed.
+ * run since that pass, up to that release, failed. A test marked `notGating`
+ * is still listed as due and run by run-due, but holds no release back.
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdtempSync, readFileSync } from 'node:fs';
@@ -154,6 +155,9 @@ export const LIVE_TESTS = [
     // A throwaway bot of its own (never a pool bot, never a real agent's):
     // without its token file the run is a SKIP. A message IN needs a person,
     // so that part runs only with -- --inbound and is said as skipped without.
+    // It gates nothing (the owner, 2026-12-17): Telegram is in daily use on
+    // the main machine, which a message in from a phone would only repeat.
+    notGating: 'Telegram is in daily use on the main machine',
     name: 'telegram', cmd: ['node', 'scripts/telegram-scenarios.mjs'], against: 'install', minutes: '4–8', aiTurns: 'none (one with --inbound)',
     needs: 'room for 1 agent; a throwaway @BotFather bot\'s token in ~/.config/hatchabot/telegram-live-test.token (otherwise SKIP); for the message in: -- --inbound and the owner at their phone (otherwise that part is a SKIP)',
     proves: 'an agent given a Telegram bot rebuilds with it, its gateway reports the channel connected, its chats are routed to this agent and to no bot that is gone, and its gateway sends a message to the owner; with --inbound, a message from the owner reaches the agent (a pairing request approved) and is answered',
@@ -241,6 +245,30 @@ export function readRuns(text) {
     if (m) runs.push({ date: m[1], test: m[2], result: m[3], release: m[4], minutes: Number(m[5]), note: m[6] });
   }
   return runs;
+}
+/** Carry the C1 summary into the row, including a successful search if a later check failed. */
+function coreSearchNote(output) {
+  const summary = output.split('\nSummary\n').at(-1);
+  const skipped = /^  Skipped  C1 [^\n]*?  — (.+)$/m.exec(summary);
+  if (skipped) return `C1 skipped: ${skipped[1]}`;
+  if (/^  PASS  C1 /m.test(summary)) return 'C1 verified';
+  if (/^  FAIL  C1 /m.test(summary)) return 'C1 failed';
+  return '';
+}
+
+export function coreSearchWarning(tag, runs, cwd = ROOT) {
+  const core = runs.filter(r => r.test === 'core-features');
+  if (!core.some(r => r.note.startsWith('C1 skipped: '))) return;
+  // Compare releases in this tag's history, keeping ledger order for reruns on the same release.
+  const releases = gitIn(cwd)('tag', '--merged', tag, '--sort=version:refname').stdout.trim().split('\n');
+  const history = releases.flatMap(release => core.filter(r => r.release === release));
+  const pass = history.findLast(r => r.result === 'pass');
+  if (!pass?.note.startsWith('C1 skipped: ')) return;
+  // Historical passes predate C1 skips. Search had to pass for those rows to be written.
+  const verified = history.findLastIndex(r => r.note.startsWith('C1 verified') || (r.result === 'pass' && !r.note.startsWith('C1 skipped: ')));
+  const failed = history.slice(verified + 1).findLast(r => r.note.startsWith('C1 failed'));
+  const last = verified >= 0 ? `Search was last verified on ${history[verified].release}` : 'No verified search is recorded';
+  return `Warning: core-features passed on ${pass.release} with ${pass.note.split(';')[0]}. ${last}.${failed ? ` C1 failed on ${failed.release} and has not been verified since.` : ''}`;
 }
 const gitIn = (cwd) => (...args) => spawnSync('git', args, { cwd, encoding: 'utf8' });
 const git = gitIn(ROOT);
@@ -340,7 +368,18 @@ export function dueFor(tag, runs, tests = LIVE_TESTS, cwd = ROOT, arch = process
     if (changed.length) out.push({ test: t.name, why: `${changed.length} file(s) in its area changed since it passed on ${last.release}: ${changed.slice(0, 4).join(', ')}${changed.length > 4 ? ', …' : ''}`, ...manual });
     else if (failed) out.push(failed);
   }
-  return out;
+  const notGating = new Map(tests.filter((t) => t.notGating).map((t) => [t.name, t.notGating]));
+  return out.map((d) => (notGating.has(d.test) ? { ...d, notGating: notGating.get(d.test) } : d));
+}
+
+/**
+ * What the gate waits on (`due`), what it waits on but this machine cannot
+ * run (`manual`), and what is due but gates nothing (`unheld`: run-due still
+ * runs it, and `due` says how it went).
+ */
+export function splitDue(all) {
+  const held = all.filter((d) => !d.notGating);
+  return { due: held.filter((d) => !d.manual), manual: held.filter((d) => d.manual), unheld: all.filter((d) => d.notGating) };
 }
 
 /**
@@ -468,7 +507,7 @@ async function main() {
     for (const t of LIVE_TESTS) {
       const last = runs.filter((r) => r.test === t.name).at(-1);
       const where = t.arch && t.arch !== process.arch ? ` (runs on an ${t.arch} machine, not this one)` : '';
-      console.log(`${t.name.padEnd(20)} ${t.onHold ? `(on hold: ${t.onHold})` : last ? `last ${last.result} on ${last.release}, ${last.date}` : 'never recorded'}${where}`);
+      console.log(`${t.name.padEnd(20)} ${t.onHold ? `(on hold: ${t.onHold})` : last ? `last ${last.result} on ${last.release}, ${last.date}` : 'never recorded'}${where}${t.notGating ? ` (gates nothing: ${t.notGating})` : ''}`);
       console.log(`${''.padEnd(20)} ${t.proves}. ${t.minutes} min; AI turns: ${t.aiTurns || 'none'}. Needs: ${t.needs}.`);
     }
     return;
@@ -479,9 +518,16 @@ async function main() {
     if (!tagExists(tag)) { console.error(`No tag ${tag} here (git fetch --tags).`); process.exit(2); }
     // The gate goes by the committed record only; `due` says what is not committed yet.
     const committed = committedRuns();
-    const all = dueFor(tag, cmd === 'gate' ? committed : runs);
+    const record = cmd === 'gate' ? committed : runs;
+    const warning = coreSearchWarning(tag, record);
+    if (warning) console.warn(warning);
+    const all = dueFor(tag, record);
     if (cmd === 'due' && runs.length > committed.length) console.log(`(${runs.length - committed.length} run(s) in docs/live-test-runs.md are not committed yet — the gate counts only committed ones.)`);
-    const due = all.filter((d) => !d.manual), manual = all.filter((d) => d.manual);
+    const { due, manual, unheld } = splitDue(all);
+    if (unheld.length) {
+      console.log(`Due for ${tag} but gating nothing — run-due runs it; how it goes holds no release back:`);
+      for (const d of unheld) console.log(`  ${d.test.padEnd(20)} ${d.notGating}; ${d.why}`);
+    }
     if (manual.length) {
       console.log(`Due for ${tag} but not on this machine — run each where it can run, and commit the record:`);
       for (const d of manual) console.log(`  ${d.test.padEnd(20)} ${d.manual}; ${d.why}`);
@@ -526,7 +572,7 @@ async function main() {
     const own = dash >= 0 ? rest.slice(dash + 1) : (t.defaultArgs ?? []);
     const before = dash >= 0 ? rest.slice(1, dash) : rest.slice(1);
     const ni = before.indexOf('--note');
-    const note = ni >= 0 ? String(before[ni + 1] ?? '').replace(/\|/g, '/') : '';
+    const note = ni >= 0 ? String(before[ni + 1] ?? '') : '';
     const release = t.against === 'install' ? (await installVersion()) : { version: checkoutVersion() };
     if (!release.version) { console.error('Could not ask the live install for its version (HATCHABOT_URL / HATCHABOT_TOKEN).'); process.exit(2); }
     const argv = [...t.cmd, ...(t.args ?? []), ...own];
@@ -551,7 +597,13 @@ async function main() {
     // It ran clean, on something else: recorded as a skip and said plainly, and
     // not a ✓ in run-due's list, where the gate cleared on older code (HB-0378).
     const ended = t.endsOnRelease && result === 'skip' && !saysSkip(tail) ? (endedOn(tail) ?? 'an unknown version') : null;
-    const row = `| ${new Date().toISOString().slice(0, 10)} | ${t.name} | ${result} | ${release.version} | ${minutes} | ${[release.openclaw ? `OpenClaw ${release.openclaw}` : '', note, ended ? `ended on ${ended}, not ${release.version}` : ''].filter(Boolean).join('; ')} |\n`;
+    const rowNote = [
+      t.name === 'core-features' ? coreSearchNote(tail) : '',
+      release.openclaw ? `OpenClaw ${release.openclaw}` : '',
+      note,
+      ended ? `ended on ${ended}, not ${release.version}` : '',
+    ].filter(Boolean).join('; ').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
+    const row = `| ${new Date().toISOString().slice(0, 10)} | ${t.name} | ${result} | ${release.version} | ${minutes} | ${rowNote} |\n`;
     appendFileSync(RECORD, row);
     console.log(`\n${result === 'pass' ? '✓' : result === 'skip' ? '–' : '✗'} ${t.name}: ${result} (${minutes} min). Recorded in docs/live-test-runs.md — commit it.`);
     if (ended) console.log(`Not a pass: this run ended on ${ended}, and the release under test is ${release.version}. It installs the public stable and upgrades to the public latest, so it says nothing about ${release.version} until that is published. Publish it and run this again (published but not the latest: pass -- --upgrade-to ${release.version}).`);

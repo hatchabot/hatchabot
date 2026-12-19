@@ -93,7 +93,7 @@ function agentOf(store: Store, id: string, state: AgentState, hostId = 'h1'): vo
   store.rawDb().prepare(`UPDATE agents SET member_persona = '"Be kind to the guests (made up)."', params = '[{"key":"city"}]', param_values = '{"city":"Springfield"}',
     param_files = '{"soul":"Made up."}', pending_schedules = '[{"name":"Morning list"}]', curated_skills = '["gog"]', applied_curated_skills = '["gog"]',
     browser_sites = '[{"site":"example.com","at":"2026-12-01"}]', browser_logins = 'profile-made-up', shared_paths = '["/srv/made-up"]',
-    group_access = '{"mode":"open"}', pending_action = '{"type":"bot_token","instructions":"Made up."}', gateway_handover = 'owed', pending_gateway_token = 'made-up-replacement', gateway_token = 'made-up-gateway', gateway_port = 19999,
+    group_access = '{"mode":"open"}', pending_action = '{"type":"bot_token","instructions":"Made up."}', gateway_handover = 'owed', pending_gateway_token = 'made-up-replacement', pending_gateway_daemon = 'made-up-daemon', gateway_token = 'made-up-gateway', gateway_port = 19999,
     class_id = 'light' WHERE id = ?`).run(id);
 }
 

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -43,7 +43,9 @@ it.each(['bootstrap', 'family switch', 'identity exchange'] as const)('%s ends t
   const cwd = process.cwd();
   process.chdir(dir);
   try {
-    writeFileSync(join(dir, '.env'), 'HATCHABOT_AUTH=password\n');
+    const settings = join(dir, 'service-settings');
+    vi.stubEnv('HATCHABOT_ENV_FILE', settings);
+    writeFileSync(settings, 'HATCHABOT_AUTH=password\n');
     const w = await house(path === 'bootstrap' ? 'accounts' : path === 'family switch' ? 'password' : 'identity');
     const credentials = { username: 'garden', password };
     const login = path === 'family switch' ? await w.f.inject({ method: 'POST', url: '/v1/login', payload: { password } }) : undefined;
@@ -54,6 +56,7 @@ it.each(['bootstrap', 'family switch', 'identity exchange'] as const)('%s ends t
       payload: path === 'identity exchange' ? { idToken: 'fixture identity' } : credentials,
     });
     expect(answer.statusCode).toBe(path === 'bootstrap' ? 201 : 200);
+    if (path === 'family switch') expect(readFileSync(settings, 'utf8')).toContain('HATCHABOT_AUTH=accounts');
     expect((await w.read()).statusCode).toBe(401);
     expect((await w.read(undefined, w.second.token)).statusCode).toBe(401);
     const notice = /3 shared-owner CLI tokens ended.*Settings.*pairing windows.*close.*Confirm.*Telegram or Discord.*reset links/i;
@@ -65,7 +68,7 @@ it.each(['bootstrap', 'family switch', 'identity exchange'] as const)('%s ends t
       expect(answer.json()).toMatchObject({ revokedCliTokens: 3, adoptionNotice: expect.stringMatching(notice) });
     }
     expect(w.store.localHostOwnerId()).toBe(answer.json().ownerId ?? answer.json().id);
-  } finally { process.chdir(cwd); rmSync(dir, { recursive: true, force: true }); }
+  } finally { vi.unstubAllEnvs(); process.chdir(cwd); rmSync(dir, { recursive: true, force: true }); }
 });
 
 it.each(['password', 'accounts'] as const)('an expired or unknown explicit bearer cannot authorize a cookie write in %s mode', async mode => {

@@ -1,3 +1,5 @@
+import { validConsoleHandshake } from './consoleHandshake.js';
+import { redactUrlForLog } from '../requestLog.js';
 import { consoleAssetRepresentation } from './controlUiAsset.js';
 import { etagMatches } from '../machine/pageRoutes.js';
 import { buildConsoleDocument, consoleAssetType, consoleImageFile, consoleImagePolicy, imageAssetFile } from './controlUiDocument.js';
@@ -9,7 +11,7 @@ import { pipeline, type Duplex } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { diagnosticCredentials } from '../../orchestrator/provisioning/diagnosticCredentials.js';
 import { redactSecrets } from '../../domain/redact.js';
-import { redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
+import { identityInUrl, redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import type { Agent } from '../../domain/types.js';
 import { consoleIdentity, type ConsoleRole } from '../../openclaw/consoleIdentity.js';
 import { agentWorkRefusal } from '../../orchestrator/coordination/agentWork.js';
@@ -301,8 +303,12 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
 
   // The web app checks for broad legacy worker scopes before launching the
   // sibling console URL. Old bookmarks reaching the server can redirect.
+  const redirectToConsole = (reply: FastifyReply, agentId: string, target = '') => {
+    if (identityInUrl(agentId)) return reply.code(404).send({ error: 'Not found' });
+    return reply.redirect(`/v1/agents/${encodeURIComponent(agentId)}/console-ui/` + (identityInUrl(target) ? '' : target));
+  };
   app.all<{ Params: { id: string } }>('/v1/agents/:id/ui', async (req, reply) =>
-    reply.header('cache-control', 'no-store').redirect(`/v1/agents/${encodeURIComponent(req.params.id)}/console-ui/`));
+    redirectToConsole(reply.header('cache-control', 'no-store'), req.params.id));
   app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/ui/*', async (req, reply) => {
     const caller = consoleCaller(ownerIdOf(req), req.params.id);
     if (!caller) return reply.code(404).send({ error: 'Not found' });
@@ -317,13 +323,13 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     const oldRoot = agentPath + '/ui/';
     const old = new URL(req.url, 'http://console.invalid');
     const suffix = old.pathname.startsWith(oldRoot) ? old.pathname.slice(oldRoot.length) : '';
-    return reply.redirect(agentPath + '/console-ui/' + suffix + old.search);
+    return redirectToConsole(reply, caller.agent.id, suffix + old.search);
   });
 
   app.all<{ Params: { id: string; '*': string } }>('/v1/agents/:id/console-ui', PROXIED, async (req, reply) => {
     // The UI is a SPA served from a directory; without the trailing slash its
     // relative asset paths would resolve one level too high.
-    return reply.redirect(`/v1/agents/${encodeURIComponent(req.params.id)}/console-ui/`);
+    return redirectToConsole(reply, req.params.id);
   });
 
   /**
@@ -425,7 +431,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
       if (ready.mode !== 'identity') return reply.code(409).send({ code: 'needs-rebuild', error: ready.mode === 'token' ? needsRebuildForGuests(target.agent.name) : ready.reason });
       const judged = guestHttpPath(req.method, path);
       if (judged === undefined) {
-        app.log.info({ agent: target.agent.id, userId: me, http: `${req.method} ${JSON.stringify(path.slice(0, 80))}` }, 'console.guest_refused');
+        app.log.info({ agent: target.agent.id, userId: me, http: `${req.method} ${JSON.stringify((identityInUrl(path) ? '…' : path).slice(0, 80))}` }, 'console.guest_refused');
         return reply.code(403).send({ error: 'That part of the console is for its owner.' });
       }
       // What the gateway gets is exactly what was judged.
@@ -577,7 +583,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     // browser's cookie (requestOrigin.ts).
     const foreign = foreignRequest(rawReq as RequestLike);
     if (foreign) {
-      app.log.warn({ path: url.split('?')[0], why: foreign }, 'console.foreign_upgrade_refused');
+      app.log.warn({ path: redactUrlForLog(url), why: foreign }, 'console.foreign_upgrade_refused');
       return deny();
     }
     const resolve = sessions.principalFromCookieHeader;
@@ -589,7 +595,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     if (isPublic(rawReq)) {
       const refused = sessions.publicAccess ? sessions.publicAccess.refuseSession(rawReq, principal.ownerId) : 'no public gate';
       if (refused) {
-        app.log.warn({ path: url.split('?')[0], why: refused }, 'console.public_upgrade_refused');
+        app.log.warn({ path: redactUrlForLog(url), why: refused }, 'console.public_upgrade_refused');
         return deny();
       }
     }
@@ -641,17 +647,18 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
     }
 
     const qs = url.includes('?') ? url.slice(url.indexOf('?')) : '';
+    const offer = consoleHeaders(rawReq.headers, caller.agent, caller.role, principal.ownerId, identity, rawReq.socket.remoteAddress);
     const up = httpRequest({
       host: addr.host,
       port: addr.port,
       path: `/${m[2] ?? ''}${qs}`,
       method: 'GET',
-      headers: { ...consoleHeaders(rawReq.headers, caller.agent, caller.role, principal.ownerId, identity, rawReq.socket.remoteAddress), host: `127.0.0.1:${addr.port}` },
+      headers: { ...offer, host: `127.0.0.1:${addr.port}` },
     });
     upReq = up;
     up.on('upgrade', (upRes, upSocket, upHead) => {
       if (!current()) { upSocket.destroy(); socket.destroy(); admitted?.closed(); return; }
-      if (upRes.statusCode !== 101 || upRes.headers.upgrade?.toLowerCase() !== 'websocket') {
+      if (upRes.statusCode !== 101 || upRes.headers.upgrade?.toLowerCase() !== 'websocket' || !validConsoleHandshake(offer, upRes.headers)) {
         upSocket.destroy(); socket.destroy(); admitted?.closed(); return;
       }
       session.done(); // from here the established socket's cookie is tracked below
@@ -706,7 +713,7 @@ export function registerConsoleRoutes(app: FastifyInstance, ctx: RouteContext, s
           // timeline gets only what guestConsoleLog lets through (the app's
           // startup calls never, others once a day); the service log gets each.
           onRefused: (method) => {
-            const name = String(method ?? '').slice(0, 60);
+            const name = (method ?? '').slice(0, 60);
             // Bounded too: past this many names, a connection's refusals are only answered.
             if (refusedOnce.has(name) || refusedOnce.size >= 100) return;
             refusedOnce.add(name);

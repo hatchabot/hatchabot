@@ -1,3 +1,4 @@
+import { redactOperationOutcome } from '../domain/consoleIdentityShape.js';
 import type Database from 'better-sqlite3';
 import type { TemplateParam } from '../domain/types.js';
 
@@ -131,10 +132,12 @@ export class InboxStore {
   }
   /** A recipient can still read the resend instruction after the old draft is gone. */
   legacyImportOutcomes(ownerId: string, limit: number): Array<{ at: string; label: string }> {
-    return this.db.prepare(`SELECT finished_at AS at, outcome AS label FROM operations
+    const rows = this.db.prepare(`SELECT finished_at AS at, outcome, outcome_masked FROM operations
       WHERE requested_by = @recipient AND kind = 'import' AND status = 'rolled_back'
         AND json_type(params, '$.shareId') = 'text' AND json_type(params, '$.claim') IS NULL
-      ORDER BY finished_at DESC LIMIT @limit`).all({ recipient: ownerId, limit }) as Array<{ at: string; label: string }>;
+      ORDER BY finished_at DESC LIMIT @limit`).all({ recipient: ownerId, limit }) as
+        Array<{ at: string; outcome: string | null; outcome_masked: number }>;
+    return rows.map(row => ({ at: row.at, label: redactOperationOutcome(row.outcome ?? '', !!row.outcome_masked) }));
   }
 
   /**

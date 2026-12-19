@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { hangingStep, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, hangingStep, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 
 /**
  * scripts/upgrade-helpers.sh: the helpers upgrade.sh and deploy-release.sh
@@ -66,7 +66,7 @@ type Files = Record<string, string | null>;
  */
 function world(tags: Array<[string, Files]>) {
   const root = readerHome('hb-helpers-'); dirs.push(root);
-  const home = join(root, 'home'), bin = join(root, 'bin'), tmp = join(root, 'tmp');
+  const home = join(root, 'home'), bin = fixtureBin(root, dirs), tmp = join(root, 'tmp');
   for (const d of [home, bin, tmp]) mkdirSync(d, { recursive: true });
   const log = join(root, 'calls.log');
   writeFileSync(join(bin, 'systemctl'), `#!/usr/bin/env bash\necho "systemctl $*" >> ${shellWord(log)}\nexit 0\n`, { mode: 0o755 });
@@ -74,7 +74,10 @@ function world(tags: Array<[string, Files]>) {
   writeFileSync(join(bin, 'curl'), '#!/usr/bin/env bash\nv="$(sed -n \'s/.*"version":"\\([^"]*\\)".*/\\1/p\' package.json)"\necho "<script>window.HATCHABOT_VERSION=\\"$v\\"</script>"\n', { mode: 0o755 });
   writeFileSync(join(bin, 'fake-restart'), `#!/usr/bin/env bash\necho restart >> ${shellWord(log)}\nexit "\${FAKE_RESTART_RC:-0}"\n`, { mode: 0o755 });
   symlinkSync(process.execPath, join(bin, 'node'));
-  const env = scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: tmp });
+  const path = fixtureToolPath(bin, ['awk', 'basename', 'bash', 'cat', 'chmod', 'cksum', 'cp', 'cut', 'date', 'df',
+    'dirname', 'env', 'find', 'git', 'grep', 'head', 'ls', 'mkdir', 'mkfifo', 'mktemp', 'mv', 'ps', 'readlink',
+    'rm', 'rmdir', 'sed', 'sh', 'sleep', 'sort', 'tail', 'tee', 'touch', 'tr', 'uname', 'wc']);
+  const env = scriptEnv(home, path, { TMPDIR: tmp });
   const git = (cwd: string, ...args: string[]) => execFileSync(REAL_GIT, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env }).trim();
   const src = join(root, 'src'); mkdirSync(join(src, 'scripts'), { recursive: true });
   git(src, 'init', '-q', '-b', 'main');
@@ -151,6 +154,42 @@ describe('scripts/upgrade-helpers.sh, the helpers upgrade.sh and deploy-release.
     // No name in both: the one read second would win in silence.
     expect(named.filter((n) => svc.includes(n))).toEqual([]);
     expect([...defined].sort()).toEqual([...named, ...svc].sort());
+  });
+});
+
+describe.each(['upgrade', 'deploy'])('%s dependency rollback (HB-1887)', (driver) => {
+  it.each([['rm', true], ['mv', true], ['rm', false]] as const)('keeps the record when %s fails (started with dependencies: %s)', (tool, hadDeps) => {
+    const w = world([['v1.0.0', { ...NEW_UPGRADE, ...NEW_DEPLOY }], ['v1.1.0', {}]]);
+    if (!hadDeps) rmSync(join(w.prod, 'node_modules'), { recursive: true });
+    writeFileSync(join(w.bin, 'broken-install'), '#!/bin/sh\nmkdir node_modules && echo partial > node_modules/partial\nexit 1\n', { mode: 0o755 });
+    const operands = tool === 'rm' ? '-rf node_modules' : 'node_modules.prev node_modules';
+    writeFileSync(join(w.bin, tool), `#!/bin/sh\n[ "$*" != "${operands}" ] || exit 1\nexec ${systemTool(tool)} "$@"\n`, { mode: 0o755 });
+    const extra = { HATCHABOT_INSTALL_CMD: 'broken-install', HATCHABOT_FOLLOW_KNOWS_7: '1' };
+    const run = () => driver === 'upgrade' ? w.upgrade(extra) : spawnSync(BASH, [join(w.prod, 'scripts/deploy-release.sh'), 'v1.1.0'], {
+      cwd: w.home, encoding: 'utf8', env: { ...w.env, HATCHABOT_PROD_DIR: w.prod, ...extra },
+    });
+    const r = run();
+    const out = r.stdout + r.stderr;
+    expect(r.status, out).toBe(3);
+    expect(out).toContain(tool === 'rm' ? 'Could not remove node_modules' : 'Could not move node_modules.prev');
+    const files = readdirSync(w.state);
+    const rec = files.find(f => f.endsWith('.from'));
+    expect(rec, out).toBeDefined();
+    expect(out).toContain(join(w.state, rec!));
+    expect(readFileSync(join(w.state, rec!), 'utf8')).toContain('from v1.0.0');
+    expect(files.filter(f => f.endsWith('.lock.d'))).toEqual([]);
+    if (!hadDeps) {
+      expect(readFileSync(join(w.prod, 'node_modules/partial'), 'utf8')).toBe('partial\n');
+      expect(existsSync(join(w.prod, 'node_modules.prev'))).toBe(false);
+      return;
+    }
+    expect(readFileSync(join(w.prod, 'node_modules.prev/marker'), 'utf8')).toBe('deps');
+    const retry = run();
+    expect(retry.status, retry.stdout + retry.stderr).toBe(7);
+    expect(retry.stdout).toContain(join(w.state, rec!));
+    expect(readFileSync(join(w.state, rec!), 'utf8')).toContain('from v1.0.0');
+    expect(readFileSync(join(w.prod, 'node_modules.prev/marker'), 'utf8')).toBe('deps');
+    expect(readdirSync(w.state).filter(f => f.endsWith('.lock.d'))).toEqual([]);
   });
 });
 

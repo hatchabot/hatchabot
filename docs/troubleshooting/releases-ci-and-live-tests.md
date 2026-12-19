@@ -81,9 +81,17 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### The `core-features` live test or the candidate gate says "it searched with gemini, not brave", or names a plugin that "is not installed on the agent" or "is no longer part of this OpenClaw"
 - **Check:** the line names the plugin. For a search: the agent's **Test web search** (Advanced tab) says who answered. For a plugin: `openclaw plugins list --json` in the agent lists what it has, and the image's `org.hatchabot.plugins` and `org.hatchabot.channels` labels say what it carries.
 - **Cause:** something the agent's working depends on is not on it, though its settings ask for it. "Searched with another provider" and "brave … is not installed on the agent" are an agent built with a Brave key and no Brave plugin (on a Hatchabot before `v2.197.0`, every agent created on OpenClaw 2026.9). "No longer part of this OpenClaw" is a plugin a new OpenClaw moved out of its bundle: Hatchabot configures it and installs nothing, so the feature would stop without an error.
-- **Fix:** for Brave, upgrade to `v2.197.0` or later and Rebuild the agent. For a plugin a new OpenClaw dropped, do not move agents to that image: the runtime image has to bake the plugin and the config writer install it, as it does for DuckDuckGo, Brave, Slack and Discord. DuckDuckGo not answering is only a warning in the gate and fails C1 in the live test: it turns machines away at times, so run it again.
+- **Fix:** for Brave, upgrade to `v2.197.0` or later and Rebuild the agent. For a plugin a new OpenClaw dropped, do not move agents to that image: the runtime image has to bake the plugin and the config writer install it, as it does for DuckDuckGo, Brave, Slack and Discord. The candidate gate warns when DuckDuckGo refuses its query. The live run skips C1 for a confirmed quota, rate limit or automated-traffic refusal from the expected provider.
 - **Fixed in:** `v2.197.0` (the Brave install); the checks came after it
 - **Code:** `scripts/core-scenarios.mjs`; `scripts/core-live-helpers.mjs` — `judgeSearch`, `judgePlugins`; `scripts/gateway-tool.cjs`; `scripts/candidate-gate.sh`; `src/openclaw/configWriter.ts` — `RELIED_PLUGINS`, `buildConfigCommands`
+
+### The core-features live test reports a refused search or fails fetching the example page
+
+- **Check:** Read the C1 diagnostic for the provider and its reply. A challenge, quota error or rate limit from the expected provider means the search went unanswered. A bare `provider_error`, an unattributed error and rejected credentials fail the check. For a C2 failure on an older release, check whether the agent's resolver can resolve `example.com`.
+- **Cause:** A search provider can decline a working gateway's request. Some home resolvers also return NXDOMAIN for the reserved example names used by the old C2 check.
+- **Fix:** The live-run row records why C1 skipped. C2–C5 still gate the release. Both `due` and `gate` warn when the newest core-features pass skipped search and name its last verified release, if recorded. Run `core-features` again when the provider answers to verify search results. C2 now reads RFC 2606 from the RFC Editor and checks the title. If C2 fails, check the reported URL from the agent's network.
+- **Fixed in:** — (HB-1864, unreleased).
+- **Code:** `scripts/core-scenarios.mjs`; `scripts/core-live-helpers.mjs` — `coreSearchChecks`, `corePageChecks`; `scripts/live-lib.mjs` — `scenario`, `summary`; `scripts/live.mjs` — `coreSearchWarning`
 
 ### CI times out in importKeepsOpenSetup, then importAnswersInBody
 - **Check:** The UI job reports both import scenarios timing out while the remaining scenarios finish; the first waits for the later import's peek, and the second finds a leftover setup dialog.

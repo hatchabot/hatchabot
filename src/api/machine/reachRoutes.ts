@@ -13,10 +13,10 @@ import type { PublicAccessApi } from '../publicAccess.js';
 import { internalPrincipal } from '../principal.js';
 import { isPublic } from '../trust.js';
 import { autoUpgradeStatus } from '../../ops/autoUpgrade.js';
-import { funnelOff, funnelOn, funnelPreflight, funnelStatus, targetsPort, unsetEnvVar, writeEnvVar } from '../../ops/tailnet.js';
+import { funnelOff, funnelOn, funnelPreflight, funnelStatus, type FunnelOffOptions, type ListenerBinding, mayReachPrivateListener, targetsPort, unsetEnvVar, writeEnvVar } from '../../ops/tailnet.js';
 import { clearPublicIntent, keepCleanupRecord, readCleanupRecord, readPublicIntent, releaseCleanupRecord, writePublicIntent, switchErrorCode, switchTargets, type CleanupTarget, type PublicIntent, type SwitchTarget } from '../../ops/publicIntent.js';
 import type { PublicCleanupStore } from '../../store/publicCleanupStore.js';
-import { proxyPort } from '../proxyListener.js';
+import { proxyListenerState, proxyPort } from '../proxyListener.js';
 import { clearUnkeptOffMarks, markUnkeptOff, offMarkPath, unkeptOffMarks } from '../../ops/publicOffMark.js';
 import { underWay } from '../../util/queues.js';
 import { remainingCleanupMs, type AppShutdown } from '../../util/appShutdown.js';
@@ -94,7 +94,7 @@ async function inTime(work: Promise<boolean>, ms: number): Promise<boolean> {
   finally { clearTimeout(timer); }
 }
 
-export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | undefined, security: Security, records: PublicCleanupStore, shutdown?: AppShutdown) {
+export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | undefined, security: Security, records: PublicCleanupStore, shutdown?: AppShutdown, opsBinding?: () => ListenerBinding | undefined) {
   if (!api) return;
   /**
    * An Off whose decision neither the note nor the store took while the saved
@@ -176,22 +176,45 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
   const same = (a: Ports, b: Ports): boolean => a.port === b.port && a.funnelPort === b.funnelPort;
   /** A target as the note and the record keep it: its ports, and its mark once verified gone (the note's since HB-1722 review 1). */
   const marked = ({ port, funnelPort, verified }: CleanupTarget): CleanupTarget => ({ port, funnelPort, ...(verified === true ? { verified } : {}) });
-  const funnelFailure = (code: string, command = retry): PublicRecovery => ({
-    ...incomplete('Remove Funnel entry', code, '', command), funnelError: code,
+  const funnelFailure = (code: string, command = retry, advice = 'Check Funnel status and remove each remaining Hatchabot mount separately. '): PublicRecovery => ({
+    ...incomplete('Remove Funnel entry', code, advice, command), funnelError: code,
   });
-  /** `onlyTargeting`: a target never handed to Funnel loses only what lands on its public listener (HB-1707). */
-  const removeFunnel = async ({ port, funnelPort }: Ports, onlyTargeting = false): Promise<PublicRecovery> => {
+  type StartupPorts = { main: number; proxy: number };
+  const privateBindings = (startup?: StartupPorts, verifyingRefusal = false): ListenerBinding[] => {
+    const ports = { ...api.privatePorts(), ...startup };
+    const main = app.addresses().filter(address => typeof address !== 'string');
+    const proxy = proxyListenerState();
+    const proxyBound = !startup && proxy?.listening;
+    const proxyFailed = proxy?.listening === false && proxy.port === ports.proxy;
+    return [
+      ...(main.length ? main : [{ port: ports.main, address: readSetting('HATCHABOT_BIND') }]),
+      opsBinding?.() ?? { port: ports.ops, address: readSetting('HATCHABOT_OPS_BIND') },
+      { port: ports.embed, address: envSettings.embedBind.read() ?? undefined },
+      { port: proxyBound ? proxy.port : ports.proxy, address: '127.0.0.1', unconfirmed: proxyFailed || (!!startup && verifyingRefusal) },
+    ];
+  };
+  const privateStillPublished = async (startup?: StartupPorts): Promise<boolean> => {
+    const status = await funnelStatus().catch(() => ({ readable: false, entries: [] }));
+    const binds = privateBindings(startup);
+    return !status.readable || status.entries.some(e => mayReachPrivateListener(e, binds));
+  };
+  /** A target never handed to Funnel loses only what lands on its public listener. */
+  const removeFunnel = async ({ port, funnelPort }: Ports, options: FunnelOffOptions): Promise<PublicRecovery> => {
     let code = 'EIO';
-    let command = retry;
     try {
-      const result = onlyTargeting ? await funnelOff(port, funnelPort, { onlyTargeting }) : await funnelOff(port, funnelPort);
+      const result = await funnelOff(port, funnelPort, options);
       if (result.ok) return {};
-      command = result.command ?? retry;
+      if (result.error) app.log.warn({ detail: result.error }, 'public.funnel_cleanup');
+      const advice = result.siblingLost ? 'Another mount is no longer published. Check the local service log and restore its publication. '
+        : result.mountLeft ? 'Tailscale could not remove a Funnel mount separately. Check tailscale funnel status. ' : '';
+      const failure = funnelFailure(code, result.command, advice);
+      const unverified = !options.onlyTargeting && result.error && !result.mountLeft && !result.siblingLost;
+      return result.privateLeft || unverified ? { ...failure, blockPrivate: true } : failure;
     } catch (err) { code = switchErrorCode(err); }
-    return funnelFailure(code, command);
+    return funnelFailure(code);
   };
 
-  const undo = async (note: ReturnType<typeof readNote>, answering?: Socket): Promise<PublicRecovery> => {
+  const undo = async (note: ReturnType<typeof readNote>, answering?: Socket, startup?: StartupPorts, explicitOff = false): Promise<PublicRecovery> => {
     maskedSettings = undefined;
     api.suspendAdmission();
     const { port, funnelPort } = api.config();
@@ -252,17 +275,31 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     }
     try { await verifyPublicSettingsOff(envPath()); }
     catch (err) { settingsOff = false; if (!issue.warning) issue = incomplete('Verify public settings', switchErrorCode(err), 'Check the saved public access settings. '); }
+    const settingsIssue = issue;
+    issue = {};
+    let privateLeft = false;
     const remaining: Ports[] = [];
+    const binds = privateBindings(startup, !!saved?.verifyPrivate || !!record);
     for (const target of targets) {
       const flagged = !!untouched && same(target, untouched);
       const verified = gone.some(v => same(v, target));
-      const left = await removeFunnel(target, flagged || verified);
+      const options = flagged || verified ? { onlyTargeting: true }
+        : { privatePorts: binds.map(b => b.port), bindings: [...binds, { port: target.port, address: '127.0.0.1' }] };
+      const left = await removeFunnel(target, options);
       if (left.warning) {
+        privateLeft ||= !!left.blockPrivate;
         remaining.push(target);
         if (!issue.warning) issue = left;
         else if (issue.funnelError && issue.command !== left.command) issue = funnelFailure(issue.funnelError);
       }
     }
+    // A database-only journal from any version may be the sole evidence of a private refusal.
+    if ((explicitOff || !untouched || saved?.verifyPrivate || record) && !privateLeft) {
+      privateLeft = await privateStillPublished(startup);
+      if (privateLeft && !issue.warning) issue = incomplete('Verify private listeners', 'EIO', 'Inspect tailscale funnel status. ');
+    }
+    const funnelIssue = issue;
+    if (settingsIssue.warning) issue = settingsIssue;
     // Left for the next attempt: the decision itself, the targets still published,
     // and those now verified gone (today's included), which later passes remove
     // only where they land on the public listener.
@@ -271,20 +308,23 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     // While it holds the decision, the note keeps every target with its mark, as the record does: those still
     // published unmarked, those verified gone marked, so today's, added again at each pass, keeps its mark
     // (HB-1722 reviews 1 and 2). If this write fails the full list is still safe to retry.
+    let needsPrivateRecord = false;
     if ((saved || journaled) && issue.warning) {
       const keep = next;
-      const [first, ...additionalTargets] = keep;
+      const [target, ...additionalTargets] = keep;
+      const first = { ...target!, ...(privateLeft ? { verifyPrivate: true as const } : {}) };
       const flag = untouched && same(first!, untouched) ? { beforeFunnel: true as const } : {};
-      if (JSON.stringify(keep) !== JSON.stringify(switchTargets(expected))) {
+      if ((privateLeft && !expected.verifyPrivate) || JSON.stringify(keep) !== JSON.stringify(switchTargets(expected))) {
         try { writePublicIntent({ ...first!, additionalTargets, ...flag }, envPath(), expected); }
-        catch (err) { issue = incomplete('Update switch note', switchErrorCode(err)); }
+        catch (err) {
+          issue = incomplete('Update switch note', switchErrorCode(err));
+          needsPrivateRecord = privateLeft && !expected.verifyPrivate && !record;
+        }
       }
     }
-    if (kept && issue.warning) {
-      if (JSON.stringify(next) !== JSON.stringify(kept.map(({ port, funnelPort, verified }) => ({ port, funnelPort, ...(verified ? { verified } : {}) })))) {
-        try { keepCleanupRecord(records, next); kept = next; }
-        catch (err) { issue = incomplete('Update cleanup record', switchErrorCode(err)); }
-      }
+    if (issue.warning && (needsPrivateRecord || (kept && JSON.stringify(next) !== JSON.stringify(kept.map(marked))))) {
+      try { keepCleanupRecord(records, next); kept = next; }
+      catch (err) { issue = incomplete('Update cleanup record', switchErrorCode(err)); }
     }
     if (answering) await api.stopListener(answering);
     else await api.stopListener();
@@ -303,8 +343,13 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
       unkept = next;
     }
     syncMark();
-    if (unkept) issue = { ...issue, warning: `${issue.warning} Nothing could keep this decision in the settings or cleanup record. ${restartAdvice()}` };
-    return issue;
+    const extraFunnelWarning = issue !== funnelIssue && funnelIssue.warning?.replace(`Run ${funnelIssue.command}.`, `Run ${retry}.`);
+    if (unkept || extraFunnelWarning) {
+      const warning = [issue.warning, unkept && 'Nothing could keep this decision in the settings or cleanup record.',
+        extraFunnelWarning, unkept && restartAdvice()].filter(Boolean).join(' ');
+      issue = { ...issue, warning, ...(extraFunnelWarning ? { command: retry, funnelError: funnelIssue.funnelError } : {}) };
+    }
+    return privateLeft ? { ...issue, blockPrivate: true } : issue;
   };
 
   /**
@@ -342,20 +387,23 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
     const markedNote = intent && (!('port' in intent) || intent.verifyPrivate);
     if (when === 'startup' && (markIssue || inherited?.length || markedNote)) {
       try {
-        const ports = Object.values({ ...api.privatePorts(), ...bindings });
+        const listeners = privateBindings(bindings, !!markedNote);
         // Its dedicated listener stays closed during an inconclusive listing. Preserve the saved forward.
-        if (!markIssue || !resumePublic() || intent || record) ports.push(api.config().port);
+        if (!markIssue || !resumePublic() || intent || record) listeners.push({ port: api.config().port, address: '127.0.0.1' });
         const status = await funnelStatus();
         if (!status.readable) throw new Error('Cannot read Tailscale Funnel status.');
-        const published = ports.filter(port => status.entries.some(e => targetsPort(e, port)));
+        const published = [...new Set(listeners.filter(b => status.entries.some(e =>
+          targetsPort(e, b.port) && mayReachPrivateListener(e, [b]))).map(b => b.port))];
         for (const port of published) {
-          const left = await removeFunnel({ port, funnelPort: api.config().funnelPort }, true);
+          const left = await removeFunnel({ port, funnelPort: api.config().funnelPort }, {
+            onlyTargeting: true, bindings: listeners.filter(b => b.port === port),
+          });
           if (left.warning) throw new Error(left.warning);
         }
         // After several removals, judge the whole configuration together. A port
         // assigned later by the kernel cannot be ruled out while a forward remains.
         const final = published.length ? await funnelStatus() : status;
-        if (!final.readable || final.entries.some(e => ports.some(port => port === 0 || targetsPort(e, port)))) {
+        if (!final.readable || final.entries.some(e => mayReachPrivateListener(e, listeners))) {
           throw new Error('Funnel may still forward to a Hatchabot listener.');
         }
         markedRecovery = published.length ? { leftoverRemoved: true } : {};
@@ -389,9 +437,12 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
         if (unreadable) {
           api.suspendAdmission();
           await api.stopListener(answering);
+          if (when === 'startup' && record && !Array.isArray(record) && await privateStillPublished(bindings)) {
+            return { ...unreadable, blockPrivate: true };
+          }
           return unreadable;
         }
-        const left = await undo(intent, answering);
+        const left = await undo(intent, answering, bindings);
         const detail = { when, ...(left.warning ? left : { funnelRemoved: true }) };
         app.log.warn(detail, 'public.recovered');
         try { security.record('public.recovered', undefined, detail); } catch { /* best effort */ }
@@ -407,7 +458,7 @@ export function createPublicSwitch(app: FastifyInstance, api: PublicAccessApi | 
       const st = await funnelStatus().catch(() => ({ readable: false, entries: [] }));
       if (!st.readable || !st.entries.some((e) => targetsPort(e, cfg.port))) return {};
       // Only what lands on the public listener: whatever else Funnel publishes at Hatchabot's HTTPS port is someone else's (HB-1723).
-      const left = await removeFunnel(cfg, true);
+      const left = await removeFunnel(cfg, { onlyTargeting: true });
       app.log.warn({ when, ...left }, 'public.funnel_leftover');
       try { security.record('public.funnel_leftover', undefined, { when, port: cfg.port, removed: !left.warning }); } catch { /* best effort */ }
       return left.warning ? left : { leftoverRemoved: true };
@@ -688,7 +739,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
       const was = api.config().on;
       const answering = isPublic(req) ? req.raw.socket : undefined;
       if (answering) reply.header('connection', 'close');
-      const out = await undo(readNote(), answering);
+      const out = await undo(readNote(), answering, undefined, true);
       const event = out.warning ? 'public.cleanup_incomplete' : 'public.off';
       if (was || out.warning) security.record(event, req.principal?.ownerId, out.warning ? { ...out } : { funnelRemoved: true });
       deps.trace(event, { ...out });

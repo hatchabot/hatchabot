@@ -19,6 +19,8 @@ export interface RuntimeSpec {
   seedRedactions?: string[];
   /** The saved credential could not be matched. Keep raw seed output private. */
   omitSeedOutput?: boolean;
+  /** Confirm the renewal destination immediately around the seed writer's Docker call. */
+  checkSeedDaemon?: () => Promise<void>;
   /** Container the rebuild is authorized to remove at previousRef. */
   predecessorRef?: string | null; // null when the tracked rebuild observed no predecessor
   /** Stable id of the agent this runtime serves. */
@@ -305,6 +307,7 @@ export const WORKSPACE_DIR_TEMPLATE = '/home/node/.openclaw/agents/{slug}/agent'
 
 export interface PortableCopyConfig {
   slug: string;
+  purpose: 'keep' | 'run-elsewhere';
   /** Recreate only the agent registration when its shared Telegram bot cannot travel. */
   registrationOnly: boolean;
   telegram?: string;
@@ -457,6 +460,8 @@ export interface RuntimeProvider {
    *  caller must treat "can't verify" as "don't do the destructive thing".
    *  Asked of the daemon each time: what an address reaches can change (HB-0977). */
   daemonId(): Promise<string>;
+  /** The configured endpoint of this provider, including the service's Docker host or context for local calls. */
+  dockerEndpoint(): string | Promise<string>;
 
   /** Recent runtime output for the observability card. */
   logs(runtimeRef: string, lines: number): Promise<string>;
@@ -556,10 +561,11 @@ export interface OneShots {
    * Stop whatever of this install's may still be writing the runtime's volume
    * besides the runtime itself: a copy into it that a failed restore could not
    * remove (HB-0385). Undefined once nothing is; otherwise why not, naming it.
+   * A gateway renewal supplies checkDaemon to validate each listing before removing its writers by ID.
    * Asked before a restore copies or replaces the volume. A provider without
    * one-shots has nothing to stop.
    */
-  stopVolumeWriters(runtimeRef: string): Promise<string | undefined>;
+  stopVolumeWriters(runtimeRef: string, checkDaemon?: () => Promise<void>): Promise<string | undefined>;
   /**
    * Forget what this process keeps about the writers of the runtime's volume,
    * for an agent archived (destroy with purge forgets its own). It only ever

@@ -247,7 +247,6 @@ it('reads the settings that have a typed entry through the catalogue: the direct
     `${at('api', 'signIn', 'auth.ts')}: HATCHABOT_ALLOWED_EMAILS`,
     `${at('api', 'signIn', 'identity.ts')}: HATCHABOT_ALLOWED_EMAILS`,
     `${at('doctor.ts')}: HATCHABOT_ALLOW_OWNER_HEADER`,
-    `${at('doctor.ts')}: HATCHABOT_EMBED_PORT`,
     `${at('doctor.ts')}: HATCHABOT_SECRET_KEY`,
     `${at('doctor.ts')}: HATCHABOT_SECRET_KEY`,
     `${at('orchestrator', 'backups', 'backupFiles.ts')}: HATCHABOT_SECRET_KEY`,

@@ -164,6 +164,38 @@ describe('exportStateToFile', () => {
     expect(argv()).toMatch(/^rm -f hatchabot-/m);
   });
 
+  it.each(['export', 'import'] as const)('masks stderr before the volume %s tail cut', async operation => {
+    const d = fresh();
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    const tail = ' archive read failed'.padEnd(458, '.');
+    const { p } = dockerStub(d, `cat >/dev/null; printf '%2048s%s%s' '' '${identity}' '${tail}' >&2; exit 4`);
+    const file = join(d, 'copy.tgz');
+    if (operation === 'import') writeFileSync(file, 'fixture');
+    const work = operation === 'import' ? p.importStateFromFile(REF, file) : p.exportStateToFile(REF, file);
+    await expect(work).rejects.toThrow(new RegExp(`volume ${operation} failed \\(4\\):\\s*<redacted> archive read failed`));
+  });
+
+  it.each([0, 520])('retains a trimmed export diagnostic across a split identity and trailing whitespace (prefix %i)', async length => {
+    const d = fresh();
+    const prefix = 'x'.repeat(length);
+    const { p } = dockerStub(d, `printf '%s' '${prefix}guest-${'a'.repeat(24)}' >&2; sleep 0.05; printf '%s%700s' '@hatchabot.invalid no space left on device' '' >&2; exit 7`);
+    const err = await p.exportStateToFile(REF, join(d, 'copy.tgz')).catch(e => e);
+    expect(err.message).toBe('volume export failed (7): ' + (prefix + '<redacted> no space left on device').slice(-500));
+    expect(isDiskFull(err)).toBe(true);
+  });
+
+  it.each([['import', 'ps', 160], ['export', 'volume', 300]] as const)(
+    'masks the %s precondition diagnostic at the Docker command', async (operation, command, limit) => {
+      const d = fresh(), docker = join(d, 'docker'), file = join(d, 'copy.tgz');
+      const prefix = 'volume offline '.padEnd(limit - 30, '.');
+      const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+      writeFileSync(docker, `#!/bin/sh\nif [ "$1" = ${command} ]; then printf '%s' '${prefix + identity}' >&2; exit 1; fi\n`, { mode: 0o755 });
+      const provider = new LocalDockerProvider({ docker, volumeEvent: () => {}, reapRetryMs: 1 });
+      writeFileSync(file, 'archive');
+      const work = operation === 'import' ? provider.importStateFromFile(REF, file) : provider.exportStateToFile(REF, file);
+      await expect(work).rejects.toThrow(prefix + '<redacted>');
+    });
+
   it('an archive with nothing in it is not taken for a copy', async () => {
     const d = fresh();
     const { p } = dockerStub(d, `exit 0`);

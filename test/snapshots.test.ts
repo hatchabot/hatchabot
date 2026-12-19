@@ -10,6 +10,7 @@ import {
   MAX_FILE_BYTES,
   captureSnapshot,
   readCoreFiles,
+  removeCoreFile,
   workspacePath,
   restoreSnapshot,
   recoverSnapshotRestore,
@@ -58,6 +59,14 @@ const SEED = {
 };
 
 describe('captureSnapshot', () => {
+  it('masks a snapshot label before the stored 64-character cut', async () => {
+    const w = fileWorld(SEED);
+    const prefix = 'x'.repeat(45);
+    const identity = ['owner-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    const snapshot = await captureSnapshot(w.deps, 'a1', { label: prefix + identity });
+    expect(w.store.getSnapshot('a1', snapshot.id)?.label).toBe(prefix + '<redacted>');
+  });
+
   it('captures the three core files and lists them newest-first', async () => {
     const w = fileWorld(SEED);
     const first = await captureSnapshot(w.deps, 'a1', { label: 'good state' });
@@ -181,17 +190,21 @@ describe('restoreSnapshot', () => {
     const good = await captureSnapshot(w.deps, 'a1', { label: 'before the mess' });
     w.files['SOUL.md'] = 'garbage';
     w.files['MEMORY.md'] = 'mangled';
+    const tail = 'x'.repeat(173);
+    const identity = ['owner-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
     const write = (w.provider as any).execShell;
     (w.provider as any).execShell = async (ref: string, script: string) =>
-      script.includes('/MEMORY.md') && !script.startsWith('head -c') ? { code: 1, stdout: '', stderr: 'disk full' } : write(ref, script);
+      script.includes('/MEMORY.md') && !script.startsWith('head -c') ? { code: 1, stdout: '', stderr: identity + tail } : write(ref, script);
     const order = Object.keys(w.store.getSnapshot('a1', good.id)!.files);
     const before = order.slice(0, order.indexOf('MEMORY.md'));
     const err = await restoreSnapshot(w.deps, 'a1', good.id).catch((e) => e);
     expect(err).toBeInstanceOf(SnapshotError);
-    expect(err.userMessage).toContain("Couldn't write MEMORY.md: disk full");
+    expect(err.userMessage).toContain("Couldn't write MEMORY.md: <redacted>" + tail);
     expect(err.userMessage).toContain(before.length ? `${before.join(', ')} ${before.length === 1 ? 'was' : 'were'} already restored` : 'Nothing was changed');
     expect(err.userMessage).toContain('"before restoring before the mess"');
     expect(w.files['MEMORY.md']).toBe('mangled');
+    await expect(removeCoreFile(w.provider, 'mock://a1', 'a1', 'MEMORY.md'))
+      .rejects.toThrow("Couldn't remove MEMORY.md: <redacted>" + tail);
   });
 
   it('rejects an unknown snapshot id and a stopped agent', async () => {

@@ -1,4 +1,4 @@
-import { consoleIdentityPattern, redactConsoleIdentities, redactConsoleJsonText } from '../../domain/consoleIdentityShape.js';
+import { identityInUrl, redactConsoleIdentities, redactConsoleJsonText } from '../../domain/consoleIdentityShape.js';
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
 import { brotliDecompress, gunzip, inflate } from 'node:zlib';
 import { MIMEType, promisify } from 'node:util';
@@ -80,16 +80,6 @@ export function consoleRedirect(location: string | undefined, requestPath: strin
     const target = path + url.search + url.hash;
     return identityInUrl(target) ? null : prefix + target;
   } catch { return undefined; }
-}
-
-function identityInUrl(value: string): boolean {
-  for (let layer = 0; layer < 4; layer++) {
-    const next = value.replace(/%([0-7][0-9a-f])/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-    if (consoleIdentityPattern.test(next.toLowerCase())) return true;
-    if (next === value) return false;
-    value = next;
-  }
-  return /%[0-7][0-9a-f]/i.test(value);
 }
 
 const SETTINGS_LIMIT = 1024 * 1024;

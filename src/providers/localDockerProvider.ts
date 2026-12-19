@@ -1,4 +1,4 @@
-import { gatewayConfigOnVolume, GATEWAY_PATH_INSPECT } from './gatewayConfigPath.js';
+import { gatewayPathOnVolume, GATEWAY_PATH_INSPECT } from './gatewayConfigPath.js';
 import { authenticatedHealthShell, GATEWAY_AUTH_REFUSED } from './gatewayHealth.js';
 import type { GatewayHealthCredential } from './provider.js';
 import { readSetting, serviceEnvironment } from '../config/liveSettings.js';
@@ -152,7 +152,7 @@ const NO_SUCH_NETWORK = /network \S+ not found|no such network|network not found
 import { DEFAULT_PREFIX, dockerNames, LEGACY_PREFIXES } from '../domain/dockerNames.js';
 import { DockerClient, IO_TIMEOUT_MS, UNREACHABLE_WORDS } from './dockerClient.js';
 export { clientUnrunWords } from './dockerClient.js';
-import { portableArchiveArgs, portableArchiveProblem } from './portableConfig.js';
+import { portableArchiveArgs, portableArchiveProblem, PORTABLE_STATE_DIR_ERROR } from './portableConfig.js';
 import { STATE_CACHE_EXCLUDES } from './volumeCopy.js';
 import { processAlive } from '../domain/processAlive.js';
 import { cachedReads, coalescer, underWay } from '../util/queues.js';
@@ -187,11 +187,11 @@ const EXPORT_VOLUME_GONE = "This agent's data isn't on that machine, so nothing 
 const DISK_FULL_COPY = "This machine's disk is full, so the agent's state could not be copied. Free some space, then try again.";
 
 /** The one-shot that tars a volume to stdout: read-only, no network, no caches. */
-function exportArgs(volume: string, flags: string[], portable?: PortableCopyConfig & { image: string }, measure = false): string[] {
+function exportArgs(volume: string, flags: string[], portable?: PortableCopyConfig & { image: string }, measure = false, stateRoot?: string): string[] {
   const run = ['run', '--rm', ...flags, '--network', 'none', '-v', `${volume}:/vol:ro`];
   if (!portable) return [...run, 'alpine', 'tar', 'cz', ...STATE_CACHE_EXCLUDES, '-C', '/vol', '.'];
   return [...run, '--pull=never', '--tmpfs', '/tmp', '--user', '0:0', '--entrypoint', 'node', portable.image,
-    ...portableArchiveArgs('/vol', portable, measure)];
+    ...portableArchiveArgs('/vol', portable, measure, stateRoot)];
 }
 /** What Docker said of a one-shot (see #inspectOneShot); `found` undefined when it did not answer. */
 interface OneShotSeen { found?: boolean; status?: string; neverRan?: boolean }
@@ -422,6 +422,7 @@ export class LocalDockerProvider implements RuntimeProvider {
   readonly docker: string;
   /** True when pointed at a remote daemon (opts.host set). */
   readonly remote: boolean;
+  readonly #runnerEndpoint?: string;
   readonly #env: NodeJS.ProcessEnv;
   readonly #pinContext?: PinAsk;
   readonly #client: DockerClient;
@@ -450,6 +451,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     this.prefix = opts.prefix ?? DEFAULT_PREFIX;
     this.docker = opts.docker ?? 'docker';
     this.remote = !!opts.host;
+    this.#runnerEndpoint = opts.host;
     this.#client = new DockerClient(this.docker, opts.host, this.#platform, () => this.reachable());
     this.#images = new DockerImages(this.#client, this.image, {
       publishedImage: opts.publishedImage?.bind(this),
@@ -706,7 +708,7 @@ export class LocalDockerProvider implements RuntimeProvider {
    * `hold`: the caller's on the volume's lock. What the look found (LOOKED,
    * UNLISTED) is kept only while it is current (VolumeHold, HB-1745).
    */
-  async #clearVolumeWriters(volume: string, hold: VolumeHold, ordinary: false | VolumeOwner = false): Promise<string | undefined> {
+  async #clearVolumeWriters(volume: string, hold: VolumeHold, ordinary: false | VolumeOwner = false, checkDaemon?: () => Promise<void>): Promise<string | undefined> {
     const key = this.#volumeKey(volume);
     const looked = (n: number) => { if (hold.current()) LOOKED.set(key, n); };
     const unlisted = (n: number) => { if (hold.current()) UNLISTED.set(key, { at: Date.now(), givenUp: n }); };
@@ -727,12 +729,13 @@ export class LocalDockerProvider implements RuntimeProvider {
         await new Promise((r) => setTimeout(r, this.#reapRetryMs));
         this.#reach = undefined;
       }
-      res = await this.#client.run(['ps', '-a', '--filter', `volume=${volume}`, '--filter', `label=${ONESHOT_LABEL}=${this.prefix}`, '--format', '{{.Names}}|{{.State}}'], 15_000)
+      const format = checkDaemon ? ['--no-trunc', '--format', '{{.ID}}|{{.State}}'] : ['--format', '{{.Names}}|{{.State}}'];
+      res = await this.#client.run(['ps', '-a', '--filter', `volume=${volume}`, '--filter', `label=${ONESHOT_LABEL}=${this.prefix}`, ...format], 15_000)
         .catch((err: unknown) => ({ code: 1, stdout: '', stderr: String(err) }));
       if (res.code === 0) break;
     }
     if (res.code !== 0) {
-      const why = `its containers could not be listed (${res.stderr.trim().slice(0, 160) || 'no answer'})`;
+      const why = `its containers could not be listed (${redactConsoleIdentities(res.stderr).trim().slice(0, 160) || 'no answer'})`;
       if (!ordinary) return why;
       if (awaitingWriter) return UNSURE_WRITER;
       // An everyday write goes ahead, as before the look was added: a listing
@@ -750,16 +753,20 @@ export class LocalDockerProvider implements RuntimeProvider {
       const [name = '', state = ''] = l.split('|');
       return { name, state };
     }).filter((c) => c.name);
+    if (checkDaemon) {
+      await checkDaemon(); // Validate the daemon that returned the listing before removing any of its writers.
+      if (listed.some(c => !/^[a-f0-9]{64}$/.test(c.name))) return UNSURE_WRITER;
+    }
     // A lost client's start may still reach a created container. Remove it before releasing the volume.
     const finished = (state: string) => NOT_WRITING.has(state) && !((!ordinary || awaitingWriter) && state === 'created');
     const done = listed.filter((c) => finished(c.state)).map((c) => c.name);
-    if (done.length && !ordinary) void this.#client.run(['rm', '-f', ...done], 30_000).catch(() => {});
+    if (done.length && !ordinary && !checkDaemon) void this.#client.run(['rm', '-f', ...done], 30_000).catch(() => {});
     // Being removed, it has finished already.
     const live = listed.filter((c) => !finished(c.state) && !(ordinary && (c.state === 'removing' || IN_FLIGHT.has(c.name))));
     if (!live.length) { looked(givenUp); return undefined; }
     // How each mounts this volume: "true" writes, "false" is read-only.
     const rw = new Map<string, string>();
-    const mounts: { code: number; stdout: string; stderr: string; timedOut?: boolean } = await this.#client.run(['container', 'inspect', '--format', `{{.Name}}|{{range .Mounts}}{{if eq .Name ${JSON.stringify(volume)}}}{{.RW}}{{end}}{{end}}`, ...live.map((c) => c.name)], 15_000)
+    const mounts: { code: number; stdout: string; stderr: string; timedOut?: boolean } = await this.#client.run(['container', 'inspect', '--format', `${checkDaemon ? '{{.Id}}' : '{{.Name}}'}|{{range .Mounts}}{{if eq .Name ${JSON.stringify(volume)}}}{{.RW}}{{end}}{{end}}`, ...live.map((c) => c.name)], 15_000)
       .catch((err: unknown) => ({ code: 1, stdout: '', stderr: String(err) }));
     for (const l of mounts.stdout.split('\n')) {
       const [n = '', mode = ''] = l.trim().split('|');
@@ -781,6 +788,17 @@ export class LocalDockerProvider implements RuntimeProvider {
     const known = (c: { name: string }) => rw.get(c.name) === 'true' || rw.get(c.name) === 'false';
     const writers = here.filter((c) => (ordinary ? rw.get(c.name) === 'true' : rw.get(c.name) !== 'false'));
     const unsure = ordinary ? here.filter((c) => !known(c) && !this.#reads(c.name)) : [];
+    if (checkDaemon) {
+      await checkDaemon();
+      if (here.some(c => !known(c))) return UNSURE_WRITER;
+      // The listing and mount inspection used full IDs. Never remove a reused name or retry removal on a different engine.
+      if (writers.length) {
+        const removed = await this.#client.run(['rm', '-f', ...writers.map(c => c.name)], 30_000);
+        if (removed.code !== 0) return UNSURE_WRITER;
+      }
+      looked(givenUp);
+      return undefined;
+    }
     const stuck = (await Promise.all(writers.map(async (c) => ((await this.#reapOneShot(c.name)) ? undefined : c)))).filter((c) => c !== undefined);
     if (stuck.length) {
       const why = stuck.map((c) => `${c!.name} is still ${c!.state || 'there'} and could not be removed`).join('; ');
@@ -794,7 +812,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       // same failure and was refused all the same (eighth review).
       if (mounts.timedOut || (mounts.code !== 0 && unsure.some((c) => !rw.has(c.name)))) {
         unlisted(givenUp);
-        if (!saidUnlisted && ordinary) this.#volumeEvent('volume.writers_unlisted', { ...ordinary, volume, error: `how ${unsure.map((c) => c.name).join(', ')} mount its files could not be read (${mounts.stderr.trim().slice(0, 160) || (mounts.timedOut ? 'no answer in time' : 'no answer')})` });
+        if (!saidUnlisted && ordinary) this.#volumeEvent('volume.writers_unlisted', { ...ordinary, volume, error: `how ${unsure.map((c) => c.name).join(', ')} mount its files could not be read (${redactConsoleIdentities(mounts.stderr).trim().slice(0, 160) || (mounts.timedOut ? 'no answer in time' : 'no answer')})` });
         return undefined;
       }
       return UNSURE_WRITER;
@@ -808,11 +826,11 @@ export class LocalDockerProvider implements RuntimeProvider {
    * volume. With the volume to itself (VOLUME_LOCKS): this process's everyday
    * writes are waited for, not cut off.
    */
-  async stopVolumeWriters(runtimeRef: string): Promise<string | undefined> {
+  async stopVolumeWriters(runtimeRef: string, checkDaemon?: () => Promise<void>): Promise<string | undefined> {
     if (!(await this.reachable())) return "its machine isn't answering";
     const { volume } = this.#names(runtimeRef);
     const hold = await holdVolume(this.#volumeKey(volume));
-    try { return await this.#clearVolumeWriters(volume, hold); } finally { hold.letGo(); }
+    try { return await this.#clearVolumeWriters(volume, hold, false, checkDaemon); } finally { hold.letGo(); }
   }
 
   /**
@@ -1125,6 +1143,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     const payload = await compressSeed(JSON.stringify({ script, files: spec.workspace.files }));
     const warnings = new Set<string>();
     let failedStep = '';
+    await spec.checkSeedDaemon?.();
     const res = await this.#runStdin(flags => [
       'run', '--rm', '-i', ...flags, '--network', 'none', '--tmpfs', base + ':mode=1777',
       '-v', `${volume}:/home/node`, spec.image ?? this.image,
@@ -1138,6 +1157,7 @@ export class LocalDockerProvider implements RuntimeProvider {
         if (failureSteps.includes(label)) failedStep = label;
       },
     });
+    await spec.checkSeedDaemon?.();
     if (res.incomplete) throw new ProviderError('seed failed: Docker output was incomplete.', 'Setting up the agent workspace failed.');
     for (const name of warnings) spec.onSetupWarning?.(name);
     if (res.code !== 0) {
@@ -1459,6 +1479,14 @@ export class LocalDockerProvider implements RuntimeProvider {
     return this.#client.run(['exec', container, 'bash', '-c', script], opts?.timeoutMs);
   }
 
+  async #gatewayPath(runtimeRef: string, kind: 'config' | 'state') {
+    const { container, volume } = this.#names(runtimeRef);
+    const result = await this.#client.run(['container', 'inspect', '--format', GATEWAY_PATH_INSPECT, container]);
+    if (result.code === 0 && !result.incomplete && !result.timedOut && !result.signalled && !result.unreachable) {
+      return gatewayPathOnVolume(result.stdout, volume, kind);
+    }
+  }
+
   async execShellOnVolume(runtimeRef: string, script: string, opts?: { readOnly?: boolean; image?: string; gatewayConfig?: boolean }): Promise<ExecResult> {
     const { volume } = this.#names(runtimeRef);
     // The runtime image (has bash + node, runs as uid 1000 like the files on
@@ -1475,9 +1503,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (gone) return gone;
     const configEnv: string[] = [];
     if (opts?.gatewayConfig) {
-      const target = await this.#client.run(['container', 'inspect', '--format', GATEWAY_PATH_INSPECT, this.#names(runtimeRef).container]);
-      const path = target.code === 0 && !target.incomplete && !target.timedOut && !target.signalled && !target.unreachable
-        && gatewayConfigOnVolume(target.stdout, volume);
+      const path = await this.#gatewayPath(runtimeRef, 'config');
       if (!path) return { code: 1, stdout: '', stderr: 'The gateway config path could not be verified.' };
       configEnv.push('--env', 'HB_GATEWAY_CONFIG=' + path);
     }
@@ -1514,7 +1540,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     const absent = await this.#volumeAbsent(volume);
     if (!absent) return;
     if (absent.volumeMissing) throw new VolumeGoneError(`volume ${volume} does not exist on this daemon`, gone);
-    throw new ProviderError(`volume check failed: ${absent.stderr.slice(0, 300)}`, failed);
+    throw new ProviderError(`volume check failed: ${redactConsoleIdentities(absent.stderr).slice(0, 300)}`, failed);
   }
 
   streamFromVolume(runtimeRef: string, argv: string[]): Readable {
@@ -1696,6 +1722,21 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (nets.some((n) => n.startsWith(`${this.prefix}-ops-`))) return undefined;
     if (!nets.length) return undefined; // docker told us nothing: don't guess
     return nets.includes(want);
+  }
+
+  async dockerEndpoint(): Promise<string> {
+    if (this.#runnerEndpoint) return this.#runnerEndpoint;
+    const host = readSetting('DOCKER_HOST')?.trim();
+    const context = readSetting('DOCKER_CONTEXT')?.trim();
+    if (!context && host) return host;
+    // With no explicit selector Docker inspects its current context. A name alone can be repointed.
+    const result = await this.#client.run(['context', 'inspect', '--format', '{{.Name}}|{{.Endpoints.docker.Host}}', ...(context ? [context] : [])]).catch(() => undefined);
+    const endpoint = result?.code === 0 && result.stdout.trim();
+    if (!endpoint || !/^[^|]+\|[^|]+$/.test(endpoint)) {
+      const message = 'The Docker context endpoint could not be identified.';
+      throw new ProviderError(message, message);
+    }
+    return endpoint;
   }
 
   async daemonId(): Promise<string> {
@@ -1993,11 +2034,15 @@ export class LocalDockerProvider implements RuntimeProvider {
     // and a move went on to retire the real one (concurrency review,
     // 2026-10-09). The nightly backup script checks the same way.
     await this.#requireVolume(volume, EXPORT_VOLUME_GONE, EXPORT_FAILED);
+    const stateRoot = portable && await this.#gatewayPath(runtimeRef, 'state');
+    if (portable && stateRoot !== '/home/node/.openclaw' && stateRoot !== '/home/node') {
+      throw new ProviderError(PORTABLE_STATE_DIR_ERROR, PORTABLE_STATE_DIR_ERROR);
+    }
     const one = this.#oneShot('ex');
     try {
       const { stdout } = await execFileP(
         this.docker,
-        this.#client.argv(exportArgs(volume, one.flags, portable, measure)),
+        this.#client.argv(exportArgs(volume, one.flags, portable, measure, stateRoot)),
         { env: serviceEnvironment(), encoding: 'buffer', maxBuffer: 1024 * 1024 * 1024, timeout: IO_TIMEOUT_MS, killSignal: 'SIGKILL' },
       );
       return stdout as Buffer;
@@ -2009,7 +2054,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       if (e?.killed || /maxBuffer/i.test(String(err)) || !!e?.signal || (typeof e?.code === 'number' && cutOff({ code: e.code }))) await this.#reapOneShot(one.name);
       const portableMessage = portable ? portableArchiveProblem((err as { stderr?: Buffer }).stderr) : EXPORT_FAILED;
       throw new ProviderError(
-        portable ? portableMessage : `volume export failed: ${String(err).slice(0, 500)}`,
+        portable ? portableMessage : `volume export failed: ${redactConsoleIdentities(String(err)).slice(0, 500)}`,
         portableMessage,
         { cause: err },
       );
@@ -2039,7 +2084,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       await rm(part, { force: true }).catch(() => {});
       await rm(file, { force: true }).catch(() => {}); // only ever this call's: renamed just above
       if (err instanceof ProviderError) throw err;
-      throw new ProviderError(`volume export failed: ${String(err).slice(0, 500)}`, EXPORT_FAILED, { cause: err });
+      throw new ProviderError(`volume export failed: ${redactConsoleIdentities(String(err)).slice(0, 500)}`, EXPORT_FAILED, { cause: err });
     }
   }
 
@@ -2048,8 +2093,16 @@ export class LocalDockerProvider implements RuntimeProvider {
     const one = this.#oneShot('ex');
     return new Promise<void>((resolve, reject) => {
       const child = spawn(this.docker, this.#client.argv(exportArgs(volume, one.flags)), { env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'pipe'] });
-      let stderr = '';
-      child.stderr.on('data', (c: Buffer) => { if (stderr.length < 2000) stderr += c.toString('utf8'); });
+      let stderr = '', trailingSpace = '';
+      // Keep trailing whitespace separately until another word makes it
+      // internal. Keep one extra address (48 characters) in case the next
+      // read completes a match and its replacement shortens the tail.
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        const joined = stderr ? stderr + trailingSpace + chunk : chunk.trimStart();
+        const diagnostic = joined.trimEnd();
+        trailingSpace = joined.slice(diagnostic.length).slice(-500);
+        stderr = redactConsoleIdentities(diagnostic).slice(-548);
+      });
       let over = false, written = false;
       let exit: number | undefined;
       // Whichever failure comes first owns the outcome, heard only once the
@@ -2063,7 +2116,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       };
       const settled = () => {
         if (over || !written || exit === undefined) return;
-        if (exit !== 0) { fail(new ProviderError(`volume export failed (${exit}): ${stderr.trim().slice(-500)}`, EXPORT_FAILED)); return; }
+        if (exit !== 0) { fail(new ProviderError(`volume export failed (${exit}): ${stderr.slice(-500)}`, EXPORT_FAILED)); return; }
         over = true;
         clearTimeout(timer);
         resolve();
@@ -2075,7 +2128,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       pipeline(child.stdout, createWriteStream(part, { flags: 'wx', mode: 0o600 }), (err) => {
         if (!err) { written = true; settled(); return; }
         fail(new ProviderError(
-          `saving the volume export failed: ${String(err).slice(0, 300)}`,
+          `saving the volume export failed: ${redactConsoleIdentities(String(err)).slice(0, 300)}`,
           isDiskFull(err) ? DISK_FULL_COPY : EXPORT_FAILED,
           { cause: err },
         ));
@@ -2233,7 +2286,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     const detail = end.error !== undefined
       ? String((end.error as { message?: string }).message ?? end.error)
       : readErr
-        ? `reading the archive failed: ${String(readErr).slice(0, 300)}`
+        ? `reading the archive failed: ${redactConsoleIdentities(String(readErr)).slice(0, 300)}`
         : `volume import failed (${code}): ${stderr.slice(-500)}`;
     const said = end.error !== undefined
       ? ((end.error as { userMessage?: string }).userMessage ?? "Couldn't restore the agent's state.")
@@ -2294,7 +2347,7 @@ export class LocalDockerProvider implements RuntimeProvider {
           // looks for it. Every failure is settled, the timeout too.
           if (settled && !settled.notWriting) this.#gaveUpOn(volume);
           tracked?.();
-          resolve(settled ? { ...end, stderr, settled } : { ...end, stderr });
+          resolve({ ...end, stderr: redactConsoleIdentities(stderr), settled });
         };
         if (settle) void this.#settleOneShot(name).then(done);
         else done();

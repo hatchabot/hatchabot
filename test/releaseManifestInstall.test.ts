@@ -3,10 +3,10 @@ import { copyRuntimePins } from './helpers/runtimePinsFixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { manifestRequired, parseReleaseManifest, publishedRuntimeImage, releaseManifest } from '../src/providers/releaseManifest.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
@@ -103,15 +103,23 @@ function bundleTree(root: string, tag: string, platform: string, log: string): s
   return dir;
 }
 
-type Publish = { manifest?: 'good' | 'other-tag' | 'garbled' | 'down' | 'none'; tamper?: 'bytes' | 'size'; sha256File?: 'good' | 'bad' };
+type Publish = { realRestart?: boolean; manifest?: 'good' | 'other-tag' | 'garbled' | 'down' | 'none'; tamper?: 'bytes' | 'size'; sha256File?: 'good' | 'bad' };
 /** Release `tag` under releases/<tag>/: the bundle, its .sha256, and (unless 'none') its manifest. */
 function publish(w: { root: string; releases: string; log: string }, tag: string, platform: string, opts: Publish = {}) {
   const work = mkdtempSync(join(w.root, 'src-'));
-  bundleTree(work, tag, platform, w.log);
+  const tree = bundleTree(work, tag, platform, w.log);
+  if (opts.realRestart) {
+    writeFileSync(join(tree, 'scripts/restart.sh'), readFileSync('scripts/restart.sh'));
+    shim(join(tree, 'scripts'), 'ensure-deps.sh', 'exit 0');
+    writeFileSync(join(tree, 'package.json'), JSON.stringify({ version: tag.slice(1) }));
+    writeFileSync(join(tree, '.bundle-files'), 'package.json\n', { flag: 'a' });
+  }
   const name = `hatchabot-${tag}-${platform}.tar.gz`;
   const at = join(w.releases, tag); mkdirSync(at, { recursive: true });
   const tarball = join(at, name);
-  expect(spawnSync('tar', ['-czf', tarball, '-C', work, 'hatchabot']).status).toBe(0);
+  const path = fixtureToolPath(fixtureBin(work, dirs), ['gzip', 'tar']);
+  const pack = () => spawnSync('tar', ['-czf', tarball, '-C', work, 'hatchabot'], { env: scriptEnv(work, path) });
+  expect(pack().status).toBe(0);
   writeFileSync(`${tarball}.sha256`, `${opts.sha256File === 'bad' ? '0'.repeat(64) : sha(tarball)}  ${name}\n`);
   const m = manifestFor(tag, { [name]: tarball, [`${name}.sha256`]: `${tarball}.sha256` });
   if (opts.tamper === 'size') m.assets[0]!.size += 1;
@@ -122,7 +130,7 @@ function publish(w: { root: string; releases: string; log: string }, tag: string
   if (kind === 'other-tag') writeFileSync(mf, JSON.stringify({ ...m, tag: 'v2.0.0', version: '2.0.0' }));
   if (kind === 'garbled') writeFileSync(mf, JSON.stringify(m).slice(0, 200));
   // The bundle changed after the release vouched for it.
-  if (opts.tamper === 'bytes') { writeFileSync(join(work, 'hatchabot', 'VERSION'), 'swapped'); expect(spawnSync('tar', ['-czf', tarball, '-C', work, 'hatchabot']).status).toBe(0); }
+  if (opts.tamper === 'bytes') { writeFileSync(join(work, 'hatchabot', 'VERSION'), 'swapped'); expect(pack().status).toBe(0); }
 }
 
 // ---- the reader is the same in both places ---------------------------------------
@@ -420,18 +428,26 @@ describe('install.sh checks the bundle against the release manifest (#38)', { ti
 // ---- scripts/upgrade.sh on a bundle install ---------------------------------------
 function upgradeWorld() {
   const root = temp('hb-mf-upgrade-');
-  const home = join(root, 'home'), bin = join(root, 'bin'), releases = join(root, 'releases');
+  const home = join(root, 'home'), bin = fixtureBin(root, dirs), releases = join(root, 'releases');
   for (const d of [home, join(home, 'tmp'), bin, releases]) mkdirSync(d, { recursive: true });
   const log = join(root, 'calls.log');
   writeFileSync(log, '');
   curlShim(bin, releases, log);
-  const install = bundleTree(join(root, 'srv'), 'v2.0.0', 'linux-arm64', log);
+  // Keep the bundle's own .node/bin on a single PATH entry too.
+  const path = fixtureToolPath(bin, ['awk', 'basename', 'bash', 'cat', 'cksum', 'cp', 'cut', 'date', 'df', 'dirname',
+    'env', 'find', 'grep', 'gzip', 'head', 'mkdir', 'mktemp', 'mv', 'ps', 'rm', 'rmdir', 'sed', 'sh', 'shasum',
+    'sort', 'tail', 'tar', 'tee', 'tr', 'wc']);
+  shim(bin, 'uname', 'echo Linux');
+  shim(bin, 'sleep', 'exit 0');
+  shim(bin, 'systemctl', 'exit 0');
+  shim(bin, 'npm', 'exit 1');
+  const install = bundleTree(join(bin, 'srv'), 'v2.0.0', 'linux-arm64', log);
   writeFileSync(join(install, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
   mkdirSync(join(install, 'data'));
   const w = { root, home, bin, releases, log, install };
   const run = (tag = TAG) => spawnSync('bash', [join(install, 'scripts', 'upgrade.sh'), tag], {
     encoding: 'utf8', timeout: 60_000,
-    env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { TMPDIR: join(home, 'tmp'), HATCHABOT_UPGRADE_IMAGE: '0' }),
+    env: scriptEnv(home, path, { TMPDIR: join(home, 'tmp'), HATCHABOT_UPGRADE_IMAGE: '0' }),
   });
   return { ...w, run };
 }
@@ -440,10 +456,22 @@ const UNAME = `hatchabot-${TAG}-linux-arm64.tar.gz`;
 describe('scripts/upgrade.sh checks the next bundle against the release manifest (#38)', { timeout: SCRIPT_TIMEOUT }, () => {
   it('a bundle the manifest vouches for goes in; the manifest is kept in the data directory', () => {
     const w = upgradeWorld();
-    publish(w, TAG, 'linux-arm64');
+    publish(w, TAG, 'linux-arm64', { realRestart: true });
+    // Release assets still use the download shim. Only the bundle listener answers these two URLs.
+    const downloads = join(w.bin, 'curl-download');
+    renameSync(join(w.bin, 'curl'), downloads);
+    shim(w.bin, 'curl', `case "\${@: -1}" in
+  http://localhost:8080/healthz) echo health >> ${shellWord(w.log)} ;;
+  http://localhost:8080/) version=2.0.0
+    if grep -qx 'page 2.0.0' ${shellWord(w.log)}; then version=${TAG.slice(1)}; fi
+    echo "page $version" >> ${shellWord(w.log)}
+    printf 'HATCHABOT_VERSION="%s"\\n' "$version" ;;
+  *) exec ${shellWord(downloads)} "$@" ;;
+esac`);
     const r = w.run();
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain(`Now on ${TAG}.`);
+    expect(read(w.log)).toContain(`health\npage 2.0.0\nhealth\npage ${TAG.slice(1)}\n`);
     expect(read(w.log)).not.toContain(`${UNAME}.sha256`);
     expect(existsSync(join(w.install, 'data', 'release-manifests', `${TAG}.json`))).toBe(true);
   });

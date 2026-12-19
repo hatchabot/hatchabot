@@ -2,6 +2,26 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.207.0] — 2026-12-19
+
+### Upgrading
+
+- Agents need no rebuild, and there are no new settings or database steps. A tab left open asks you to **Reload**.
+- An upgrade or rollback now keeps a release only once that release is the one answering on Hatchabot’s port. If an older copy still holds the port, the upgrade rolls back and says it could not confirm the version. Find the process holding the port before you try again.
+- On a Mac, `hatchabot doctor` and `hatchabot accounts create` read `.env` as the service’s shell does, `export` lines included. A line they cannot read exactly stops them with the setting and line number. Write one plain assignment per line.
+
+### Fixed
+
+- When someone you invited by name writes to the bot, the home card asks whether it is them and offers **Yes, it’s …**. It never offers that for someone who already has a seat or is you. The name is hidden in screenshot mode and cleared when you sign out.
+- Saving your profile in **Settings → You** twice in a row keeps what the server stored. An older answer no longer marks the wrong text as saved.
+- Switching agents clears the **Setup log** until the new agent’s events arrive. **Resources** shows only the newest reading.
+- `hatchabot accounts create` builds the claim link from the service’s own address and scheme when `HATCHABOT_PUBLIC_URL` is not set, and says when the link opens only on this machine.
+- `hatchabot doctor` names the runtime image your install actually uses when that image is missing.
+- A dry run of the installer (`HATCHABOT_DRY_RUN=1`) changes nothing: it reports what setup needs without installing or starting Docker or changing groups.
+- If a rollback cannot put the previous dependencies back, it keeps its repair record and says what failed. The next upgrade puts them back first.
+- A purge (`uninstall.sh --purge`) deletes the database key only once the database is confirmed gone. When it cannot remove the database, or the database was reached through a link, it keeps `.env`, says what remains and ends with an error.
+- Saving the Tailscale link or switching to family accounts writes to the settings file the service started with.
+
 ## [2.206.0] — 2026-12-16
 
 ### Upgrading

@@ -130,7 +130,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the service read PORT as a number with 8080 only when the line was missing: an empty PORT or 0 asked the system for any free port, and a value with a note in it was no number, which the server refused. doctor takes 8080 for all three (and this release's scripts do too), so it asked another port than the one in use. Agents were also given 0, or the value with its note, as the port in the address they reach Hatchabot at, and `hatchabot accounts create` (with no public address set) gave a claim link of `http://localhost:/?claim=…`, or one with the note in it.
 - **Fix:** before upgrading, write the port alone (`PORT=9137`), with any note on a line of its own above it, or remove the line for 8080, then `./scripts/restart.sh`. After upgrading, the service listens on 8080 for a PORT that is empty, 0 or no number, as doctor and the scripts ask, and agents are given 8080 too (rebuild an agent to give it the new address), as is the claim link.
 - **Fixed in:** `v2.193.0` (HB-1529).
-- **Code:** `src/config/envCatalog.ts` — `appPort`; `src/index.ts` — `appPort`; `src/api/routes.ts` — `createReach`; `src/orchestrator/provisioning/runtimeSpec.ts` — `HATCHABOT_INTERNAL_URL`; `src/cli.ts` — `servicePort`
+- **Code:** `src/config/envCatalog.ts` — `appPort`; `src/index.ts` — `appPort`; `src/api/routes.ts` — `createReach`; `src/orchestrator/provisioning/runtimeSpec.ts` — `HATCHABOT_INTERNAL_URL`; `src/cli.ts` — `serviceUrl`. `src/doctor.ts` — `servicePort`.
 
 ### The follow-latest or channel timer set a good release aside after a cut-off deploy's repair kept failing
 - **Symptom:** the follow-latest timer's log says `Deploying vX.Y.Z did not complete 8 times in a row. It will not be retried; the next tag will be.` (the channel timer: `Upgrading to vX.Y.Z did not complete 8 times in a row.`), and each of those tries stopped at the repair of a deploy or upgrade cut off before, never at the release itself; once the repair went through, the release stayed aside.
@@ -233,3 +233,46 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** reload the page after an upgrade or rollback. With the fix, the footer becomes available once the account is known. It shows the running version returned with the notes, orders numbered prereleases like the upgrade script, and remembers a successful read in this tab even when storage is full.
 - **Fixed in:** — (unreleased, HB-1851).
 - **Code:** `src/api/machine/releaseNotesRoutes.ts` — `registerReleaseNotesRoutes`. `web/app/release-notes.js` — `renderReleaseVersion`, `openReleaseNotes`.
+
+### On a Mac, doctor probes port 8080 even though Hatchabot answers on the configured port
+
+- **Check:** Compare the listener in `hatchabot doctor` with the last `PORT` assignment in the service settings. On affected installs the port is set with an `export PORT=…` line.
+- **Cause:** The launchd wrapper sources the file in Bash. Older versions of doctor skipped exported assignments when choosing the listener.
+- **Fix:** If doctor reports an unresolved setting, check the line number in the message. Write each assignment on its own line and use a literal value, such as `PORT=9137`. Run doctor again.
+- **Fixed in:** — (HB-1892, pending release)
+- **Code:** `src/doctor.ts` — `envMap`, `serviceUrl`. `src/config/envFile.ts` — `launchdValues`. `scripts/service-env.sh` — `env_named`.
+
+### An installer preview offers to install or start Docker
+
+- **Check:** The installer was run with HATCHABOT_DRY_RUN=1 on a machine where Docker is missing, stopped or inaccessible to the current user.
+- **Cause:** Earlier installers ran Docker setup before checking for a dry run. Accepting an offer, including through HATCHABOT_YES=1, could change the machine.
+- **Fix:** Use the updated installer for a preview. It checks for the Docker client and, on systemd hosts, the service state without contacting the daemon. It reports the prerequisite, selected release and install mode before exiting.
+- **Fixed in:** — (unreleased, HB-1890).
+- **Code:** `install.sh` — `HATCHABOT_DRY_RUN`
+
+### A native rollback could not put the saved dependencies back
+
+- **Symptom:** An upgrade or deploy reports `Could not remove node_modules` or `Could not move node_modules.prev to node_modules` and prints the repair record path.
+- **Check:** In the affected checkout, look for `node_modules.prev` and read the filesystem error immediately before the message.
+- **Cause:** The rollback could not remove the partial installation or rename the saved dependencies. Earlier versions could clear the record after either operation failed.
+- **Fix:** Correct the filesystem error, keep the saved dependencies and record in place, then rerun the upgrade or deploy for that checkout. If repair still fails, the timer retries without counting a failure against the requested release.
+- **Fixed in:** — (unreleased, HB-1887).
+- **Code:** `scripts/upgrade-helpers.sh` — `restore_deps`; `scripts/upgrade.sh` and `scripts/deploy-release.sh` — `rollback`
+
+### A purge stopped because it could not confirm removal of the database
+
+- **Symptom:** `uninstall.sh --purge` exits 1 with `Could not confirm removal of` followed by the database path, or names the database a removed link led to and the settings file kept for its key.
+- **Check:** Check the named path and any filesystem error above it. Look for missing search or write permission on its parent, a read-only filesystem, or an unavailable mount.
+- **Cause:** The main database entry survived removal, or the purge could not establish that it was absent. Previously the purge could delete the key and recovery files while the database still needed them.
+- **Fix:** Keep the named settings file and all database files together while correcting the filesystem problem. To recover data, preserve the WAL and journal with the database. If the main file is gone and only a schema copy remains, the purge names the leftover file.
+- **Fixed in:** — (unreleased, HB-1888).
+- **Code:** `scripts/uninstall.sh` — `remove_main_db`, `rm_db`
+
+### The upgrade restarted the service, but the page still shows the old version
+
+- **Symptom:** A recorded restart reports `Service was restarted but did not confirm version` and the upgrade attempts rollback.
+- **Check:** At the listener printed by the restart, check `/healthz` and compare the page's `HATCHABOT_VERSION` with the top-level `version` in the started checkout's `package.json`. A recorded restart can read it with Python 3 when Node is off PATH. The one-shot recovery probe still needs Node to confirm it.
+- **Cause:** An old process can answer the health check while the new one is starting or has failed to take the port. Earlier releases could accept that health response and discard the rollback copy.
+- **Fix:** Check the service log for a startup or bind error and identify which process owns the listener. Correct the startup problem before retrying the upgrade. The restart waits through a temporary mismatch during startup.
+- **Fixed in:** — (unreleased, HB-1889). Applies when the tree being started contains the fix.
+- **Code:** `scripts/restart.sh` — `serves_version`

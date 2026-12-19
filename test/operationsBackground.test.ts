@@ -9,6 +9,7 @@
  */
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,6 +24,7 @@ import { migrateAgent, receiveMove } from '../src/orchestrator/transfer/migrate.
 import type { PeerFetch } from '../src/util/peerAddress.js';
 import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
 import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
+import { createOperationReplies } from '../src/api/operationReplies.js';
 import { testWorld } from './helpers/testWorld.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
@@ -84,6 +86,43 @@ describe('a move answers 202 with its operation and goes on in the background', 
     expect(r.json().operation).toMatch(/^op_/);
   });
 
+  it('masks a background exception before taking its journal excerpt', async () => {
+    const w = await makeWorld();
+    try {
+      const warn = vi.fn();
+      const replies = createOperationReplies({ store: w.store, publicAgent: vi.fn(), warn });
+      const identity = ['owner-' + 'c'.repeat(24), 'hatchabot.invalid'].join('@');
+      const prefix = 'x'.repeat(280);
+      replies.backgroundError(new Error(prefix + identity), 'fixture');
+      expect(warn).toHaveBeenCalledWith({ op: 'fixture', err: prefix + '<redacted>' }, 'operation.background_ended');
+    } finally { await w.f.close(); }
+  });
+
+  it.each(['', '?wait=1'])('masks move failures in the journal and reply for mode %s', async query => {
+    const w = await makeWorld();
+    try {
+      const agentId = await seedRunningAgent(w);
+      const { runner, release } = gatedRunner(w);
+      release();
+      const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+      const error = 'x'.repeat(220) + identity;
+      vi.spyOn(runner, 'importState').mockRejectedValue(new Error(error));
+      const info = vi.spyOn(w.f.log, 'info');
+      const warn = vi.spyOn(w.f.log, 'warn');
+      const response = await w.f.inject({ method: 'POST', url: '/v1/agents/' + agentId + '/move-host' + query,
+        headers: as(), payload: { hostId: 'h2' } });
+      if (query) {
+        expect(response.statusCode).toBe(400);
+        expect(response.json().error).toContain('<redacted>');
+      } else {
+        expect(response.statusCode).toBe(202);
+        await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.objectContaining({ err: expect.stringContaining('<redacted>') }), 'operation.background_ended'));
+      }
+      expect(info).toHaveBeenCalledWith(expect.objectContaining({ error: 'Error: ' + 'x'.repeat(220) + '<redacted>' }), 'move.rolled_back');
+      expect(JSON.stringify([info.mock.calls, warn.mock.calls, response.body])).not.toContain('guest-dd');
+    } finally { await w.f.close(); }
+  });
+
   it('its refusals are still the answer, and begin nothing', async () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w, { name: 'Test Agent' });
@@ -111,6 +150,18 @@ describe('a move to another Hatchabot', () => {
       throw new Error(`unexpected fetch ${u}`);
     }
   }
+
+  it.each([true, false])('keeps a usable retry id and masks the complete rehost refusal (valid id = %s)', async validId => {
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    const choice = { id: validId ? 'garden' : identity, name: 'Garden ' + identity, vendor: 'anthropic', model: 'fixture' };
+    const w = await peerWorld({ ok: false, reasons: ['choose Garden ' + identity], sourceChoice: choice });
+    const id = await seedRunningAgent(w);
+    const r = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rehost`, headers: as(), payload: { peerId: 'peer1' } });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().error).toContain('choose Garden <redacted>');
+    expect(r.json().sourceChoice).toEqual(validId ? { ...choice, name: 'Garden <redacted>' } : undefined);
+    expect(r.body).not.toContain(identity);
+  });
 
   it('answers 202 after the other server said yes, and tells its id there when done', async () => {
     const w = await peerWorld({ ok: true, reasons: [] });
@@ -1042,6 +1093,17 @@ describe('importing a full copy', () => {
     expect(wrote).toMatchObject({ code: expect.stringMatching(/^SQLITE_BUSY/) });
     expect(agent).toMatchObject({ slug: 'kitchen', state: 'RUNNING' });
     expect(other.listAllActiveAgents().map((a) => a.id)).toEqual([agent.id]);
+  });
+
+  it('masks the recipe diagnostic in the complete import refusal', async () => {
+    const manifest = JSON.parse(gunzipSync(await fileOf()).toString());
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    manifest.image = { tag: 'hatchabot-runtime:garden', problem: 'missing recipe for ' + identity };
+    const dst = await makeWorld('owner-b');
+    const r = await dst.f.inject({ method: 'POST', url: '/v1/agents/import', headers: octet('owner-b'), payload: gzipSync(JSON.stringify(manifest)) });
+    expect(r.statusCode, r.body).toBe(409);
+    expect(r.json()).toMatchObject({ error: expect.stringContaining('missing recipe for <redacted>'), problem: 'missing recipe for <redacted>' });
+    expect(r.body).not.toContain(identity);
   });
 
   it('the CLI asks ?async=1 on /restore, and the app imports through /import: both 202 with the operation and the new agent', async () => {

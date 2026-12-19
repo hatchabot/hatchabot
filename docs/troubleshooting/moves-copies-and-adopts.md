@@ -515,6 +515,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** — (unreleased, HB-1782)
 - **Code:** `src/providers/portableConfig.ts` — `portableArchiveArgs`; `src/orchestrator/transfer/transfer.ts` — `exportAgent`
 
+### A copy contained pairing codes or linked users for a channel left behind
+
+- **Check:** Compare the channels listed by Download or Move with the pairing stores in the extracted volume. Look for `*-pairing.json` and `*-allowFrom.json` in OpenClaw's `credentials/` directory. In `state/openclaw.sqlite`, check the channel and account in `channel_pairing_requests` and `channel_pairing_allow_entries`. Both stores can be present after an OpenClaw upgrade. In the outer manifest, check membership links and labels and the names in `envVars`. In the selected configuration, check the channel tags in `commands.ownerAllowFrom` and the peers in `bindings`.
+- **Cause:** Older exports could retain a channel ID as a member’s generated label, or carry it through a command owner, environment variable, peer binding, pairing file or SQLite planner sample. On a partially migrated volume, the migration marker could also hide the pairing store still used by the running container.
+- **Fix:** Upgrade Hatchabot on the source and make a fresh copy. **A copy to keep** restores web-only and leaves all channel pairings on the source. **A copy to run elsewhere** and **Move** keep pairings for the eligible Telegram account and for custom channels that travel in the selected configuration. Household members keep their seats. A label generated from a linked ID becomes “Member” when its channel stays behind. Replace any earlier download you still use. If the export reports that it could not read pairing data, check that the source agent can read its pairing store before retrying. If preflight reports a nonstandard state directory, check the running container’s effective `OPENCLAW_STATE_DIR`, including defaults supplied by its image.
+- **Fixed in:** — (unreleased, HB-1852)
+- **Code:** `src/providers/portableArchive.cjs` — `stagePairing`, `filterPairingDatabase`
+
 ### After Download copy, the deleted source's bot answered for a new agent here
 - **Check:** the agent was downloaded (or moved by file), the copy runs elsewhere, the stopped source was deleted here, and a new agent made here took the same @bot from the pool; messages flip-flop between the two.
 - **Cause:** deleting the source parked its bot in this machine's pool by default, as any delete does; the copy was still talking on it.

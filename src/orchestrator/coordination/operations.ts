@@ -1,4 +1,4 @@
-import { boundedOperationOutcome, redactConsoleRecord } from '../../domain/consoleIdentityShape.js';
+import { boundedOperationOutcome, redactConsoleRecord, redactSnapshotLabel, redactSnapshotOutcome } from '../../domain/consoleIdentityShape.js';
 import { trackedWork } from '../../util/appShutdown.js';
 import { randomUUID } from 'node:crypto';
 import type { OpKind } from '../../domain/types.js';
@@ -353,7 +353,11 @@ export function handleFor(operations: OperationRecorder, id: string): OpHandle {
     // Held again with the same words (the 10-minute question to another
     // server): one line in the timeline, not one every ten minutes.
     if (was?.status === status && was.outcome === op.outcome) return;
-    event(operations, op, name, { outcome: op.outcome, ...(recovery ? { recovery: recovery.actions.map((a) => a.action) } : {}) });
+    event(operations, op, name, {
+      outcome: op.outcome,
+      ...(op.kind === 'restore-snapshot' && op.params.labelMasked === true ? { labelMasked: true } : {}),
+      ...(recovery ? { recovery: recovery.actions.map((a) => a.action) } : {}),
+    });
   };
   return {
     id,
@@ -421,7 +425,7 @@ export interface OpTitles {
   done: string;
 }
 
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 80) : undefined);
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? boundedOperationOutcome(v.trim(), 80) : undefined);
 
 /** From the kind and its params (never a secret): host and server names, a date, a label, an app. */
 export function operationTitles(kind: string, params: Record<string, unknown> | null | undefined): OpTitles {
@@ -449,7 +453,7 @@ export function operationTitles(kind: string, params: Record<string, unknown> | 
         : three('Restore from a backup', 'Restoring from a backup', 'Restored from a backup');
     }
     case 'restore-snapshot': {
-      const l = str(p.label);
+      const l = typeof p.label === 'string' ? str(redactSnapshotLabel(p.label, p.labelMasked === true)) : undefined;
       return l ? three(`Restore of its files from "${l}"`, `Restoring its files from "${l}"`, `Restored its files from "${l}"`)
         : three('Restore from a snapshot', 'Restoring from a snapshot', 'Restored from a snapshot');
     }
@@ -748,9 +752,14 @@ export function operationRefusal(store: Store, agentId: string): string | undefi
   return op && operationWords(op);
 }
 
+function displayOutcome(op: Operation): Operation['outcome'] {
+  return op.kind === 'restore-snapshot' && op.params.labelMasked !== true && op.outcome
+    ? redactSnapshotOutcome(op.outcome) : op.outcome;
+}
+
 export function operationWords(op: Operation): string {
   if (op.status === 'held') {
-    return `${op.outcome ?? `${kindLabel(op.kind)} was interrupted.`} Choose what to do on its page first (Alerts).`;
+    return `${displayOutcome(op) ?? `${kindLabel(op.kind)} was interrupted.`} Choose what to do on its page first (Alerts).`;
   }
   const what = kindLabel(op.kind);
   if (op.status === 'interrupted' || (op.status === 'running' && op.bootId !== currentBootId())) {
@@ -781,7 +790,7 @@ export function publicOperation(op: Operation | undefined, opts: { recovery?: bo
     stepLabel: info?.label,
     stepN: info?.n,
     steps: info?.of ?? stepsOf(op.kind)?.length,
-    outcome: op.outcome,
+    outcome: displayOutcome(op),
     requestedAt: op.requestedAt,
     updatedAt: op.updatedAt,
     finishedAt: op.finishedAt,

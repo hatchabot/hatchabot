@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { carriageReturnLines, doctorReport, envMap, type DoctorFacts } from '../src/doctor.js';
+import { carriageReturnLines, doctorReport, envMap, serviceUrl, type DoctorFacts } from '../src/doctor.js';
 import { activeValues, envValue, inlineComments } from '../src/config/envFile.js';
 
 // HB-0084: doctor (and the CLI's HATCHABOT_DB / PUBLIC_URL / AUTH) read .env
@@ -27,12 +27,12 @@ describe('doctor envMap reads .env as the server does', () => {
   ].join('\n');
 
   it('takes the same lines and values as activeValues', () => {
-    const m = envMap(file(text));
+    const m = envMap(file(text), 'linux');
     for (const [k, v] of activeValues(text)) expect(m[k]).toBe(envValue(v));
   });
 
   it('skips export lines, keeps an inline # note, unquotes once, last line wins', () => {
-    const m = envMap(file(text));
+    const m = envMap(file(text), 'linux');
     expect(m.HATCHABOT_PUBLIC_URL).toBeUndefined();
     expect(m['export HATCHABOT_PUBLIC_URL']).toBeUndefined();
     expect(m.HATCHABOT_DB).toBe('/srv/hb/data/hatchabot.sqlite # moved in May');
@@ -42,8 +42,35 @@ describe('doctor envMap reads .env as the server does', () => {
     expect(m.HATCHABOT_AUTH).toBe('accounts');
   });
 
+  it('uses the last plain or exported listener setting on macOS, and only plain settings on Linux (HB-1892)', () => {
+    const settings = file([
+      'export HATCHABOT_BIND=192.0.2.5',
+      'HATCHABOT_BIND=192.0.2.6',
+      'PORT=8081',
+      '  export PORT="9137" # launchd listener',
+      '# export PORT=9999',
+    ].join('\n'));
+    expect(serviceUrl(envMap(settings, 'darwin'))).toBe('http://192.0.2.6:9137');
+    expect(serviceUrl(envMap(settings, 'linux'))).toBe('http://192.0.2.6:8081');
+  });
+
+  it('uses the host platform by default and reports ambiguous macOS assignments before choosing a listener', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'darwin' });
+      for (const value of [`"91"'37'`, '$BASE_PORT', '9137 OTHER=private-fixture-value', '9137; echo other']) {
+        const path = file(`BASE_PORT=9137\nexport PORT=${value} # listener\n`);
+        expect(() => serviceUrl(envMap(path))).toThrow('Unresolved PORT in .env on line 2. Use one literal assignment per line.');
+      }
+      const path = file('PORT=8081\nexport PORT="9137" # listener\n');
+      expect(envMap(path).PORT).toBe('9137');
+      Object.defineProperty(process, 'platform', { value: 'linux' });
+      expect(envMap(path).PORT).toBe('8081');
+    } finally { Object.defineProperty(process, 'platform', platform); }
+  });
+
   it('aliases AGENTCLAW_* only where the HATCHABOT_* name is unset', () => {
-    const m = envMap(file(text));
+    const m = envMap(file(text), 'linux');
     expect(m.HATCHABOT_PREFIX).toBe('old');
     expect(m.HATCHABOT_IMAGE).toBe('new-image');
   });
@@ -122,7 +149,7 @@ describe('a # comment after a value', () => {
     expect([...activeValues(crlf)]).toEqual([
       ['HATCHABOT_SECRET_KEY', 'made-up-key'], ['PORT', '9137 '], ['HATCHABOT_AUTH', 'accounts'], ['AGENTCLAW_BIND', '192.0.2.10'], ['HATCHABOT_TLS_CERT', '/made-up/cert.pem # note'],
     ]);
-    const m = envMap(file(crlf));
+    const m = envMap(file(crlf), 'linux');
     expect(m).toMatchObject({ HATCHABOT_SECRET_KEY: 'made-up-key', PORT: '9137', HATCHABOT_AUTH: 'accounts', HATCHABOT_BIND: '192.0.2.10', HATCHABOT_TLS_CERT: '/made-up/cert.pem # note' });
     // A note after a value on such a line is still named, as on any other.
     expect(inlineComments(crlf)).toEqual(['HATCHABOT_TLS_CERT']);

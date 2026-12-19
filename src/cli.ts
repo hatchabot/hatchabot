@@ -1596,7 +1596,7 @@ async function main() {
     const { defaultDbPath } = await import('./envCompat.js');
     // The checkout's .env says where the data lives (a production install keeps
     // it outside the checkout); without reading it, this found no database there.
-    const { envMap, servicePort } = await import('./doctor.js');
+    const { envMap, serviceUrl } = await import('./doctor.js');
     const dotenv = envMap('.env');
     const dbPath = process.env.HATCHABOT_DB ?? dotenv.HATCHABOT_DB ?? defaultDbPath();
     if (!existsSync(dbPath)) {
@@ -1671,6 +1671,14 @@ async function main() {
         console.error('Create the owner first: hatchabot accounts create <username> --host-owner');
         process.exitCode = 1; return;
       }
+      const publicUrl = process.env.HATCHABOT_PUBLIC_URL || dotenv.HATCHABOT_PUBLIC_URL;
+      const base = (publicUrl || serviceUrl(dotenv)).replace(/\/$/, '');
+      // A scoped IPv6 address works for doctor's socket probe but browsers reject its URL.
+      if (!URL.canParse(base)) {
+        console.error('Set HATCHABOT_PUBLIC_URL to an address your browser can open, then create the account.');
+        process.exitCode = 1; return;
+      }
+      const claimUrlNote = publicUrl ? undefined : 'This link opens only on this machine. Set HATCHABOT_PUBLIC_URL for a link to share.';
       const { randomBytes, randomUUID } = await import('node:crypto');
       const id = `acct-${randomUUID()}`;
       const code = randomBytes(16).toString('base64url');
@@ -1684,18 +1692,16 @@ async function main() {
         store.setLocalAccountClaim(id, code, expiresAt);
         return { adoption, token: flags.has('cli-token') ? store.createCliToken(id, 'command line', days) : undefined };
       });
-      // The port as the service listens on it (servicePort): an empty PORT gave
-      // http://localhost:/, and one with a note the note (review of HB-1529).
-      const base = (process.env.HATCHABOT_PUBLIC_URL ?? dotenv.HATCHABOT_PUBLIC_URL ?? `http://localhost:${servicePort(dotenv)}`).replace(/\/$/, '');
       const link = `${base}/?claim=${code}`;
       const mode = process.env.HATCHABOT_AUTH ?? dotenv.HATCHABOT_AUTH ?? 'password';
       if (flags.has('json')) {
-        console.log(JSON.stringify({ id, username, hostOwner: owner, claimUrl: link, claimExpiresAt: expiresAt,
+        console.log(JSON.stringify({ id, username, hostOwner: owner, claimUrl: link, claimUrlNote, claimExpiresAt: expiresAt,
           ...(adoption && { ...adoption, adoptionNotice: adoptionNotice(adoption) }),
           ...(token ? { cliToken: token.token, cliTokenExpiresAt: token.expiresAt } : {}), authMode: mode }));
       } else {
         console.log(`Created ${username}${owner ? ' (host owner)' : ''}. They choose a password here — once, within 48 hours:`);
         console.log(`  ${link}`);
+        if (claimUrlNote) console.log(claimUrlNote);
         if (adoption) console.log(adoptionNotice(adoption));
         if (token) console.log(`CLI token (expires ${token.expiresAt.slice(0, 10)}):\n  ${token.token}`);
       }

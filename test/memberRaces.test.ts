@@ -1,3 +1,4 @@
+import { knocking } from './helpers/knocking.js';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,11 +22,6 @@ import { provisionRunning } from './helpers/provisionRunning.js';
  * process in a deploy's overlap, or the same process's other owner). The
  * people, bots and ids are made up.
  */
-
-/** Who is waiting at the bot: OpenClaw's pairing requests, as the pairing list reads them. */
-const knocking = (provider: MockProvider, requests: Array<{ id: string; code: string; meta?: Record<string, unknown> }>) => {
-  provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests }), stderr: '' });
-};
 
 /** A database file, this process's Store on it, and another connection that never waits for a lock. */
 function twoConnections(make: (path: string) => Store = (path) => new Store(new Database(path))) {
@@ -377,6 +373,26 @@ describe('"That\'s me": what the link decides on, and a link that fails, take th
 
 describe('letting someone in: a write of who they are that fails takes the approval back (HB-1708 review 2)', () => {
   const GUEST = '57008';
+  it.each(['owner', 'member'])('a sender bound as %s during named approval keeps the invite open', async who => {
+    const { store, other } = twoConnections();
+    const provider = new MockProvider();
+    const runtimeRef = await ownersAgent(store, provider);
+    knocking(provider, [{ id: GUEST, code: 'LETMEIN1' }]);
+    store.insertMembership({ id: 'invitee', agentId: 'a1', userId: 'invited', role: 'user', status: 'active' });
+    store.openPairingWindow('a1', new Date(Date.now() + 60_000).toISOString(), 'invited', { kind: 'telegram', expect: 'invited_person' });
+    store.insertMembership({ id: 'returning', agentId: 'a1', userId: 'returning', role: 'user', status: 'active' });
+    const race = justBeforeNextWrite(store, () => {
+      if (who === 'owner') other.prepare('INSERT INTO accounts (owner_id, telegram_user_id, last_seen) VALUES (?, ?, ?)').run('owner-one', GUEST, 'now');
+      else other.prepare('UPDATE memberships SET channel_user_id = ? WHERE id = ?').run(GUEST, 'returning');
+    });
+    await expect(admitMember({ store, provider }, { agentId: 'a1', runtimeRef, accountId: 'family_bot',
+      code: 'LETMEIN1', agentName: 'Fam', sharedMemory: true, asMember: 'invited' })).rejects.toThrow(/no longer waiting/);
+    expect(race.acted()).toBe(true);
+    expect(store.getMembership('a1', 'invited')?.channelUserId).toBeUndefined();
+    expect(store.pairingWindows('a1').map(w => w.openedFor)).toEqual(['invited']);
+    expect(scrubbed(provider, GUEST)).toHaveLength(who === 'owner' ? 1 : 0);
+  });
+
   it.each(['a new member', 'the invitee a named invite waits for'] as const)('%s: the write fails after the approval, nothing is kept, and the approval is taken back', async (who) => {
     const { store, other } = twoConnections();
     const provider = new MockProvider();

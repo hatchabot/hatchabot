@@ -1,3 +1,4 @@
+import { boundedOperationOutcome } from '../../domain/consoleIdentityShape.js';
 import { serviceEnvironment } from '../../config/liveSettings.js';
 /**
  * Apps in agents (docs/apps-in-agents.md): a codebase with a `hatchabot.json`
@@ -662,14 +663,14 @@ async function liveManifest(d: InstallDeps, app: string, short: string): Promise
   return parsed.success && parsed.data.app === app ? parsed.data : undefined;
 }
 
-const errText = (r: { stdout: string; stderr: string }) => (r.stderr || r.stdout).trim().slice(0, 300);
+const errText = (r: { stdout: string; stderr: string }) => boundedOperationOutcome((r.stderr || r.stdout).trim(), 300);
 /**
  * Why a read of an App's config file failed, for its error: what it said on
  * stderr, never its stdout, which is the file's own text (a read cut off
  * part way, with nothing on stderr, quoted the settings, secret ones too:
  * HB-1196).
  */
-const readFailure = (r: { code: number; stderr: string }) => r.stderr.trim().slice(0, 300) || `it ended with code ${r.code}, saying nothing`;
+const readFailure = (r: { code: number; stderr: string }) => boundedOperationOutcome(r.stderr.trim(), 300) || `it ended with code ${r.code}, saying nothing`;
 
 /**
  * How a failed install or update left the agent, on its error for the routes

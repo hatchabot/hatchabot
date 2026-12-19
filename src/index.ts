@@ -148,6 +148,7 @@ async function startInstall(deps: StartDeps): Promise<StartedApp> {
 
 async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: string, port: number,
   db: Database.Database, instanceLock: InstanceLock, releaseLock: () => void): Promise<StartedApp> {
+  const envPath = envFilePath(env);
   const now = deps.now ?? Date.now;
   // The DB holds encrypted secrets AND cleartext gateway tokens — no other
   // local user has any business reading it. (WAL siblings too.)
@@ -509,7 +510,7 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
 
     const installRoutes = startPhase('routes', ['sign-in'], async () => {
       routes = await registerRoutes(app, {
-        ...signIn, factoryStartup,
+        ...signIn, factoryStartup, envPath: () => envPath,
         shutdown,
         store,
         operationJournal,
@@ -597,7 +598,6 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
       // put in order, never changed in meaning, nor written over a change made since
       // it was read (src/config/envFile.ts). Part of the drain: a stop waits for it,
       // so it never ends with the tidy's copy left beside the file (HB-1753).
-      const envPath = envFilePath(env);
       void shutdown.run(() => syncEnvFile(envPath)).then((r) => {
         if (r.error && !/can't read/.test(r.error)) app.log.warn({ error: r.error }, 'env.sync_refused');
         else if (r.changed) app.log.info({ backup: r.backup }, 'env.synced');

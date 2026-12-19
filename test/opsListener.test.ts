@@ -98,6 +98,8 @@ describe('a door answers with the handlers it was built with (HB-1654)', () => {
     const b = listener('garden', 'garden-key');
     const at = await a.open(undefined);
     expect(a.boundHost()).toBe('127.0.0.1');
+    expect(a.binding()).toEqual({ address: '127.0.0.1', port: at.port });
+    expect(b.binding()).toBeUndefined();
     // The other door is not open: nothing is bound for it, so its loopback rule lets nobody in.
     expect(b.boundHost()).toBe('');
     const desktop = { HATCHABOT_DOCKER_DESKTOP: '1' };

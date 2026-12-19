@@ -33,7 +33,7 @@ export class DockerClient {
     const res = await this.run(args);
     if (res.code !== 0) {
       throw new ProviderError(
-        `docker ${args[0]} failed: ${res.stderr.slice(-2000)}`,
+        `docker ${args[0]} failed: ${redactConsoleIdentities(res.stderr).slice(-2000)}`,
         userMessage,
       );
     }

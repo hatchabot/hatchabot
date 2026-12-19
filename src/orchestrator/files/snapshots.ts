@@ -1,3 +1,4 @@
+import { redactSnapshotLabel, redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { VOLUME_GONE, type ExecResult, type RuntimeProvider } from '../../providers/provider.js';
 import type { TemplateParam } from '../../domain/types.js';
@@ -20,6 +21,8 @@ export const CORE_FILES = ['SOUL.md', 'AGENTS.md', 'MEMORY.md'] as const;
 
 /** How many automatic snapshots to keep per agent. Manual ones are forever. */
 export const AUTO_KEEP = 20;
+
+const MASKED_LABEL_SUFFIX = '-v2';
 
 /** Per-file ceiling for both snapshot capture and edits (256 KB). */
 export const MAX_FILE_BYTES = 256 * 1024;
@@ -215,11 +218,7 @@ export async function writeCoreFile(
 ): Promise<void> {
   // base64 through the shell so arbitrary content can't break quoting.
   const b64 = Buffer.from(content, 'utf8').toString('base64');
-  const res = await writeFileInAgent(provider, runtimeRef, workspacePath(slug, name), b64, via);
-  if (res.volumeMissing) throw new SnapshotError(VOLUME_GONE);
-  if (res.code !== 0) {
-    throw new SnapshotError(`Couldn't write ${name}: ${res.stderr.slice(-200)}`);
-  }
+  await checkSnapshotChange(`write ${name}`, () => writeFileInAgent(provider, runtimeRef, workspacePath(slug, name), b64, via));
 }
 
 /**
@@ -234,13 +233,22 @@ export async function removeCoreFile(
   via: VolumeAccess = {},
 ): Promise<void> {
   const script = `rm -f ${JSON.stringify(workspacePath(slug, name))}`;
-  const res = via.onVolume
-    ? await provider.execShellOnVolume(runtimeRef, script, { image: via.image })
-    : await provider.execShell(runtimeRef, script);
-  if (res.volumeMissing) throw new SnapshotError(VOLUME_GONE);
-  if (res.code !== 0) {
-    throw new SnapshotError(`Couldn't remove ${name}: ${res.stderr.slice(-200)}`);
+  await checkSnapshotChange(`remove ${name}`, () => via.onVolume
+    ? provider.execShellOnVolume(runtimeRef, script, { image: via.image })
+    : provider.execShell(runtimeRef, script));
+}
+
+async function checkSnapshotChange(action: string, change: () => Promise<ExecResult>): Promise<void> {
+  let res: ExecResult;
+  try {
+    res = await change();
+  } catch (err) {
+    rethrowIfCrash(err);
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new SnapshotError(`Couldn't ${action}: ${redactConsoleIdentities(reason).slice(-200)}`);
   }
+  if (res.volumeMissing) throw new SnapshotError(VOLUME_GONE);
+  if (res.code !== 0) throw new SnapshotError(`Couldn't ${action}: ${redactConsoleIdentities(res.stderr).slice(-200)}`);
 }
 
 export interface SnapshotSummary {
@@ -318,13 +326,14 @@ export async function captureSnapshot(
     if (last && filesHash(last.files) === filesHash(files) && last.params !== undefined
       && JSON.stringify(last.params) === JSON.stringify(params)) {
       log('snapshot.unchanged', { agentId, reason, same: last.id });
-      return { id: last.id, label: last.label, reason: last.reason, createdAt: last.createdAt, files: Object.keys(last.files) };
+      return { id: last.id, label: snapshotLabel(last), reason: last.reason, createdAt: last.createdAt, files: Object.keys(last.files) };
     }
   }
   const snapshot = {
-    id: randomUUID(),
+    // Older writers used bare UUIDs. The suffix records the label format on this copy, including across a downgrade.
+    id: randomUUID() + MASKED_LABEL_SUFFIX,
     agentId,
-    label: (opts.label ?? '').trim().slice(0, 64) || defaultLabel(reason),
+    label: redactConsoleIdentities(opts.label ?? '').trim().slice(0, 64) || defaultLabel(reason),
     reason,
     files,
     createdAt: new Date().toISOString(),
@@ -379,20 +388,17 @@ export async function restoreSnapshot(
   // taken just before (resumeSnapshotRestore).
   // Its name as the owner sees it, in every word of the restore (HB-1467).
   const label = snapshotLabel(snapshot);
-  const op = beginOperation(deps.operations, 'restore-snapshot', agentId, { snapshotId, label }, { requestedBy: deps.requestedBy });
+  const op = beginOperation(deps.operations, 'restore-snapshot', agentId, { snapshotId, label, labelMasked: true }, { requestedBy: deps.requestedBy });
   deps.onOperation?.(op.id);
 
   // A restore is itself destructive — capture the current state first so an
   // unwanted rollback is one more rollback away, not a loss.
-  let safetySnapshotId: string | undefined;
-  let present: string[] = [];
+  let safety: SnapshotSummary;
   try {
-    const safety = await captureSnapshot(deps, agentId, {
+    safety = await captureSnapshot(deps, agentId, {
       reason: 'pre-restore',
       label: `before restoring ${label}`,
     });
-    safetySnapshotId = safety.id;
-    present = safety.files;
   } catch (err) {
     rethrowIfCrash(err);
     log('snapshot.safety_failed', { agentId, error: String(err) });
@@ -407,6 +413,7 @@ export async function restoreSnapshot(
     op.rolledBack(msg);
     throw new SnapshotError(msg);
   }
+  const safetySnapshotId = safety.id;
   op.step('safety-taken', { safetySnapshotId });
 
   const restored: string[] = [];
@@ -414,7 +421,7 @@ export async function restoreSnapshot(
   // when it was taken, so one there now (the safety copy just read it) goes.
   const steps: Array<[string, string | undefined]> = [
     ...coreFilesOf(snapshot.files).map((n): [string, string] => [n, snapshot.files[n]!]),
-    ...present.filter((n) => isCoreFile(n) && !(n in snapshot.files)).map((n): [string, undefined] => [n, undefined]),
+    ...safety.files.filter((n) => isCoreFile(n) && !(n in snapshot.files)).map((n): [string, undefined] => [n, undefined]),
   ];
   for (const [name, content] of steps) {
     try {
@@ -425,11 +432,11 @@ export async function restoreSnapshot(
       // Each file is written whole (tmp + mv), but the set is not: files
       // before this one are already the snapshot's. Say so, and where the
       // way back is, rather than a bare write error (issue #12).
-      log('snapshot.restore_partial', { agentId, snapshotId, restored, failed: name, error: String(err) });
-      const why = err instanceof SnapshotError ? err.userMessage : String(err);
+      const why = redactConsoleIdentities(err instanceof SnapshotError ? err.userMessage : String(err));
+      log('snapshot.restore_partial', { agentId, snapshotId, safetySnapshotId, restored, failed: name, error: why });
       const msg =
         `${why}${restored.length ? ` ${restored.join(', ')} ${restored.length === 1 ? 'was' : 'were'} already restored.` : ' Nothing was changed.'} ` +
-        `The snapshot "before restoring ${label}" holds how its files were.`;
+        `The snapshot "${safety.label}" (${safety.id}) holds how its files were.`;
       if (restored.length) op.fail(msg);
       else op.rolledBack(msg);
       throw new SnapshotError(msg);
@@ -538,10 +545,10 @@ const SNAPSHOT_CHOICES = {
 export async function resumeSnapshotRestore(deps: SnapshotRestoreDeps, opId: string): Promise<void> {
   const op = handleFor(deps.operations, opId);
   const row = op.get();
-  const p = row.params as { snapshotId?: string; safetySnapshotId?: string; label?: string };
+  const p = row.params as { snapshotId?: string; safetySnapshotId?: string; label?: string; labelMasked?: boolean };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
   if (!agent?.runtimeRef || agent.state === 'DELETED') { op.fail('Interrupted by a restart; the agent is gone.'); return; }
-  const label = p.label ?? 'a snapshot';
+  const label = p.label ? redactSnapshotLabel(p.label, p.labelMasked === true) : 'a snapshot';
   if (!row.step) {
     op.rolledBack(`The restore of "${label}" was interrupted by a restart before any file was written — nothing was changed.`);
     return;
@@ -577,14 +584,14 @@ export async function resumeSnapshotRestore(deps: SnapshotRestoreDeps, opId: str
 export async function recoverSnapshotRestore(deps: SnapshotRestoreDeps, opId: string, action: string): Promise<void> {
   const op = handleFor(deps.operations, opId);
   const row = op.get();
-  const p = row.params as { snapshotId?: string; safetySnapshotId?: string; label?: string };
+  const p = row.params as { snapshotId?: string; safetySnapshotId?: string; label?: string; labelMasked?: boolean };
   const agent = row.agentId ? deps.store.getAgent(row.agentId) : undefined;
   if (!agent?.runtimeRef) throw new SnapshotError('The agent is gone.');
   // A stopped agent's files are written on its volume: Start is refused
   // while this choice waits, so "start it first" was a dead end (#86).
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') throw new SnapshotError(`It is ${agent.state.toLowerCase()}: wait for it to settle, or retry it, then choose again.`);
   const via: VolumeAccess = agent.state === 'STOPPED' ? { onVolume: true, image: agent.image ?? undefined } : {};
-  const label = p.label ?? 'a snapshot';
+  const label = p.label ? redactSnapshotLabel(p.label, p.labelMasked === true) : 'a snapshot';
   if (action === 'revert') {
     const safety = p.safetySnapshotId ? deps.store.getSnapshot(agent.id, p.safetySnapshotId) : undefined;
     if (!safety) throw new SnapshotError('The snapshot taken before the restore is gone, so there is nothing to revert to. Finish instead.');
@@ -607,8 +614,9 @@ export async function recoverSnapshotRestore(deps: SnapshotRestoreDeps, opId: st
  * words for its reason then), and listed so, with no "kept": it is named for
  * its reason now (HB-1467).
  */
-export function snapshotLabel(s: { label: string; reason: string }): string {
-  return s.reason === 'pre-params' && s.label === defaultLabel('manual') ? defaultLabel('pre-params') : s.label;
+export function snapshotLabel(s: { id?: string; label: string; reason: string }): string {
+  if (s.reason === 'pre-params' && s.label === defaultLabel('manual')) return defaultLabel('pre-params');
+  return redactSnapshotLabel(s.label, s.id?.endsWith(MASKED_LABEL_SUFFIX) === true);
 }
 
 /** A snapshot's name when it is given none, and the words for why one was taken (eventLabels.ts). */

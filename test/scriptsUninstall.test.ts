@@ -5,7 +5,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
-import { cliScriptPath, fixtureBin, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { cliScriptPath, fixtureBin, readerHome, scriptEnv, shellWord, systemTool } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -1377,6 +1377,83 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     return { w, db };
   }
 
+  it.each([
+    ['shared', 1, false], ['hatchabot-data', 1, false], ['shared', 0, false],
+    ['nested-backups', 1, false], ['shared', 1, true],
+  ] as const)('HB-1888 keeps the key and recovery files in %s when rm exits %i (unlinked: %s)', (layout, rc, unlink) => {
+    const dir = folder(layout === 'nested-backups' ? 'hatchabot-data' : layout);
+    const { w, db } = sharedWith(dir);
+    if (layout === 'nested-backups') {
+      const backups = join(dir, 'backups');
+      mkdirSync(backups);
+      writeFileSync(join(w.repo, '.env'), `HATCHABOT_BACKUP_DIR=${backups}\n`, { flag: 'a' });
+    }
+    rmSync(db + '-wal'); rmSync(db + '-shm'); // replace sharedWith's stand-ins with a live WAL
+    const writer = new Database(db);
+    try {
+      writer.pragma('journal_mode = WAL');
+      writer.exec("CREATE TABLE pending (v TEXT); INSERT INTO pending VALUES ('saved in WAL')");
+      writeFileSync(db + '-journal', '');
+      writeFileSync(db + '.from-v1', 'schema copy');
+      const sidecars = ['-wal', '-journal', '.from-v1', '.docker-context'];
+      const before = sidecars.map(suffix => readFileSync(db + suffix));
+      writeFileSync(join(w.bin, 'rm'), `#!/bin/sh\nfor f do\n  if [ "$f" = ${shellWord(db)} ]; then\n    ${unlink ? '/bin/rm "$@"' : ':'}\n    exit ${rc}\n  fi\ndone\nexec /bin/rm "$@"\n`, { mode: 0o755 });
+      const r = run(w, ['--purge', '--yes']);
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stdout).toContain(db);
+      expect(r.stdout).toContain(w.repo + '/.env');
+      expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+      expect(sidecars.map(suffix => readFileSync(db + suffix))).toEqual(before);
+      expect(existsSync(db)).toBe(!unlink);
+      if (!unlink) {
+        const reader = new Database(db, { readonly: true });
+        try { expect(reader.prepare('SELECT v FROM pending').get()).toEqual({ v: 'saved in WAL' }); }
+        finally { reader.close(); }
+      }
+    } finally { writer.close(); }
+  });
+
+  it.each([true, false])('HB-1888 keeps the key when the database parent cannot be searched, even if ls reports a missing library (Node: %s)', (node) => {
+    const w = world();
+    const parent = join(w.repo, 'offline');
+    if (!node) rmSync(join(w.bin, 'node'));
+    writeFileSync(join(w.bin, 'ls'), '#!/bin/sh\necho "ls: libfixture: No such file or directory" >&2\nexit 127\n', { mode: 0o755 });
+    writeFileSync(parent, 'not a directory', { mode: 0o755 });
+    const db = join(parent, 'house.sqlite');
+    writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${db}\n`);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain(db);
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+  });
+
+  it.each([true, false])('HB-1888 accepts only a missing file in a searchable folder (Node: %s)', (node) => {
+    const w = world();
+    if (!node) {
+      rmSync(join(w.bin, 'node'));
+      symlinkSync(systemTool('python3'), join(w.bin, 'python3'));
+    }
+    for (const [name, status] of [['x'.repeat(256), 1], ['missing-folder/house.sqlite', 1], ['absent.sqlite', 0]] as const) {
+      const db = join(w.home, name);
+      writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${db}\n`);
+      const r = run(w, ['--purge', '--yes']);
+      expect(r.status, r.stdout + r.stderr).toBe(status);
+      expect(existsSync(join(w.repo, '.env'))).toBe(status === 1);
+    }
+  });
+
+  it('HB-1888 reports a leftover schema copy and removes the key once the main database is gone', () => {
+    const { w, db } = sharedWith(folder('shared'));
+    const copy = db + '.from-v1';
+    mkdirSync(copy); // rm -f cannot remove this entry
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('could NOT remove ' + copy);
+    expect(existsSync(db)).toBe(false);
+    expect(existsSync(copy)).toBe(true);
+    expect(existsSync(join(w.repo, '.env'))).toBe(false);
+  });
+
   // One run of the script a test (about a second with the machine idle): a test that ran it for each of its cases
   // in turn, four times, ran past its thirty seconds at load 60 to 130 (HB-1631).
   it.each(['hatchabot-data', 'agentclaw-data'])('purging one of two databases in a shared %s leaves the other, its -wal and the folder', (name) => {
@@ -1443,8 +1520,7 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     for (const f of others) for (const g of [f, `${f}-wal`, `${f}-shm`]) expect(existsSync(g), g).toBe(true);
   });
 
-  it('a file that cannot be read keeps the folder, and is said to be that, not a database', () => {
-    if (process.getuid?.() === 0) return; // root reads everything
+  it.skipIf(process.getuid?.() === 0)('a file that cannot be read keeps the folder, and is said to be that, not a database', () => {
     const own = folder('hatchabot-data');
     const { w, db } = sharedWith(own, 'hatchabot.sqlite');
     const notes = join(own, 'notes.txt'); writeFileSync(notes, 'made-up notes', { mode: 0o000 });
@@ -1457,8 +1533,7 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
     expect(r.stdout).not.toContain('another database, not this install\'s');
   });
 
-  it.each(['locked', join('imports', 'locked')])('a folder in it that cannot be read, at the top or below (%s), keeps the folder and what the app keeps there, and says so', (where) => {
-    if (process.getuid?.() === 0) return; // root reads everything
+  it.skipIf(process.getuid?.() === 0).each(['locked', join('imports', 'locked')])('a folder in it that cannot be read, at the top or below (%s), keeps the folder and what the app keeps there, and says so', (where) => {
     const shared = folder('hatchabot-data');
     const { w, db } = sharedWith(shared);
     const locked = join(shared, where);
@@ -1998,7 +2073,9 @@ describe('scripts/uninstall.sh --purge and a database reached through a link (HB
     ] as const) {
       const { w, db, link } = linkedWorld(linkDir);
       const r = run(w, ['--purge', '--yes']);
-      expect(r.status, where + r.stdout + r.stderr).toBe(0);
+      expect(r.status, where + r.stdout + r.stderr).toBe(1);
+      expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+      expect(r.stdout).toContain(`Kept ${w.repo}/.env`);
       expect((() => { try { lstatSync(link); return true; } catch { return false; } })(), `${where}: the link`).toBe(false);
       for (const f of [db, `${db}-wal`, `${db}-shm`, `${db}.lock`]) expect(existsSync(f), `${where}: ${f}`).toBe(true);
       expect(r.stdout, where).toContain(`kept ${db}, the database ${link} was a link to, and whichever of its -wal, -shm and .lock are beside it: only the link was removed.`);
@@ -2012,7 +2089,7 @@ describe('scripts/uninstall.sh --purge and a database reached through a link (HB
   it('with a volume left, or an agent left on a runner, the summary still says the database is kept, not gone (review)', () => {
     for (const [what, opts, args, status, says] of [
       ['a volume left', { stuck: true }, ['--purge', '--yes'], 1, 'Its agents and the link to its database are gone (the database it led to is kept, at DB), but these agent volumes are NOT'],
-      ['a runner', { runner: true }, ['--purge', '--forget-runners', '--yes'], 0, 'Its agents on this machine, their volumes and the link to its database are gone (the database it led to is kept, at DB). These still run on their runners'],
+      ['a runner', { runner: true }, ['--purge', '--forget-runners', '--yes'], 1, 'Its agents on this machine, their volumes and the link to its database are gone (the database it led to is kept, at DB). These still run on their runners'],
     ] as const) {
       const { w, db } = linkedWorld((x) => join(x.repo, 'data'), opts);
       const r = run(w, [...args]);

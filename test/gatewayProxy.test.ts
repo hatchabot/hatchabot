@@ -73,7 +73,8 @@ async function fakeGateway(): Promise<{ port: number; server: Server }> {
     const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write([
       'HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade',
-      'Sec-WebSocket-Accept: ' + accept, 'Sec-WebSocket-Protocol: fixture', 'Set-Cookie: fixture=ignored', '', '',
+      'Sec-WebSocket-Accept: ' + accept, 'Sec-WebSocket-Protocol: fixture',
+      ...(req.url === '/?unoffered' ? ['Sec-WebSocket-Extensions: permessage-deflate'] : []), 'Set-Cookie: fixture=ignored', '', '',
     ].join('\r\n'));
     const reader = new FrameReader(1024);
     socket.on('data', chunk => {
@@ -110,7 +111,7 @@ async function world(principal: unknown) {
 }
 
 /** Inspect the raw handshake and exchange a masked client frame and a server frame. */
-function upgrade(port: number, path: string): Promise<{ status: string; echoed?: string; headers?: IncomingHttpHeaders }> {
+function upgrade(port: number, path: string, handshakeOnly = false): Promise<{ status: string; echoed?: string; headers?: IncomingHttpHeaders }> {
   return new Promise(resolve => {
     const req = request({ host: '127.0.0.1', port, path, headers: {
       connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13',
@@ -119,6 +120,11 @@ function upgrade(port: number, path: string): Promise<{ status: string; echoed?:
     req.on('error', () => resolve({ status: 'DESTROYED' }));
     req.on('response', res => { res.resume(); resolve({ status: String(res.statusCode) }); });
     req.on('upgrade', (res, socket, head) => {
+      if (handshakeOnly) {
+        resolve({ status: String(res.statusCode), headers: res.headers });
+        socket.destroy();
+        return;
+      }
       const reader = new FrameReader(1024);
       const read = (bytes: Buffer) => {
         for (const frame of reader.push(bytes)) {
@@ -149,6 +155,11 @@ describe('Control UI websocket proxy', () => {
     expect(res.headers?.['sec-websocket-accept']).toBe(createHash('sha1').update(WS_SAMPLE_KEY + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64'));
     expect(res.headers?.['set-cookie']).toBeUndefined();
     expect(res.echoed).toBe('echo:ping'); // a handshake that never pipes is a dead UI
+  });
+
+  it('rejects an unoffered extension before sending the browser a 101', async () => {
+    const { port } = await world({ ownerId: OWNER, via: 'identity' });
+    expect(await upgrade(port, '/v1/agents/a1/console-ui/?unoffered', true)).toEqual({ status: 'DESTROYED' });
   });
 
   it('the 2026.9 form of the address (base path, no trailing slash) is the same socket', async () => {

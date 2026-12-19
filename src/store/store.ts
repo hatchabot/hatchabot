@@ -32,7 +32,7 @@ import { PublicCleanupStore } from './publicCleanupStore.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { holdInstanceLock, type InstanceLock } from './instanceLock.js';
 import { AdoptionRecovery } from './adoptionRecovery.js';
-import { redactConsoleIdentities, redactTruncatedEventDetail, redactOperationOutcome } from '../domain/consoleIdentityShape.js';
+import { redactConsoleIdentities, redactStoredEventDetail, redactOperationOutcome } from '../domain/consoleIdentityShape.js';
 import { adoptionNotice, type OwnerAdoption } from '../domain/localOwner.js';
 import { adoptOwnerColumns, OWNER_COLUMNS } from './adoptOwnerColumns.js';
 import { AdoptionBarrier } from '../util/adoptionBarrier.js';
@@ -2884,10 +2884,10 @@ export class Store {
     // (audit 2026-09-04 #7). Unknown agents are refused for the same reason.
     const state = (this.db.prepare(`SELECT state FROM agents WHERE id = ?`).get(agentId) as any)?.state;
     if (!state || state === 'DELETED') return;
-    // Mask before a cutoff can split an identity. Wrap long excerpts as valid
-    // JSON so a clipped string never makes listEvents() fail for the whole feed.
-    // Existing databases also need the read-side protection in listEvents().
-    let safe = detail ? redactConsoleIdentities(JSON.stringify(detail)) : null;
+    // Mark new operation outcomes so the legacy fragment rule only applies to older copies.
+    // Mask complete details before wrapping oversized ones as a valid JSON excerpt.
+    const stored = event.startsWith('op.') && typeof detail?.outcome === 'string' ? { ...detail, outcomeMasked: true } : detail;
+    let safe = stored ? redactConsoleIdentities(JSON.stringify(stored)) : null;
     if (safe && safe.length > 2000) {
       // Slice conservatively: wrapping the sliced JSON as a string value
       // re-escapes it (quotes/backslashes ~double), so 900 raw chars keeps
@@ -2983,7 +2983,7 @@ export class Store {
       event: r.event,
       // Old excerpts can end inside an identity. Still tolerate torn JSON
       // from releases before the store wrapped the excerpt in a detail object.
-      detail: r.detail ? redactTruncatedEventDetail(safeParse(r.detail)) : undefined,
+      detail: r.detail ? redactStoredEventDetail(r.event, safeParse(r.detail)) : undefined,
     }));
   }
 
@@ -2997,7 +2997,7 @@ export class Store {
              AND (CASE WHEN json_valid(detail) THEN json_extract(detail, '$.op') END) = ? ORDER BY id LIMIT ?`,
         )
         .all(agentId, opId, limit) as any[]
-    ).map((r) => ({ at: r.at, event: r.event, detail: r.detail ? redactTruncatedEventDetail(safeParse(r.detail)) : undefined }));
+    ).map((r) => ({ at: r.at, event: r.event, detail: r.detail ? redactStoredEventDetail(r.event, safeParse(r.detail)) : undefined }));
   }
 
   /** The agent's newest timeline line, if any. */

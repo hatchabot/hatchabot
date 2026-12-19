@@ -5,10 +5,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { RELIED_PLUGINS } from '../src/openclaw/configWriter.js';
 // @ts-expect-error a plain script module, no types
-import { expectedSearchProvider, judgePlugins, judgeSearch, parseToolLine } from '../scripts/core-live-helpers.mjs';
+import { corePageChecks, coreSearchChecks, expectedSearchProvider, judgePlugins, judgeSearch, parseToolLine } from '../scripts/core-live-helpers.mjs';
+
+// @ts-expect-error a plain script module, no types
+import { resultOf } from '../scripts/live.mjs';
 
 const SCRIPT = join(__dirname, '..', 'scripts', 'gateway-tool.cjs');
 const HELPERS = join(__dirname, '..', 'scripts', 'core-live-helpers.mjs');
@@ -80,6 +83,90 @@ describe('what a search through the running gateway shows', () => {
     expect(parseToolLine('a warning\n{"status":200,"ok":true,"text":""}\n')).toEqual({ status: 200, ok: true, text: '' });
     expect(parseToolLine('gateway did not answer (ECONNREFUSED)')).toBeUndefined();
     expect(parseToolLine('{"not":"it"}')).toBeUndefined();
+  });
+});
+
+describe('the core-features live web checks (HB-1864)', () => {
+  const page = (text: string) => ({ status: 200, ok: true, text });
+  const verdict = (checks: Array<[string, boolean, string]>) => checks.every(([, ok]) => ok);
+
+  it('skips a provider refusal, including a keyed quota refusal, and fails a broken or misrouted search', () => {
+    const refused = (provider: string, error: unknown) => ({ ...page(''), isError: true, data: { provider, error } });
+    for (const details of [
+      refused('duckduckgo', { code: 'provider_error', status: 202 }),
+      { ...refused('duckduckgo', 'provider_error'), text: 'DuckDuckGo returned its challenge page' },
+      { ...refused('duckduckgo', 'provider_error'), text: 'DuckDuckGo returned HTTP 202' },
+    ]) expect(coreSearchChecks(details, 'duckduckgo')).toEqual({ skipped: 'duckduckgo refused the search: automated-traffic refusal' });
+    expect(coreSearchChecks(refused('brave', { status: 402, message: 'payment required' }), 'brave').skipped).toMatch(/brave.*quota/);
+    expect(coreSearchChecks(refused('brave', { code: 429 }), 'brave').skipped).toMatch(/brave.*rate limit/);
+    for (const [out, expected] of [
+      [refused('duckduckgo', 'provider_error'), 'duckduckgo'],
+      [refused('brave', 'provider_error'), 'brave'],
+      [refused('brave', 'plugin failed to read its rate limit setting'), 'brave'],
+      [{ ...refused('duckduckgo', 'provider_error'), status: 202 }, 'duckduckgo'],
+      [{ ...refused('brave', 'rate limit exceeded'), status: 403 }, 'brave'],
+      [refused('brave', { status: 403, message: 'invalid API key' }), 'brave'],
+      [refused('brave', { code: 401, message: 'rate limit exceeded' }), 'brave'],
+      [{ ...refused('brave', 'rate limit exceeded'), text: 'invalid API key' }, 'brave'],
+      [refused('', 'rate limit exceeded'), 'brave'],
+      [refused('brave', { code: 429 }), 'duckduckgo'],
+    ]) expect(verdict(coreSearchChecks(out, expected)), JSON.stringify(out)).toBe(false);
+    expect(verdict(coreSearchChecks(refused('duckduckgo', 'provider_error'), 'brave'))).toBe(false);
+    expect(verdict(coreSearchChecks({ ok: false, status: 500, error: 'tool_error' }, 'duckduckgo'))).toBe(false);
+    expect(verdict(coreSearchChecks(refused('brave', 'missing API key'), 'brave'))).toBe(false);
+    expect(verdict(coreSearchChecks(refused('duckduckgo', 'plugin failed on line 429'), 'duckduckgo'))).toBe(false);
+    expect(verdict(coreSearchChecks({ ...page(''), data: { provider: 'duckduckgo', count: 0 } }, 'duckduckgo'))).toBe(false);
+    expect(verdict(coreSearchChecks({ ...page(''), data: { provider: 'brave', count: 1 } }, 'brave'))).toBe(true);
+  });
+
+  it('counts returned results and requires a positive integer when only count is supplied', () => {
+    const passed = (data: Record<string, unknown>) => verdict(coreSearchChecks({ ...page(''), data: { provider: 'brave', ...data } }, 'brave'));
+    expect(passed({ count: 3, results: [] })).toBe(false);
+    expect(passed({ count: 0, results: [{}] })).toBe(true);
+    for (const count of [0, -1, 0.5, '3', null]) expect(passed({ count })).toBe(false);
+    expect(passed({ count: 1 })).toBe(true);
+  });
+
+  it('requires a successful fetch of the expected RFC and rejects another page or a failed tool', () => {
+    const rfc = page('RFC 2606 — Reserved Top Level DNS Names');
+    expect(verdict(corePageChecks(rfc))).toBe(true);
+    expect(verdict(corePageChecks(page('Please sign in to the network')))).toBe(false);
+    expect(verdict(corePageChecks({ ...rfc, isError: true }))).toBe(false);
+    expect(verdict(corePageChecks({ ...rfc, ok: false, status: 500, error: 'tool_error' }))).toBe(false);
+  });
+
+  it('records a skip for C1 alone and still gates the release on the remaining checks', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'hb-core-report-'));
+    vi.stubEnv('HOME', home); // live-lib reads settings on import
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      // @ts-expect-error a plain script module, no types
+      const { scenario, summary, results } = await import('../scripts/live-lib.mjs');
+      // @ts-expect-error a plain script module, no types
+      const { coreWebScenarios } = await import('../scripts/core-scenarios.mjs');
+      const agent = { id: 'fixture-agent' };
+      const gateway = vi.fn().mockResolvedValueOnce({ ...page('DuckDuckGo challenge page'), data: { provider: 'duckduckgo', error: 'provider_error' } })
+        .mockResolvedValueOnce(page('Reserved Top Level DNS Names'));
+      await coreWebScenarios(agent, 'duckduckgo', gateway);
+      expect(gateway.mock.calls).toEqual([
+        [agent, 'web_search', { query: 'weather forecast', count: 3 }],
+        [agent, 'web_fetch', { url: 'https://www.rfc-editor.org/rfc/rfc2606.txt' }],
+      ]);
+      log.mockClear();
+      expect(summary()).toBe(true);
+      const output = log.mock.calls.flat().join('\n');
+      expect(output).toMatch(/Skipped +C1 .*duckduckgo refused the search: automated-traffic refusal/);
+      expect(output).toMatch(/PASS +C2 it reads a public web page/);
+      expect(resultOf(0, output)).toBe('pass');
+      await scenario('later failure', () => [['could read the note', false, 'missing note']]);
+      expect(summary()).toBe(false);
+      results.splice(1); // only the skipped C1 remains
+      expect(summary()).toBe(false);
+      results.length = 0;
+    } finally {
+      log.mockRestore(); vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
 

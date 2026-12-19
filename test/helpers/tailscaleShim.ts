@@ -47,7 +47,7 @@ d="\${0%/*}"
 case "$*" in *'"'*|*'\\'*) exec '${node}' "$d/tailscale.cjs" "$@" ;; esac
 log() { j=; for a in "$@"; do j="$j\${j:+,}\\"$a\\""; done; printf '[%s]\\n' "$j" >> "$d/calls.log"; }
 case "$1" in
-  --version) [ "$#" = 1 ] && { log "$@"; echo 1.80.0; exit 0; } ;;
+  --version) [ "$#" = 1 ] && { log "$@"; cat "$d/version" 2>/dev/null || echo 1.80.0; exit 0; } ;;
   status) log "$@"; cat "$d/status.json" 2>/dev/null || echo '{}'; exit 0 ;;
   serve) [ "$2" = status ] && [ "$3" = --json ] && { log "$@"; cat "$d/serve.json" 2>/dev/null || echo '{}'; exit 0; }
          [ "$2" = status ] && ! grep -q '"Web"' "$d/serve.json" 2>/dev/null && { log "$@"; echo 'No serve config'; exit 0; } ;;
@@ -97,12 +97,25 @@ if (args[0] === 'serve' && args.includes('--bg')) {
 }
 if (args[0] === 'funnel' && args[1] === 'status') { console.log(JSON.stringify(read('serve.json', {}))); process.exit(0); }
 if (args[0] === 'funnel') {
-  const https = (args.find((a) => a.startsWith('--https=')) || '--https=443').split('=')[1];
+  const https = (args.find((a) => a.startsWith('--https=') || a.startsWith('--tcp=')) || '--https=443').split('=')[1];
   const dns = (read('status.json', {}).Self || {}).DNSName.replace(/\.$/, '');
   const hp = dns + ':' + https;
   const cfg = read('serve.json', {});
   if (args.includes('off')) {
-    if (fs.existsSync(path.join(dir, 'fail-off')) && ['1', https].includes(fs.readFileSync(path.join(dir, 'fail-off'), 'utf8'))) { console.error('error: access denied: serve config denied'); process.exit(1); }
+    if (fs.existsSync(path.join(dir, 'fail-off')) && ['1', https].includes(fs.readFileSync(path.join(dir, 'fail-off'), 'utf8'))) { fs.writeSync(2, 'error: access denied: serve config denied\n'); process.exit(1); }
+    const mount = args.find(a => a.startsWith('--set-path='))?.slice('--set-path='.length);
+    if (mount !== undefined) {
+      if (cfg.TCP?.[https]?.HTTP && args.some(a => a.startsWith('--https='))) { console.error('wrong web mode'); process.exit(1); }
+      const handlers = cfg.Web?.[hp]?.Handlers;
+      if (!handlers?.[mount]) { console.error('handler does not exist'); process.exit(1); }
+      delete handlers[mount];
+      if (Object.keys(handlers).length) {
+        if (fs.existsSync(path.join(dir, 'replace-sibling'))) handlers['/other'] = { Text: 'replacement' };
+        if (fs.existsSync(path.join(dir, 'drop-tcp'))) delete cfg.TCP[https];
+        if (fs.existsSync(path.join(dir, 'drop-publication'))) delete cfg.AllowFunnel[hp];
+        write('serve.json', cfg); process.exit(0);
+      }
+    }
     if (cfg.AllowFunnel) delete cfg.AllowFunnel[hp];
     if (cfg.Web) delete cfg.Web[hp];
     if (cfg.TCP) delete cfg.TCP[https];

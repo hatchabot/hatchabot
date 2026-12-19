@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { renderSeedScript } from '../src/openclaw/seedScript.js';
+import { GATEWAY_PATH_INSPECT } from '../src/providers/gatewayConfigPath.js';
 import { CONTROL_UI_INVENTORY_SCRIPT } from '../src/providers/controlUiInventory.js';
 import { CommandNotStartedError, isDiskFull, ProviderError, VolumeGoneError, VolumeUntouchedError } from '../src/providers/provider.js';
 import { NO_OPS_DOOR, OPS_DOOR_UNOPENED, OpsDoorUnread, opsDoorCandidates } from '../src/ops/opsServer.js';
@@ -79,6 +80,9 @@ writeFileSync(
   stub,
   `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(LOG)}
+if [[ "$1 $2 $3" == 'container inspect --format' && "$4" == ${shellWord(GATEWAY_PATH_INSPECT)} && "$5" == hatchabot-kitchen-helper-df918a55 ]]; then
+  printf '%s\\n' '[{"Destination":"/home/node","Type":"volume","Name":"hatchabot-kitchen-helper-df918a55-vol"}]' '"HOME=/home/node"' end
+fi
 case "$*" in *seed.sh*) cat > ${JSON.stringify(seedInput)} ;; esac
 exit 0
 `,
@@ -117,6 +121,19 @@ beforeEach(() => {
 });
 
 describe('seed script — the guards that protect an agent’s memory', () => {
+  it('checks the renewal destination around seed dispatch before removing the predecessor', async () => {
+    const sent: boolean[] = [];
+    const checkSeedDaemon = async () => {
+      const dispatched = readFileSync(seedInput).length > 0;
+      sent.push(dispatched);
+      if (dispatched) throw new Error('fixture daemon changed');
+    };
+    await expect(provider.provision({ ...spec(), checkSeedDaemon })).rejects.toThrow('fixture daemon changed');
+    expect(sent).toEqual([false, true]);
+    expect(argv()).not.toMatch(/^rm -f hatchabot-/m);
+    expect(argv()).not.toMatch(/^create --name/m);
+  });
+
   it.each(['local', 'SSH', 'rootless'])('has no host seed at the instant Docker is interrupted on %s', async mode => {
     const root = mkdtempSync(join(tmpdir(), 'hb-seed-interrupt-'));
     const staging = join(root, 'staging');
@@ -1524,7 +1541,7 @@ describe('exporting a volume that is not there (2026-10-09)', () => {
     expect(argv()).toMatch(/^volume inspect /m);
     expect(argv()).toMatch(/^run .*:\/vol:ro alpine tar cz/m);
     expect(argv()).not.toContain('--exclude=./.openclaw/openclaw.json*');
-    await provider.exportState('df918a55-88cd-4d00-a17c-b8415a26ceb6/kitchen-helper', { slug: 'kitchen-helper', registrationOnly: true });
+    await provider.exportState('docker://hatchabot-kitchen-helper-df918a55', { slug: 'kitchen-helper', purpose: 'run-elsewhere', registrationOnly: true });
     expect(argv()).toMatch(/--entrypoint node /);
     expect(argv()).toContain('/vol write ');
   });

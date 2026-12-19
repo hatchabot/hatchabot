@@ -1,5 +1,5 @@
 import { classifyAdoptedGateway } from '../provisioning/adoptedGateway.js';
-import { boundedOperationOutcome } from '../../domain/consoleIdentityShape.js';
+import { boundedOperationOutcome, redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Agent } from '../../domain/types.js';
@@ -212,7 +212,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
         store.setAgentState(agentId, 'RUNNING');
       } catch (e) {
         cameBack = false;
-        log('move.source_restart_failed', { agentId, error: String(e) });
+        log('move.source_restart_failed', { agentId, error: redactConsoleIdentities(String(e)) });
       }
     }
     keepPin(store, agentId, p, log);
@@ -272,7 +272,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
       op.hold(orphanOutcome(p, `The move to ${targetHost.name} failed`), orphanChoices(p));
       throw e;
     }
-    log('move.rolled_back', { agentId, to: targetHostId, error: String(err) });
+    log('move.rolled_back', { agentId, to: targetHostId, error: redactConsoleIdentities(String(err)) });
     if (r.sourceStartFailed) {
       const e = new TransferError(`The move to ${targetHost.name} failed and was undone, and it did not start again on ${sourceHost.name}. ${NOT_STARTED} (${moveErrorExcerpt(err, 300)})`);
       op.fail(e);
@@ -412,7 +412,7 @@ async function retireSource(
   } catch (err) {
     rethrowIfCrash(err);
     left = true;
-    log('move.source_cleanup_failed', { agentId, host: p.from, error: String(err) });
+    log('move.source_cleanup_failed', { agentId, host: p.from, error: redactConsoleIdentities(String(err)) });
   }
   log('agent.moved', { agentId, from: p.from, to: p.to, toName: p.toName, wasRunning: p.wasRunning });
   // Moved while stopped after an earlier move failed: what that one said is over.
@@ -478,7 +478,7 @@ async function putBack(
   if (deps.embedder && JSON.stringify(store.embedTokenRow(agentId) ?? null) !== JSON.stringify(before ?? null)) {
     store.restoreEmbedToken(agentId, before);
     await deps.embedder.syncKeys?.([p.from, p.to])
-      .catch((e) => log('move.embed_keys_failed', { agentId, error: String(e).slice(0, 200) }));
+      .catch((e) => log('move.embed_keys_failed', { agentId, error: redactConsoleIdentities(String(e)).slice(0, 200) }));
   }
   if (orphaned) return { orphaned, leftover, sourceStartFailed: false };
   let sourceStartFailed = false;
@@ -492,7 +492,7 @@ async function putBack(
     } catch (err) {
       sourceStartFailed = true;
       store.markNotStarted(agentId, notStartedReason(p));
-      log('move.source_restart_failed', { agentId, error: String(err) });
+      log('move.source_restart_failed', { agentId, error: redactConsoleIdentities(String(err)) });
     }
     if (!sourceStartFailed) deps.afterStart(agentId);
   }
@@ -623,7 +623,7 @@ export async function resumeMoveHost(deps: MoveResumeDeps, opId: string): Promis
         op.hold(orphanOutcome(p, `The move to ${p.toName} could not be finished after a restart`), orphanChoices(p));
         return;
       }
-      log('move.rolled_back', { agentId, to: p.to, error: String(err) });
+      log('move.rolled_back', { agentId, to: p.to, error: redactConsoleIdentities(String(err)) });
       if (r.sourceStartFailed) {
         op.fail(`The move to ${p.toName} could not be finished after a restart and was undone, and it did not start again on ${p.fromName}. ${NOT_STARTED} (${moveErrorExcerpt(err, 200)})`);
         await tellNotStarted(deps, agent, p);

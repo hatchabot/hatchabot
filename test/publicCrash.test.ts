@@ -187,7 +187,7 @@ exec '${w.shim.bin}' "$@"
       const rec = await w.h.routes!.recoverPublicAccess('startup')!;
       expect(rec).toEqual({ rolledBack: true });
       expect(shim.config().AllowFunnel ?? {}).toEqual({});
-      expect(changing(shim)).toEqual(left.funnel ? ['funnel --https=8443 off'] : []);
+      expect(changing(shim)).toEqual(left.funnel ? ['funnel --https=8443 --set-path=/ off'] : []);
       expect(envNow(envFile).get('HATCHABOT_PUBLIC_ACCESS')).toBeUndefined();
       expect(envNow(envFile).get('HATCHABOT_PUBLIC_ACCESS_URL')).toBeUndefined();
       expect(w.h.sessions.publicAccess.config().on).toBe(false);
@@ -208,7 +208,7 @@ exec '${w.shim.bin}' "$@"
     const rec = await w.h.routes!.recoverPublicAccess('startup')!;
     expect(rec.rolledBack).toBeUndefined();
     expect(rec.funnelError).toBeTruthy();
-    expect(rec.command).toBe('tailscale funnel --https=8443 off');
+    expect(rec.command).toBe('tailscale funnel --https=8443 --set-path=/ off');
     expect(existsSync(publicIntentPath(w.envFile))).toBe(true);
     expect(w.h.sessions.publicAccess.status()).toMatchObject({ on: false, listening: false });
     w.shim.failOff(false);
@@ -243,25 +243,25 @@ exec '${w.shim.bin}' "$@"
   }, 60_000);
 
   /** A forward to the public listener left on 10000, and the owner's own service on 8443, Hatchabot's HTTPS port. */
-  const otherAt8443 = { [`${SHIM_DNS}:8443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } };
+  const otherAt8443 = { [`${SHIM_DNS}:8443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' }, '/unidentified': {} } } };
   const leftoverBesideOther = (port: number) => ({
     TCP: { 8443: { HTTPS: true }, 10000: { HTTPS: true } },
     Web: { ...otherAt8443, [`${SHIM_DNS}:10000`]: { Handlers: { '/': { Proxy: `http://127.0.0.1:${port}` } } } },
     AllowFunnel: { [`${SHIM_DNS}:8443`]: true, [`${SHIM_DNS}:10000`]: true },
   });
 
-  it('the leftover check removes only what lands on the public listener: another service at Hatchabot\'s HTTPS port stays (HB-1723)', async () => {
+  it('the leftover check leaves an unidentified sibling on the recorded HTTPS port (HB-1723)', async () => {
     const w = await world();
     expect(w.h.sessions.publicAccess.config().funnelPort).toBe(8443);
     w.shim.setConfig(leftoverBesideOther(w.h.port));
     expect(await w.h.routes!.recoverPublicAccess('startup')).toEqual({ leftoverRemoved: true });
-    expect(changing(w.shim)).toEqual(['funnel --https=10000 off']);
+    expect(changing(w.shim)).toEqual(['funnel --https=10000 --set-path=/ off']);
     expect(w.shim.config().Web).toEqual(otherAt8443);
     expect(w.shim.config().AllowFunnel).toEqual({ [`${SHIM_DNS}:8443`]: true });
     // A look at Settings (hatchabot reach status) does the same.
     w.shim.setConfig(leftoverBesideOther(w.h.port));
     expect((await w.call('GET', '/v1/public-access')).json().recovered).toEqual({ leftoverRemoved: true });
-    expect(changing(w.shim)).toEqual(['funnel --https=10000 off', 'funnel --https=10000 off']);
+    expect(changing(w.shim)).toEqual(['funnel --https=10000 --set-path=/ off', 'funnel --https=10000 --set-path=/ off']);
     expect(w.shim.config().Web).toEqual(otherAt8443);
   }, 60_000);
 

@@ -125,45 +125,55 @@ say "1/3 Docker"
 # no log-out needed: scripts/with-docker.sh does the same for the service).
 VIA_SG=0
 dk() { if [ "$VIA_SG" = 1 ]; then sg docker -c "docker $(printf '%q ' "$@")"; else docker "$@"; fi; }
-if ! have docker; then
-  if [ "$OS" = Darwin ]; then
-    if have brew && ask "Docker is missing. Install Docker Desktop with Homebrew (brew install --cask docker)?"; then
-      brew install --cask docker || die "Homebrew could not install Docker Desktop — install it from https://docs.docker.com/desktop/setup/install/mac-install/, then re-run."
-    else
-      die "Install Docker Desktop for Mac (https://docs.docker.com/desktop/setup/install/mac-install/), start it, then re-run."
+if [ "${HATCHABOT_DRY_RUN:-0}" = 1 ]; then
+  if ! have docker; then echo "   Docker must be installed before setup."
+  else
+    echo "   Docker must be running and accessible to this user before setup."
+    if [ "$OS" = Linux ] && have systemctl && ! systemctl is-active --quiet docker.service; then
+      echo "   The system Docker service is inactive or unavailable. If setup uses it, start it first."
     fi
-  elif ask "Docker is missing. Install Docker Engine with Docker's official install script?"; then
-    # Docker's script has been seen to end non-zero after installing Docker
-    # fine; under pipefail that ended this installer with no word (clean VM,
-    # 2026-10-06). What counts is whether docker is there afterwards.
-    get_docker="$(mktemp)"
-    fetch_pinned "https://raw.githubusercontent.com/docker/docker-install/$DOCKER_INSTALL_COMMIT/install.sh" "$DOCKER_INSTALL_SHA256" "$get_docker" \
-      || { rm -f "$get_docker"; die "Docker's install script could not be checked — install Docker (https://docs.docker.com/engine/install/), then re-run."; }
-    LOAD_SCRIPT_COMMIT_SHA="$DOCKER_INSTALL_COMMIT" sh "$get_docker" || have docker || { rm -f "$get_docker"; die "Docker's installer failed (see above) — install Docker (https://docs.docker.com/engine/install/), then re-run."; }
-    rm -f "$get_docker"
-    sudo systemctl enable --now docker >/dev/null 2>&1 || true
-    sudo usermod -aG docker "$ME" || true
-  else die "Install Docker (https://docs.docker.com/engine/install/), then re-run."; fi
-fi
-if ! docker info >/dev/null 2>&1 && [ "$OS" = Darwin ]; then
-  # Installed but not running is the usual state after a reboot: start it
-  # rather than send the user off to do it. The first launch after install
-  # can stop at Docker's terms screen, which only the user can accept.
-  open -a Docker 2>/dev/null || die "Docker Desktop isn't running, and it could not be started. Start it, then re-run."
-  printf '   starting Docker Desktop'
-  for _ in $(seq 1 90); do docker info >/dev/null 2>&1 && break; printf .; sleep 2; done; echo
-  docker info >/dev/null 2>&1 || die "Docker Desktop did not finish starting. If it is showing a window (terms, sign-in), answer it, wait for the whale in the menu bar to stop moving, then re-run."
-fi
-if [ "$OS" = Linux ] && ! docker info >/dev/null 2>&1; then
-  if ! in_docker_group; then
-    ask "Your user isn't in the docker group. Add it now?" && sudo usermod -aG docker "$ME" \
-      || die "Run: sudo usermod -aG docker $ME — then re-run this installer."
   fi
-  # In the group (just now, or since this login): no log-out — sg gives it now.
-  if have sg && sg docker -c "docker info" >/dev/null 2>&1; then VIA_SG=1
-  else die "Docker isn't reachable. Is the daemon running? (sudo systemctl start docker)"; fi
+else
+  if ! have docker; then
+    if [ "$OS" = Darwin ]; then
+      if have brew && ask "Docker is missing. Install Docker Desktop with Homebrew (brew install --cask docker)?"; then
+        brew install --cask docker || die "Homebrew could not install Docker Desktop — install it from https://docs.docker.com/desktop/setup/install/mac-install/, then re-run."
+      else
+        die "Install Docker Desktop for Mac (https://docs.docker.com/desktop/setup/install/mac-install/), start it, then re-run."
+      fi
+    elif ask "Docker is missing. Install Docker Engine with Docker's official install script?"; then
+      # Docker's script has been seen to end non-zero after installing Docker
+      # fine; under pipefail that ended this installer with no word (clean VM,
+      # 2026-10-06). What counts is whether docker is there afterwards.
+      get_docker="$(mktemp)"
+      fetch_pinned "https://raw.githubusercontent.com/docker/docker-install/$DOCKER_INSTALL_COMMIT/install.sh" "$DOCKER_INSTALL_SHA256" "$get_docker" \
+        || { rm -f "$get_docker"; die "Docker's install script could not be checked — install Docker (https://docs.docker.com/engine/install/), then re-run."; }
+      LOAD_SCRIPT_COMMIT_SHA="$DOCKER_INSTALL_COMMIT" sh "$get_docker" || have docker || { rm -f "$get_docker"; die "Docker's installer failed (see above) — install Docker (https://docs.docker.com/engine/install/), then re-run."; }
+      rm -f "$get_docker"
+      sudo systemctl enable --now docker >/dev/null 2>&1 || true
+      sudo usermod -aG docker "$ME" || true
+    else die "Install Docker (https://docs.docker.com/engine/install/), then re-run."; fi
+  fi
+  if ! docker info >/dev/null 2>&1 && [ "$OS" = Darwin ]; then
+    # Installed but not running is the usual state after a reboot: start it
+    # rather than send the user off to do it. The first launch after install
+    # can stop at Docker's terms screen, which only the user can accept.
+    open -a Docker 2>/dev/null || die "Docker Desktop isn't running, and it could not be started. Start it, then re-run."
+    printf '   starting Docker Desktop'
+    for _ in $(seq 1 90); do docker info >/dev/null 2>&1 && break; printf .; sleep 2; done; echo
+    docker info >/dev/null 2>&1 || die "Docker Desktop did not finish starting. If it is showing a window (terms, sign-in), answer it, wait for the whale in the menu bar to stop moving, then re-run."
+  fi
+  if [ "$OS" = Linux ] && ! docker info >/dev/null 2>&1; then
+    if ! in_docker_group; then
+      ask "Your user isn't in the docker group. Add it now?" && sudo usermod -aG docker "$ME" \
+        || die "Run: sudo usermod -aG docker $ME — then re-run this installer."
+    fi
+    # In the group (just now, or since this login): no log-out — sg gives it now.
+    if have sg && sg docker -c "docker info" >/dev/null 2>&1; then VIA_SG=1
+    else die "Docker isn't reachable. Is the daemon running? (sudo systemctl start docker)"; fi
+  fi
+  echo "   docker $(dk version --format '{{.Server.Version}}' 2>/dev/null) ($(dk version --format '{{.Server.Arch}}' 2>/dev/null))"
 fi
-echo "   docker $(dk version --format '{{.Server.Version}}' 2>/dev/null) ($(dk version --format '{{.Server.Arch}}' 2>/dev/null))"
 
 # ---- which release ---------------------------------------------------------------
 # Named releases live in channels.json on main, so promoting one is a one-line

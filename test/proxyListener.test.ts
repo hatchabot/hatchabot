@@ -554,7 +554,7 @@ describe('the listener for tailscale serve is private, as the app\'s own port is
     shim.setConfig({ TCP: { '443': { HTTPS: true } }, Web: { [`${SHIM_DNS}:443`]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:8094' } } } }, AllowFunnel: { [`${SHIM_DNS}:443`]: true } });
     const r = await funnelOn(8092, 8443, 8080, 8094);
     expect(r.ok).toBe(false);
-    expect(r.error).toBe(`Funnel already publishes ${SHIM_DNS}:443 to the private port 8094. Turn that off first (tailscale funnel --https=443 off): internet traffic there is treated as this machine.`);
+    expect(r.error).toBe(`Funnel already publishes ${SHIM_DNS}:443 to the private port 8094. Remove the forward to that private port before turning on public access.`);
     expect(shim.calls().some((c) => c[0] === 'funnel' && c[1] !== 'status')).toBe(false);
     // hatchabot doctor sees it too: Funnel on a private port, safeguard d off.
     const seen = await publicAccessFacts({ HATCHABOT_AUTH: 'accounts' }, '/nonexistent.sqlite', 8080,
@@ -570,6 +570,7 @@ describe('the listener for tailscale serve is private, as the app\'s own port is
     expect(fails(good)).toEqual([]);
     expect(fails({ ...good, ports: { ...good.ports, public: 8094 } })).toEqual(['separate-listener']);
     const d = evaluateSafeguards({ ...good, funnelOnPrivatePort: true }).find((c) => c.id === 'separate-listener')!;
+    expect(d.fix).toContain('hatchabot reach off');
     expect(d.detail).toBe('Tailscale Funnel is pointed at a private port (the app\'s 8080 or tailscale serve\'s 8094): internet traffic would arrive looking like this machine.');
   });
 });

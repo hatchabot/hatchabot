@@ -19,9 +19,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `scripts/upgrade.sh` — `find_target`, `LOOKED`
 
 ### One of two installs under the same user stays on an old release, and its channel timer does nothing
-- **Check:** `ls ~/.local/state/hatchabot/` has `follow-channel-failed` (no number after it) naming the release the channel is on, and `journalctl --user -u hatchabot-follow-channel` shows no upgrade attempt for it.
-- **Cause:** before v2.168.0 every install of the user's shared one record of failed releases and retries: a release that failed on one install was set aside on the others too. Now each install keeps its own, keyed on its folder, as the upgrade lock is; the first install to look takes over the old shared record.
-- **Fix:** upgrade the install that stayed behind by hand (`hatchabot upgrade stable`), or `rm ~/.local/state/hatchabot/follow-channel-failed*`.
+- **Check:** Open a shell in the affected install root, using the same checkout path and XDG_STATE_HOME as its timer. Look in `${XDG_STATE_HOME:-$HOME/.local/state}/hatchabot`. If the unnumbered `follow-channel-failed` exists, check whether it names the current channel release. If it is absent, calculate the key below and check whether `follow-channel-failed-$key` names that release.
+- **Cause:** Before v2.168.0 the installs shared one failure record. A newer timer can adopt that unnumbered record on its next tick.
+- **Fix:** If the unnumbered marker exists, run `./scripts/upgrade.sh stable` from this checkout (substitute its configured channel). After success the next tick sees the channel release already installed. Leave the shared record for the other installs. If only the affected checkout’s numbered marker names the release, allow its timer to retry:
+
+  ```sh
+  key="$(printf %s "$PWD" | cksum | cut -d' ' -f1)"
+  rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/hatchabot/follow-channel-failed-$key"
+  ```
+
 - **Fixed in:** `v2.168.0`
 - **Code:** `scripts/follow-channel.sh` — `KEY`
 
@@ -275,8 +281,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### A clean-install live test says "the VM stopped by itself" or "the VM was not ready after 60 tries"
 - **Check:** the run prints the machine's load average and points to `journalctl -u snap.lxd.daemon | grep 'Instance stopped'`; the run's `vm-stopped.log` under `~/hatchabot-clean-install/` holds what could be read for that VM.
-- **Cause:** the failure is the VM's or the machine's, before or apart from anything Hatchabot did. Why VMs stop by themselves is not known: it was seen on Ubuntu 22.04 VMs at a load average of 36–39 and not on a quiet machine, but load is not proved to be the cause.
-- **Fix:** run it again when the machine is quieter. If it keeps happening on a quiet machine, keep the run's `vm-stopped.log`.
+- **Cause:** the failure is the VM's or the machine's, before or apart from anything Hatchabot did. Why VMs stop by themselves is not known: it was seen on Ubuntu 22.04 VMs at a load average of 36–39, and once (2026-12-17) at a load average of about 2, so load is not the cause, or not the only one. LXD logs only `reason=disconnect`, and the machine's own log shows no crash or out-of-memory kill.
+- **Fix:** run it again (`node scripts/live.mjs run <name> -- <its arguments>`); a rerun has passed each time so far. If it stops again on the rerun, keep both runs' `vm-stopped.log`.
 - **Fixed in:** `v2.172.0`
 - **Code:** `scripts/clean-install-test.sh` — `vm_failed`, `vm_stopped`, `save_vm_log`
 

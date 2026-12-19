@@ -1,3 +1,4 @@
+import { boundedOperationOutcome, redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { telegramCredentialOwner } from '../../channels/telegramSpare.js';
 import { isPublishedRelease } from '../../openclaw/compatibility.js';
@@ -307,8 +308,10 @@ export interface ExportManifest {
 export class ImportCleanupPending extends Error {}
 
 export class TransferError extends Error {
-  constructor(readonly userMessage: string, options?: ErrorOptions) {
-    super(userMessage, options);
+  readonly userMessage: string;
+  constructor(message: string, options?: ErrorOptions) {
+    super(redactConsoleIdentities(message), options);
+    this.userMessage = this.message;
     this.name = 'TransferError';
   }
 }
@@ -586,7 +589,7 @@ export async function exportImage({ provider, store }: ImageDeps, agent: Agent):
     : { tag: agent.image, recipe: { base: r.base, packages: r.packages, lines: r.lines, channels: r.channels, inputs: r.inputs, layers: r.layers, config: r.config } };
 }
 
-export type CopyPurpose = 'keep' | 'run-elsewhere';
+export type CopyPurpose = PortableCopyConfig['purpose'];
 
 export async function exportAgent(
   // An export records no operation. `afterStart`: what follows a start (the
@@ -646,7 +649,7 @@ export async function exportAgent(
     }
   }
   const envVars: Array<{ name: string; value: string }> = [];
-  const portable: PortableCopyConfig = { slug: agent.slug, registrationOnly };
+  const portable: PortableCopyConfig = { slug: agent.slug, purpose, registrationOnly };
   if (botToken && channel) {
     portable.telegram = channel.accountId;
     portable.telegramDigest = createHash('sha256').update(botToken).digest('hex');
@@ -757,11 +760,20 @@ export async function exportAgent(
       deepLink: channel.deepLink,
       botToken: botToken!,
     } : undefined,
-    memberships: store.listMemberships(agentId).map((m) => ({
-      ...m,
-      role: m.role as MemberRole,
-      status: m.status as 'active' | 'revoked',
-    })),
+    memberships: store.listMemberships(agentId).map(m => {
+      // Admission uses this label when the channel supplies no name. Keep a
+      // chosen name, but leave a fallback made from an omitted identity behind.
+      const generated = m.displayName?.startsWith('Member ') && Object.entries(store.memberIdentities(agentId, m.userId))
+        .some(([kind, id]) => !(kind === 'telegram' && portable.telegram) && m.displayName === `Member ${id}`.slice(0, 64));
+      return {
+        ...m,
+        displayName: generated ? 'Member' : m.displayName,
+        userId: !portable.telegram && m.userId.startsWith('telegram:') ? randomUUID() : m.userId,
+        role: m.role as MemberRole,
+        status: m.status as 'active' | 'revoked',
+        channelUserId: portable.telegram ? m.channelUserId : undefined,
+      };
+    }),
     envVars,
     image,
     state: '',
@@ -908,7 +920,7 @@ export async function startCutOffDownloads(deps: {
           if (('leftOwed' in r && r.leftOwed) || ('notOwed' in r && r.notOwed)) return;
           deps.logFor?.(a.id)('export.cut_off', r.ok
             ? { started: true, ...(r.rebuilding ? { rebuilding: true } : {}) }
-            : { started: false, error: String(r.error ?? 'no reason given').slice(0, 200) });
+            : { started: false, error: boundedOperationOutcome(String(r.error ?? 'no reason given'), 200) });
         }
         store.clearAgentHold(k.agentId, 'download-stop', k.value);
         return;
@@ -1136,7 +1148,7 @@ async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: st
   // Stamped with the base its record here is given (got.base, below), as a Rebuild of it stamps it (HB-1516).
   const got = await buildRecipeOn(provider, recipe, { where, here, prefer: existing?.base, ...checkedOn, room, asRecord: true }).catch((err: unknown) => {
     rethrowIfCrash(err);
-    return { ok: false as const, problem: fitWords(String(err instanceof Error ? err.message : err), room) };
+    return { ok: false as const, problem: fitWords(redactConsoleIdentities(String(err instanceof Error ? err.message : err)), room) };
   });
   if (!got.ok) {
     // The import rolls back completely; a record for an image that never
@@ -1589,7 +1601,7 @@ async function importAgentInner(
     // token) answered "Not logged in" until a start or rebuild cleared it, as
     // they do (audit #100). Best-effort, as there.
     await clearStaleRuntimePins(provider, runtimeRef, agent.slug, (e, d) => log(e, { agentId: agent.id, ...d }))
-      .catch((err) => log('runtime.pin_failed', { agentId: agent.id, error: String(err).slice(0, 200) }));
+      .catch((err) => log('runtime.pin_failed', { agentId: agent.id, error: redactConsoleIdentities(String(err)).slice(0, 200) }));
     // $HOME rode the archive, but tools installed OUTSIDE it (apt, /usr/local)
     // come from the image — re-run the on-rebuild hook so an imported agent's
     // system tools are reconstituted, as rebuild does (audit 2026-09-08).
@@ -1633,13 +1645,11 @@ async function importAgentInner(
       op.hold(message, { actions: [{ action: 'retry', label: 'Try again' }], recommended: 'retry' });
       throw new ImportCleanupPending(message);
     }
-    log('import.rolled_back', { agentId: agent.id, error: String(err) });
+    log('import.rolled_back', { agentId: agent.id, error: redactConsoleIdentities(String(err)) });
     // Room for a build's refusal and how to fix it (HB-0986), under the
     // operation's 600-character outcome.
     const e = new TransferError(
-      `Import failed and was rolled back — fix the cause and import again. (${String(
-        err instanceof Error ? err.message : err,
-      ).slice(0, ROLLBACK_CAUSE_ROOM)})`,
+      `Import failed and was rolled back — fix the cause and import again. (${boundedOperationOutcome(String(err instanceof Error ? err.message : err), ROLLBACK_CAUSE_ROOM)})`,
     );
     op.rolledBack(e.userMessage);
     throw e;
@@ -1685,7 +1695,7 @@ async function rollbackImport(
     try {
       fn();
     } catch (e) {
-      log('import.rollback_step_failed', { agentId, error: String(e) });
+      log('import.rollback_step_failed', { agentId, error: redactConsoleIdentities(String(e)) });
     }
   };
   // Its memory-search decision was never applied: dropped, as every other failed build does (2026-10-09).
@@ -1695,7 +1705,7 @@ async function rollbackImport(
       await provider.destroy(runtimeRef, { purge: true });
     } catch (err) {
       rethrowIfCrash(err);
-      log('import.rollback_step_failed', { agentId, error: String(err) });
+      log('import.rollback_step_failed', { agentId, error: redactConsoleIdentities(String(err)) });
       return false;
     }
   }
@@ -1703,7 +1713,7 @@ async function rollbackImport(
     for (const ref of new Set([importSecretRef(agentId), ...envSecretRefs])) await secrets.delete(ref);
   } catch (err) {
     rethrowIfCrash(err);
-    log('import.rollback_step_failed', { agentId, error: String(err) });
+    log('import.rollback_step_failed', { agentId, error: redactConsoleIdentities(String(err)) });
     return false;
   }
   step(() => store.deleteChannelForAgent(agentId, 'all'));

@@ -70,6 +70,8 @@ export interface ApiDeps {
    * invitee's phone.
    */
   publicUrl?: string;
+  /** The settings file selected at service startup (envFilePath(env) there). */
+  envPath?: () => string;
   /** Test seam for the Google OAuth round-trip (token exchange, userinfo, revoke). */
   oauthFetch?: typeof fetch;
   /** Test seam for calls to another Hatchabot server (pinnedPeerFetch by default). */

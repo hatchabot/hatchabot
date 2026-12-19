@@ -1,5 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { classifyAdoptedGateway, confirmGatewayReplacement, owesGatewayRenewal, savedGatewayMatches, seedOutputCanBeMasked, settleGatewayReplacement, stageGatewayReplacement } from './adoptedGateway.js';
+import {
+  checkGatewaySeedDaemon, classifyAdoptedGateway, confirmGatewayReplacement, gatewaySeedDaemon, owesGatewayRenewal,
+  pendingGatewayReplacement, recordGatewaySeedDaemon, savedGatewayMatches, seedOutputCanBeMasked, settleGatewayReplacement,
+  stageGatewayReplacement, stopGatewayWriters,
+} from './adoptedGateway.js';
 import { checkCapabilities } from '../health/capabilities.js';
 /**
  * A rebuild: a new container from the current image and config on the
@@ -10,7 +14,7 @@ import { CommandNotStartedError, type GatewayHealthCredential, type RuntimeInfo 
 import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { sampleAgentUsage } from '../usage/sourceUsage.js';
 import { whileBusy, type Reservation } from '../coordination/busy.js';
-import { noteFilesReplacing, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
+import { atPointForTests, noteFilesReplacing, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { DockerHeldError, dockerHoldOf, dockerHoldLeft, volumeHoldLeft, volumeMade } from '../coordination/dockerHold.js';
 import { notifyAgentChat } from '../../channels/notify.js';
 import { autoSnapshot } from '../files/snapshots.js';
@@ -95,6 +99,12 @@ async function markRebuilt(
     if (!value || typeof params.replacementRef !== 'string') return { agent: unidentifiedRebuild(store, agentId, op), live: false };
     credential = { instanceRef: params.replacementRef, mode: params.gatewayAuth, value };
   }
+  const verifying = credential && store.getAgent(agentId);
+  const daemon = verifying && credential && await gatewaySeedDaemon(provider, verifying, credential.value);
+  if (credential) {
+    const recorded = store.rawDb().prepare('SELECT pending_gateway_daemon FROM agents WHERE id = ?').pluck().get(agentId);
+    if (!daemon || recorded !== daemon) return { agent: unidentifiedRebuild(store, agentId, op), live: false };
+  }
   if (op || credential) {
     let actual = await provider.status(runtimeRef, true, credential);
     for (let retry = 0; credential && actual.phase === 'unknown' && retry < 2; retry++) {
@@ -106,7 +116,9 @@ async function markRebuilt(
       return { agent: unidentifiedRebuild(store, agentId, op), live: false };
     }
     const authenticated = actual.phase === 'running' && actual.instanceRef === credential?.instanceRef && actual.gatewayAuthenticated;
-    if (credential && (!authenticated || !await savedGatewayMatches(provider, runtimeRef, credential.value, credential.mode))) {
+    const refused = credential && (!authenticated || !await savedGatewayMatches(provider, runtimeRef, credential.value, credential.mode));
+    if (verifying && credential && daemon) await checkGatewaySeedDaemon(provider, verifying, credential.value, daemon);
+    if (credential && refused) {
       await stopAndConfirm(provider, credential.instanceRef);
       const reason = authenticated ? 'The saved gateway settings changed during Rebuild. Choose Try again to rebuild it.'
         : 'The rebuilt gateway did not accept its new credential. Choose Try again to rebuild it.';
@@ -117,7 +129,7 @@ async function markRebuilt(
   // The operation keeps the verified result in the same commit as the state.
   // If writing its final operation outcome fails, a retry needs no runtime call.
   const record = (state: 'RUNNING' | 'STOPPED', rebuildOutcome: string): Agent => {
-    if (credential) confirmGatewayReplacement(store, agentId, credential.value);
+    if (credential) confirmGatewayReplacement(store, agentId, credential.value, daemon!);
     const agent = store.setAgentState(agentId, state);
     if (op?.get().params.hookOutcomeUnknown) rebuildOutcome += " The hook’s outcome is unknown. Recovery skipped it. Check the hook’s effects before choosing Rebuild again.";
     op?.step('rebuilt', { rebuildOutcome, ...(op.get().params.recoverOn ? { contextPending: true } : {}) });
@@ -134,6 +146,7 @@ async function markRebuilt(
     if (err instanceof UnconfirmedStop) return false;
     throw err;
   });
+  if (verifying && credential && daemon) await checkGatewaySeedDaemon(provider, verifying, credential.value, daemon);
   log('budget.resume_called_off', { agentId, stopped, rebuilt: true, ...(op?.get().params.hookOutcomeUnknown ? { hookOutcomeUnknown: true } : {}), ...(afterRestart ? { afterRestart } : {}) });
   const outcome = stopped
     ? `${finished}, and ${afterRestart ? 'it was ' : ''}stopped again: its budget pause is in force again.`
@@ -202,7 +215,7 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   clearRenderRefused(agentId);
   const source = store.getAIProfile(agent.aiProfileId);
   if (source?.kind === 'subscription' && SUBSCRIPTION_MIN_OPENCLAW[effectiveModel(agent, source)] && !(await readForRender())) return store.getAgent(agentId)!;
-  if (owesGatewayRenewal(agent)) await settleGatewayReplacement(store, provider, agent, true);
+  const superseded = owesGatewayRenewal(agent) ? pendingGatewayReplacement(store, agentId) : null;
   await classifyAdoptedGateway(store, provider, agent, dockerHoldOf(store, agentId)?.here ? 'unavailable' : 'original');
   const snapshot = await readForRender();
   if (!snapshot) return store.getAgent(agentId)!;
@@ -242,6 +255,9 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   // first as before.
   let early: Awaited<ReturnType<typeof buildRuntimeSpec>> | undefined;
   const replacement = owesGatewayRenewal(snapshot.agent) ? randomBytes(16).toString('hex') : undefined;
+  const renewal = replacement && {
+    token: replacement, daemon: await gatewaySeedDaemon(provider, snapshot.agent, replacement),
+  };
   const render = () => buildRuntimeSpec(deps, agentId, undefined, { ...snapshot, gatewayToken: replacement });
   const renderedEarly = async (): Promise<boolean> => {
     try {
@@ -317,16 +333,31 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
       spec.predecessorRef = removalRef ?? null;
     }
     const gatewayAuth = spec.workspace.configPatch.console ? 'password' : 'token';
-    if (replacement) {
-      spec.omitSeedOutput = !await seedOutputCanBeMasked(provider, agent.runtimeRef, snapshot.agent.gatewayToken!);
+    if (renewal) {
+      const checkDaemon = () => checkGatewaySeedDaemon(provider, snapshot.agent, renewal.token, renewal.daemon);
+      // The new destination might alias the old one, especially for a legacy candidate with no daemon mark.
+      if (superseded || retryOwed) {
+        if (!dockerHoldOf(store, agentId)?.here && !(await provider.volumesThere([agent.runtimeRef])).has(agent.runtimeRef)) {
+          throw new Error('The agent’s saved volume is missing on this machine. Reconnect its volume before choosing Retry.');
+        }
+        await stopGatewayWriters(provider, agent.runtimeRef, checkDaemon);
+      }
+      spec.checkSeedDaemon = checkDaemon;
+      spec.omitSeedOutput = before?.phase === 'absent' || !await seedOutputCanBeMasked(provider, agent.runtimeRef, snapshot.agent.gatewayToken!);
       if (!op) spec.buildRevision = randomUUID();
+      await checkDaemon();
       store.transact(() => {
-        stageGatewayReplacement(store, snapshot.agent, replacement);
+        stageGatewayReplacement(store, snapshot.agent, renewal.token, superseded);
         op?.step('replacing', { gatewayAuth });
       }, 'immediate');
     }
     const made = await provider.provision(spec);
-    if (replacement) await settleGatewayReplacement(store, provider, snapshot.agent, false);
+    if (renewal) {
+      await checkGatewaySeedDaemon(provider, snapshot.agent, renewal.token, renewal.daemon);
+      recordGatewaySeedDaemon(store, snapshot.agent, renewal.token, renewal.daemon);
+      atPointForTests(op?.get(), '#gateway-seed-recorded');
+      await settleGatewayReplacement(store, provider, snapshot.agent, false);
+    }
     runtimeRef = made.runtimeRef;
     if (op && !made.instanceRef) return unidentifiedRebuild(store, agentId, op);
     store.transact(() => {
@@ -361,7 +392,9 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
     await finishRebuild(deps, agent, verifiedRef ?? runtimeRef, log, op);
   } catch (err) {
     rethrowIfCrash(err);
-    if (replacement) await settleGatewayReplacement(store, provider, snapshot.agent, true);
+    if (replacement && pendingGatewayReplacement(store, agentId) === replacement) {
+      await settleGatewayReplacement(store, provider, snapshot.agent, true);
+    }
     if (op && verifiedRef) {
       if (err instanceof CommandNotStartedError) {
         const current = await provider.status(agent.runtimeRef, true);

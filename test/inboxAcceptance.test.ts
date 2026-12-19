@@ -336,6 +336,10 @@ it.each(['boot', 'ten-minute pass'])('a legacy import an older release held for 
     const activity = (id: string) => later.f.inject({ url: '/v1/events', headers: { 'x-hatchabot-owner': id } });
     expect((await activity(owner)).body).toContain(HELD_WORDS);
     expect((await activity('user-sender')).body).not.toContain('Your accepted copy');
+    const prefix = 'x'.repeat(580);
+    later.store.rawDb().prepare('UPDATE operations SET outcome = ?, outcome_masked = 0 WHERE id = ?')
+      .run(prefix + 'guest-' + 'a'.repeat(14), old.id);
+    expect((await activity(owner)).body).toContain(prefix + '<redacted>');
   } finally { await routes.stop(); await later.f.close(); }
 });
 

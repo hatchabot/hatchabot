@@ -10,15 +10,17 @@ import { renderSeedScript } from '../src/openclaw/seedScript.js';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import Database from 'better-sqlite3';
-import { settleGatewayReplacement } from '../src/orchestrator/provisioning/adoptedGateway.js';
+import { Store } from '../src/store/store.js';
+import { SCHEMA_STEPS } from '../src/store/schemaVersion.js';
+import { gatewaySeedDaemon, settleGatewayReplacement } from '../src/orchestrator/provisioning/adoptedGateway.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { LOCAL_OWNER } from '../src/domain/localOwner.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { moveAgentToHost } from '../src/orchestrator/transfer/moveHost.js';
 import { consoleIdentity } from '../src/openclaw/consoleIdentity.js';
 import { testWorld } from './helpers/testWorld.js';
-import { newBootForTests, setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
-import { resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
+import { beginOperation, newBootForTests, setStepHookForTests } from '../src/orchestrator/coordination/operations.js';
+import { recoverOperation, resumeOperations } from '../src/orchestrator/lifecycle/operationsResume.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { makeWorld, seedRunningAgent, as, type World } from './support/world.js';
@@ -108,38 +110,48 @@ it('shows only the inherited token console, then Rebuild replaces its credential
   } finally { await w.f.close(); }
 });
 
-it.each(['before seed', 'after seed', 'after start', 'after start with finish failure'])('reopens SQLite %s and reconciles the active token to the saved config', async cut => {
+it.each(['before seed dispatch', 'before seed confirmation with the old config', 'after seed', 'after start', 'after start on a clone', 'after start with finish failure'])('reopens SQLite %s and reconciles the active token to the saved config', async cut => {
   const w = await makeWorld(LOCAL_OWNER);
   let db: Database.Database | undefined;
   try {
     const old = await gateway(w, 'garden');
     const ref = w.store.getAgent('garden')!.runtimeRef!;
     w.store.adoptLocalOwnerData(adopter);
-    const make = w.provider.provision.bind(w.provider);
     let machine = w.provider.runtimes.get(ref)!;
+    const predecessorMachine = machine;
+    const oldConfig = cut === 'before seed confirmation with the old config';
     const capture = () => {
       db = new Database(w.db!.serialize());
       machine = { ...w.provider.runtimes.get(ref)! };
     };
+    if (cut === 'before seed dispatch') {
+      const provision = w.provider.provision.bind(w.provider);
+      w.provider.provision = spec => {
+        capture();
+        w.provider.provision = provision;
+        return provision(spec);
+      };
+    }
     const start = w.provider.start.bind(w.provider);
     vi.spyOn(w.provider, 'start').mockImplementationOnce(async instance => {
       await start(instance);
       if (cut.startsWith('after start')) capture();
     });
-    vi.spyOn(w.provider, 'provision').mockImplementationOnce(async spec => {
-      if (cut === 'before seed') capture();
-      const made = await make(spec);
-      if (cut === 'after seed') capture();
-      return made;
+    setStepHookForTests((_op, step) => {
+      if (step !== '#gateway-seed-recorded' || (!oldConfig && cut !== 'after seed')) return;
+      capture();
+      // The interrupted daemon can still have the predecessor's disk contents at the first observation.
+      if (oldConfig) machine = predecessorMachine;
     });
     const queue = w.routes!.services.lifecycle.queue;
     expect(queue.kickRebuild('garden')).toBe(true);
     await queue.inFlight('garden');
     expect(db).toBeDefined();
+    setStepHookForTests(undefined);
     const recovered = testWorld({ db: db!, machine: w });
     const store = recovered.store;
     w.provider.runtimes.set(ref, machine);
-    if (cut === 'before seed') {
+    if (oldConfig) {
       // A created writer may still receive its old Docker start. Its failed removal keeps both choices durable.
       const agent = store.getAgent('garden')!;
       const pending = () => db!.prepare("SELECT pending_gateway_token FROM agents WHERE id = 'garden'").pluck().get();
@@ -149,15 +161,36 @@ it.each(['before seed', 'after seed', 'after start', 'after start with finish fa
       await expect(settleGatewayReplacement(store, w.provider, agent, true)).rejects.toThrow(/still being written/);
       expect(pending() === candidate).toBe(true);
       w.provider.oneShots.stopVolumeWriters = async () => undefined;
+      const daemon = await w.provider.daemonId();
+      const identity = vi.spyOn(w.provider, 'daemonId');
+      identity.mockRejectedValueOnce(new Error('unavailable'));
+      await expect(settleGatewayReplacement(store, w.provider, agent, true)).rejects.toThrow(/daemon/);
+      identity.mockResolvedValueOnce(daemon).mockResolvedValueOnce(daemon).mockResolvedValueOnce(daemon)
+        .mockResolvedValueOnce('different during probe');
+      await expect(settleGatewayReplacement(store, w.provider, agent, true)).rejects.toThrow(/changed during/);
+      expect(pending() === candidate).toBe(true);
+      identity.mockRestore();
+    }
+    const savedDaemon = () => store.rawDb().prepare("SELECT pending_gateway_daemon FROM agents WHERE id = 'garden'").pluck().get();
+    const seededOn = savedDaemon();
+    const beforeRestart = w.provider.execLog.length;
+    if (cut.endsWith('clone')) {
+      expect(typeof seededOn).toBe('string');
+      w.provider.daemonId = async () => 'fixture clone';
     }
     if (cut.endsWith('failure')) vi.spyOn(store, 'dropCarriedMemorySeed').mockImplementationOnce(() => { throw new Error('fixture write failed'); });
     newBootForTests();
     await resumeOperations({ store, operations: quietOperations(store), secrets: w.secrets, channel: w.channel,
       providerForHost: () => w.provider, sleep: async () => {}, afterStart: () => {}, opsDoor: NO_OPS_DOOR });
+    if (cut.endsWith('clone')) {
+      expect(w.provider.execLog.slice(beforeRestart)).toEqual([]);
+      expect(savedDaemon()).toBe(seededOn);
+    }
+    if (cut === 'after start') expect(savedDaemon()).toBeNull();
     const token = store.getAgent('garden')?.gatewayToken;
     expect(token === machine.spec?.workspace.configPatch.gatewayToken).toBe(true);
-    expect(token === old).toBe(cut === 'before seed');
-    expect(store.getAgent('garden')?.gatewayHandover).toBe(cut === 'after start' ? undefined : cut === 'before seed' ? 'owed' : 'verifying');
+    expect(token === old).toBe(cut.startsWith('before seed'));
+    expect(store.getAgent('garden')?.gatewayHandover).toBe(cut === 'after start' ? undefined : cut.startsWith('before seed') ? 'owed' : 'verifying');
     if (cut === 'after seed') {
       await recovered.register();
       const response = await recovered.f.inject({ url: '/v1/agents', headers: as(adopter) });
@@ -169,7 +202,7 @@ it.each(['before seed', 'after seed', 'after start', 'after start with finish fa
       });
       expect(notice(response.json()[0])).toBe('Rebuild issued a new gateway token. Its verification is still pending.');
     }
-    if (cut === 'before seed' || cut.endsWith('failure')) {
+    if (cut.startsWith('before seed') || cut.endsWith('failure') || cut.endsWith('clone')) {
       if (cut.endsWith('failure')) expect(store.getAgent('garden')?.rebuildOnStart).toBeTruthy();
       const routes = await recovered.register();
       try {
@@ -177,12 +210,337 @@ it.each(['before seed', 'after seed', 'after start', 'after start with finish fa
         expect(retry.statusCode).toBe(202);
         await routes.services.lifecycle.queue.inFlight('garden');
         expect(store.getAgent('garden')?.state).toBe('RUNNING');
-        expect(store.getAgent('garden')?.gatewayToken === old).toBe(false);
+        expect(store.getAgent('garden')?.gatewayToken === token).toBe(false);
         expect(store.getAgent('garden')?.gatewayHandover).toBeUndefined();
       } finally { await recovered.f.close(); }
     } else await recovered.f.close();
     if (cut === 'after start') expect(store.listOperations(['garden'])[0]?.status).toBe('succeeded');
   } finally { db?.close(); await w.f.close(); }
+});
+
+it.each(['changed host', 'changed endpoint', 'replaced daemon', 'remote volume missing', 'original volume without container', 'retry rejects credential', 'retry hook changes saved key', 'legacy candidate', 'candidate from an older writer'])(
+  'keeps an interrupted renewal owed after a restart with a %s, then Rebuild issues a fresh key', async change => {
+    const w = await makeWorld(LOCAL_OWNER);
+    let db: Database.Database | undefined;
+    try {
+      const old = await gateway(w, 'garden');
+      w.store.adoptLocalOwnerData(adopter);
+      setStepHookForTests((_op, step) => {
+        if (step === '#gateway-seed-recorded') db = new Database(w.db!.serialize());
+      });
+      const queue = w.routes!.services.lifecycle.queue;
+      expect(queue.kickRebuild('garden')).toBe(true);
+      await queue.inFlight('garden');
+      setStepHookForTests(undefined);
+      const recovered = testWorld({ db: db!, machine: w });
+      const { store } = recovered;
+      const pending = () => store.rawDb().prepare("SELECT pending_gateway_token FROM agents WHERE id = 'garden'").pluck().get();
+      if (change === 'candidate from an older writer') db!.prepare("UPDATE agents SET pending_gateway_token = 'other fixture candidate' WHERE id = 'garden'").run();
+      const candidate = pending();
+      expect(typeof candidate).toBe('string');
+      if (change === 'changed host') {
+        store.insertHost({ ...store.getHost('h1')!, id: 'h2' });
+        db!.prepare("UPDATE agents SET host_id = 'h2' WHERE id = 'garden'").run();
+      } else if (change === 'remote volume missing') {
+        db!.prepare('UPDATE hosts SET settings = ? WHERE id = ?').run(JSON.stringify({ dockerHost: 'ssh://fixture-runner' }), 'h1');
+        w.provider.context = 'replacement runner';
+      } else if (change === 'changed endpoint' || change.startsWith('retry ') || change === 'original volume without container') w.provider.context = 'other-context';
+      else if (change === 'replaced daemon') vi.spyOn(w.provider, 'daemonId').mockResolvedValue('other-daemon');
+      else if (change === 'legacy candidate') db!.prepare("UPDATE agents SET pending_gateway_daemon = NULL WHERE id = 'garden'").run();
+
+      const ref = store.getAgent('garden')!.runtimeRef!;
+      const copy = w.provider.runtimes.get(ref)!;
+      if (change === 'replaced daemon' || change === 'remote volume missing') {
+        w.provider.runtimes.delete(ref);
+        w.provider.goneVolumes.add(ref);
+      }
+      const stopVolumeWriters = vi.fn(async (): Promise<string | undefined> => undefined);
+      w.provider.oneShots = { stopVolumeWriters, forgetVolumeWriters: () => {}, sweepOneShots: async () => 0 };
+      const beforeRecovery = w.provider.execLog.length;
+      newBootForTests();
+      await resumeOperations({ store, operations: quietOperations(store), secrets: w.secrets, channel: w.channel,
+        providerForHost: () => w.provider, afterStart: () => {}, opsDoor: NO_OPS_DOOR });
+      expect(stopVolumeWriters).not.toHaveBeenCalled();
+      expect(w.provider.execLog.slice(beforeRecovery).some(([kind]) => kind === 'sh-volume')).toBe(false);
+      expect(pending() === candidate).toBe(true);
+      expect(store.getAgent('garden')?.gatewayToken === old).toBe(true);
+      expect(store.getAgent('garden')?.rebuildOnStart).toBeTruthy();
+      if (change === 'replaced daemon') {
+        // The owner restores the volume before Retry.
+        w.provider.goneVolumes.delete(ref);
+        w.provider.runtimes.set(ref, copy);
+      }
+      const routes = await recovered.register(change === 'remote volume missing'
+        ? { remoteProviders: () => new Map([['h1:ssh://fixture-runner', w.provider]]) } : {});
+      try {
+        const roster = await recovered.f.inject({ url: '/v1/agents', headers: as(adopter) });
+        expect(roster.json()[0]).toHaveProperty('gatewayTokenPredatesAdoption', true);
+        const retry = async () => {
+          const response = await recovered.f.inject({ method: 'POST', url: '/v1/agents/garden/provision', headers: as(adopter) });
+          expect(response.statusCode).toBe(202);
+          await routes.services.lifecycle.queue.inFlight('garden');
+        };
+        if (change === 'remote volume missing') {
+          const last = w.provider.lastSpec;
+          await retry();
+          expect(w.provider.lastSpec === last).toBe(true);
+          expect(pending() === candidate).toBe(true);
+          expect(store.getAgent('garden')?.gatewayHandover).toBe('owed');
+          w.provider.goneVolumes.delete(ref);
+          w.provider.runtimes.set(ref, copy);
+        }
+        if (change === 'original volume without container') {
+          w.provider.context = undefined;
+          w.provider.runtimes.delete(ref);
+          const beforeRetry = w.provider.execLog.length;
+          const provision = w.provider.provision.bind(w.provider);
+          w.provider.provision = spec => {
+            expect(w.provider.execLog.slice(beforeRetry).some(([kind, script]) =>
+              kind === 'sh-volume' && script?.includes('HB_GATEWAY_CREDENTIAL'))).toBe(false);
+            expect(spec.omitSeedOutput).toBe(true);
+            return provision(spec);
+          };
+        }
+        if (change.startsWith('retry ')) {
+          setStepHookForTests((_op, step) => {
+            if (step !== 'hook-finished') return;
+            const replacement = w.provider.runtimes.get(ref)!;
+            if (change === 'retry rejects credential') replacement.runningGateway!.value = old;
+            else replacement.spec.workspace.configPatch.gatewayToken = old;
+          });
+          await retry();
+          const refused = store.getAgent('garden')!;
+          expect(refused).toMatchObject({ state: 'FAILED', gatewayHandover: 'verifying' });
+          expect(refused.stateReason).toContain(change === 'retry rejects credential'
+            ? 'did not accept its new credential' : 'saved gateway settings changed');
+          setStepHookForTests(undefined);
+        }
+        if (change === 'legacy candidate') {
+          stopVolumeWriters.mockResolvedValueOnce('old writer still present');
+          await retry();
+          expect(pending() === candidate).toBe(true);
+          expect(store.getAgent('garden')?.gatewayHandover).toBe('owed');
+        }
+        await retry();
+        const agent = store.getAgent('garden')!;
+        expect(agent.state, agent.stateReason).toBe('RUNNING');
+        expect(agent.gatewayToken === old || agent.gatewayToken === candidate).toBe(false);
+        expect(agent.gatewayHandover).toBeUndefined();
+        expect(pending()).toBeNull();
+        expect(stopVolumeWriters).toHaveBeenCalledWith(agent.runtimeRef, expect.any(Function));
+      } finally { await recovered.f.close(); }
+    } finally { db?.close(); await w.f.close(); }
+  });
+
+it.each(['boot', 'held operation retry'])('recovers a recorded seed with a missing container on %s and rebuilds on its saved volume', async entry => {
+  const w = await makeWorld(LOCAL_OWNER);
+  try {
+    const old = await gateway(w, 'garden');
+    w.store.adoptLocalOwnerData(adopter);
+    const agent = w.store.getAgent('garden')!;
+    const ref = agent.runtimeRef!;
+    const history = 'saved household history';
+    w.provider.stateStore.set(ref, Buffer.from(history));
+    const candidate = 'recorded fixture candidate';
+    const daemon = await gatewaySeedDaemon(w.provider, agent, candidate);
+    w.db!.prepare("UPDATE agents SET gateway_handover = 'owed', pending_gateway_token = ?, pending_gateway_daemon = ? WHERE id = 'garden'")
+      .run(candidate, daemon);
+    w.store.setAgentState('garden', 'REBUILDING');
+    const operations = quietOperations(w.store);
+    const op = beginOperation(operations, 'rebuild', 'garden', {});
+    op.step('replacing', { buildRevision: op.id });
+    w.provider.runtimes.delete(ref);
+    expect(await w.provider.volumesThere([ref])).toEqual(new Set([ref]));
+    const ctx = { ...w, operations, providerForHost: () => w.provider, afterStart: () => {}, opsDoor: NO_OPS_DOOR };
+    const before = w.provider.execLog.length;
+    if (entry === 'held operation retry') vi.spyOn(w.provider, 'daemonId').mockRejectedValueOnce(new Error('offline'));
+    newBootForTests();
+    await resumeOperations(ctx);
+    if (entry === 'held operation retry') {
+      expect(op.get()).toMatchObject({ status: 'held', recovery: { recommended: 'retry' } });
+      await recoverOperation(ctx, op.id, 'retry');
+    }
+    expect(op.get()).toMatchObject({ status: 'failed', outcome: expect.stringContaining('gateway container is missing') });
+    expect(w.store.getAgent('garden')).toMatchObject({ state: 'FAILED', gatewayHandover: 'owed', rebuildOnStart: expect.any(String) });
+    expect(w.db!.prepare("SELECT pending_gateway_token FROM agents WHERE id = 'garden'").pluck().get() === candidate).toBe(true);
+    expect(w.provider.execLog.slice(before).some(([kind]) => kind === 'sh-volume')).toBe(false);
+    const retry = await w.f.inject({ method: 'POST', url: '/v1/agents/garden/provision', headers: as(adopter) });
+    expect(retry.statusCode).toBe(202);
+    await w.routes!.services.lifecycle.queue.inFlight('garden');
+    const rebuilt = w.store.getAgent('garden')!;
+    expect(rebuilt.state, rebuilt.stateReason).toBe('RUNNING');
+    expect(rebuilt.gatewayToken === old || rebuilt.gatewayToken === candidate).toBe(false);
+    expect(rebuilt.gatewayHandover).toBeUndefined();
+    expect(w.provider.stateStore.get(ref)?.toString()).toBe(history);
+  } finally { await w.f.close(); }
+});
+
+it.each(['at the seed check', 'after the seed check'])('retains a candidate when dispatch switches daemon %s and recovery returns to the first', async cut => {
+  const w = await makeWorld(LOCAL_OWNER);
+  let db: Database.Database | undefined;
+  try {
+    const old = await gateway(w, 'garden');
+    w.store.adoptLocalOwnerData(adopter);
+    const second = new MockProvider();
+    let daemon = 'original';
+    w.provider.daemonId = async () => daemon;
+    w.provider.provision = async spec => {
+      db = new Database(w.db!.serialize());
+      if (cut === 'at the seed check') daemon = 'replacement';
+      await spec.checkSeedDaemon?.();
+      daemon = 'replacement';
+      return second.provision(spec);
+    };
+    const queue = w.routes!.services.lifecycle.queue;
+    queue.kickRebuild('garden');
+    await queue.inFlight('garden');
+    const candidate = db!.prepare("SELECT pending_gateway_token FROM agents WHERE id='garden'").pluck().get();
+    expect(typeof candidate).toBe('string');
+    if (cut === 'at the seed check') expect(second.lastSpec === undefined).toBe(true);
+    else expect(second.lastSpec?.workspace.configPatch.gatewayToken === candidate).toBe(true);
+    expect(w.db!.prepare("SELECT pending_gateway_daemon FROM agents WHERE id='garden'").pluck().get()).toBeNull();
+    daemon = 'original';
+    const recovered = testWorld({ db: db!, machine: w });
+    try {
+      newBootForTests();
+      await resumeOperations({ ...w, store: recovered.store, operations: quietOperations(recovered.store),
+        providerForHost: () => w.provider, afterStart: () => {}, opsDoor: NO_OPS_DOOR });
+      expect(db!.prepare("SELECT pending_gateway_token FROM agents WHERE id='garden'").pluck().get() === candidate).toBe(true);
+      expect(recovered.store.getAgent('garden')?.gatewayToken === old).toBe(true);
+      expect(recovered.store.getAgent('garden')?.gatewayHandover).toBe('owed');
+    } finally { await recovered.f.close(); }
+  } finally { db?.close(); await w.f.close(); }
+});
+
+it('keeps a working predecessor running when its daemon cannot identify itself', async () => {
+  const w = await makeWorld(LOCAL_OWNER);
+  try {
+    const old = await gateway(w, 'garden');
+    w.store.adoptLocalOwnerData(adopter);
+    vi.spyOn(w.provider, 'daemonId').mockRejectedValueOnce(new Error('unavailable'));
+    const queue = w.routes!.services.lifecycle.queue;
+    queue.kickRebuild('garden');
+    await queue.inFlight('garden');
+    const agent = w.store.getAgent('garden')!;
+    expect(agent).toMatchObject({ state: 'RUNNING', gatewayHandover: 'owed' });
+    expect(agent.gatewayToken === old).toBe(true);
+    expect((await w.provider.status(agent.runtimeRef!)).phase).toBe('running');
+  } finally { await w.f.close(); }
+});
+
+it('tracks changes to the explicit Docker host and ignores local selectors for an explicit runner', async () => {
+  const endpoint = (host?: string) => new LocalDockerProvider({ volumeEvent: () => {}, host }).dockerEndpoint();
+  vi.stubEnv('DOCKER_CONTEXT', '');
+  vi.stubEnv('DOCKER_HOST', 'unix:///fixture/one');
+  const local = await endpoint(), runner = await endpoint('ssh://runner-one');
+  vi.stubEnv('DOCKER_HOST', 'unix:///fixture/two');
+  expect(await endpoint()).not.toBe(local);
+  expect(await endpoint('ssh://runner-one')).toBe(runner);
+  expect(await endpoint('ssh://runner-two')).not.toBe(runner);
+});
+
+it.each(['context endpoint', 'context inspection failure', 'writer listing', 'writer cleanup'])('settles on the recorded machine only, checking the %s', async change => {
+  const w = await makeWorld(LOCAL_OWNER);
+  const dir = mkdtempSync(join(tmpdir(), 'hb-runner-context-'));
+  try {
+    const old = await gateway(w, 'garden');
+    const docker = join(dir, 'docker');
+    writeFileSync(docker, `#!/bin/sh
+export HOME="\${0%/*}" PATH="\${0%/*}/bin"
+read -r machine < "$HOME/daemon"
+case "$1 $2" in
+  "info --format") echo "$machine" ;;
+  "context inspect")
+    [ "$#" = 5 ] && [ "$3" = --format ] && [ "$4" = '{{.Name}}|{{.Endpoints.docker.Host}}' ] && [ "$5" = household ] || exit 2
+    if [ -f "$HOME/context-error" ]; then echo 'cannot open /home/fixture-operator/.docker/context' >&2; exit 1; fi
+    read -r socket < "$HOME/socket"; echo "household|$socket" ;;
+  "ps -a") ${change === 'writer listing' ? 'echo replacement > "$HOME/daemon";' : ''} echo "${'b'.repeat(64)}|created"; echo "${'c'.repeat(64)}|running" ;;
+  "container inspect") echo "${'b'.repeat(64)}|true"; echo "${'c'.repeat(64)}|false" ;;
+  "rm -f") echo "$*" > "$HOME/writer" ;;
+  *) echo unexpected >> "$HOME/probes"; exit 1 ;;
+esac
+`, { mode: 0o700 });
+    vi.stubEnv('DOCKER_CONTEXT', 'household');
+    vi.stubEnv('DOCKER_HOST', '');
+    const p = new LocalDockerProvider({ docker, volumeEvent: () => {}, env: fixtureShell(dir, []).env });
+    writeFileSync(join(dir, 'socket'), 'unix:///fixture/one\n');
+    writeFileSync(join(dir, 'daemon'), 'original\n');
+    writeFileSync(join(dir, 'writer'), 'present\n');
+    writeFileSync(join(dir, 'probes'), '');
+    const agent = w.store.getAgent('garden')!;
+    const candidate = 'pending fixture';
+    const fingerprint = await gatewaySeedDaemon(p, agent, candidate);
+    w.db!.prepare("UPDATE agents SET pending_gateway_token = ?, pending_gateway_daemon = ?, gateway_handover = 'owed' WHERE id = 'garden'").run(candidate, fingerprint);
+    if (change === 'context inspection failure') {
+      writeFileSync(join(dir, 'context-error'), '');
+      w.store.setAgentState('garden', 'REBUILDING');
+      const operations = quietOperations(w.store);
+      const op = beginOperation(operations, 'rebuild', 'garden', {});
+      op.step('replacing', { buildRevision: op.id });
+      const log = vi.fn();
+      newBootForTests();
+      await resumeOperations({ ...w, operations, providerForHost: () => p, logFor: () => log,
+        afterStart: () => {}, opsDoor: NO_OPS_DOOR });
+      expect(op.get().status).toBe('held');
+      expect(op.get().outcome).not.toContain('fixture-operator');
+      expect(JSON.stringify(log.mock.calls)).not.toContain('fixture-operator');
+      const diagnostic = 'The Docker context endpoint could not be identified.';
+      expect(op.get().outcome).toContain(diagnostic);
+      expect(log).toHaveBeenCalledWith('op.resume_failed', expect.objectContaining({ error: expect.stringContaining(diagnostic) }));
+    } else if (change === 'context endpoint') {
+      writeFileSync(join(dir, 'socket'), 'unix:///fixture/two\n');
+      expect(await p.daemonId()).toBe('original');
+      expect(await settleGatewayReplacement(w.store, p, agent, true)).toContain('original Docker daemon');
+      expect(readFileSync(join(dir, 'daemon'), 'utf8').trim()).toBe('original');
+    } else if (change === 'writer cleanup') {
+      await p.stopVolumeWriters('docker://hatchabot-garden', async () => {
+        expect(await p.daemonId()).toBe('original');
+      });
+      expect(readFileSync(join(dir, 'writer'), 'utf8').trim()).toBe('rm -f ' + 'b'.repeat(64));
+      return;
+    } else {
+      await expect(settleGatewayReplacement(w.store, p, agent, true)).rejects.toThrow(/daemon changed/);
+      expect(readFileSync(join(dir, 'daemon'), 'utf8').trim()).toBe('replacement');
+    }
+    expect(readFileSync(join(dir, 'writer'), 'utf8').trim()).toBe('present');
+    expect(readFileSync(join(dir, 'probes'), 'utf8')).toBe('');
+    expect(w.db!.prepare("SELECT pending_gateway_token FROM agents WHERE id='garden'").pluck().get() === candidate).toBe(true);
+    expect(w.store.getAgent('garden')?.gatewayToken === old).toBe(true);
+    expect(w.store.getAgent('garden')?.gatewayHandover).toBe('owed');
+  } finally { await w.f.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('upgrades an interrupted step-142 renewal before recovery reads it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hb-renewal-upgrade-'));
+  const path = join(dir, 'store.sqlite');
+  const oldDb = new Database(path);
+  const world = testWorld({ store: new Store(oldDb, SCHEMA_STEPS.slice(0, 142)), localOwner: LOCAL_OWNER });
+  let reopened: Database.Database | undefined;
+  try {
+    expect(oldDb.pragma('user_version', { simple: true })).toBe(142);
+    expect(oldDb.prepare("SELECT name FROM pragma_table_info('agents') WHERE name='pending_gateway_daemon'").get()).toBeUndefined();
+    world.store.insertAIProfile({ id: 'p1', ownerId: adopter, name: 'Fixture', vendor: 'anthropic', kind: 'api_key', model: 'fixture', createdAt: 'now' });
+    await seedRunningAgent({ ...world, owner: adopter }, { id: 'garden' });
+    const { token } = world.store.ensureGatewayAccess('garden');
+    oldDb.prepare("UPDATE agents SET state = 'REBUILDING', gateway_handover = 'owed', pending_gateway_token = 'pending fixture' WHERE id = 'garden'").run();
+    world.store.insertOperation({ id: 'renewal', agentId: 'garden', hostId: 'h1', kind: 'rebuild', requestedAt: 'now', updatedAt: 'now', step: 'replacing', status: 'running', params: {}, bootId: 'earlier' });
+    oldDb.close();
+    reopened = new Database(path);
+    const store = new Store(reopened);
+    expect(reopened.prepare('SELECT additive FROM schema_steps WHERE step = 143').pluck().get()).toBe(1);
+    const renewal = reopened.prepare("SELECT pending_gateway_token, pending_gateway_daemon FROM agents WHERE id = 'garden'");
+    const legacy = { pending_gateway_token: 'pending fixture', pending_gateway_daemon: null };
+    expect(renewal.get()).toEqual(legacy);
+    expect(store.getAgent('garden')?.gatewayToken === token).toBe(true);
+    expect(store.getAgent('garden')?.gatewayHandover).toBe('owed');
+    newBootForTests();
+    await resumeOperations({ ...world, channel: { kind: 'telegram', release: world.channel.release, provision: async () => { throw new Error('unexpected setup'); } }, store, operations: quietOperations(store), providerForHost: () => world.provider,
+      afterStart: () => {}, opsDoor: NO_OPS_DOOR });
+    expect(store.getOperation('renewal')?.status).toBe('failed');
+    expect(store.getAgent('garden')).toMatchObject({ gatewayHandover: 'owed' });
+    expect(store.getAgent('garden')?.gatewayToken === token).toBe(true);
+    expect(renewal.get()).toEqual(legacy);
+  } finally { if (oldDb.open) oldDb.close(); reopened?.close(); await world.f.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 it('refuses the old bearer at the rebuilt gateway and through the console relay', async () => {
@@ -361,6 +719,41 @@ it.each(['STOPPED', 'FAILED'] as const)('seeds a fresh key on the confirmed empt
     if (state === 'FAILED') expect(w.store.getChannelForAgent('garden')?.accountId).toBe('new-fixture-bot');
     expect(a.gatewayToken === old).toBe(false);
     expect(a.gatewayHandover).toBeUndefined();
+  } finally { await w.f.close(); }
+});
+
+it('honors a confirmed empty rebuild with a pending candidate after fencing its writers', async () => {
+  const w = await makeWorld(LOCAL_OWNER);
+  try {
+    const old = await gateway(w, 'garden');
+    w.store.adoptLocalOwnerData(adopter);
+    const ref = w.store.getAgent('garden')!.runtimeRef!;
+    await w.provider.destroy(ref, { purge: true });
+    w.store.setAgentWebOnly('garden', true);
+    w.store.deleteChannelForAgent('garden');
+    w.store.setAgentState('garden', 'FAILED');
+    w.store.setAgentHold('garden', 'docker-elsewhere', JSON.stringify({ was: 'FAILED', at: 'now' }));
+    const candidate = 'previous fixture candidate';
+    w.db!.prepare("UPDATE agents SET gateway_handover = 'owed', pending_gateway_token = ? WHERE id = 'garden'").run(candidate);
+    const pending = () => w.db!.prepare("SELECT pending_gateway_token FROM agents WHERE id = 'garden'").pluck().get();
+    const writers = vi.fn(async (): Promise<string | undefined> => undefined).mockResolvedValueOnce('still writing');
+    w.provider.oneShots = { stopVolumeWriters: writers, sweepOneShots: async () => 0, forgetVolumeWriters: () => {} };
+    const confirm = async () => {
+      const response = await w.f.inject({ method: 'POST', url: '/v1/agents/garden/rebuild-empty', headers: as(adopter), payload: { confirm: true } });
+      expect(response.statusCode).toBe(202);
+      await w.routes!.services.lifecycle.queue.inFlight('garden');
+    };
+    await confirm();
+    expect(writers).toHaveBeenCalledTimes(1);
+    expect(pending() === candidate).toBe(true);
+    expect(await w.provider.volumesThere([ref])).toEqual(new Set());
+    await confirm();
+    const agent = w.store.getAgent('garden')!;
+    expect(agent.state, agent.stateReason).toBe('RUNNING');
+    expect(agent.gatewayToken === old || agent.gatewayToken === candidate).toBe(false);
+    expect(pending()).toBeNull();
+    expect(agent.gatewayHandover).toBeUndefined();
+    expect(await w.provider.volumesThere([ref])).toEqual(new Set([ref]));
   } finally { await w.f.close(); }
 });
 

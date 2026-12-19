@@ -16,17 +16,18 @@ import { dirname, join, resolve } from 'node:path';
 import { applyLegacyEnv, defaultBackupsDir, defaultDbPath } from './envCompat.js';
 import { dockerNames } from './domain/dockerNames.js';
 import { otherInstallsHere, sharedFolderFix, sharedFolderWords } from './store/folderMark.js';
-import { activeValues, envValue, inlineComments } from './config/envFile.js';
+import { activeValues, envValue, inlineComments, launchdValues } from './config/envFile.js';
 import { zonedTarget } from './config/installTls.js';
 import { foreignSet, ownerMark, readSetStatus } from './orchestrator/backups/backupFiles.js';
 import { setAgeDays } from './orchestrator/backups/recoveryReadiness.js';
-import { funnelStatus, serveLeftOnMainPort, serveStatus, tailnetInfo, targetsPort } from './ops/tailnet.js';
+import { mayReachPrivateListener, funnelStatus, serveLeftOnMainPort, serveStatus, tailnetInfo, targetsPort } from './ops/tailnet.js';
+import { opsPort } from './ops/opsServer.js';
 import { proxyPort, proxyPortClash, serveCommand } from './api/proxyListener.js';
 import { tailscaleProcesses, trustedUids, type TailscaleProcess } from './ops/peerUser.js';
 import { envFilePath, publicIntentIsStale, readCleanupRecord, readPublicIntent, switchErrorCode } from './ops/publicIntent.js';
 import { PublicCleanupStore } from './store/publicCleanupStore.js';
 import { unkeptOffHolders } from './ops/publicOffMark.js';
-import { adminAccounts, evaluateSafeguards, hostOf, publicConfig, type SafeguardCheck } from './api/safeguards.js';
+import { PRIVATE_FUNNEL_FIX, adminAccounts, evaluateSafeguards, hostOf, publicConfig, type SafeguardCheck } from './api/safeguards.js';
 import { autoUpgradeStatus } from './ops/autoUpgrade.js';
 import { browserImage, browserRefreshDate } from './orchestrator/console/browser.js';
 import { schemaInstallAdvice, schemaStanding, stepsText, type SchemaStanding } from './store/schemaVersion.js';
@@ -64,6 +65,7 @@ export interface DoctorFacts {
    * writes down no record there, and reconcile holds the agents. `agents`: how many are looked for.
    */
   contextUnrecorded?: { agents: number; current?: string };
+  runtimeImageName?: string;
   runtimeImage?: { openclawVersion?: string; sizeGb?: number };
   envFile: { present: boolean; secretKey: boolean; password: boolean; authMode: string; publicUrl?: string;
     /** Settings in force with a ` # note` after the value, which systemd keeps and a shell drops (HB-0634). */
@@ -150,6 +152,8 @@ export interface DoctorFacts {
     url?: string;
     port: number;
     safeguards: SafeguardCheck[];
+    heldPrivateForward?: boolean;
+    privateFunnelAdvice?: string;
     /** Tailscale Funnel as it is configured now. undefined: could not be read. */
     funnel?: { toPublicPort: boolean; toPrivatePort: boolean };
     /** Chat-only guests are let in without a second factor (HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR=1). */
@@ -260,7 +264,7 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
   out.push(...dockerContextLines(f.dockerContext, f.agentVolumes));
   if (f.dockerDaemon.ok) out.push(...unrecordedContextLines(f.contextUnrecorded));
   if (f.dockerDaemon.ok) {
-    if (!f.runtimeImage) out.push({ level: 'fail', text: 'Runtime image hatchabot-runtime:latest is missing — agents cannot start', fix: 'hatchabot upgrade-image (pulls the published image, builds only if that fails), on the Docker the service runs on: ./scripts/build-runtime-image.sh run by hand goes to the docker CLI\'s current context, which may be another (HB-1728)' });
+    if (!f.runtimeImage) out.push({ level: 'fail', text: `Runtime image ${f.runtimeImageName ?? envSettings.image.default} is missing — agents cannot start`, fix: 'hatchabot upgrade-image (pulls the published image, builds only if that fails), on the Docker the service runs on: ./scripts/build-runtime-image.sh run by hand goes to the docker CLI\'s current context, which may be another (HB-1728)' });
     else out.push({ level: 'ok', text: `Runtime image: OpenClaw ${f.runtimeImage.openclawVersion ?? '?'}${f.runtimeImage.sizeGb ? ` · ${f.runtimeImage.sizeGb.toFixed(1)} GB` : ''}` });
     if (f.containers) out.push({ level: 'ok', text: `Agent containers: ${f.containers.running} running of ${f.containers.total}` });
     if (f.browsers?.running) out.push(...browserLines(f.browsers));
@@ -588,7 +592,7 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
   const out: DoctorLine[] = [];
   const off = p.safeguards.filter((c) => !c.ok);
   if (p.funnel?.toPrivatePort) {
-    out.push({ level: 'fail', text: 'Tailscale Funnel publishes the PRIVATE port to the internet: visitors there are treated as this machine, with none of the public safeguards', fix: 'tailscale funnel reset' });
+    out.push({ level: 'fail', text: 'Tailscale Funnel publishes the PRIVATE port to the internet: visitors there are treated as this machine, with none of the public safeguards', fix: p.privateFunnelAdvice ?? PRIVATE_FUNNEL_FIX });
   }
   const settings: DoctorLine[] = [];
   if (p.forAllIgnored !== undefined) {
@@ -607,7 +611,7 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
       : { level: 'warn', text: 'A public switch began recently. If it has stopped, run hatchabot reach off.' });
   }
   if (p.offHeld === 'unreadable') {
-    settings.push({ level: 'fail', text: 'Turning public access off has not finished, and its record in the database cannot be read: Hatchabot keeps the public listener closed and refuses to turn it on', fix: `Run tailscale funnel status and turn off every entry that lands on port ${p.port} (tailscale funnel --https=<its port> off). Then stop Hatchabot, delete the record (sqlite3 data/hatchabot.sqlite "DELETE FROM public_cleanup", or the database HATCHABOT_DB names) and start it again.` });
+    settings.push({ level: 'fail', text: 'Turning public access off has not finished, and its record in the database cannot be read: Hatchabot keeps the public listener closed and refuses to turn it on', fix: `Inspect tailscale funnel status. Verify the node name, session and upstream address of each forward to the public listener on port ${p.port} or to a private listener on any published port. Ask the Tailscale administrator to resolve any ambiguous entry. Confirm those forwards are gone. Then stop Hatchabot, delete the record (sqlite3 data/hatchabot.sqlite "DELETE FROM public_cleanup", or the database HATCHABOT_DB names) and start it again.` });
   } else if (p.offHeld) {
     settings.push({ level: 'fail', text: 'Turning public access off has not finished: Hatchabot keeps the public listener closed until hatchabot reach off completes', fix: 'Run hatchabot reach off: its answer names the step that stops it. If the settings file is missing, create an empty one first.' });
   }
@@ -615,6 +619,8 @@ export function publicAccessLines(p: NonNullable<DoctorFacts['publicAccess']>): 
     settings.push({ level: 'warn', text: `Cannot check the database folder for a held-Off mark (${p.offUnkept.readErrorCode}).`, fix: 'Restore read access to the database folder, then check Reach settings at the private address.' });
   } else if (p.offUnkept && !p.funnel) {
     settings.push({ level: 'fail', text: 'A held-Off mark keeps public access off. Hatchabot cannot verify the Funnel configuration at startup.', fix: 'Restore access to tailscale funnel status --json, then restart Hatchabot.' });
+  } else if (p.heldPrivateForward && !p.funnel?.toPrivatePort) {
+    settings.push({ level: 'fail', text: 'Held-Off startup cannot rule out a Funnel forward to a private listener.', fix: p.privateFunnelAdvice ?? PRIVATE_FUNNEL_FIX });
   } else if (p.offUnkept && !pending && !p.offHeld && !p.funnel?.toPrivatePort) {
     const { pid } = p.offUnkept;
     settings.push(p.offUnkept.running
@@ -679,18 +685,27 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
     const code = switchErrorCode(err);
     if (code !== 'ENOENT') offUnkept = { readErrorCode: code };
   }
-  const fs = await (probe.funnel ?? funnelStatus)().catch(() => ({ readable: false, entries: [] }));
   // The listener tailscale serve is pointed at is private too (HB-1239).
   const proxy = proxyPort(env as NodeJS.ProcessEnv);
-  const funnel = fs.readable ? { toPublicPort: fs.entries.some((e) => targetsPort(e, cfg.port)), toPrivatePort: fs.entries.some((e) => targetsPort(e, mainPort) || targetsPort(e, proxy)) } : undefined;
+  const ops = opsPort(env);
+  const embed = envSettings.embedPort.read(env);
+  const appBindings = [{ port: mainPort, address: readSetting('HATCHABOT_BIND', env as NodeJS.ProcessEnv) }, { port: proxy, address: '127.0.0.1' }];
+  const bindings = [...appBindings, { port: ops, address: readSetting('HATCHABOT_OPS_BIND', env as NodeJS.ProcessEnv) },
+    { port: embed, address: envSettings.embedBind.read(env as NodeJS.ProcessEnv) ?? undefined }];
+  const fs = await (probe.funnel ?? funnelStatus)(bindings).catch(() => ({ readable: false, entries: [], privateAdvice: undefined }));
+  const funnel = fs.readable ? { toPublicPort: fs.entries.some((e) => targetsPort(e, cfg.port)), toPrivatePort: fs.entries.some((e) => mayReachPrivateListener(e, appBindings)) } : undefined;
   // The service owns Funnel changes under its switch lock. The doctor only observes.
+  let verifyPrivate = !!offUnkept || !!offHeld;
   let pending: NonNullable<DoctorFacts['publicAccess']>['pending'];
   try {
     const intent = readPublicIntent(probe.envPath ?? envFilePath());
+    verifyPrivate ||= !!intent?.verifyPrivate;
     if (intent) pending = { at: typeof intent.at === 'string' ? intent.at : undefined, stale: publicIntentIsStale(intent) };
   } catch (error) {
+    verifyPrivate = true;
     pending = { readErrorCode: switchErrorCode(error) };
   }
+  const heldPrivateForward = verifyPrivate && (!fs.readable || fs.entries.some(e => mayReachPrivateListener(e, bindings)));
   const on = cfg.on && !offUnkept;
   const publicHost = hostOf(cfg.url) ?? hostOf(env.HATCHABOT_PUBLIC_URL);
   const safeguards = evaluateSafeguards({
@@ -699,16 +714,16 @@ export async function publicAccessFacts(env: Record<string, string>, dbPath: str
     admins,
     invitedOnly: cfg.invitedOnly,
     ownerHeader: env.HATCHABOT_ALLOW_OWNER_HEADER === '1',
-    ports: { main: mainPort, public: cfg.port, ops: Number(env.HATCHABOT_OPS_PORT ?? 8091), embed: Number(env.HATCHABOT_EMBED_PORT ?? 8093), proxy },
+    ports: { main: mainPort, public: cfg.port, ops, embed, proxy },
     autoUpgrade: await (probe.autoUpgrade ?? autoUpgradeStatus)().catch(() => ({ ok: false, why: 'Automatic upgrades could not be checked.' })),
-    funnelOnPrivatePort: funnel?.toPrivatePort,
+    funnelOnPrivatePort: funnel?.toPrivatePort, privateFunnelAdvice: fs.privateAdvice,
     publicOn: on,
     loginFailLimit: Number(env.HATCHABOT_LOGIN_FAILS_PER_WINDOW ?? 10),
     publicHost,
     guestsExempt: cfg.guestsWithoutSecondFactor,
   });
   return {
-    on, unknownProvider: cfg.unknownProvider, url: cfg.url, port: cfg.port, safeguards, funnel,
+    on, unknownProvider: cfg.unknownProvider, url: cfg.url, port: cfg.port, safeguards, funnel, heldPrivateForward, privateFunnelAdvice: fs.privateAdvice,
     ...(cfg.guestsWithoutSecondFactor ? { guestsExempt: true } : {}),
     ...(cfg.forAllIgnored !== undefined ? { forAllIgnored: cfg.forAllIgnored } : {}),
     ...(pending ? { pending } : {}), ...(offHeld ? { offHeld } : {}), ...(offUnkept ? { offUnkept } : {}),
@@ -856,18 +871,12 @@ export async function doctorTarget(flagUrl: string | undefined, savedUrl: string
   const local = mine(host) || (!isIP(host) && (await resolve(host)).some(mine));
   return local && Object.keys(env).length > 0 ? undefined : savedUrl;
 }
-/**
- * The settings in force in a .env, read as the server reads them: the same
- * lines (`activeValues`) and values (`envValue`) — a parser of its own here
- * read `export` lines and quotes its own way, so doctor and the CLI could
- * report a setting the server does not use. AGENTCLAW_* names stand in for
- * an unset HATCHABOT_* one.
- */
-export function envMap(file: string): Record<string, string> {
+/** Read the install's literal assignments. The launchd wrapper sources them in Bash, while systemd ignores export lines. */
+export function envMap(file: string, platform = process.platform): Record<string, string> {
   let text: string;
   try { text = readFileSync(file, 'utf8'); } catch { return {}; /* absent */ }
-  const m: Record<string, string> = {};
-  for (const [k, v] of activeValues(text)) m[k] = envValue(v);
+  const m = platform === 'darwin' ? Object.fromEntries(launchdValues(text))
+    : Object.fromEntries(Array.from(activeValues(text), ([name, raw]) => [name, envValue(raw)]));
   applyLegacyEnv(m);
   return m;
 }
@@ -1270,9 +1279,10 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
   const dockerDaemon = info
     ? { ok: true, version: info.split('|')[0], arch: info.split('|')[1], rootless: /\bname=rootless\b/.test(secopts ?? '') }
     : { ok: false, error: dockerCli ? 'daemon not reachable' : undefined };
+  const runtimeImageName = envSettings.image.read(env);
   let runtimeImage: DoctorFacts['runtimeImage'];
   if (dockerDaemon.ok) {
-    const img = docker(['image', 'inspect', '--format', '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{.Size}}', envSettings.image.read(env)]);
+    const img = docker(['image', 'inspect', '--format', '{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{.Size}}', runtimeImageName]);
     if (img) runtimeImage = { openclawVersion: img.split('|')[0] || undefined, sizeGb: Number(img.split('|')[1]) / 1e9 };
   }
   const prefix = envSettings.prefix.read(env);
@@ -1337,7 +1347,7 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
   const tailscaleUser = ti.serving && own !== undefined && !process.env.VITEST
     ? { own, trusted: trustedUids(env), procs: await tailscaleProcesses().catch(() => []), ...(process.platform === 'darwin' ? { mac: true as const } : {}) } : undefined;
   return {
-    nodeVersion: process.version, dockerCli, dockerDaemon, ...(dockerContext ? { dockerContext } : {}), ...(agentVolumes ? { agentVolumes } : {}), ...(contextUnrecorded ? { contextUnrecorded } : {}), runtimeImage,
+    nodeVersion: process.version, dockerCli, dockerDaemon, ...(dockerContext ? { dockerContext } : {}), ...(agentVolumes ? { agentVolumes } : {}), ...(contextUnrecorded ? { contextUnrecorded } : {}), runtimeImageName, runtimeImage,
     envFile: { present: existsSync('.env'), secretKey: !!env.HATCHABOT_SECRET_KEY, password: !!env.HATCHABOT_PASSWORD, authMode: env.HATCHABOT_AUTH ?? 'password', publicUrl: env.HATCHABOT_PUBLIC_URL || undefined,
       inlineComments: (() => { try { return inlineComments(readFileSync('.env', 'utf8')); } catch { return []; } })(),
       carriageReturns: (() => { try { return carriageReturnLines(readFileSync('.env', 'utf8')); } catch { return 0; } })() },

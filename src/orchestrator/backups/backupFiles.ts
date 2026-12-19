@@ -1,3 +1,4 @@
+import { redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { classifyAdoptedGateway, savedGatewayMatches } from '../provisioning/adoptedGateway.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { envSettings } from '../../config/envCatalog.js';
@@ -748,7 +749,7 @@ export function sweepMoveCopies(dbPath?: string): number {
 }
 
 function short(err: unknown): string {
-  return String(err instanceof Error ? err.message : err).replace(/\s+/g, ' ').trim().slice(0, 200);
+  return redactConsoleIdentities(String(err instanceof Error ? err.message : err)).replace(/\s+/g, ' ').trim().slice(0, 200);
 }
 
 export interface RestoreResult {
@@ -896,7 +897,7 @@ async function restoreSteps(
   } catch (err) {
     copiesUnderWay.delete(safetyFile);
     rethrowIfCrash(err);
-    log('restore.safety_keep_failed', { agentId, error: String(err) });
+    log('restore.safety_keep_failed', { agentId, error: redactConsoleIdentities(String(err)) });
     return nothingChanged(
       `Its current state could not be saved to disk first (${short(err)}), so the restore would not be undoable — nothing was changed. ` +
         "Check this machine's free disk space, then try again.",
@@ -908,7 +909,7 @@ async function restoreSteps(
   } catch (err) {
     copiesUnderWay.delete(safetyFile);
     rethrowIfCrash(err);
-    log('restore.safety_capture_failed', { agentId, error: String(err) });
+    log('restore.safety_capture_failed', { agentId, error: redactConsoleIdentities(String(err)) });
     if (err instanceof VolumeGoneError) {
       // Held (HB-1733), or held now, its volume not on this Docker while it
       // had one (HB-1739): its data is likely on another Docker, and Retry and
@@ -960,7 +961,7 @@ async function restoreSteps(
     } catch (e) {
       rethrowIfCrash(e);
       rollbackErr = e;
-      log('restore.rollback_failed', { agentId, error: String(e) });
+      log('restore.rollback_failed', { agentId, error: redactConsoleIdentities(String(e)) });
     }
     if (rollbackErr === undefined) {
       const startErr = await restartIfWasRunning();
@@ -1011,7 +1012,7 @@ async function restoreSteps(
     store.setAgentCuratedSkillsApplied(agentId, undefined);
   } catch (err) {
     rethrowIfCrash(err);
-    log('restore.import_failed', { agentId, error: String(err) });
+    log('restore.import_failed', { agentId, error: redactConsoleIdentities(String(err)) });
     // It stopped before the volume was emptied: nothing to put back. Putting it
     // back anyway staged the safety copy the same way, and on a disk too full
     // for the backup (the copy is usually the larger) that failed too and marked
@@ -1044,11 +1045,11 @@ async function restoreSteps(
   } catch (err) {
     rethrowIfCrash(err);
     // Never leave that night's access in force: back to how it was before.
-    log('restore.reapply_failed', { agentId, error: String(err) });
+    log('restore.reapply_failed', { agentId, error: redactConsoleIdentities(String(err)) });
     return rollBack(
       "The backup was read, but this agent's current settings could not be put back over it",
       err,
-      "The backup was read, but this agent's current settings could not be put back over it, so it was left as it was.",
+      `The backup was read, but this agent's current settings could not be put back over it (${short(err)}), so it was left as it was.`,
     );
   }
   op.step('reapplied');
@@ -1075,7 +1076,7 @@ async function confirmStopped(deps: RestoreDeps, agentId: string, runtimeRef: st
     return { phase: 'unknown' as const };
   });
   if (st.phase !== 'stopped' && st.phase !== 'absent') {
-    log('restore.not_stopped', { agentId, phase: st.phase, ...(stopErr ? { error: String(stopErr) } : {}) });
+    log('restore.not_stopped', { agentId, phase: st.phase, ...(stopErr ? { error: redactConsoleIdentities(String(stopErr)) } : {}) });
     const why = stopErr ? `: ${short(stopErr)}` : '';
     return st.phase === 'unknown' ? `its machine did not answer${why}` : `it is still ${st.phase}${why}`;
   }
@@ -1148,7 +1149,7 @@ async function applyCurrentSettingsOver(deps: RestoreDeps, agentId: string, runt
     }
   } catch (err) {
     rethrowIfCrash(err);
-    log('restore.access_read_failed', { agentId, error: String(err) });
+    log('restore.access_read_failed', { agentId, error: redactConsoleIdentities(String(err)) });
   }
   if (deps.reapply) {
     try { await deps.reapply(runtimeRef); }
@@ -1157,18 +1158,18 @@ async function applyCurrentSettingsOver(deps: RestoreDeps, agentId: string, runt
       // A full re-apply can fail for reasons a rebuild would too (its AI
       // source gone). The part that matters for safety still runs: only its
       // current bot stays; the rest follows at its next rebuild.
-      log('restore.reapply_partial', { agentId, error: String(err).slice(0, 200) });
+      log('restore.reapply_partial', { agentId, error: redactConsoleIdentities(String(err)).slice(0, 200) });
       store.setAgentCuratedSkillsApplied(agentId, undefined);
       // Each write of the chat apps' config in the agent's turn at it, as every
       // other is: a door write landing in its middle wrote back what this took
       // out (HB-1554).
       const res = await inChannelConfigTurn(store, agentId, () => provider.execShellOnVolume(runtimeRef, keepOnlyTelegramAccountScript(store.getChannelForAgent(agentId, 'telegram')?.accountId)));
-      if (res.code !== 0) throw new Error(`dropping the old bot failed: ${res.stderr.slice(-200)}`);
+      if (res.code !== 0) throw new Error(`dropping the old bot failed: ${redactConsoleIdentities(res.stderr).slice(-200)}`);
       // Slack and Discord too: that night's tokens must not run either, and
       // without the build they can't be told from today's (B023). Google
       // accounts are matched to today's attachments when it starts (afterStart).
       const chat = await inChannelConfigTurn(store, agentId, () => provider.execShellOnVolume(runtimeRef, DROP_CHAT_ACCOUNTS_SCRIPT));
-      if (chat.code !== 0) throw new Error(`turning off Slack and Discord failed: ${chat.stderr.slice(-200)}`);
+      if (chat.code !== 0) throw new Error(`turning off Slack and Discord failed: ${redactConsoleIdentities(chat.stderr).slice(-200)}`);
       const hasChat = !!(store.getChannelForAgent(agentId, 'slack') || store.getChannelForAgent(agentId, 'discord'));
       undone.push(
         `Its current settings couldn't all be put back now (${short(err)}). To be safe it keeps only its current Telegram bot, ` +
@@ -1180,7 +1181,7 @@ async function applyCurrentSettingsOver(deps: RestoreDeps, agentId: string, runt
   const { targets } = revokedScrubTargets(store, agentId);
   if (targets.length) {
     const res = await inChannelConfigTurn(store, agentId, () => provider.execShellOnVolume(runtimeRef, allowlistScrubScript(targets)));
-    if (res.code !== 0) throw new Error(`removing people again failed: ${res.stderr.slice(-200)}`);
+    if (res.code !== 0) throw new Error(`removing people again failed: ${redactConsoleIdentities(res.stderr).slice(-200)}`);
   }
   if (!await currentGatewayOnVolume(deps, agentId, runtimeRef)) throw new Error('The restored gateway settings do not match the current credential.');
   return undone;

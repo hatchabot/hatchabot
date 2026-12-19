@@ -117,16 +117,28 @@ PUBLIC_URL="$( { sed -n 's/^HATCHABOT_PUBLIC_URL=//p' "$HOME/.config/hatchabot/e
 # Each request has its own deadline, and the wait a total one: a listener that
 # took the connection and never answered held one curl, and the upgrade
 # waiting on this restart, with no end (HB-0553).
-# Asked only whether it serves (PROBE_ONLY): /healthz answered for anything
-# listening there, a file server holding a healthz file too, and the release
-# put back was left down as serving. A version that cannot be read, in the
-# page or in package.json, is not serving it (review of HB-1456).
-if [ "$PROBE_ONLY" = 1 ]; then
-  WANT="$(node -e 'console.log(require("./package.json").version)' 2>/dev/null || true)"
-  GOT="$(curl -sk --connect-timeout 3 --max-time 5 "${LISTENER}/" 2>/dev/null | grep -oE 'HATCHABOT_VERSION="[^"]+"' | sed -n 1p | cut -d'"' -f2 || true)"
-  if [ -n "$WANT" ] && [ "$GOT" = "$WANT" ]; then exit 0; fi
-  exit 1
+# A healthy listener can still be the previous release. Read the version once
+# from this tree, including when only the service itself has Node on its PATH.
+if [ "$PROBE_ONLY" = 1 ] || [ -n "${HATCHABOT_RESTART_RECORD:-}" ]; then
+  WANT="$(node -p 'const v = require("./package.json").version; typeof v === "string" ? v : ""' 2>/dev/null)" || WANT=""
+  if [ -z "$WANT" ] && [ "$PROBE_ONLY" = 0 ]; then
+    WANT="$(python3 -I -c 'import json, sys
+v = json.load(sys.stdin).get("version")
+if isinstance(v, str): print(v)' 2>/dev/null < package.json)" || WANT=""
+  fi
 fi
+# Neither node nor python3 could read package.json: a recorded restart then
+# goes by /healthz alone, as before HB-1889, rather than roll back a release
+# that may be serving well.
+if [ "$PROBE_ONLY" = 0 ] && [ -n "${HATCHABOT_RESTART_RECORD:-}" ] && [ -z "$WANT" ]; then
+  echo "Could not read this release's version from package.json (no node or python3 here), so only /healthz is checked."
+fi
+serves_version() {
+  local got
+  got="$(curl -sfk --connect-timeout 3 --max-time 5 "${LISTENER}/" 2>/dev/null | grep -oE 'HATCHABOT_VERSION="[^"]+"' | sed -n 1p | cut -d'"' -f2)" || return 1
+  [ -n "$WANT" ] && [ "$got" = "$WANT" ]
+}
+if [ "$PROBE_ONLY" = 1 ]; then serves_version; exit $?; fi
 # The first start of a release that changes the database's form copies it
 # first and runs the steps (src/store/schemaCopy.ts, HB-1634), and a big
 # database on a slow disk (an SD card, a hard disk) can take longer than the
@@ -142,7 +154,8 @@ DEADLINE=$((SECONDS + 60)); TRIES=60
 BASE_END=$DEADLINE
 WORK_START=$SECONDS; WORK_END=""
 while :; do
-  if curl -sfk --connect-timeout 3 --max-time 5 -o /dev/null "${LISTENER}/healthz"; then
+  if curl -sfk --connect-timeout 3 --max-time 5 -o /dev/null "${LISTENER}/healthz" &&
+     { [ -z "${HATCHABOT_RESTART_RECORD:-}" ] || [ -z "$WANT" ] || serves_version; }; then
     if [ -n "$PUBLIC_URL" ]; then
       echo "Hatchabot is up — ${PUBLIC_URL}  (listener: ${LISTENER})"
     else
@@ -163,7 +176,11 @@ while :; do
   [ "$SECONDS" -lt "$DEADLINE" ] && [ "$TRIES" -gt 0 ] || break
   sleep 1
 done
-echo "Service was restarted but isn't answering at ${LISTENER}."
+if [ -n "${HATCHABOT_RESTART_RECORD:-}" ]; then
+  echo "Service was restarted but did not confirm version ${WANT:-from package.json} at ${LISTENER}."
+else
+  echo "Service was restarted but isn't answering at ${LISTENER}."
+fi
 # Under an upgrade, which now rolls back: written here too, since the
 # upgrade.sh that runs is the release's being left, and one of v2.191.0 and
 # older writes none (mark_rolled_back). One that does names its record

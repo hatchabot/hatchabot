@@ -84,6 +84,10 @@ export function ownerIdOf(req: FastifyRequest): string {
 
 /** Only this installation’s CLI token prefixes select its bearer authentication. */
 export function cliTokenFromHeader(header: string | undefined): string | undefined {
-  const token = /^Bearer[ \t]+(.*)$/i.exec(header ?? '')?.[1];
-  return token?.startsWith('hatchabot_') || token?.startsWith('agentclaw_') ? token : undefined;
+  if (!header) return undefined;
+  const prefix = /^Bearer[ \t]+/i.exec(header);
+  if (!prefix) return undefined;
+  const token = header.slice(prefix[0].length);
+  if (/[\r\n\u2028\u2029]/.test(token)) return undefined;
+  return token.startsWith('hatchabot_') || token.startsWith('agentclaw_') ? token : undefined;
 }

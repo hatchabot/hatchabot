@@ -239,7 +239,7 @@ function renderV2Joins() {
         <span class="grow">🔑 <b class="pii">${who}</b> wants to talk to <b>${a.name}</b>${kind === 'telegram' ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}${inv ? html` — is this <b class="pii">${inv.name || 'the person you invited'}</b>, whom you invited?` : ''}</span>
         <button ${onAction('click', 'denyPair', [`${a.id ?? ''}`, `${p.code ?? ''}`, `${who ?? ''}`, `${kind}`])} title="Turn this request away — they can ask again by messaging the bot">Not now</button>
         ${self ? html`<button ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, true, `${kind}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`])} title="This is you: admit and link this account to your login">That's me</button>` : ''}
-        ${inv ? html`<button class="primary" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`, '', `${inv.userId}`])} title="Let them in as the person you invited: one row in Members, and the invite is done">Yes, it's ${(inv.name || 'them').slice(0, 24)}</button>` : ''}
+        ${inv ? html`<button class="primary" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`, '', `${inv.userId}`])} title="Let them in as the person you invited: one row in Members, and the invite is done">Yes, it's <span class="pii">${(inv.name || 'them').slice(0, 24)}</span></button>` : ''}
         ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : html`<button ${inv ? '' : html`class="primary" `}${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}${inv ? html` title="Let them in as a new member; the invite keeps waiting for its person"` : ''}>${inv ? 'Someone else' : 'Let them in'}</button>`}
       </div>`);
     }
@@ -266,7 +266,7 @@ async function approve(id, code, asSelf, kind = 'telegram', who = '', asMember =
       toast('Linked — this Telegram is you now. Every agent you make admits you automatically.', 8000);
       loadMyAccount(); // the card + Settings reflect the link immediately
     } else {
-      toast(res.member?.linkedInvitee ? `${res.member.displayName} is in — as the person you invited`
+      toast(res.member?.linkedInvitee ? 'They’re in — as the person you invited'
         : res.member?.alreadyMember
         ? `${res.member.displayName} is already a member — access restored`
         : `${res.member?.displayName ?? 'Guest'} is in — now a member`);
@@ -396,7 +396,7 @@ async function refreshNow(withMeta, turn, replacement = false) {
           const was = JSON.stringify(pairings);
           pairings = {};
           for (const p of all) {
-            (pairings[p.agentId] ??= []).push({ kind: p.kind, code: p.code, id: p.channelUserId ?? p.telegramId,
+            (pairings[p.agentId] ??= []).push({ kind: p.kind, code: p.code, id: p.channelUserId ?? p.telegramId, invitee: p.invitee,
               meta: { username: p.username, firstName: p.firstName, lastName: p.lastName } });
           }
           return JSON.stringify(pairings) !== was;
@@ -436,7 +436,10 @@ document.addEventListener('visibilitychange', () => {
 registerPageHooks('cards', {
   fleetMetaRefresh() { void loadProposals(); },
   accountLeaving(changingAccount) {
-    if (changingAccount) { agents = []; pairingsDrop(); }
+    if (changingAccount) agents = [];
+    pairingsDrop();
+    renderV2Joins();
+    requestPairingRefresh();
   },
   accountChanged(needsFleet) {
     runPageHooks('fleetDrawing', false);

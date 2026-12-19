@@ -34,6 +34,19 @@ export function expectedSearchProvider({ named, hasKey }) {
   return n || (hasKey ? 'brave' : 'duckduckgo');
 }
 
+/** Only an attributed upstream refusal can excuse a live search. Keep its public ledger reason short. */
+function searchRefusal(data, err, text, provider) {
+  const statuses = [data.error?.status, data.error?.statusCode, data.error?.code, data.status, data.statusCode, data.error].map(Number);
+  const message = [err, data.message, text].filter(Boolean).join(' ').replace(/[_-]/g, ' ');
+  const http = code => statuses.includes(code) || new RegExp(`(?:^|\\b(?:HTTP|status)[: =]+)${code}\\b`, 'i').test(message);
+  const credentials = /(?:invalid|missing|expired|revoked|rejected) (?:api )?(?:key|token|credential)|(?:key|credential|token) (?:is )?(?:invalid|expired|revoked)|unauthori[sz]ed|forbidden|authentication failed/i;
+  if (http(401) || http(403) || credentials.test(message)) return;
+  if (http(429) || String(err).replace(/[_-]/g, ' ').trim().toLowerCase() === 'rate limit' || /\b(?:rate limited|rate limit (?:exceeded|reached)|too many requests)\b/i.test(message)) return 'rate limit';
+  if (http(402) || /\b(?:quota (?:exceeded|exhausted)|payment required)\b/i.test(message)) return 'quota exhausted';
+  if (/\b(?:challenge page|captcha|automated (?:traffic|requests)|complete the following challenge|anomaly modal|bots use DuckDuckGo too)\b/i.test(message)
+      || (provider === 'duckduckgo' && http(202))) return 'automated-traffic refusal';
+}
+
 /**
  * What a `web_search` through the running gateway shows.
  *   pass  the expected provider answered with results;
@@ -41,22 +54,45 @@ export function expectedSearchProvider({ named, hasKey }) {
  *         keyed provider refused or found nothing;
  *   warn  only for DuckDuckGo: it is keyless and turns machines away at times
  *         (a challenge page), which says nothing about the agent or the image.
+ *   skip  the live suite can continue when the provider refused its query.
  */
-export function judgeSearch(out, expected) {
+export function judgeSearch(out, expected, { skipProviderRefusals = false } = {}) {
   if (!out) return { verdict: 'fail', detail: 'the gateway could not be asked (no answer to read)' };
-  if (!out.ok) return { verdict: 'fail', detail: `the gateway did not run web_search (HTTP ${out.status}${out.error ? `: ${clean(out.error)}` : ''})` };
+  if (!out.ok || out.status >= 400) return { verdict: 'fail', detail: `the gateway did not run web_search (HTTP ${out.status}${out.error ? `: ${clean(out.error)}` : ''})` };
   const d = out.data && typeof out.data === 'object' ? out.data : {};
   const provider = typeof d.provider === 'string' ? d.provider.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32) : '';
-  const count = Number.isFinite(d.count) ? d.count : Array.isArray(d.results) ? d.results.length : 0;
+  const count = Array.isArray(d.results) ? d.results.length : d.count;
   const err = d.error && typeof d.error === 'object' ? [d.error.code, d.error.message, d.error.status].filter(Boolean).join(' ') : (d.error || (out.isError ? d.message || out.text || 'the tool reported an error' : ''));
   if (provider && provider !== expected) {
     return { verdict: 'fail', detail: `it searched with ${provider}, not ${expected}${err ? ` (${clean(err)})` : ''}: the ${expected} plugin is not loaded in its gateway` };
   }
-  const soft = expected === 'duckduckgo' ? 'warn' : 'fail';
-  if (err) return { verdict: soft, detail: `${provider || expected} refused the search: ${clean(err)}` };
+  const soft = !skipProviderRefusals && expected === 'duckduckgo' ? 'warn' : 'fail';
+  if (err || out.isError || d.error) {
+    if (skipProviderRefusals) {
+      if (!provider || d.provider.toLowerCase() !== expected) return { verdict: 'fail', detail: 'the tool error names no matching provider' };
+      const refusal = searchRefusal(d, err, out.text, provider);
+      if (refusal) return { verdict: 'skip', detail: `${provider} refused the search: ${refusal}` };
+    }
+    return { verdict: soft, detail: `${provider || expected} refused the search: ${clean(err) || 'the tool reported an error'}` };
+  }
   if (!provider) return { verdict: 'fail', detail: `the answer names no provider (${clean(out.text) || 'empty'})` };
-  if (!count) return { verdict: soft, detail: `${provider} answered with no results` };
+  if (!Number.isInteger(count) || count <= 0) return { verdict: soft, detail: `${provider} answered with no results` };
   return { verdict: 'pass', detail: `${provider} answered with ${count} result${count === 1 ? '' : 's'}` };
+}
+
+export function coreSearchChecks(out, expected) {
+  const j = judgeSearch(out, expected, { skipProviderRefusals: true });
+  if (j.verdict === 'skip') return { skipped: j.detail };
+  return [[`the running gateway's web_search is answered by ${expected}, with results`, j.verdict === 'pass', j.detail]];
+}
+
+// The RFC Editor's permanent text for RFC 2606 has its title in the first page.
+export const CORE_PAGE = 'https://www.rfc-editor.org/rfc/rfc2606.txt';
+export function corePageChecks(out) {
+  return [
+    ['the running gateway ran web_fetch', out.ok === true && !out.isError, `${CORE_PAGE}: HTTP ${out.status} ${out.error ?? out.text}`],
+    ['the page contains the title of RFC 2606', /Reserved Top Level DNS Names/i.test(`${out.text} ${JSON.stringify(out.data ?? '')}`), out.text.slice(0, 300)],
+  ];
 }
 
 /** The plugins of `openclaw plugins list --json`, by id. */

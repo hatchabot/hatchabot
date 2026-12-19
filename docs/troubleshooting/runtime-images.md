@@ -683,3 +683,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** use the adapter that binds the lookup to the provider that owns the runner.
 - **Fixed in:** — (HB-1666 pilot, unreleased).
 - **Code:** `src/providers/localDockerProvider.ts` — `LocalDockerProvider`; `src/providers/dockerImages.ts` — `ensureBaseImage`; `test/dockerCapabilityArgv.test.ts`
+
+### Doctor reports the default runtime image missing on an install with a custom image
+
+- **Check:** Compare the image named by `hatchabot doctor` with `HATCHABOT_IMAGE` in the service settings. On the Docker context used by the service, run `docker image inspect <configured-image>` with the full tag or digest.
+- **Cause:** Older versions inspected the configured image but always printed `hatchabot-runtime:latest` when the inspection failed.
+- **Fix:** Restore the configured image on the service’s Docker daemon if it is missing. After upgrading, doctor names the image it inspected.
+- **Fixed in:** — (HB-1893, pending release)
+- **Code:** `src/doctor.ts` — `gatherFacts`, `doctorReport`.

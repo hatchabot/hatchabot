@@ -385,3 +385,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** nothing to undo: the second press wrote nothing, and the first press's card is the one to confirm. Upgrade to have the second press told "It was filed again already: its card is under Alerts." (a 409), as a press after the first one finished is.
 - **Fixed in:** — (HB-1765, unreleased)
 - **Code:** `src/orchestrator/ops/mgmtCards.ts` — `refile`, `RefiledMeanwhile`; `src/api/ops/mgmtChat.ts` — `'/v1/proposals/:id/again'`, `refiledAlready`; `src/store/mgmtCardStore.ts` — `setMgmtProposalRefiled`
+
+### Save is disabled for an older About you draft
+
+- **Check:** in Settings → You, save two different edits while the first save is still pending. Reopen About you and compare the stored text with the last successful save. Also check whether an older profile read changes the box or shows an error after reopening You.
+- **Cause:** overlapping writes could commit or reply out of order. An older read could also restore a stale baseline.
+- **Fix:** copy any draft you want to keep, reopen About you, then reapply the draft. With the fix, the page sends saves in press order, keeps the last successful save if the next fails, and ignores superseded reads.
+- **Fixed in:** — pending release (HB-1884).
+- **Code:** `web/app/settings.js` — `loadOperator`, `saveOperator`, `syncOperatorBtn`.

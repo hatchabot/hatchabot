@@ -363,7 +363,7 @@ it('member announcements, denials, grants and door operations take exactly their
   type Unbound = Data<'getMemberByIdentity', 'getAgent' | 'getActiveMembershipByChannelUser'>;
 
   expectTypeOf<Parameters<typeof commandOwnersFor>[0]>().toEqualTypeOf<Pick<Store, 'memberIdentities' | 'knownChannelUserId'>>();
-  expectTypeOf<Parameters<typeof waitingInvitee>[0]>().toEqualTypeOf<Pick<Store, 'pairingWindows' | 'getMembership' | 'memberIdentities'>>();
+  expectTypeOf<Parameters<typeof waitingInvitee>[0]>().toEqualTypeOf<Pick<Store, 'pairingWindows' | 'getMembership' | 'memberIdentities' | 'getAgent' | 'getActiveMembershipByChannelUser' | 'knownChannelUserId'>>();
   expectTypeOf<Parameters<typeof revokedScrubTargets>[0]>().toEqualTypeOf<Pick<Store, 'listMemberships' | 'memberIdentities' | 'getChannelForAgent'>>();
   expectTypeOf<Parameters<typeof inChannelConfigTurn>[0]>().toEqualTypeOf<Config>();
 

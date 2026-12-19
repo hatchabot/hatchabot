@@ -10,6 +10,9 @@ export const PORTABLE_STATE_DIR_ERROR = 'This agent uses a nonstandard OpenClaw 
 /** Only fixed helper diagnostics can leave the provider. Parser and tar errors may quote file contents. */
 export function portableArchiveProblem(stderr: unknown): string {
   const diagnostic = String(stderr ?? '').trim();
+  const pairingProblem = 'The channel pairing data could not be read for the portable copy.';
+  // node:sqlite can also print its experimental-module warning on stderr.
+  if (diagnostic.split('\n').includes(pairingProblem)) return pairingProblem;
   return [
     'Inline the OpenClaw $include files before making a portable copy.',
     PORTABLE_STATE_DIR_ERROR,
@@ -20,9 +23,9 @@ export function portableArchiveProblem(stderr: unknown): string {
   ].includes(diagnostic) ? diagnostic : "Couldn't snapshot the agent's state.";
 }
 
-export function portableArchiveArgs(volume: string, copy: PortableCopyConfig, measure: boolean): string[] {
-  const { slug, registrationOnly, telegram, telegramDigest, selector, allowedEnv } = copy;
+export function portableArchiveArgs(volume: string, copy: PortableCopyConfig, measure: boolean, stateRoot?: string): string[] {
+  const { slug, purpose, registrationOnly, telegram, telegramDigest, selector, allowedEnv } = copy;
   const workspace = WORKSPACE_DIR_TEMPLATE.replace('{slug}', slug);
   return ['-e', script, volume, measure ? 'measure' : 'write',
-    JSON.stringify({ slug, workspace, registrationOnly, telegram, telegramDigest, selector, allowedEnv, standardEnv: CHANNEL_TOKEN_ENV }), ...STATE_CACHE_EXCLUDES];
+    JSON.stringify({ slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, allowedEnv, standardEnv: CHANNEL_TOKEN_ENV }), ...STATE_CACHE_EXCLUDES];
 }

@@ -3,9 +3,133 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
+async function snapshotDatabase(sourceFile, file) {
+  const { DatabaseSync, backup } = require('node:sqlite');
+  const source = new DatabaseSync(sourceFile, { readOnly: true });
+  try {
+    await backup(source, file);
+    return;
+  } catch (err) {
+    // An idle WAL database may have neither sidecar. SQLite cannot initialize
+    // them on the read-only mount (SQLITE_READONLY or SQLITE_CANTOPEN).
+    if (![8, 14].includes(err.errcode & 255)) throw err;
+  } finally { source.close(); }
+
+  // With no journal, the main file is the complete committed database.
+  // Accept its private copy only if it remained the same file, unchanged,
+  // across the copy. Refuse a writer starting or checkpointing in between.
+  function closedFile() {
+    for (const suffix of ['-wal', '-journal']) {
+      if (fs.lstatSync(sourceFile + suffix, { throwIfNoEntry: false })) throw Error('Pairing database is in use');
+    }
+    return fs.statSync(sourceFile, { bigint: true });
+  }
+  const before = closedFile();
+  fs.copyFileSync(sourceFile, file);
+  fs.chmodSync(file, 0o600);
+  const after = closedFile();
+  if (['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].some(key => before[key] !== after[key])) throw Error('Pairing database changed');
+}
+
+// Apply the same exclusions to the live size estimate and the stopped snapshot.
+// Only staged replacements may enter the tar under one of the excluded names.
+async function stagePairing(volume, stage, stateRoot, carried, approvalStems, args, files, measuring) {
+  function regular(name) {
+    const file = path.join(volume, name);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isFile()) throw Error('Invalid pairing file');
+    return true;
+  }
+  function destination(name) {
+    const file = path.join(stage, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    return file;
+  }
+  const migrated = stateRoot !== '/home/node' && regular('.openclaw/.agentclaw-home-v2');
+  for (const prefix of migrated ? ['.openclaw/'] : ['', '.openclaw/']) {
+    const credentials = prefix + 'credentials/';
+    const state = prefix + 'state/';
+    for (const dir of [credentials, state]) {
+      const stat = fs.lstatSync(path.join(volume, dir.slice(0, -1)), { throwIfNoEntry: false });
+      if (stat && !stat.isDirectory()) throw Error('Invalid pairing directory');
+    }
+    args.push('--exclude=./' + credentials + '*-pairing.json*', '--exclude=./' + credentials + '*-allowFrom.json*');
+    const directory = path.join(volume, credentials);
+    if (carried.size && fs.existsSync(directory)) {
+      for (const name of fs.readdirSync(directory)) {
+        const pending = name.endsWith('-pairing.json');
+        if (!pending && !name.endsWith('-allowFrom.json')) continue;
+        const stem = name.slice(0, -(pending ? '-pairing.json' : '-allowFrom.json').length);
+        if (pending ? !carried.has(stem) : !approvalStems.has(stem)) continue;
+        const rel = credentials + name;
+        if (!regular(rel)) continue;
+        const file = destination(rel);
+        const account = carried.get(stem);
+        if (pending && account) {
+          const data = JSON.parse(fs.readFileSync(path.join(volume, rel), 'utf8'));
+          const requests = Array.isArray(data) ? data : data.requests;
+          const kept = requests.filter(r => !r.meta?.accountId || r.meta.accountId.toLowerCase() === account);
+          if (!Array.isArray(data)) data.requests = kept;
+          fs.writeFileSync(file, JSON.stringify(Array.isArray(data) ? kept : data), { mode: 0o600 });
+        } else fs.copyFileSync(path.join(volume, rel), file);
+        fs.utimesSync(file, 0, 0);
+        files.push(rel);
+      }
+    }
+    const rel = state + 'openclaw.sqlite';
+    args.push('--exclude=./' + rel + '*');
+    if (!regular(rel)) {
+      if (regular(rel + '-wal') || regular(rel + '-journal')) throw Error('Missing pairing database');
+      continue;
+    }
+    const file = destination(rel);
+    if (measuring) {
+      await snapshotDatabase(path.join(volume, rel), file);
+    } else {
+      // A stopped source may need journal recovery even on a read-only mount.
+      fs.copyFileSync(path.join(volume, rel), file);
+      fs.chmodSync(file, 0o600);
+      for (const suffix of ['-wal', '-journal']) {
+        if (regular(rel + suffix)) fs.copyFileSync(path.join(volume, rel + suffix), file + suffix);
+      }
+    }
+    filterPairingDatabase(file, carried);
+    fs.utimesSync(file, 0, 0);
+    files.push(rel);
+  }
+}
+
+function filterPairingDatabase(file, carried) {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON');
+    for (const table of ['channel_pairing_requests', 'channel_pairing_allow_entries']) {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) continue;
+      for (const stats of ['sqlite_stat1', 'sqlite_stat4']) {
+        if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(stats)) {
+          db.prepare('DELETE FROM ' + stats + ' WHERE tbl = ?').run(table);
+        }
+      }
+      // Older versions can have an empty table with an earlier set of columns.
+      if (!db.prepare('SELECT 1 FROM ' + table + ' LIMIT 1').get()) continue;
+      if (carried.size) {
+        db.prepare('DELETE FROM ' + table + ` WHERE NOT EXISTS (
+          SELECT 1 FROM json_each(?) AS channel WHERE lower(channel_key) = channel.key
+            AND (channel.value IS NULL OR lower(account_id) = channel.value))`).run(JSON.stringify(Object.fromEntries(carried)));
+      } else {
+        db.exec('DELETE FROM ' + table);
+      }
+    }
+    // Rebuild the copy without free pages that could still hold old user IDs.
+    db.exec('VACUUM');
+  } finally { db.close(); }
+}
+
 async function archive() {
   const [root, operation, settings, ...excludes] = process.argv.slice(1);
-  const { slug, workspace, registrationOnly, telegram, telegramDigest, selector, standardEnv, allowedEnv } = JSON.parse(settings);
+  const { slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, standardEnv, allowedEnv } = JSON.parse(settings);
   const volume = fs.realpathSync(root);
   const stage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'portable-'));
   try {
@@ -51,7 +175,7 @@ async function archive() {
       }
     }
     const modernConfig = read(modern), legacyConfig = read(legacy);
-    const primary = modernConfig ?? legacyConfig;
+    const primary = stateRoot === '/home/node' ? legacyConfig ?? modernConfig : modernConfig ?? legacyConfig;
     // Restore provisions the conventional config. Put the selected settings there and leave
     // the selector and raw alternate behind. Inspect both primary files for their aliases.
     const selectors = new Set([selector]);
@@ -65,6 +189,27 @@ async function archive() {
       if (!config) throw Error('The selected OpenClaw configuration could not be found in the agent home.');
       selected ??= config;
     }
+    const active = selected ?? primary;
+    // The selected configuration supplies custom channels. Hatchabot restores
+    // Telegram from the manifest even if its channel defaults are missing.
+    const carried = new Map();
+    const approvalStems = new Set();
+    if (purpose === 'run-elsewhere' && !registrationOnly) {
+      for (const [name, config] of Object.entries(active?.channels ?? {})) {
+        const kind = name.toLowerCase();
+        if (['slack', 'discord', 'telegram'].includes(kind)) continue;
+        carried.set(kind, null);
+        approvalStems.add(kind);
+        const accounts = Object.keys(config?.accounts ?? {});
+        for (const id of accounts.length ? accounts : ['default']) approvalStems.add(kind + '-' + id.toLowerCase());
+      }
+      if (telegram) {
+        carried.set('telegram', telegram.toLowerCase());
+        approvalStems.add('telegram');
+        approvalStems.add('telegram-' + telegram.toLowerCase());
+      }
+    }
+    const carriesOwner = id => typeof id === 'string' && id.includes(':') && carried.has(id.split(':')[0]);
     for (const config of configs.values()) {
       inspect(config);
       for (const env of [config.env, config.env?.vars]) {
@@ -73,25 +218,27 @@ async function archive() {
           throw Error('This agent uses a nonstandard OpenClaw state directory. Its portable copy requires the standard agent home.');
         }
       }
-      inspect(config.channels?.slack, omitted);
-      inspect(config.channels?.discord, omitted);
+      for (const [kind, channel] of Object.entries(config.channels ?? {})) {
+        if (!carried.has(kind.toLowerCase())) inspect(channel, omitted);
+      }
+      if (Array.isArray(config.commands?.ownerAllowFrom)) {
+        for (const owner of config.commands.ownerAllowFrom) if (!carriesOwner(owner)) inspect(owner, omitted);
+      }
       const tg = config.channels?.telegram;
-      if (!telegram) inspect(tg, omitted);
-      else if (tg) {
-        const carried = new Set();
-        for (const key of ['botToken', 'tokenFile', 'webhookSecret']) inspect(tg[key], carried);
+      if (carried.has('telegram') && tg) {
+        const tokenRefs = new Set();
+        for (const key of ['botToken', 'tokenFile', 'webhookSecret']) inspect(tg[key], tokenRefs);
         for (const [id, account] of Object.entries(tg.accounts ?? {})) {
           if (id === telegram) {
-            for (const key of ['botToken', 'tokenFile', 'webhookSecret']) inspect(account?.[key], carried);
+            for (const key of ['botToken', 'tokenFile', 'webhookSecret']) inspect(account?.[key], tokenRefs);
           } else inspect(account, omitted);
         }
-        carried.delete('TELEGRAM_BOT_TOKEN');
-        for (const name of carried) omitted.add(name);
+        tokenRefs.delete('TELEGRAM_BOT_TOKEN');
+        for (const name of tokenRefs) omitted.add(name);
       }
     }
     // A config can change between preflight and the stopped snapshot.
     if (allowedEnv?.some(name => omitted.has(name))) throw Error('Channel environment references changed. Download a new copy.');
-    const active = selected ?? primary;
     const token = active?.env?.vars?.TELEGRAM_BOT_TOKEN ?? active?.env?.TELEGRAM_BOT_TOKEN;
     const telegramEnv = telegram && typeof token === 'string' && require('node:crypto').createHash('sha256').update(token).digest('hex') === telegramDigest;
     const files = [];
@@ -103,18 +250,25 @@ async function archive() {
         const entry = { workspace };
         config = { agents: config.agents?.entries ? { entries: { [slug]: entry } } : { list: [{ id: slug, ...entry }] } };
       } else {
-        for (const kind of ['discord', 'slack']) delete config.channels?.[kind];
-        if (telegram && config.channels?.telegram) {
+        for (const kind of Object.keys(config.channels ?? {})) {
+          if (!carried.has(kind.toLowerCase())) delete config.channels[kind];
+        }
+        if (carried.has('telegram') && config.channels?.telegram) {
           // Restore recreates the sole account. Carry its effective settings as
           // channel defaults so replacing the accounts table preserves them.
           const tg = config.channels.telegram;
           const settings = { ...tg, ...tg.accounts?.[telegram] };
           for (const key of ['accounts', 'botToken', 'tokenFile', 'webhookSecret']) delete settings[key];
           config.channels.telegram = settings;
-        } else delete config.channels?.telegram;
-        if (Array.isArray(config.bindings)) config.bindings = config.bindings.filter(b =>
-          !['slack', 'discord', 'telegram'].includes(b?.match?.channel) ||
-          (telegram && b.match.channel === 'telegram' && (!b.match.accountId || b.match.accountId === telegram)));
+        }
+        if (Array.isArray(config.commands?.ownerAllowFrom)) {
+          const owners = config.commands.ownerAllowFrom.filter(carriesOwner);
+          config.commands.ownerAllowFrom = owners.length ? owners : ['telegram:0'];
+        }
+        if (Array.isArray(config.bindings)) config.bindings = config.bindings.filter(b => {
+          const kind = b?.match?.channel?.toLowerCase();
+          return !kind || (carried.has(kind) && (kind !== 'telegram' || !b.match.accountId || b.match.accountId === telegram));
+        });
         for (const env of [config.env, config.env?.vars]) {
           for (const key of [...standardEnv, ...omitted, 'OPENCLAW_CONFIG_PATH']) delete env?.[key];
         }
@@ -126,13 +280,15 @@ async function archive() {
       files.push(name);
     }
     const args = ['cz', ...excludes, '--exclude=./.env', '--exclude=./.openclaw/.env'];
+    const measuring = operation === 'measure';
+    try { await stagePairing(volume, stage, stateRoot, carried, approvalStems, args, files, measuring); }
+    catch { throw Error('The channel pairing data could not be read for the portable copy.'); }
     for (const name of hidden) {
       if (name === legacy || name === modern) args.push('--exclude=./' + name + '*');
-      else args.push('--exclude=./' + name, '--exclude=./' + name + '.bak*');
+      else for (const suffix of ['', '.bak*', '.agentclaw-bak', '.hatchabot-*.tmp']) args.push('--exclude=./' + name + suffix);
     }
     args.push('-C', volume, '.');
     if (files.length) args.push('-C', stage, ...files);
-    const measuring = operation === 'measure';
     const tar = spawn('tar', args, { stdio: ['ignore', measuring ? 'pipe' : 'inherit', 'inherit'] });
     let bytes = 0;
     if (measuring) tar.stdout.on('data', chunk => { bytes += chunk.length; });

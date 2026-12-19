@@ -1,3 +1,4 @@
+import { boundedOperationOutcome } from '../../domain/consoleIdentityShape.js';
 import { existsSync } from 'node:fs';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -316,7 +317,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     // choice, as after a restart, not failed as if nothing were left to do (#106).
     if ((e as { held?: boolean })?.held) {
       const row = op.get();
-      op.hold(String((e as Error)?.message ?? e).slice(0, 500),
+      op.hold(boundedOperationOutcome(String((e as Error)?.message ?? e), 500),
         (e as { tasksBack?: boolean }).tasksBack ? TASKS_BACK : appChoices(row.kind, row.params as unknown as AppOpParams));
     } else op.fail(e);
   };

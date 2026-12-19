@@ -38,9 +38,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### `hatchabot doctor`: "Tailscale Funnel publishes the PRIVATE port to the internet"
 - **Check:** `tailscale funnel status`.
 - **Cause:** someone ran `tailscale funnel` on the app's own port, putting it on the internet with none of the public safeguards.
-- **Fix:** `tailscale funnel reset`; for a public address use `hatchabot reach on`, which serves a separate, guarded listener.
+- **Fix:** Inspect the node name, session, upstream address and port of each forward. Run `hatchabot reach off` to retry. If the proxy could not bind because its address was in use, identify the service listening there before changing its mount. A foreground mount belongs to its originating session. Ask the Tailscale administrator to resolve old node names and unidentified destinations. Verify those forwards are gone before running `hatchabot reach on` to publish the guarded listener.
 - **Fixed in:** —
-- **Code:** `src/doctor.ts` — `funnel reset`
+- **Code:** `src/doctor.ts` — `publicAccessLines`
 
 ### `hatchabot doctor`: "Public access is ON …, but N safeguards are off: the public address answers 503"
 - **Check:** the doctor lists each safeguard with ✓/✗ under that line.
@@ -245,12 +245,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** — (unreleased, HB-1726 and HB-1761).
 - **Code:** `src/ops/publicOffMark.ts` — `markUnkeptOff`, `unkeptOffMarks`, `unkeptOffHolders`, `clearUnkeptOffMarks`, `OFF_MARK`; `src/domain/processAlive.ts` — `writerAlive`; `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `syncMark`; `src/store/publicCleanupStore.ts` — `file`; `src/doctor.ts` — `publicAccessFacts`, `publicAccessLines`, `offUnkept`.
 
+### Turning public access off removes another service on the same Funnel port
+
+- **Symptom:** Another service's URL stops answering after Off or startup recovery. Older clients may instead ask for confirmation to remove several handlers.
+- **Check:** Run `tailscale funnel status`. Compare the node name, paths and upstream addresses listed on the shared port. In `tailscale funnel status --json`, check every published port for a forward to a private listener. For the sibling, verify its handler, its `AllowFunnel` flag and any previously listed `TCP` listener. The local service log records the attempted mount and the CLI’s refusal under `public.funnel_cleanup`. If cleanup already ran, compare the listing with the other service's configured mount.
+- **Cause:** Hatchabot selected a matching destination but passed only its HTTPS port to Tailscale. That command selects every mount on the port.
+- **Fix:** Upgrade Hatchabot and retry with `hatchabot reach off`. If a sibling lost publication, restore it from that service’s original configuration and check its URL externally. For a refused private forward, keep the affected service stopped until you confirm its exposure has ended. If the proxy could not bind because its address was in use, identify the service listening there before changing its mount. A foreground mount belongs to its originating session. Ask the Tailscale administrator to resolve an old node name, an unknown destination or a client that cannot address a single mount. Once the forward is gone, restart Hatchabot.
+- **Fixed in:** — (unreleased, HB-1853).
+- **Code:** `src/ops/tailnet.ts` — `parseFunnelStatus`, `funnelOff`. `src/api/machine/reachRoutes.ts` — `removeFunnel`.
+
 ### Each status look turns off another service's Funnel entry, after an Off whose settings could not be cleared
 
 - **Symptom:** Off answered that public cleanup is incomplete because of the settings (`Clear public settings` or `Verify public settings`), although removing Hatchabot's Funnel entry had worked. Since then, something else published with Tailscale Funnel on the same HTTPS port as Hatchabot's public address (8443 unless set otherwise) stops answering after each look at Settings → Reach it from anywhere, `hatchabot reach status` or a restart.
 - **Check:** `tailscale funnel status` no longer lists the other service's entry after a look. The switch note beside the settings file (`.env.public-access-pending` beside `.env` by default) lists that HTTPS port, and on a release before the fix, without `"verified":true`. The security record has `public.recovered` after each look.
 - **Cause:** The switch note kept only the ports of each target, and was rewritten only while some target was still published, keeping just those. A target whose removal had been verified was turned off in full again at every retry (`tailscale funnel --https=<port> off`), which takes whatever Funnel publishes at that HTTPS port. The database record had the mark already (HB-1707); the note did not.
-- **Fix:** Upgrade: while the note holds the decision it now keeps every target, as the database record does, those still published unmarked and those verified gone marked (today's included, which each retry adds again), so later retries turn off only what lands on the public listener at a marked one. A note written before the fix reads as never verified; the first retry after the upgrade still turns that HTTPS port off in full once, then marks it. Fix the settings as "Public cleanup is incomplete and the public listener is closed" says, run `hatchabot reach off`, and publish the other service again with its own `tailscale funnel` command. Give Hatchabot's public address an HTTPS port of its own (`HATCHABOT_PUBLIC_FUNNEL_PORT`).
+- **Fix:** Upgrade: while the note holds the decision it now keeps every target, as the database record does, those still published unmarked and those verified gone marked (today's included, which each retry adds again), so later retries turn off only what lands on the public listener at a marked one. A note written before the fix reads as never verified. With the HB-1853 fix, that first retry also checks each mount before removing it. Fix the settings as "Public cleanup is incomplete and the public listener is closed" says, run `hatchabot reach off`, and publish the other service again with its own `tailscale funnel` command. Give Hatchabot's public address an HTTPS port of its own (`HATCHABOT_PUBLIC_FUNNEL_PORT`).
 - **Fixed in:** — (HB-1722, unreleased; the case is older than HB-1722, and its review found it)
 - **Code:** `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `undo`, `marked`, `journaled`. `src/ops/publicIntent.ts` — `switchTargets`, `markedTarget`, `portPairs`, `verified`.
 
@@ -259,7 +268,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** Turning public access on answers "Public cleanup is incomplete. Read cleanup record (EINVAL)". `hatchabot reach off` answers the same and never clears it, and the public listener stays closed.
 - **Check:** `hatchabot doctor` says "Turning public access off has not finished, and its record in the database cannot be read". `sqlite3 data/hatchabot.sqlite "SELECT targets FROM public_cleanup"` (or the database `HATCHABOT_DB` names) shows a row whose ports this release does not accept.
 - **Cause:** The record of an unfinished Off (see the entry above) was damaged, or written by another release with other ports. Hatchabot cannot tell what that Off was meant to remove, so it keeps public access off and leaves the record for the owner.
-- **Fix:** Run `tailscale funnel status` and turn off every entry that lands on the public port (`HATCHABOT_PUBLIC_PORT`, 8092 unless set): `tailscale funnel --https=<its port> off`. Then stop Hatchabot, delete the record with `sqlite3 data/hatchabot.sqlite "DELETE FROM public_cleanup"` (or the database `HATCHABOT_DB` names), and start it again.
+- **Fix:** Run `tailscale funnel status` and turn off every entry that lands on the public port (`HATCHABOT_PUBLIC_PORT`, 8092 unless set). Verify the node name, owning session and upstream address before changing a mount. Ask the Tailscale administrator to resolve ambiguous entries. Confirm the matching forwards are gone. Then stop Hatchabot, delete the record with `sqlite3 data/hatchabot.sqlite "DELETE FROM public_cleanup"` (or the database `HATCHABOT_DB` names), and start it again.
 - **Fixed in:** — (HB-1707, unreleased; the way out, not a code fix)
 - **Code:** `src/ops/publicIntent.ts` — `readCleanupRecord`. `src/api/machine/reachRoutes.ts` — `readRecord`. `src/doctor.ts` — `publicAccessLines`, `offHeld`.
 

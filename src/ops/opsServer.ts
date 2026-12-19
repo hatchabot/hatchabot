@@ -289,6 +289,8 @@ export interface OpsListener {
    * source address. See `loopbackDoorman`.
    */
   boundHost(): string;
+  /** Socket address and assigned port, or the port alone after a failed bind. */
+  binding(): { port: number; address?: string } | undefined;
   /** When this listener actually bound, including an open by a manager build during boot backoff. */
   openedAt(): string | undefined;
   /** `loopbackDoorman` for this door: where it is bound now. */
@@ -368,6 +370,7 @@ export const NO_OPS_DOOR: OpsDoor = Object.freeze({
 export function createOpsListener(handlers: OpsHandlers): OpsListener {
   let started: Promise<{ host: string; port: number }> | undefined;
   let boundHost = '';
+  let binding: ReturnType<OpsListener['binding']>;
   let openedAt: string | undefined;
   const open = async (machine: OpsDoorMachine | undefined): Promise<{ host: string; port: number }> => {
     if (handlers.shutdown?.stopping) throw new Error('Hatchabot is stopping');
@@ -408,13 +411,17 @@ export function createOpsListener(handlers: OpsHandlers): OpsListener {
           last = err as Error;
         }
       }
-      if (!host) throw last ?? new Error('ops server could not bind');
+      if (!host) {
+        binding = { port };
+        throw last ?? new Error('ops server could not bind');
+      }
       const close = async () => {
         const closed = new Promise<void>((resolve) => raw.close(() => resolve()));
         for (const socket of sockets) socket.destroy();
         await closed;
         started = undefined;
         boundHost = '';
+        binding = undefined;
         openedAt = undefined;
       };
       if (handlers.shutdown?.stopping) {
@@ -426,9 +433,9 @@ export function createOpsListener(handlers: OpsHandlers): OpsListener {
       openedAt = new Date().toISOString();
       // With port 0 the kernel picked one: report what it actually bound.
       const bound = raw.address();
-      const actualPort = typeof bound === 'object' && bound ? bound.port : port;
+      binding = bound && typeof bound === 'object' ? { port: bound.port, address: bound.address } : { port };
       raw.unref(); server.unref();
-      return { host, port: actualPort };
+      return { host, port: binding.port };
     };
     const owner = handlers.shutdown;
     started = (owner ? owner.run(listen) : listen()).catch((err) => { started = undefined; throw err; });
@@ -465,6 +472,7 @@ export function createOpsListener(handlers: OpsHandlers): OpsListener {
     open,
     openWhenReadable,
     boundHost: () => boundHost,
+    binding: () => binding,
     openedAt: () => openedAt,
     loopbackDoorman: (ip: string, env?: NodeJS.ProcessEnv) => loopbackDoorman(ip, boundHost, env),
   });
@@ -507,8 +515,8 @@ export function dockerDesktop(env = process.env): boolean {
   return process.platform === 'darwin' || process.platform === 'win32';
 }
 
-export const opsPort = (): number => {
-  const set = process.env.HATCHABOT_OPS_PORT;
+export const opsPort = (env: NodeJS.ProcessEnv = process.env): number => {
+  const set = env.HATCHABOT_OPS_PORT;
   // 0 means "any free port" — what the tests use, so a running Hatchabot on
   // the same machine never collides with them.
   return set !== undefined && set !== '' && Number.isFinite(Number(set)) ? Number(set) : 8091;

@@ -145,7 +145,7 @@ async function fakeGateway(): Promise<FakeGateway> {
   const answerUpgrade = (req: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, identity: string | undefined) => {
     const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
     const compress = req.url === '/?owner-compressed' && req.headers['sec-websocket-extensions']?.includes('permessage-deflate');
-    const extension = compress ? 'Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n' : '';
+    const extension = (compress || req.url === '/?guest-compression') ? 'Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n' : '';
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${extension}\r\n`);
     const send = (o: unknown) => {
       const data = Buffer.from(JSON.stringify(o));
@@ -692,6 +692,23 @@ describe("a guest's socket", () => {
     expect((await next.ready).ok).toBe(true);
     expect(await next.call('profile', 'users.self')).toEqual({ id: 'profile', type: 'res', ok: true,
       payload: { profile: { name: 'Anna', emails: ['<redacted>'] } } });
+  });
+
+  it('rejects compression selected after it stripped the guest browser offer', async () => {
+    const { port, gw, guestId } = await world();
+    const status = await new Promise<number | string>((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port, path: '/v1/agents/a1/console-ui?guest-compression',
+        headers: { cookie: `hbu=${GUEST}`, upgrade: 'websocket', connection: 'Upgrade', 'sec-websocket-extensions': 'permessage-deflate',
+          'sec-websocket-key': randomBytes(16).toString('base64'), 'sec-websocket-version': '13' } });
+      req.once('upgrade', (res, socket) => { resolve(res.statusCode!); socket.destroy(); });
+      req.once('response', res => { resolve(res.statusCode!); res.resume(); });
+      req.once('error', err => (err as NodeJS.ErrnoException).code === 'ECONNRESET' ? resolve('closed') : reject(err));
+      req.end();
+    });
+    const headers = gw.upgrades.find(u => u.url === '/?guest-compression')?.headers;
+    expect(headers?.['x-hatchabot-user']).toBe(guestId);
+    expect(headers?.['sec-websocket-extensions']).toBeUndefined();
+    expect(status).toBe('closed');
   });
 
   it('reports an empty gateway Close to the guest browser as 1005', async () => {
@@ -1878,6 +1895,36 @@ describe('gateway content through the console proxy', () => {
     expect(gw.http).toHaveLength(3);
   });
 
+  it('masks a refused guest path and method before their journal excerpts', async () => {
+    const { app, port, guestId } = await world();
+    const info = vi.spyOn(app.log, 'info');
+    const prefix = 'x'.repeat(45);
+    const refused = await app.inject({ url: '/v1/agents/a1/console-ui/' + prefix + encodeURIComponent(guestId),
+      headers: { 'x-hatchabot-owner': GUEST } });
+    expect(refused.statusCode).toBe(403);
+    expect(info).toHaveBeenCalledWith(expect.objectContaining({ http: expect.stringContaining('GET') }), 'console.guest_refused');
+    // The refusal's own journal entries. The raw request Fastify hands its logger holds the path; what the request
+    // log writes of it is masked by its serializer (test/requestLog.test.ts).
+    const refusals = info.mock.calls.filter(call => call[1] === 'console.guest_refused');
+    expect(refusals.length).toBeGreaterThan(0);
+    expect(JSON.stringify(refusals)).not.toContain(guestId.slice(0, 12));
+    const guest = openConsole(port, GUEST);
+    await guest.ready;
+    // The first unrecognized name is grouped in Activity. The next distinct
+    // name goes to the journal, where the 60-character excerpt is used.
+    await guest.call('first', 'an invalid method');
+    for (const [id, value] of [['plain', guestId], ['encoded', encodeURIComponent(guestId)]] as const) {
+      const start = id === 'plain' ? prefix : 'encoded.';
+      const name = start + '<redacted>';
+      const reply = await guest.call(id, start + value);
+      expect(reply).toMatchObject({ id, ok: false, error: { code: 'FORBIDDEN', message: expect.stringContaining(name + '" is not available to guests') } });
+      expect(info).toHaveBeenCalledWith(expect.objectContaining({ method: name }), 'console.guest_refused');
+    }
+    const events = await app.inject({ url: '/v1/agents/a1/events', headers: { 'x-hatchabot-owner': OWNER } });
+    expect(events.body).not.toContain(guestId.slice(0, 20));
+    expect(JSON.stringify(info.mock.calls.filter(call => call[1] === 'console.guest_refused'))).not.toContain(guestId.slice(0, 20));
+  });
+
   it('moves old console bookmarks after checking access and never relays the old path', async () => {
     const { app, gw } = await world();
     const root = '/v1/agents/a1/ui';
@@ -1888,6 +1935,14 @@ describe('gateway content through the console proxy', () => {
       expect(r.headers.location).toBe('/v1/agents/a1/console-ui/chat?session=fixture');
       expect(r.headers['cache-control']).toBe('no-store');
       expect((await get(person, '/sw.js')).body).toContain('unregister');
+    }
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    for (const root of ['ui', 'console-ui']) {
+      const response = await app.inject({ url: '/v1/agents/' + encodeURIComponent(identity) + '/' + root, headers: { 'x-hatchabot-owner': OWNER } });
+      expect(response.headers.location).toBeUndefined();
+    }
+    for (const path of ['/chat/' + identity, '/chat?next=' + encodeURIComponent(identity)]) {
+      expect((await get(OWNER, path)).headers.location).toBe('/v1/agents/a1/console-ui/');
     }
     expect((await get(OWNER, '/settings')).statusCode).toBe(302);
     expect((await get(GUEST, '/settings')).statusCode).toBe(403);

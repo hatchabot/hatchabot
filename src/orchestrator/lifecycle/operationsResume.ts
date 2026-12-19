@@ -219,7 +219,7 @@ async function startAsStartDoes(ctx: ResumeContext, opId: string, agentId: strin
   if (r.notOwed || r.leftOwed) return undefined;
   if (r.ok) { settleOwedStart(ctx.store, opId, r.rebuilding ? REBUILT_WORDS : STARTED_WORDS); return undefined; }
   const why = boundedOperationOutcome(String(r.error ?? 'no reason given'), 300);
-  ctx.logFor?.(agentId)('op.start_failed', { error: why });
+  ctx.logFor?.(agentId)('op.start_failed', { error: why, errorMasked: true });
   settleOwedStart(ctx.store, opId, notStartedWords(why));
   return then ? then.startAfter.notStarted(why) : why;
 }
@@ -444,8 +444,12 @@ async function resumeBackground(ctx: ResumeContext, op: Operation, held?: Reserv
       && current?.state === busyState && current.hostId === agent.hostId && current.runtimeRef === agent.runtimeRef;
   };
   if (op.kind === 'rebuild' && owesGatewayRenewal(agent)) {
-    await whileBusy(agent.id, 'rebuild', () => settleGatewayReplacement(ctx.store, provider, agent, true), { reuse: held });
+    const retryReason = await whileBusy(agent.id, 'rebuild', () => settleGatewayReplacement(ctx.store, provider, agent, true), { reuse: held });
     if (!stillRecovering()) return;
+    if (retryReason) {
+      unidentifiedRebuild(ctx.store, agent.id, h, retryReason);
+      return;
+    }
   }
   let status: RuntimeStatus | undefined;
   try { status = agent.runtimeRef ? await provider.status(agent.runtimeRef, op.kind === 'rebuild') : undefined; } catch (err) {
@@ -603,7 +607,7 @@ async function resumeOne(ctx: ResumeContext, op: Operation, askAttempts?: number
     // start and every ten minutes (HB-1714): its failure is logged when its
     // words change, not at every pass (HB-1714 review 1 #5).
     const sameAgain = op.status === 'held' && op.kind === 'import' && typeof op.params.shareId === 'string' && was.outcome === outcome;
-    if (!sameAgain) ctx.logFor?.(op.agentId)('op.resume_failed', { op: op.id, error: boundedOperationOutcome(String(err), 300) });
+    if (!sameAgain) ctx.logFor?.(op.agentId)('op.resume_failed', { op: op.id, error: boundedOperationOutcome(String(err), 300), errorMasked: true });
   }
 }
 

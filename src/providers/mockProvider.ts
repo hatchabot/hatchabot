@@ -203,6 +203,7 @@ export class MockProvider implements RuntimeProvider {
 
   /** The docker context a test says this Docker is on (a hold names it, HB-1739). */
   context?: string;
+  dockerEndpoint(): string { return this.context ?? this.key; }
   dockerContext(): string | undefined { return this.context; }
   /** As the Docker provider names it for a `docker://` ref (`dockerNames`); `<name>-vol` for its own. */
   volumeName(runtimeRef: string): string {

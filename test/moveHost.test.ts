@@ -487,8 +487,9 @@ describe('moving between machines on this Hatchabot (audit #081, #085, #086, #08
     const target = runner(w, '2');
     let reached!: () => void;
     const provisioning = new Promise<void>((r) => { reached = r; });
-    // The process dies during the remote provision: this call never returns.
-    target.provision = async () => { reached(); return new Promise<never>(() => {}); };
+    // The process dies during the remote provision: this call never returns while it runs…
+    let died!: (err: Error) => void;
+    target.provision = async () => { reached(); return new Promise<never>((_, reject) => { died = reject; }); };
     const res = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/move-host`, headers: as(), payload: { hostId: 'h2', dropPin: true } });
     expect(res.statusCode).toBe(202);
     await provisioning;
@@ -498,6 +499,9 @@ describe('moving between machines on this Hatchabot (audit #081, #085, #086, #08
     await w.routes!.resumeOperations();
     expect(w.store.listOperations([id])[0]?.status).toBe('rolled_back');
     expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h1', state: 'RUNNING', image: 'hatchabot-runtime:2026.7.1-2-plus-jq' }); // …and back with it undone
+    // …and ends with the process. Left pending, the app's close waited on it until Fastify's 10 s limit (HB-1860).
+    died(new Error('the process ended'));
+    await vi.waitFor(() => expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h1', state: 'RUNNING', image: 'hatchabot-runtime:2026.7.1-2-plus-jq' }));
   });
 
   it('a drop-pin move that fails in one go keeps its pin, and one that lands drops it', async () => {

@@ -4,28 +4,59 @@
     knockMayBeTheInvitee: async () => {
       // HB-1519: a knock while a named invite waits asks whether it is that person; Yes sends them as the invitee, Someone else as before.
       const a = agents.find((x) => v2Mine(x) && !x.ops);
-      const had = pairings[a.id];
       try {
-        pairings[a.id] = [
-          { code: 'K1', kind: 'telegram', id: '77', meta: { firstName: 'Rosa' }, invitee: { userId: 'u-rosa', name: 'Aunt Rosa' } },
-          { code: 'K2', kind: 'telegram', id: '78', meta: { firstName: 'Ben' } }];
-        renderV2Joins();
+        namedInviteKnocks(a.id, a.name);
+        requestPairingRefresh();
+        await refresh(false);
         const rows = [...document.querySelectorAll('#v2JoinList .v2join')];
         const text = (r) => r.textContent.replace(/\s+/g, ' ');
         ok('the first asks, by the name on the invite: ' + text(rows[0]), /is this Aunt Rosa, whom you invited\?/.test(text(rows[0])));
         const labels = (r) => [...r.querySelectorAll('button')].map((b) => b.textContent.trim());
         ok('with Yes and Someone else: ' + labels(rows[0]).join(' | '), labels(rows[0]).includes("Yes, it's Aunt Rosa") && labels(rows[0]).includes('Someone else') && !labels(rows[0]).includes('Let them in'));
         ok('a knock with no such invite is asked nothing: ' + labels(rows[1]).join(' | '), labels(rows[1]).includes('Let them in') && !/whom you invited/.test(text(rows[1])));
+        const named = rows[0].querySelector('button.primary');
+        const root = document.documentElement, alreadyDemo = root.classList.contains('demo');
+        root.classList.add('demo');
+        try {
+          const name = named.querySelector('.pii');
+          ok('demo screenshots blur the name in Yes', name?.textContent === 'Aunt Rosa' && getComputedStyle(name).filter.includes('blur'));
+        } finally { root.classList.toggle('demo', alreadyDemo); }
         window.__answer = { ...(window.__answer || {}), ['POST /v1/agents/' + a.id + '/pairing/approve']: [{ status: 200, body: { approved: true, member: { userId: 'u-rosa', displayName: 'Aunt Rosa', alreadyMember: false, linkedInvitee: true } } }] };
         window.__calls.length = 0;
         [...rows[0].querySelectorAll('button')].find((b) => b.textContent.trim() === "Yes, it's Aunt Rosa").click();
         const sent = await until(() => window.__calls.find((c) => c.method === 'POST' && c.path === '/v1/agents/' + a.id + '/pairing/approve'));
         eq('Yes names the invitee', [sent.body.code, sent.body.asMember, sent.body.asSelf], ['K1', 'u-rosa', undefined]);
         await until(() => /as the person you invited/.test($('toastBox').textContent));
+        ok('the confirmation keeps their name out of screenshots', !$('toastBox').textContent.includes('Aunt Rosa'));
       } finally {
         delete window.__answer?.['POST /v1/agents/' + a.id + '/pairing/approve'];
-        if (had) pairings[a.id] = had; else delete pairings[a.id];
-        renderV2Joins();
+        delete window.__routes['GET /v1/pending'];
+        requestPairingRefresh();
+        await refresh(false);
+      }
+    },
+    namedKnocksEndWithSession: async () => {
+      const a = agents.find(x => v2Mine(x) && !x.ops);
+      const url = '/v1/pending', list = $('v2JoinList');
+      let held;
+      try {
+        namedInviteKnocks(a.id, a.name);
+        requestPairingRefresh(); await refresh(false);
+        ok('the owner sees the waiting invite', list.textContent.includes('Aunt Rosa'));
+        const rows = await (await fetch(url)).json();
+        held = heldReads(url);
+        requestPairingRefresh(); const before = refresh(false);
+        const late = await held.take(url);
+        pageSessionEnded();
+        eq('session end clears the rendered joins', list.textContent, '');
+        late.answer(rows); await before;
+        eq('a late poll leaves both list and cache empty', [list.textContent, pairings], ['', {}]);
+        held.end(); held = null;
+        await pageSignedIn();
+        ok('signing back in reads the invite again', list.textContent.includes('Aunt Rosa'));
+      } finally {
+        held?.end(); delete window.__routes['GET ' + url];
+        requestPairingRefresh(); await pageSignedIn();
       }
     },
     telegramAddSpareWentBack: async () => {

@@ -514,6 +514,23 @@ describe('migrateAgent', () => {
     } finally { await dst.f.close(); }
   });
 
+  it('masks the destination preflight display and keeps the offered source usable for retry', async () => {
+    const dst = await makeWorld();
+    try {
+      const identity = ['guest-' + 'a'.repeat(24), 'hatchabot.invalid'].join('@');
+      dst.store.setAIProfileDefault('p1');
+      dst.store.insertAIProfile({ id: 'garden-source', ownerId: dst.owner, name: 'Garden ' + identity,
+        vendor: 'openai', kind: 'api_key', model: 'garden', secretRef: 'ai/garden', createdAt: 'now' });
+      const ask = (aiProfileId?: string) => dst.f.inject({ method: 'POST', url: '/v1/agents/preflight', headers: as(dst.owner),
+        payload: { slug: 'garden', accountId: 'gardenbot', vendor: 'openai', aiProfileId } });
+      const refused = await ask();
+      expect(refused.json()).toMatchObject({ ok: false, sourceChoice: { id: 'garden-source', name: 'Garden <redacted>' } });
+      expect(refused.json().reasons.join(' ')).toContain('Move it onto Garden <redacted> instead');
+      expect(refused.body).not.toContain(identity);
+      expect((await ask(refused.json().sourceChoice.id)).json().ok).toBe(true);
+    } finally { await dst.f.close(); }
+  });
+
   it('only a successful preflight for an actual move issues an offer', async () => {
     const dst = await makeWorld();
     try {

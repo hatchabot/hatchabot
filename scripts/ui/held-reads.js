@@ -1,11 +1,46 @@
-  /** Requests whose path matches re held until a scenario answers each, in any order; end() answers what is left and lets go. */
-  const heldReads = (paths, method = 'GET') => {
-    const real = window.__reply, waiting = [];
+  /** Requests matching these paths are held until a scenario answers each, in any order; end() answers what is left
+   *  and lets go. firstOnly answers every later match at once (503), so an extra request cannot hang the scenario. */
+  const heldReads = (paths, method = 'GET', { firstOnly = false } = {}) => {
+    const real = window.__reply, waiting = [], taken = [];
+    let started, received = false;
     window.__intercept([].concat(paths).map(path => method + ' ' + path), (input, init = {}) => {
+      if (firstOnly && received) return new Response('{}', { status: 503 });
+      received = true;
       const url = String(typeof input === 'string' ? input : input.url);
-      return window.__heldReply((resolve) => waiting.push({ url, resolve, answer: (body, status = 200) => resolve(new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })) }));
+      return window.__heldReply(resolve => {
+        waiting.push({ url, body: init.body, signal: init.signal, resolve, answer: (body, status = 200) => resolve(new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })) });
+        started?.();
+      });
     });
-    return { waiting, end: () => { window.__reply = real; for (const w of waiting.splice(0)) w.answer({ error: 'Ended, for the test.' }, 503); } };
+    const take = async url => {
+      const row = await until(() => waiting.find(w => w.url === url));
+      waiting.splice(waiting.indexOf(row), 1); taken.push(row);
+      return row;
+    };
+    // Arm immediately before the action. Native response/file reads need no virtual deadline.
+    const startedDuring = async action => {
+      const request = new Promise(resolve => { started = resolve; });
+      let observer;
+      const dialog = new Promise((_, reject) => {
+        observer = new MutationObserver(records => {
+          for (const { target } of records) {
+            if (!target.matches('dialog[open]')) continue;
+            reject(new Error('Unexpected dialog ' + target.id + ' while waiting for ' + method + ' ' + paths));
+            if (target.id === 'sfDlg') sfDrop(); // close alone reopens an unanswered factor prompt
+            else target.close();
+          }
+        });
+        observer.observe(document, { subtree: true, attributes: true, attributeFilter: ['open'] });
+      });
+      try {
+        const work = action();
+        await Promise.race([request, dialog, work.then(() => {
+          throw new Error('Operation finished without requesting ' + method + ' ' + paths);
+        })]);
+        return { work };
+      } finally { started = undefined; observer.disconnect(); }
+    };
+    return { waiting, take, startedDuring, end: () => { window.__reply = real; for (const w of [...waiting.splice(0), ...taken.splice(0)]) w.answer({ error: 'Ended, for the test.' }, 503); } };
   };
   const openCreatePool = () => {
     $('fabBtn').click();
@@ -1146,6 +1181,96 @@
   });
   // A slow answer for what was open before lands nowhere: logs, a file save, a report, a web-chat link, proposals, a spend range.
   Object.assign(T, {
+    resourcesKeepNewestMeasurement: async () => {
+      const dialog = $('fleetResDlg'), body = $('fleetResBody'), stamp = $('fleetResAt');
+      const reading = (at, cpuPct) => ({ at, hosts: [{ kind: 'local', totals: { cpuPct, memBytes: 0 }, containers: [] }] });
+      const older = reading('2026-12-01T15:00:00Z', 12), newer = reading('2026-12-01T16:00:00Z', 37);
+      const cached = fleetResLast, url = '/v1/resources';
+      const held = heldReads(url), timers = new Map();
+      const nativeSet = window.setTimeout, nativeClear = window.clearTimeout;
+      let timerId = -1;
+      window.setTimeout = function (fn, ms, ...args) {
+        if (ms !== 5000 && ms !== 30_000) return nativeSet.call(window, fn, ms, ...args);
+        timers.set(--timerId, { ms, run: () => fn(...args) });
+        return timerId;
+      };
+      window.clearTimeout = function (id) { if (!timers.delete(id)) nativeClear.call(window, id); };
+      const fire = ms => {
+        const matching = [...timers].filter(([, t]) => t.ms === ms);
+        eq('one Resources timer for ' + ms, matching.length, 1);
+        const [id, t] = matching[0]; timers.delete(id);
+        return t.run();
+      };
+      const check = () => {
+        eq('the timestamp belongs to the newer poll', stamp.textContent, 'measured ' + clock(newer.at));
+        ok('the newer CPU reading stays visible', body.textContent.includes('37% CPU'));
+        eq('sorting will redraw the same measurement', fleetResLast, newer);
+      };
+      try {
+        scenarioReply('POST /v1/resources/clear', { cleared: 1 });
+        const opening = openFleetResources();
+        (await held.take(url)).answer(older); await opening;
+        const stalled = fire(5000), late = await held.take(url);
+        fire(30_000);
+        ok('the expired read is cancelled', late.signal?.aborted);
+        const replacement = await held.take(url);
+        replacement.answer(newer); await until(() => fleetResLast?.at === newer.at);
+        late.answer(older); await stalled;
+        check();
+
+        const poll = fire(5000), prior = await held.take(url);
+        const clearing = fleetResClear(), clearRead = await held.take(url);
+        clearRead.answer(newer); await clearing;
+        prior.answer(older); await poll;
+        check();
+        // Clear's own measurement can also arrive last, in the same open dialog.
+        const firstClear = fleetResClear(), staleClear = await held.take(url);
+        const lastClear = fleetResClear(), freshClear = await held.take(url);
+        freshClear.answer(newer); await lastClear;
+        staleClear.answer(older); await firstClear;
+        check();
+        const next = fire(5000), nextRow = await held.take(url);
+        const after = reading('2026-12-01T17:00:00Z', 42);
+        nextRow.answer(after); await next;
+        eq('the next scheduled poll still updates the cache', fleetResLast, after);
+        ok('and its CPU is shown', body.textContent.includes('42% CPU'));
+        const beforeClose = fire(5000), oldOpening = await held.take(url);
+        dialog.close();
+        const reopened = openFleetResources();
+        (await held.take(url)).answer(newer); await reopened;
+        oldOpening.answer(older); await beforeClose;
+        check();
+      } finally {
+        dialog.close(); held.end(); clearTimeout(fleetResTimer); fleetResLast = cached;
+        window.setTimeout = nativeSet; window.clearTimeout = nativeClear;
+        delete window.__routes['POST /v1/resources/clear'];
+      }
+    },
+    setupLogSwitchClearsRows: async () => {
+      const events = label => ({ events: [{ at: '2026-12-01T16:00:00Z', label }] });
+      const path = id => '/v1/agents/' + id + '/events?limit=80';
+      const body = $('setupLogBody'), dialog = $('setupLogDlg');
+      const held = heldReads([path('a1'), path('a2')]);
+      try {
+        for (const status of [200, 503]) {
+          const opening = openSetupLog('a1', 'Homework Helper');
+          (await held.take(path('a1'))).answer(events('First agent ready')); await opening;
+          ok('the first log has rows', body.textContent.includes('First agent ready'));
+          const first = loadSetupLog(), late = await held.take(path('a1'));
+          dialog.close();
+          const second = openSetupLog('a2', 'Soccer Schedule');
+          eq('the new heading opens with only a loading message',
+            [dialog.open, $('setupLogAgent').textContent, body.textContent], [true, 'Soccer Schedule', 'Loading…']);
+          (await held.take(path('a2'))).answer(events('Second agent ready')); await second;
+          const shown = body.textContent;
+          ok('the second log displays its own events', shown.includes('Second agent ready'));
+          late.answer(status === 200 ? events('First agent restarted') : { error: 'First agent offline' }, status);
+          await first;
+          eq('the first agent’s late reply leaves the second log intact', body.textContent, shown);
+          dialog.close();
+        }
+      } finally { held.end(); dialog.close(); }
+    },
     slowAnswersStayWithTheirOwn: async () => {
       scenarioReply('PUT /v1/agents/a1/files/SOUL.md', { saved: true });
       // A slow answer for what was open before lands nowhere: the logs and the setup log of agent A over B's,

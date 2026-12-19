@@ -519,14 +519,24 @@ even if their first request arrives after rollback. This includes WebSocket
 upgrades and both loopback addresses. Recovery continues if a waiting
 upgrade disconnects. The wait for recovery is bounded by
 the Funnel command timeout. Retry on a fresh connection. If rollback fails,
-the private address serves fresh connections, the public listener stays
-closed, and the owner receives a security notice with the recovery command.
+the public listener stays closed and the owner receives a security notice
+with the recovery command. A refused private forward holds private startup
+until Hatchabot verifies private destinations on every published Funnel port.
+A cleanup record in the database requires that check even if the settings
+directory could not keep a switch note. Other rollback warnings
+allow fresh private connections.
 With no note, ordinary private traffic proceeds during the leftover check.
 
 **Off** and rollback suspend public admission, clear the saved setting and URL
 under their current and legacy names, and read the settings back. They record
 changed ports before asking Funnel to remove the old and current targets.
-A failed target stays in the note across restarts and further port changes.
+For each matching HTTPS handler, Hatchabot specifies both the port and the
+exact mount, including `/`. Other services can keep their mounts on that port.
+If the CLI cannot remove the matching mount separately, cleanup reports the
+remaining forward. The service log names the mount and explains a refusal.
+If a sibling loses publication, restore it from its original configuration
+and verify its URL externally. A failed target stays in the note across
+restarts and further port changes.
 The public listener closes before a completed cleanup removes the note. An
 Off request made through the public address can receive its own response.
 
@@ -575,8 +585,9 @@ empty one, then run `hatchabot reach off`.
   `HATCHABOT_PUBLIC_ACCESS` and `HATCHABOT_PUBLIC_ACCESS_URL` first.
 - **A record that cannot be read** (damaged, or from a release with other
   ports) keeps public access off for good: Off cannot tell what it was meant
-  to remove. Run `tailscale funnel status` and turn off every entry that
-  lands on the public port. Then stop Hatchabot, delete the record
+  to remove. Run `tailscale funnel status` and verify the destination of each
+  published mount. Remove the individual mounts that reach Hatchabot’s public
+  or private listeners and confirm that the other services still answer. Then stop Hatchabot, delete the record
   (`sqlite3 data/hatchabot.sqlite "DELETE FROM public_cleanup"`, or the
   database `HATCHABOT_DB` names) and start it again.
 - **Restores and downgrades.** A database restored with such a record, or one
@@ -738,9 +749,12 @@ chosen here:
 
 ### The checklist
 
-1. That `tailscale funnel --bg --https=8443 http://127.0.0.1:8092` and
-   `tailscale funnel --https=8443 off` are accepted as written by the
-   installed client, and leave `tailscale serve` on 443 untouched.
+1. On a disposable configuration, publish two fixture services on HTTPS 8443,
+   one with `--set-path=/` and one with `--set-path=/other`. Verify both paths
+   answer externally. Run `tailscale funnel --https=8443 --set-path=/ off`.
+   Check that the root handler is gone, `/other` still answers externally,
+   `AllowFunnel` still lists that address, and the Serve entry on 443 is intact.
+   If the client refuses the scoped command, leave the configuration in place.
 2. The shape of `tailscale funnel status --json` (the `AllowFunnel`, `Web`,
    `TCP` fields this reads to confirm what is public and where it lands).
 3. The fields of `tailscale status --json` used to report what is missing

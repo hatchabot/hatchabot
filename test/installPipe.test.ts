@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 /**
  * `curl -fsSL …/install.sh | bash` — bash reads the installer from the pipe as
@@ -22,10 +22,12 @@ describe('install.sh piped into bash', () => {
   it.skipIf(!have('script'))('finishes instead of waiting on the terminal', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-pipe-')); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home);
-    const bin = join(root, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(root, dirs);
+    const path = fixtureToolPath(bin, ['awk', 'bash', 'cat', 'getconf', 'id', 'script', 'sed', 'sh', 'sort', 'uname']);
+    writeFileSync(join(bin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     writeFileSync(join(bin, 'docker'), '#!/usr/bin/env bash\ncase "$1" in version) echo 27.0 ;; esac\nexit 0\n', { mode: 0o755 });
-    const r = spawnSync('script', ['-qec', `cat ${JSON.stringify(resolve('install.sh'))} | HATCHABOT_DRY_RUN=1 HATCHABOT_DIR=${JSON.stringify(join(root, 'hatchabot'))} bash -s -- v9.9.9`, '/dev/null'], {
-      encoding: 'utf8', timeout: 30_000, env: scriptEnv(home, `${bin}:/usr/bin:/bin`),
+    const r = spawnSync('script', ['-qec', `cat ${shellWord(resolve('install.sh'))} | HATCHABOT_DRY_RUN=1 HATCHABOT_DIR=${shellWord(join(root, 'hatchabot'))} bash -s -- v9.9.9`, '/dev/null'], {
+      encoding: 'utf8', timeout: 30_000, env: scriptEnv(home, path),
     });
     expect(r.error, 'timed out: the piped installer waited on the terminal').toBeUndefined();
     expect(r.stdout).toContain('channel v9.9.9 → release v9.9.9');

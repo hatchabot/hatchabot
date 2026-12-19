@@ -8,8 +8,8 @@
  * PATH whose docker is a shim, git hooks off. Every key is made up.
  */
 import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import childProcess, { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,7 +19,7 @@ import Database from 'better-sqlite3';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { Store } from '../src/store/store.js';
 import { startBackup } from '../src/orchestrator/backups/backupFiles.js';
-import { scriptEnv, systemPathWithout } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureLauncher, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { bounded } from './helpers/scriptRun.js';
 import { until } from './helpers/until.js';
 
@@ -51,19 +51,21 @@ const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 function sandbox() {
-  const root = mkdtempSync(join(tmpdir(), 'hb-keyline-')); dirs.push(root);
-  const install = join(root, 'install'); const bin = join(root, 'bin'); const home = join(root, 'home'); const backups = join(root, 'backups');
-  for (const d of [join(install, 'scripts'), join(install, 'data'), bin, home]) mkdirSync(d, { recursive: true });
+  const root = mkdtempSync(join(resolve(tmpdir()), 'hb-keyline-')); dirs.push(root);
+  const install = join(root, 'install'); const bin = fixtureBin(root, dirs); const home = join(root, 'home'); const backups = join(root, 'backups');
+  for (const d of [join(install, 'scripts'), join(install, 'data'), home]) mkdirSync(d, { recursive: true });
   for (const s of ['backup-volumes.sh', 'restore-drill.sh', 'backup-owner.sh', 'service-env.sh']) writeFileSync(join(install, 'scripts', s), readFileSync(join(repo, 'scripts', s)), { mode: 0o755 });
   // The drill's key check imports the secret store through tsx.
   symlinkSync(join(repo, 'node_modules'), join(install, 'node_modules'));
   symlinkSync(join(repo, 'src'), join(install, 'src'));
   writeFileSync(join(bin, 'docker'), '#!/usr/bin/env bash\ncase "$1 $2" in "volume ls") exit 0 ;; esac\nexit 0\n', { mode: 0o755 });
-  const env = {
-    HOME: home, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, HATCHABOT_BACKUP_DIR: backups, HATCHABOT_PREFIX: 'hatchabot',
+  const path = fixtureToolPath(bin, ['awk', 'bash', 'basename', 'cat', 'chmod', 'cksum', 'cp', 'cut', 'date', 'dirname',
+    'env', 'find', 'grep', 'gzip', 'head', 'id', 'ls', 'mkdir', 'mktemp', 'mv', 'node', 'rm', 'rmdir', 'sed', 'sh',
+    'sleep', 'sort', 'stat', 'tail', 'tar', 'tr', 'uname', 'wc', 'xargs']);
+  const env = scriptEnv(home, path, {
+    HATCHABOT_BACKUP_DIR: backups, HATCHABOT_PREFIX: 'hatchabot',
     NODE_PATH: join(dirname(createRequire(import.meta.url).resolve('better-sqlite3/package.json')), '..'),
-    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
-  };
+  });
   /** The install's registry, with one credential encrypted under `key`. */
   const registry = async (key: string, file = join(install, 'data', 'hatchabot.sqlite')) => {
     const db = new Database(file);
@@ -71,18 +73,43 @@ function sandbox() {
     await new LocalSecretStore(db, LocalSecretStore.keyFromEnv({ HATCHABOT_SECRET_KEY: key })).put('fixture/credential', 'made-up secret value');
     db.close();
   };
-  const backup = (key: string) => bounded('backup-volumes.sh', RUN_MS, spawnSync('bash', [join(install, 'scripts', 'backup-volumes.sh')], { encoding: 'utf8', env: { ...env, HATCHABOT_SECRET_KEY: key }, timeout: RUN_MS }));
+  const launch = fixtureLauncher(root, home, path);
+  const run = (script: string, args: string[], settings: Record<string, string>) => bounded(script, RUN_MS,
+    launch('bash', [join(install, 'scripts', script), ...args], { encoding: 'utf8', env: settings, cwd: install, timeout: RUN_MS }));
+  const backup = (key: string) => run('backup-volumes.sh', [], { ...env, HATCHABOT_SECRET_KEY: key });
   /** A run by hand: no key in the environment, only the install's .env; `mac`: uname says Darwin; `extra`: what the shell also exports. */
   const byHand = (mac = false, extra: Record<string, string> = {}) => {
     if (mac) writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
-    return bounded('backup-volumes.sh by hand', RUN_MS, spawnSync('bash', [join(install, 'scripts', 'backup-volumes.sh')], { encoding: 'utf8', env: { ...env, ...extra }, timeout: RUN_MS }));
+    return run('backup-volumes.sh', [], { ...env, ...extra });
   };
-  const drill = (set: string) => bounded('restore-drill.sh', RUN_MS, spawnSync('bash', [join(install, 'scripts', 'restore-drill.sh'), set], { encoding: 'utf8', env, timeout: RUN_MS }));
+  const drill = (set: string) => run('restore-drill.sh', [set], env);
+  const drillByHand = (extra: Record<string, string> = {}) => run('restore-drill.sh', [], scriptEnv(home, path, extra));
   const setDir = () => join(backups, readdirSync(backups).filter((n) => /^20\d\d-/.test(n)).sort().pop()!);
-  return { install, backups, registry, backup, byHand, drill, setDir };
+  return { install, backups, bin, home, registry, backup, byHand, drill, drillByHand, setDir };
 }
 
 describe('scripts/backup-volumes.sh writes a key line that reads back whole', () => {
+  it('stops setting up the backup before a script can run on a noexec mount', () => {
+    using probe = vi.spyOn(childProcess, 'execFileSync').mockImplementationOnce(() => { throw new Error('fixture noexec'); });
+    expect(sandbox).toThrow('fixture noexec');
+  });
+
+  it('can resolve docker only from its fixture shim', () => {
+    const s = sandbox();
+    using launch = vi.spyOn(childProcess, 'spawnSync').mockImplementation(() => { throw new Error('stopped before launch'); });
+    for (const withSystemctl of [false, true]) {
+      if (withSystemctl) writeFileSync(join(s.bin, 'systemctl'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      for (const start of [() => s.backup('fixture'), () => s.byHand(), () => s.drill(s.backups), () => s.drillByHand()]) {
+        expect(start).toThrow('stopped before launch');
+        const options = launch.mock.lastCall?.[2];
+        const path = options?.env?.PATH?.split(':') ?? [];
+        expect(path).toEqual([s.bin, join(s.bin, 'tools')]);
+        expect(path.filter(dir => existsSync(join(dir, 'docker')))).toEqual([s.bin]);
+        expect(path.some(dir => existsSync(join(dir, 'systemctl')))).toBe(withSystemctl);
+      }
+    }
+  });
+
   it.each([
     ['plain', 'fixture passphrase with spaces', '"'],
     ['with double quotes', 'fixture "quoted" passphrase', "'"],
@@ -252,7 +279,7 @@ describe('a backup run by hand saves the key the service reads from .env (HB-106
   });
 
   it('"Back up now" marks its run as the app\'s own (HB-1065 review)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'hb-bk-byapp-')); dirs.push(dir);
+    const dir = mkdtempSync(join(resolve(tmpdir()), 'hb-bk-byapp-')); dirs.push(dir);
     // A stand-in, never the real script: the test process's environment is the machine's.
     const script = join(dir, 'backup.sh');
     writeFileSync(script, '#!/bin/bash\necho "by app: ${HATCHABOT_BACKUP_BY_APP:-no}"\n', { mode: 0o700 });
@@ -334,11 +361,9 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
   const OLD = 'systemd 252 (252.30-1~deb12u2)', NEW = 'systemd 255 (255.4-1ubuntu8.4)';
   /** A systemctl in `bin` that answers --version with `says`, and writes down each time it is asked. */
   const systemctl = (bin: string, says: string, log: string) => writeFileSync(join(bin, 'systemctl'),
-    `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(log)}\n[ "$1" != --version ] || printf '%s\\n' '${says}' '+PAM +AUDIT -SELINUX'\nexit 0\n`, { mode: 0o755 });
+    `#!/usr/bin/env bash\necho "$*" >> ${shellWord(log)}\n[ "$1" != --version ] || printf '%s\\n' '${says}' '+PAM +AUDIT -SELINUX'\nexit 0\n`, { mode: 0o755 });
+  const envTools = ['bash', 'env', 'grep', 'node', 'sed', 'uname'];
   const asked = (log: string) => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
-  /** A PATH of `bin` and the system's commands but systemctl: a machine without one. */
-  const noSystemctl = (bin: string) => `${bin}:${systemPathWithout(join(dirname(bin), 'sys'), ['systemctl'])}`;
-
   it('the reader: before v254 the line after it goes on the comment; from v254, and with no systemctl to ask, it is read', () => {
     const systemd = readerOf('service-env.sh');
     const text = '# the old path was C:\\data\\\nHATCHABOT_DB=/srv/hb.sqlite\n';
@@ -358,13 +383,13 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
 
   it('a backup by hand takes the key after it as this machine\'s systemd gives it to the service', async () => {
     const key = 'fixture-key-after-a-comment';
-    for (const [says, read] of [[NEW, true], [OLD, false], [undefined, true]] as const) {
+    for (const [says, read] of [[undefined, true], [NEW, true], [OLD, false]] as const) {
       const s = sandbox();
       await s.registry(key);
       writeFileSync(join(s.install, '.env'), `# the old key lived in C:\\keys\\\nHATCHABOT_SECRET_KEY=${key}\n`);
-      const bin = join(dirname(s.install), 'bin'), log = join(dirname(s.install), 'systemctl.log');
-      if (says) systemctl(bin, says, log);
-      const r = s.byHand(false, says ? {} : { PATH: noSystemctl(bin) });
+      const log = join(dirname(s.install), 'systemctl.log');
+      if (says) systemctl(s.bin, says, log);
+      const r = s.byHand();
       const label = `${says ?? 'no systemctl'}: ${r.stdout}${r.stderr}`;
       if (read) {
         expect(r.status, label).toBe(0);
@@ -384,8 +409,8 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
       const s = sandbox();
       await s.registry(key);
       writeFileSync(join(s.install, '.env'), `# the old key lived in C:\\keys\\\nHATCHABOT_SECRET_KEY=${key}\n`);
-      const bin = join(dirname(s.install), 'bin'), log = join(dirname(s.install), 'systemctl.log');
-      systemctl(bin, says, log);
+      const log = join(dirname(s.install), 'systemctl.log');
+      systemctl(s.bin, says, log);
       const r = s.byHand(false, { SYSTEMD_MAJOR: exported });
       const label = `${says}, SYSTEMD_MAJOR=${exported}: ${r.stdout}${r.stderr}`;
       expect(r.status === 0, label).toBe(read);
@@ -396,22 +421,19 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
     const s = sandbox();
     const folder = join(dirname(s.install), 'named-backups');
     writeFileSync(join(s.install, '.env'), `# backups were in D:\\old\\\nHATCHABOT_BACKUP_DIR=${folder}\n`);
-    const bin = join(dirname(s.install), 'bin'), home = join(dirname(s.install), 'home');
-    systemctl(bin, NEW, join(dirname(s.install), 'systemctl.log'));
-    const env: Record<string, string> = { HOME: home, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, SYSTEMD_MAJOR: '252', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' };
-    const r = bounded('restore-drill.sh', RUN_MS, spawnSync('bash', [join(s.install, 'scripts', 'restore-drill.sh')], { encoding: 'utf8', env, cwd: s.install, timeout: RUN_MS }));
+    systemctl(s.bin, NEW, join(dirname(s.install), 'systemctl.log'));
+    const r = s.drillByHand({ SYSTEMD_MAJOR: '252' });
     expect(r.stderr, r.stdout + r.stderr).toContain(`No backups directory at ${folder}`);
   });
 
   it('a restore drill by hand looks in the backups folder named after it as this machine\'s systemd reads it', () => {
-    for (const [says, named] of [[NEW, true], [OLD, false], [undefined, true]] as const) {
+    for (const [says, named] of [[undefined, true], [NEW, true], [OLD, false]] as const) {
       const s = sandbox();
       const folder = join(dirname(s.install), 'named-backups');
       writeFileSync(join(s.install, '.env'), `# backups were in D:\\old\\\nHATCHABOT_BACKUP_DIR=${folder}\n`);
-      const bin = join(dirname(s.install), 'bin'), home = join(dirname(s.install), 'home');
+      const { bin, home } = s;
       if (says) systemctl(bin, says, join(dirname(s.install), 'systemctl.log'));
-      const env: Record<string, string> = { HOME: home, PATH: says ? `${bin}:${dirname(process.execPath)}:/usr/bin:/bin` : noSystemctl(bin), GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' };
-      const r = bounded('restore-drill.sh', RUN_MS, spawnSync('bash', [join(s.install, 'scripts', 'restore-drill.sh')], { encoding: 'utf8', env, cwd: s.install, timeout: RUN_MS }));
+      const r = s.drillByHand();
       expect(r.stderr, `${says}: ${r.stdout}${r.stderr}`).toContain(`No backups directory at ${named ? folder : join(home, 'hatchabot-backups')}`);
     }
   });
@@ -419,12 +441,12 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
   it('env_named, the reading in scripts/service-env.sh, asks systemctl once a run, and only of a .env with a backslash at the end of a line', () => {
     const fns = `. ${JSON.stringify(SERVICE_ENV)}`;
     const read = (envText: string, says: string) => {
-      const root = mkdtempSync(join(tmpdir(), 'hb-envnamed-')); dirs.push(root);
-      const bin = join(root, 'bin'), log = join(root, 'systemctl.log'); mkdirSync(bin);
+      const root = mkdtempSync(join(resolve(tmpdir()), 'hb-envnamed-')); dirs.push(root);
+      const bin = fixtureBin(root, dirs), log = join(root, 'systemctl.log');
       systemctl(bin, says, log);
       writeFileSync(join(root, '.env'), envText);
       const r = bounded('env_named', RUN_MS, spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named HATCHABOT_DB; echo "[$ENV_HATCHABOT_DB]"\nenv_named HATCHABOT_DB PORT; echo "[$ENV_HATCHABOT_DB]"`, '_', root],
-        { encoding: 'utf8', env: scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`), timeout: RUN_MS }));
+        { encoding: 'utf8', env: scriptEnv(join(root, 'home'), fixtureToolPath(bin, envTools)), timeout: RUN_MS }));
       expect(r.status, r.stdout + r.stderr).toBe(0);
       return { out: r.stdout.trim().split('\n'), asked: asked(log) };
     };
@@ -438,13 +460,13 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
     for (const script of ['service-env.sh']) {
       const fns = `. ${JSON.stringify(join(repo, 'scripts', script))}`;
       for (const mac of [false, true]) {
-        const root = mkdtempSync(join(tmpdir(), 'hb-envnamed-old-')); dirs.push(root);
-        const bin = join(root, 'bin'); mkdirSync(bin);
+        const root = mkdtempSync(join(resolve(tmpdir()), 'hb-envnamed-old-')); dirs.push(root);
+        const bin = fixtureBin(root, dirs);
         if (mac) writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
         // The old name alone; both names (the new one wins, though it is empty); and a name with no old one.
         writeFileSync(join(root, '.env'), 'AGENTCLAW_IMAGE=made-up-runtime:latest\nAGENTCLAW_BIND=192.0.2.10\nHATCHABOT_BIND=\nPORT=9137\n');
         const r = bounded('env_named', RUN_MS, spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named HATCHABOT_IMAGE HATCHABOT_BIND HATCHABOT_TLS_CERT PORT; echo "[$ENVSET_HATCHABOT_IMAGE:$ENV_HATCHABOT_IMAGE] [$ENVSET_HATCHABOT_BIND:$ENV_HATCHABOT_BIND] [$ENVSET_HATCHABOT_TLS_CERT:$ENV_HATCHABOT_TLS_CERT] [$ENV_PORT]"`, '_', root],
-          { encoding: 'utf8', env: scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`), timeout: RUN_MS }));
+          { encoding: 'utf8', env: scriptEnv(join(root, 'home'), fixtureToolPath(bin, envTools)), timeout: RUN_MS }));
         const label = `${script} ${mac ? 'Mac' : 'Linux'}`;
         expect(r.status, label + r.stdout + r.stderr).toBe(0);
         expect(r.stdout.trim(), label).toBe('[1:made-up-runtime:latest] [1:] [:] [9137]');
@@ -468,9 +490,9 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
     for (const script of ['service-env.sh']) {
       const fns = `. ${JSON.stringify(join(repo, 'scripts', script))}`;
       for (const [envText, readable] of cases) {
-        const root = mkdtempSync(join(tmpdir(), 'hb-envnamed-nonode-')); dirs.push(root);
-        const withNode = join(root, 'with'), without = join(root, 'without'); mkdirSync(withNode); mkdirSync(without);
-        symlinkSync(process.execPath, join(withNode, 'node'));
+        const root = mkdtempSync(join(resolve(tmpdir()), 'hb-envnamed-nonode-')); dirs.push(root);
+        const bin = fixtureBin(root, dirs);
+        const path = fixtureToolPath(bin, ['bash', 'env', 'grep', 'sed', 'tail', 'uname']);
         writeFileSync(join(root, '.env'), envText);
         const read = (path: string) => {
           const r = bounded('env_named', RUN_MS, spawnSync('bash', ['-c', `set -euo pipefail\n${fns}\ncd "$1"\nenv_named PORT HATCHABOT_BIND; printf '[%s] [%s:%q] [%s:%q]\\n' "$ENV_READ" "$ENVSET_PORT" "$ENV_PORT" "$ENVSET_HATCHABOT_BIND" "$ENV_HATCHABOT_BIND"`, '_', root],
@@ -480,8 +502,9 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
           return r.stdout.trim();
         };
         const label = `${script} ${JSON.stringify(envText)}`;
-        const byNode = read(`${withNode}:/usr/bin:/bin`);
-        const byBash = read(`${without}:${systemPathWithout(join(root, 'system'), ['node', 'nodejs'])}`);
+        const byBash = read(path);
+        symlinkSync(process.execPath, join(bin, 'node'));
+        const byNode = read(path);
         expect(byNode.startsWith('[1]'), label + byNode).toBe(true);
         expect(byBash, label).toBe(readable ? byNode : '[] [:\'\'] [:\'\']');
       }
@@ -491,13 +514,13 @@ describe('a comment that ends in a backslash is read as the machine\'s own syste
   it('env_named on a Mac sources .env as the launchd job does: a setting only the shell has reads empty, its variables are not seen, and its input is not read (HB-1381)', () => {
     for (const script of ['service-env.sh']) {
       const fns = `. ${JSON.stringify(join(repo, 'scripts', script))}`;
-      const root = mkdtempSync(join(tmpdir(), 'hb-envnamed-mac-')); dirs.push(root);
-      const bin = join(root, 'bin'); mkdirSync(bin);
+      const root = mkdtempSync(join(resolve(tmpdir()), 'hb-envnamed-mac-')); dirs.push(root);
+      const bin = fixtureBin(root, dirs);
       writeFileSync(join(bin, 'uname'), '#!/usr/bin/env bash\necho Darwin\n', { mode: 0o755 });
       // The launchd job has HOME but no FIXTURE_PART, and nothing on its input: a read there gets nothing.
       writeFileSync(join(root, '.env'), 'HATCHABOT_DB="$HOME/${FIXTURE_PART:-launchd}.sqlite"\nread -r FIXTURE_LINE; HATCHABOT_IMAGE="made-up-runtime:${FIXTURE_LINE:-none}${FIXTURE_SHELL_ONLY:-}"\n');
       const r = bounded('env_named', RUN_MS, spawnSync('bash', ['-c', `set -euo pipefail\nFIXTURE_SHELL_ONLY=-shell\n${fns}\ncd "$1"\nenv_named HATCHABOT_DB HATCHABOT_IMAGE; echo "[$ENV_HATCHABOT_DB] [$ENV_HATCHABOT_IMAGE] [$ENV_READ]"`, '_', root],
-        { encoding: 'utf8', input: 'from-the-input\n', env: { ...scriptEnv(join(root, 'home'), `${bin}:/usr/bin:/bin`), FIXTURE_PART: 'shell-profile' }, timeout: RUN_MS }));
+        { encoding: 'utf8', input: 'from-the-input\n', env: { ...scriptEnv(join(root, 'home'), fixtureToolPath(bin, envTools)), FIXTURE_PART: 'shell-profile' }, timeout: RUN_MS }));
       expect(r.status, script + r.stdout + r.stderr).toBe(0);
       expect(r.stdout.trim(), script).toBe(`[${join(root, 'home')}/launchd.sqlite] [made-up-runtime:none] [1]`);
     }

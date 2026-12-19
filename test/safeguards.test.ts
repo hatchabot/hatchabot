@@ -222,7 +222,9 @@ describe('hatchabot doctor', () => {
     }
   });
   it('Funnel publishing the private port fails even with public access off; an unknown provider fails', () => {
-    expect(publicAccessLines(pa(good(), false, { toPublicPort: false, toPrivatePort: true }))[0]).toMatchObject({ level: 'fail' });
+    const facts = pa(good(), false, { toPublicPort: false, toPrivatePort: true });
+    expect(publicAccessLines(facts)[0]).toMatchObject({ level: 'fail', fix: expect.stringContaining('hatchabot reach off') });
+    expect(publicAccessLines({ ...facts, offHeld: 'unreadable' }).find(l => l.text.includes('record in the database'))?.fix).toContain('Verify the node name, session and upstream address');
     const lines = publicAccessLines({ ...pa(good(), true), unknownProvider: 'ngrok' });
     expect(lines.some((l) => l.level === 'fail' && l.text.includes('ngrok'))).toBe(true);
   });

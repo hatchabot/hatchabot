@@ -1,9 +1,10 @@
+import { redactConsoleRecord } from '../../domain/consoleIdentityShape.js';
 import { ownerReplyFor } from '../ownerReplies.js';
 import { ShareNoLongerPending } from '../../orchestrator/transfer/inbox.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
-import { ClosedMoveError, MigrateError, MOVE_HEADER, MOVE_OWNER_HEADER, moveIdFrom } from '../../orchestrator/transfer/migrate.js';
+import { ClosedMoveError, MigrateError, MOVE_HEADER, MOVE_OWNER_HEADER, isMoveSourceId, moveIdFrom } from '../../orchestrator/transfer/migrate.js';
 import { ImageDecisionNeeded, ImportCleanupPending, TransferImageSchema, TransferError } from '../../orchestrator/transfer/transfer.js';
 import { SourceGoneError } from '../../store/store.js';
 import { ownerIdOf, principalOf } from '../principal.js';
@@ -97,7 +98,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
   const { deps, store, runInBackground, trace, ownedAgent, movedAway, refuseAgentWork, capProblem, capRowMade, publicAgent, kickProvision, waitAsked, accepted, backgroundError, hostBeingRemoved } = ctx;
   const { moves, copies, inbox } = ctx.transfers;
 
-  const imageDecisionBody = (e: ImageDecisionNeeded) => ({
+  const imageDecisionBody = (e: ImageDecisionNeeded) => redactConsoleRecord({
     error: e.userMessage,
     code: 'image_decision',
     image: e.image,
@@ -147,7 +148,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const parsed = MovePreflight
         .safeParse(req.body ?? {});
       if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
-      return moves.answerPreflight(ownerIdOf(req), parsed.data);
+      return redactConsoleRecord(await moves.answerPreflight(ownerIdOf(req), parsed.data));
     },
   );
 
@@ -309,7 +310,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       // A source on the other server to run on: the one its refusal offered
       // (sourceChoice) when the agent would land on another vendor's.
       const aiProfileId = body.data?.aiProfileId;
-      if (aiProfileId !== undefined && (typeof aiProfileId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(aiProfileId))) {
+      if (aiProfileId !== undefined && !isMoveSourceId(aiProfileId)) {
         return reply.code(400).send({ error: 'aiProfileId must be the id of an AI source on that server' });
       }
       let operation: string | undefined;
@@ -327,7 +328,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         return bg.started ? accepted(reply, bg.opId) : bg.value;
       } catch (err) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
-        if (err instanceof MigrateError) return reply.code(400).send({ error: err.userMessage, operation, ...(err.sourceChoice ? { code: 'source_choice', sourceChoice: err.sourceChoice } : {}) });
+        if (err instanceof MigrateError) return reply.code(400).send({ error: err.userMessage, operation, ...(err.sourceChoice ? { code: 'source_choice', sourceChoice: redactConsoleRecord(err.sourceChoice) } : {}) });
         if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage, operation });
         throw err;
       }

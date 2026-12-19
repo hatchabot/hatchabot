@@ -612,31 +612,46 @@
     },
     accountReplyConsoleBookmark: async () => {
       const url = location.href, rows = await (await fetch('/v1/agents')).json();
-      const held = heldReads('/v1/agents'), previous = window.__override['/v1/account'];
+      const gateway = openGateway;
+      let held, opening, signingIn, fleetReleased = false, releasedAtOpening;
+      let signalOpening;
+      const opened = new Promise(resolve => { signalOpening = resolve; });
+      const previous = window.__override['/v1/account'];
       window.__override['/v1/account'] = { ...myAccount, hostOwner: true };
       loginReply(); seenReply('a1');
       window.__override['/v1/agents/a1/console/access'] = { role: 'owner', console: 'identity' };
       window.__override['/v1/agents/a1/console/pending'] = { pending: 0 };
       try {
         // A visitor following a bookmark has no credentials or verified fleet yet.
+        openGateway = (...args) => {
+          releasedAtOpening ??= fleetReleased;
+          opening = gateway(...args);
+          signalOpening();
+          return opening;
+        };
         agents = []; agentsLoaded = false; pagePerson = null; consoleHashTried = false;
         history.replaceState(null, '', '#console=a1');
         window.__answer['GET /v1/config'] = [{ body: { ...appConfig, signInRequired: true } }];
-        const privateReads = () => calls('GET', /^\/v1\/(account|pool|proposals)$/).length;
+        const privateReads = () => calls('GET', /^\/v1\/(agents|account|pool|proposals)$/).length;
         const signedOut = privateReads();
-        await startPageSession(); await until(() => loginDlg.open);
+        await startPageSession(); await loginOpening;
+        ok('the visitor sees the sign-in form', loginDlg.open);
         eq('the sign-in form opens before private reads start', privateReads(), signedOut);
         $('loginUser').value = 'student'; $('loginAcctPw').value = 'fixture';
         const hostReads = calls('GET', '/v1/hosts').length;
-        const signingIn = acctSignIn(); await until(() => held.waiting.length);
+        held = heldReads('/v1/agents');
+        ({ work: signingIn } = await held.startedDuring(acctSignIn));
         eq('the bookmark waits through sign-in for a verified fleet', [location.hash, consoleDlg.open], ['#console=a1', false]);
-        held.waiting.shift().answer(rows); await signingIn;
-        await until(() => consoleDlg.open && consoleAgentId === 'a1');
+        fleetReleased = true; held.waiting.shift().answer(rows); await signingIn;
+        window.__frame(); await opened; await opening;
+        ok('openGateway ran after the verified fleet reply', releasedAtOpening);
+        eq('the bookmark opens the requested console', [consoleDlg.open, consoleAgentId], [true, 'a1']);
         eq('the machine owner’s fleet and machine summary share their cold host read', calls('GET', '/v1/hosts').length - hostReads, 1);
         ok('the bookmarked console opens its agent frame', $('consoleFrame').getAttribute('src').includes('/v1/agents/a1/console-ui/'));
       } finally {
-        for (const w of held.waiting.splice(0)) w.answer(rows);
-        held.end(); if (consoleDlg.open) closeConsole();
+        for (const w of held?.waiting.splice(0) || []) w.answer(rows);
+        held?.end(); await Promise.allSettled([signingIn]); await Promise.allSettled([opening]);
+        openGateway = gateway; if (consoleDlg.open) closeConsole();
         delete window.__override['/v1/agents/a1/console/access']; delete window.__override['/v1/agents/a1/console/pending'];
         if (previous === undefined) delete window.__override['/v1/account']; else window.__override['/v1/account'] = previous;
         history.replaceState(null, '', url);
@@ -663,12 +678,11 @@
       } finally { post.end(); copyText = copy; }
     },
     accountReplyImport: async () => {
-      const path = '/v1/agents/import', post = heldReads(path, 'POST');
+      const path = '/v1/agents/import', post = heldReads(path, 'POST', { firstOnly: true });
       const before = calls('POST', path).length, questions = window.__confirms.length;
       try {
         await withAccountChange(async change => {
-          const work = importAgentFile(new File(['fixture'], 'fixture.hatchabot'));
-          await until(() => post.waiting.length);
+          const { work } = await post.startedDuring(() => importAgentFile(new File(['fixture'], 'fixture.hatchabot')));
           change(); post.waiting.shift().answer({ code: 'image_decision', error: 'Missing fixture image' }, 409);
           // Decline if a regression draws the question so the original import can settle.
           window.__confirmAnswer = false;

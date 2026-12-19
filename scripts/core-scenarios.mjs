@@ -19,17 +19,28 @@
  *   C4 every plugin its working depends on is on it
  *   C5 one model turn reads and writes a file with its tools
  */
+import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { RELIED_PLUGINS } from '../src/openclaw/configWriter.ts';
 import { cleanupAgents, createAgent, gatewayTool, inAgent, log, requireRoom, scenario, summary, workspaceOf } from './live-lib.mjs';
-import { expectedSearchProvider, judgePlugins, judgeSearch } from './core-live-helpers.mjs';
+import { CORE_PAGE, corePageChecks, coreSearchChecks, expectedSearchProvider, judgePlugins } from './core-live-helpers.mjs';
 
 const PREFIX = 'core-live';
 const keep = process.argv.includes('--keep');
 const nonce = randomBytes(4).toString('hex');
 const inShell = (agent, script, ms = 60_000) => inAgent(agent, ['sh', '-c', script], ms);
-const PAGE = 'https://example.com/';
+
+export async function coreWebScenarios(agent, expected, gateway = gatewayTool) {
+  await scenario(`C1 its web search is answered by ${expected}`, async () => {
+    const out = await gateway(agent, 'web_search', { query: 'weather forecast', count: 3 });
+    return coreSearchChecks(out, expected);
+  });
+
+  await scenario('C2 it reads a public web page', async () => {
+    return corePageChecks(await gateway(agent, 'web_fetch', { url: CORE_PAGE }));
+  });
+}
 
 async function main() {
   await requireRoom(1);
@@ -41,20 +52,7 @@ async function main() {
   const expected = expectedSearchProvider({ named, hasKey: braveKey });
   log(`built ${braveKey ? 'with' : 'without'} a Brave key${named ? `; its config names ${named}` : ''}: its search should be ${expected}'s`);
 
-  await scenario(`C1 its web search is answered by ${expected}`, async () => {
-    const out = await gatewayTool(agent, 'web_search', { query: 'weather forecast', count: 3 });
-    const j = judgeSearch(out, expected);
-    if (j.verdict === 'warn') log(`   ⚠ ${j.detail} (DuckDuckGo turns machines away at times; nothing of the agent's)`);
-    return [[`the running gateway's web_search is answered by ${expected}, with results`, j.verdict === 'pass', j.detail]];
-  });
-
-  await scenario('C2 it reads a public web page', async () => {
-    const out = await gatewayTool(agent, 'web_fetch', { url: PAGE });
-    return [
-      ['the running gateway ran web_fetch', out.ok === true && !out.isError, `HTTP ${out.status} ${out.error ?? out.text}`],
-      ['the page it read is that page', /Example Domain/i.test(`${out.text} ${JSON.stringify(out.data ?? '')}`), out.text.slice(0, 300)],
-    ];
-  });
+  await coreWebScenarios(agent, expected);
 
   await scenario('C3 its memory search tool finds a note by meaning', async () => {
     const fact = `The household tortoise is called Bartholomew-${nonce} and eats dandelions.`;
@@ -100,7 +98,7 @@ async function main() {
   });
 }
 
-main()
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
   .catch((err) => log(`✗ ${err.message || err}`))
   .finally(async () => {
     if (!keep) await cleanupAgents(PREFIX);

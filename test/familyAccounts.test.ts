@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,6 +26,7 @@ vi.mock('../src/ops/tailnet.js', async (orig) => {
 async function world(authMode: 'password' | 'accounts' = 'password') {
   const dir = mkdtempSync(join(tmpdir(), 'hb-fam-'));
   writeFileSync(join(dir, '.env'), 'HATCHABOT_SECRET_KEY=x\nHATCHABOT_PASSWORD=shared\nPORT=8080\n', { mode: 0o600 });
+  vi.stubEnv('HATCHABOT_ENV_FILE', join(dir, '.env'));
   const cwd = process.cwd();
   process.chdir(dir);
   const { store, f, register } = testWorld({ secrets: { put: async () => {}, get: async () => 'x', delete: async () => {} } });
@@ -41,13 +42,16 @@ async function world(authMode: 'password' | 'accounts' = 'password') {
   });
   envWrites.store = store; envWrites.accountsSeen = [];
   const post = (body: object) => f.inject({ method: 'POST', url: '/v1/auth/family-accounts', headers: { 'x-hatchabot-owner': 'dev-owner' }, payload: body as never });
-  return { store, post, env: () => readFileSync(join(dir, '.env'), 'utf8'), restore: () => process.chdir(cwd) };
+  return { store, f, post, env: () => readFileSync(join(dir, '.env'), 'utf8'), restore: () => process.chdir(cwd) };
 }
+
+afterEach(() => vi.unstubAllEnvs());
 
 describe('turning on family accounts', () => {
   it('makes account #1 the host owner, gives it everything, and writes the mode', async () => {
     const w = await world();
     try {
+      expect(process.env.HATCHABOT_ENV_FILE).toBe(join(process.cwd(), '.env'));
       const r = await w.post({ username: 'casey', password: 'a-long-password' });
       expect(r.statusCode).toBe(200);
       expect(r.json()).toMatchObject({ ok: true, username: 'casey' });

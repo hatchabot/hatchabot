@@ -541,9 +541,16 @@ restore_deps() {
     echo "Another install of the dependencies in $DIR has held $DEPS_LOCK for half an hour, so ${CUR:-the previous release}'s were left in node_modules.prev, not put back. If no npm is running there, remove it: rm -r \"$DEPS_LOCK\""
     return 1
   fi
-  if [ -d node_modules.prev ]; then rm -rf node_modules; mv node_modules.prev node_modules
-  elif [ "$ASIDE" = 1 ]; then rm -rf node_modules; fi
+  local failed=""
+  if [ -d node_modules.prev ] || [ "$ASIDE" = 1 ]; then
+    if ! rm -rf node_modules; then failed="remove node_modules"
+    elif [ -d node_modules.prev ] && ! mv node_modules.prev node_modules; then failed="move node_modules.prev to node_modules"; fi
+  fi
   deps_unlock
+  if [ -n "$failed" ]; then
+    echo "Could not $failed in $DIR. Kept the repair record at $FROM_FILE."
+    return 1
+  fi
   return 0
 }
 

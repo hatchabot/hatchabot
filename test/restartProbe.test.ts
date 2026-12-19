@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import childProcess, { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
 
 // scripts/restart.sh's health probe asks the listener as the service is
@@ -30,27 +30,39 @@ function restart(env: string, serving: string, os = 'Linux', hangs = false, extr
   if (data) mkdirSync(join(repo, 'data'));
   if (folder) mkdirSync(join(repo, folder));
   setup?.(repo, home);
-  const bin = join(root, 'bin'); mkdirSync(bin);
+  const bin = fixtureBin(root, dirs);
   const asked = join(root, 'curl.log');
-  for (const tool of ['systemctl', 'launchctl', 'sleep', 'journalctl']) writeFileSync(join(bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  for (const tool of ['systemctl', 'launchctl', 'sleep', 'journalctl', 'npm']) writeFileSync(join(bin, tool), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
   if (node) symlinkSync(process.execPath, join(bin, 'node')); // .env read as the service reads it (env_named)
-  // With none: no node anywhere on the PATH, and an npm there, so restart.sh adds no folder that may hold one.
-  else writeFileSync(join(bin, 'npm'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
-  const system = node ? '/usr/bin:/bin' : systemPathWithout(join(root, 'system'), ['node', 'nodejs']);
+  const path = fixtureToolPath(bin, ['bash', 'cat', 'cksum', 'cut', 'date', 'dirname', 'env', 'git', 'grep', 'mkdir',
+    'mv', 'ps', 'python3', 'rm', 'sed', 'tail', 'tr']);
   writeFileSync(join(bin, 'uname'), `#!/usr/bin/env bash\necho ${os}\n`, { mode: 0o755 });
   // The last argument is the URL; only the listener's real address answers.
-  const page = join(root, 'page');
-  writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash\nurl="\${@: -1}"\necho "$* " >> ${shellWord(asked)}\n${hangs ? HANGS : ''}[ "$url" = ${shellWord(serving)} ] || [ "$url" = "\${FAKE_ALSO_SERVING:-}" ] || exit 1\n[ ! -f ${shellWord(page)} ] || cat ${shellWord(page)}\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'curl'), `#!/usr/bin/env bash
+url="\${@: -1}"
+echo "$* " >> ${shellWord(asked)}
+${hangs ? HANGS : ''}[ "$url" = ${shellWord(serving)} ] || [ "$url" = "\${FAKE_ALSO_SERVING:-}" ] || exit 1
+case "$url" in */healthz) exit 0 ;; esac  # restart discards the health body with -o /dev/null
+[ ! -f ../page ] || cat ../page
+exit "\${FAKE_PAGE_RC:-0}"
+`, { mode: 0o755 });
   // Each of its probes' waits (`sleep 1`) moves the script's own clock (SECONDS) on by the whole minute it waits
   // for an answer: one that does not answer is given up on at its second probe, as it would be a minute on, not
   // after sixty probes run back to back, several process starts each: 17 s at load 330 on CI,
   // against the 15 s this run is given (HB-1631).
   const minuteOn = { 'BASH_FUNC_sleep%%': '() { SECONDS=$((SECONDS + 60)); }' };
-  const r = spawnSync('bash', [join(repo, 'scripts', 'restart.sh')], { encoding: 'utf8', env: { ...scriptEnv(home, `${bin}:${system}`), ...minuteOn, ...extra }, timeout: 15_000 });
+  const r = spawnSync('bash', [join(repo, 'scripts', 'restart.sh')], { encoding: 'utf8', env: { ...scriptEnv(home, path, { TMPDIR: home }), ...minuteOn, ...extra }, timeout: 15_000 });
   let calls: string[] = [];
   try { calls = readFileSync(asked, 'utf8').trim().split('\n'); } catch { /* never called */ }
   return { status: r.status, out: r.stdout + r.stderr, calls, repo };
 }
+
+/** The release in the tree is 1.0.0; its listener's page is `page` (none: nothing written). */
+const serves = (page: string | null, pkg = true) => (repo: string) => {
+  if (pkg) writeFileSync(join(repo, 'package.json'), '{"name":"x","version":"1.0.0"}\n');
+  if (page !== null) writeFileSync(join(dirname(repo), 'page'), page);
+};
+const PAGE = (v: string) => `<!doctype html><meta name="hatchabot-version" content="${v}"><!-- HATCHABOT_VERSION="${v}" -->\n`;
 
 describe('scripts/restart.sh health probe (#225)', () => {
   it('asks a native-TLS listener over https', () => {
@@ -140,13 +152,6 @@ describe('scripts/restart.sh health probe (#225)', () => {
 });
 
 describe('scripts/restart.sh asked only whether it serves (HATCHABOT_RESTART_PROBE, review of HB-1456)', () => {
-  /** The release in the tree is 1.0.0; its listener's page is `page` (none: nothing written). */
-  const serves = (page: string | null, pkg = true) => (repo: string) => {
-    if (pkg) writeFileSync(join(repo, 'package.json'), '{"name":"x","version":"1.0.0"}\n');
-    if (page !== null) writeFileSync(join(dirname(repo), 'page'), page);
-  };
-  const PAGE = (v: string) => `<!doctype html><meta name="hatchabot-version" content="${v}"><!-- HATCHABOT_VERSION="${v}" -->\n`;
-
   it('restarts nothing, writes nothing in a record, and asks once: 0 serving, 1 not', () => {
     const d = readerHome('hb-record-'); dirs.push(d);
     const rec = join(d, 'upgrade.from'), kept = 'from v1.0.0\nto v1.1.0\nsays-started\nrestarted\nback\ntries 1\n';
@@ -161,6 +166,12 @@ describe('scripts/restart.sh asked only whether it serves (HATCHABOT_RESTART_PRO
     expect(down.status, down.out).toBe(1);
     expect(down.calls).toHaveLength(1);
     expect(readFileSync(rec, 'utf8')).toBe(kept);
+  });
+
+  it('HB-1889 probe-only cannot confirm a matching page without a readable package version', () => {
+    const r = restart('PORT=9090\n', 'http://localhost:9090/', 'Linux', false,
+      { HATCHABOT_RESTART_PROBE: '1' }, false, 1, '', serves(PAGE('1.0.0')), false);
+    expect(r.status, r.out).toBe(1);
   });
 
   it('serving is serving the release in the tree: another version answering, a listener with no version (a file server holding a healthz), or a package.json it cannot read is not (review of HB-1456)', () => {
@@ -215,10 +226,46 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
   const record = () => { const d = readerHome('hb-record-'); dirs.push(d); const f = join(d, 'upgrade.from'); writeFileSync(f, 'from v1.0.0\nto v1.1.0\nsays-started\nrestarted\n'); return f; };
   const tail = (f: string) => readFileSync(f, 'utf8').split('\n').filter(Boolean).slice(3);
 
+  it.each([false, true])('HB-1889 waits for the serving version on a recorded restart (changes during restart: %s)', (changes) => {
+    const url = 'https://localhost:9137/';
+    const setup = (repo: string) => {
+      writeFileSync(join(repo, 'package.json'), JSON.stringify({ config: { version: '0.9.0' }, version: '1.0.0' }, null, 2));
+      writeFileSync(join(dirname(repo), 'page'), PAGE('0.9.0'));
+      if (changes) writeFileSync(join(dirname(repo), 'next-page'), PAGE('1.0.0'));
+    };
+    const r = restart('PORT=9137\nHATCHABOT_TLS_CERT=/made-up/cert.pem\n', url + 'healthz', 'Linux', false,
+      { HATCHABOT_RESTART_RECORD: record(), HATCHABOT_RESTART_BACK: changes ? '' : '1', FAKE_ALSO_SERVING: url,
+        'BASH_FUNC_sleep%%': '() { waited=$((${waited:-0} + 10)); SECONDS=$((SECONDS + 10)); if [ "$waited" = 50 ] && [ -f ../next-page ]; then mv ../next-page ../page; fi; }' },
+      false, 0, '', setup, false);
+    expect(r.status, r.out).toBe(changes ? 0 : 1);
+    const urls = r.calls.map(call => call.trim().split(' ').at(-1));
+    expect(urls.slice(-2)).toEqual([url + 'healthz', url]);
+    expect(readFileSync(join(dirname(r.repo), 'page'), 'utf8')).toBe(PAGE(changes ? '1.0.0' : '0.9.0'));
+  });
+
+  it('HB-1889 rejects a matching version marker when curl reports a partial page transfer', () => {
+    const url = 'http://localhost:8080/';
+    const r = restart('', url + 'healthz', 'Linux', false,
+      { HATCHABOT_RESTART_RECORD: record(), FAKE_ALSO_SERVING: url, FAKE_PAGE_RC: '18' },
+      false, 0, '', serves(PAGE('1.0.0')));
+    expect(r.status, r.out).toBe(1);
+    expect(r.out).toContain('did not confirm version 1.0.0');
+  });
+
+  it('HB-1889 a recorded restart that cannot read its own version goes by /healthz alone, as before, and says so', () => {
+    const url = 'http://localhost:8080/';
+    // No package.json to read: neither node nor python3 can name the release, so a healthy listener is not rolled back.
+    const r = restart('', url + 'healthz', 'Linux', false,
+      { HATCHABOT_RESTART_RECORD: record(), FAKE_ALSO_SERVING: url }, false, 0, '', serves(PAGE('0.9.0'), false));
+    expect(r.status, r.out).toBe(0);
+    expect(r.out).toContain('only /healthz is checked');
+    expect(r.calls.map(call => call.trim().split(' ').at(-1))).not.toContain(url);
+  });
+
   it('onto the new release: `started` in the record once the service manager restarted it, and no note of its own, answering or not', () => {
     for (const serving of ['http://localhost:8080/healthz', 'nothing answers']) {
       const rec = record();
-      const r = restart('PORT=8080\n', serving, 'Linux', false, { ...UNDER_UPGRADE, HATCHABOT_RESTART_RECORD: rec }, true);
+      const r = restart('PORT=8080\n', serving, 'Linux', false, { ...UNDER_UPGRADE, HATCHABOT_RESTART_RECORD: rec, FAKE_ALSO_SERVING: 'http://localhost:8080/' }, true, 0, '', serves(PAGE('1.0.0')));
       expect(r.status, r.out).toBe(serving === 'nothing answers' ? 1 : 0);
       expect(tail(rec)).toEqual(['restarted', 'started']);
       expect(existsSync(markIn(r.repo))).toBe(false);
@@ -338,7 +385,7 @@ describe('scripts/restart.sh under an upgrade that rolls back (HB-0840)', () => 
   it('never makes a record that is not there', () => {
     const gone = join(readerHome('hb-record-'), 'upgrade.from');
     dirs.push(dirname(gone));
-    const r = restart('PORT=8080\n', 'http://localhost:8080/healthz', 'Linux', false, { ...UNDER_UPGRADE, HATCHABOT_RESTART_RECORD: gone }, true);
+    const r = restart('PORT=8080\n', 'http://localhost:8080/healthz', 'Linux', false, { ...UNDER_UPGRADE, HATCHABOT_RESTART_RECORD: gone, FAKE_ALSO_SERVING: 'http://localhost:8080/' }, true, 0, '', serves(PAGE('1.0.0')));
     expect(r.status, r.out).toBe(0);
     expect(existsSync(gone)).toBe(false);
   });

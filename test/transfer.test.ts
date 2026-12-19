@@ -17,7 +17,7 @@ import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
-import { resumeImport } from '../src/orchestrator/transfer/transfer.js';
+import { resumeImport, startCutOffDownloads } from '../src/orchestrator/transfer/transfer.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
 const channelStub = { kind: 'telegram' } as unknown as ChannelProvisioner;
@@ -835,16 +835,33 @@ describe('agent export/import', () => {
     expect(second.slug).toBe('kitchen');
   });
 
+  it('masks the cut-off download restart diagnostic before its 200-character cut', async () => {
+    const w = await installation();
+    await seedSourceAgent(w);
+    w.store.setAgentState('a1', 'STOPPED');
+    w.store.setAgentHold('a1', 'download-stop', 'interrupted');
+    const log = vi.fn();
+    const prefix = 'x'.repeat(180);
+    const identity = ['owner-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    await startCutOffDownloads({ store: w.store, logFor: () => log,
+      startStopped: async () => ({ ok: false, error: prefix + identity }) });
+    expect(log).toHaveBeenCalledWith('export.cut_off', { started: false, error: prefix + '<redacted>' });
+  });
+
   it('rolls back a failed import completely, and a re-import succeeds', async () => {
     const src = await installation();
     await seedSourceAgent(src);
     const { data } = await exportAgent(src.deps, 'a1');
 
     const dst = await installation();
-    const broken = new MockProvider({ failOn: 'start' });
-    await expect(
-      importAgent({ ...dst.deps, provider: broken }, data, { afterStart: () => {}, ownerId: 'o' }),
-    ).rejects.toBeInstanceOf(TransferError);
+    const broken = new MockProvider();
+    const prefix = 'x'.repeat(480);
+    const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+    vi.spyOn(broken, 'start').mockRejectedValue(new Error(prefix + identity));
+    const log = vi.fn();
+    await expect(importAgent({ ...dst.deps, provider: broken, log }, data, { afterStart: () => {}, ownerId: 'o' }))
+      .rejects.toMatchObject({ userMessage: expect.stringContaining(prefix + '<redacted>') });
+    expect(log).toHaveBeenCalledWith('import.rolled_back', expect.objectContaining({ error: 'Error: ' + prefix + '<redacted>' }));
     // nothing half-imported left behind
     expect(dst.store.listAllActiveAgents()).toHaveLength(0);
     expect(dst.store.findAgentUsingAccount('kitchenbot')).toBeUndefined();

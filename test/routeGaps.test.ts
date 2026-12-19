@@ -1,5 +1,8 @@
+import { beginOperation } from '../src/orchestrator/coordination/operations.js';
+import { quietOperations } from './helpers/quietOperations.js';
+import type { MockProvider } from '../src/providers/mockProvider.js';
 import { provisionRunning } from './helpers/provisionRunning.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SecretNotFoundError } from '../src/secrets/secretStore.js';
 import { testWorld } from './helpers/testWorld.js';
 
@@ -35,6 +38,10 @@ async function liveWorld() {
 
   await register();
   return { store, f, provider, secrets };
+}
+
+function answerSnapshotRead(provider: MockProvider) {
+  provider.shellAnswers.set('readSnapshot', { code: 0, stdout: 'soul text', stderr: '' });
 }
 
 const PAIRING_FILE = JSON.stringify([
@@ -136,7 +143,7 @@ describe('GET/PUT /v1/agents/:id/files/:name', () => {
 describe('snapshots over HTTP: create, restore, delete', () => {
   it('full lifecycle against the real routes', async () => {
     const { store, f, provider } = await liveWorld();
-    provider.execResponses.set('sh', { code: 0, stdout: 'soul text', stderr: '' });
+    answerSnapshotRead(provider);
     const created = await f.inject({ method: 'POST', url: '/v1/agents/a1/snapshots', headers: H, payload: { label: 'before-surgery' } });
     expect(created.statusCode).toBe(201);
     const snapId = created.json().id as string;
@@ -154,10 +161,109 @@ describe('snapshots over HTTP: create, restore, delete', () => {
   });
 });
 
+function rejectSnapshotChange(provider: MockProvider, operation: 'writeSnapshot' | 'removeWorkspaceFile') {
+  const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+  provider.shellAnswers.set(operation, new Error(identity + ' volume offline'));
+  return identity;
+}
+
+it('keeps the reason and recovery copy when a snapshot write rejects', async () => {
+  const { store, f, provider } = await liveWorld();
+  answerSnapshotRead(provider);
+  store.insertSnapshot({ id: 'good', agentId: 'a1', label: 'good copy', reason: 'manual', files: { 'MEMORY.md': 'old notes' }, createdAt: 'now' });
+  store.insertSnapshot({ id: 'reuse', agentId: 'a1', label: 'known good', reason: 'manual', params: null,
+    files: { 'SOUL.md': 'soul text', 'AGENTS.md': 'soul text', 'MEMORY.md': 'soul text' }, createdAt: 'then' });
+  const identity = rejectSnapshotChange(provider, 'writeSnapshot');
+  const journal = vi.spyOn(f.log, 'info');
+  const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/snapshots/good/restore?wait=1', headers: H, payload: {} });
+  expect(res.statusCode).toBe(409);
+  expect(res.json().error).toMatch(/<redacted> volume offline.*Nothing was changed.*known good/);
+  expect(res.json().error).toContain('reuse');
+  expect(res.body).not.toContain(identity);
+  expect(journal).toHaveBeenCalledWith(expect.objectContaining({ error: expect.stringContaining('<redacted> volume offline'),
+    failed: 'MEMORY.md', safetySnapshotId: 'reuse' }), 'snapshot.restore_partial');
+});
+
+it.each([['finish', 'writeSnapshot'], ['revert', 'removeWorkspaceFile']] as const)(
+  'explains a rejected file operation during a held snapshot %s', async (action, operation) => {
+    const { store, f, provider } = await liveWorld();
+    store.insertSnapshot({ id: 'target', agentId: 'a1', label: 'target', reason: 'manual', files: { 'MEMORY.md': 'notes' }, createdAt: 'now' });
+    store.insertSnapshot({ id: 'safety', agentId: 'a1', label: 'safety', reason: 'manual', files: {}, createdAt: 'now' });
+    const op = beginOperation(quietOperations(store), 'restore-snapshot', 'a1', { snapshotId: 'target', safetySnapshotId: 'safety' });
+    op.hold('restore interrupted', { actions: [{ action, label: action }], recommended: action });
+    const identity = rejectSnapshotChange(provider, operation);
+    const log = vi.spyOn(f.log, 'error');
+    const reply = await f.inject({ method: 'POST', url: '/v1/operations/' + op.id + '/recover', headers: H, payload: { action } });
+    expect(reply.statusCode, reply.body).toBe(409);
+    expect(reply.json().error).toContain('<redacted> volume offline');
+    expect(reply.body).not.toContain(identity);
+    expect(log).not.toHaveBeenCalled();
+    expect(op.get().status).toBe('held');
+  });
+
+it('preserves a new 64-character snapshot label through list, detail and restore', async () => {
+  const { provider, f } = await liveWorld();
+  answerSnapshotRead(provider);
+  const label = 'Garden '.padEnd(54, '.') + 'guest-cafe';
+  const url = '/v1/agents/a1/snapshots';
+  const created = await f.inject({ method: 'POST', url, headers: H, payload: { label } });
+  expect(created.json().label).toBe(label);
+  const detail = url + '/' + created.json().id;
+  expect((await f.inject({ url, headers: H })).json()[0].label).toBe(label);
+  expect((await f.inject({ url: detail, headers: H })).json().label).toBe(label);
+  const restored = await f.inject({ method: 'POST', url: detail + '/restore?wait=1', headers: H, payload: {} });
+  expect(restored.statusCode, restored.body).toBe(200);
+  const feed = (await f.inject({ url: '/v1/events', headers: H })).json();
+  const row = feed.find((e: {op?: {kind: string}}) => e.op?.kind === 'restore-snapshot');
+  expect(row.op.summary).toContain(label);
+  expect(row.op.outcome).toContain(label);
+  expect(row.op.steps.at(-1).label).toContain(label);
+});
+
+it('masks a completed pre-upgrade snapshot restore in its operation and Activity copies', async () => {
+  const { store, f } = await liveWorld();
+  const prefix = 'Garden '.padEnd(34, '.');
+  const digits = 'd'.repeat(24);
+  const label = prefix + 'guest-' + digits;
+  const op = beginOperation(quietOperations(store), 'restore-snapshot', 'a1', { label, snapshotId: 'older' });
+  const outcome = `Restored its files from "${label}".`;
+  const at = new Date().toISOString();
+  store.rawDb().prepare("UPDATE operations SET status = 'succeeded', finished_at = ?, outcome = ?, outcome_masked = 1 WHERE id = ?")
+    .run(at, outcome, op.id);
+  store.rawDb().prepare('INSERT INTO agent_events (agent_id, at, event, detail) VALUES (?, ?, ?, ?)')
+    .run('a1', at, 'op.done', JSON.stringify({ kind: 'restore-snapshot', op: op.id, outcome }));
+  const detail = (await f.inject({ url: '/v1/operations/' + op.id, headers: H })).json();
+  const safe = prefix + '<redacted>';
+  for (const field of ['title', 'summary', 'outcome']) expect(detail[field]).toContain(safe);
+  const feed = await f.inject({ url: '/v1/events', headers: H });
+  const row = feed.json().find((e: {op?: {id: string}}) => e.op?.id === op.id);
+  for (const value of [row.label, row.detail.outcome, row.op.outcome, row.op.steps.at(-1).label]) expect(value).toContain(safe);
+  expect(feed.body).not.toContain(digits);
+  const timeline = await f.inject({ url: '/v1/agents/a1/events', headers: H });
+  expect(timeline.body).toContain(safe);
+  expect(timeline.body).not.toContain(digits);
+});
+
+it.each([true, false])('masks a historical snapshot label in list, detail and restore Activity (clipped = %s)', async clipped => {
+  const { store, f, provider } = await liveWorld();
+  answerSnapshotRead(provider);
+  const prefix = clipped ? 'garden '.padEnd(45, '.') : 'garden ';
+  const identity = ['guest-' + 'd'.repeat(24), 'hatchabot.invalid'].join('@');
+  const label = (prefix + identity).slice(0, 64);
+  store.insertSnapshot({ id: 'old-label', agentId: 'a1', label, reason: 'manual', files: { 'SOUL.md': 'snapshot text' }, createdAt: 'now' });
+  const url = '/v1/agents/a1/snapshots';
+  const safe = prefix + '<redacted>';
+  expect((await f.inject({ url, headers: H })).json()[0].label).toBe(safe);
+  expect((await f.inject({ url: url + '/old-label', headers: H })).json().label).toBe(safe);
+  const res = await f.inject({ method: 'POST', url: url + '/old-label/restore?wait=1', headers: H, payload: {} });
+  expect(res.statusCode, res.body).toBe(200);
+  expect(store.listOperations(['a1'])[0]).toMatchObject({ params: { label: safe }, outcome: `Restored its files from "${safe}".` });
+});
+
 describe('a snapshot taken before a change of setup values, from before 2.192.0 (HB-1467)', () => {
   it('is listed, read and restored under its reason, not as a manual one; one named by hand keeps its name', async () => {
     const { store, f, provider } = await liveWorld();
-    provider.execResponses.set('sh', { code: 0, stdout: 'soul text', stderr: '' });
+    answerSnapshotRead(provider);
     // As an older release stored it: no words for its reason then.
     store.insertSnapshot({ id: 'snap-old', agentId: 'a1', label: 'manual snapshot', reason: 'pre-params', files: { 'SOUL.md': 'soul text' }, createdAt: '2026-11-01T10:00:00.000Z' });
     store.insertSnapshot({ id: 'snap-hand', agentId: 'a1', label: 'manual snapshot', reason: 'manual', files: { 'SOUL.md': 'soul text' }, createdAt: '2026-11-02T10:00:00.000Z' });
@@ -183,7 +289,7 @@ describe('a snapshot taken before a change of setup values, from before 2.192.0 
 describe('a snapshot by hand: its label (HB-0814)', () => {
   it('a label that is not text, or a body that is not an object, is a 400 and takes none', async () => {
     const { store, f, provider } = await liveWorld();
-    provider.execResponses.set('sh', { code: 0, stdout: 'soul text', stderr: '' });
+    answerSnapshotRead(provider);
     for (const payload of [{ label: 7 }, '"before"']) {
       const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/snapshots', headers: { ...H, 'content-type': 'application/json' }, payload: typeof payload === 'string' ? payload : JSON.stringify(payload) });
       expect(res.statusCode, JSON.stringify(payload)).toBe(400);

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { consoleAssetRepresentation } from '../src/api/console/controlUiAsset.js';
 import { buildConsoleDocument, consoleImageFile, imageAssetFile } from '../src/api/console/controlUiDocument.js';
+import { cpuMs } from './helpers/cpuTime.js';
 
 const id = 'sha256:' + 'a'.repeat(64);
 const assets = 'assets/__hatchabot_image__/' + id.slice(7);
@@ -78,7 +79,24 @@ it('negotiates only available verified representations and respects exclusions',
   expect(select('br;q=0, *')?.encoding).toBe('gzip');
   expect(select('br;q=0.3, identity;q=1')?.encoding).toBe('identity');
   expect(select('br;q=0.4')?.encoding).toBe('br');
+  expect(select(', ,\t,')?.encoding).toBe('identity');
+  expect(select(' , BR \t;\t Q=0.800 , gzip;q=0.8, ')?.encoding).toBe('br');
+  expect(select('br ; q=, gzip; q=0.1')?.encoding).toBe('gzip');
+  expect(select('br;q=1; , gzip; ;q=1')?.encoding).toBe('identity');
+  expect(select('gzip;q=1, GZIP ; q=0')?.encoding).toBe('identity');
   delete digests['app.js.br'];
   expect(select('br')?.encoding).toBe('identity');
   expect(select('br, identity;q=0')).toBeUndefined();
 });
+
+it('negotiates a 16 KiB list of encodings in under 50 ms of CPU time', () => {
+  const field = 'gzip;q=0.5,';
+  const header = field.repeat(Math.floor((16 * 1024 - 2) / field.length)).padEnd(16 * 1024 - 2) + 'br';
+  const copy = { digest: (name: string) => name };
+  expect(consoleAssetRepresentation(copy, 'app.js', header)?.encoding).toBe('br');
+  expect(cpuMs(() => consoleAssetRepresentation(copy, 'app.js', header), 50)).toBeLessThan(50);
+  // One field with a run of inner spaces and no ';': quadratic for split(/\s*;\s*/) (about 280 ms here).
+  const worst = 'a' + ' '.repeat(16 * 1024) + 'x';
+  expect(cpuMs(() => consoleAssetRepresentation(copy, 'app.js', worst), 50)).toBeLessThan(50);
+});
+

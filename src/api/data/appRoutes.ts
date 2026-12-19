@@ -1,3 +1,4 @@
+import { redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -67,15 +68,16 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
   // only the machine's owner may install or update (host paths, host git login).
   /** `did`: what was pressed, as a failure that is not one of the App rules says it: an Update's or a roll back's said "The install did not finish". */
   const appFail = (reply: FastifyReply, e: unknown, did: string) => {
+    const error = redactConsoleIdentities(String((e as Error)?.message ?? e));
     const conflict = (e as { conflict?: string[] })?.conflict;
     // How it left the agent (apps.ts, outcome): the page says "unchanged" only when this does.
     const o = (e ?? {}) as { unchanged?: boolean; held?: boolean };
     const state = { unchanged: o.unchanged === true, ...(o.held ? { held: true } : {}) };
-    if (e instanceof AppError && conflict) return reply.code(409).send({ error: e.message, conflict, unchanged: o.unchanged !== false });
-    if (e instanceof AppError && (e as { stale?: boolean }).stale) return reply.code(409).send({ error: e.message, unchanged: true });
+    if (e instanceof AppError && conflict) return reply.code(409).send({ error, conflict, unchanged: o.unchanged !== false });
+    if (e instanceof AppError && (e as { stale?: boolean }).stale) return reply.code(409).send({ error, unchanged: true });
     const needs = (e as { needs?: unknown })?.needs;
-    if (e instanceof AppError) return reply.code(400).send({ error: e.message, test: (e as AppError & { test?: unknown }).test, ...(needs ? { needs } : {}), ...state });
-    return reply.code(502).send({ error: `${did} did not finish: ${(e as Error)?.message ?? e}`, ...state });
+    if (e instanceof AppError) return reply.code(400).send({ error, test: (e as AppError & { test?: unknown }).test, ...(needs ? { needs } : {}), ...state });
+    return reply.code(502).send({ error: `${did} did not finish: ${error}`, ...state });
   };
   const appTarget = (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     if (!ownsLocalHost(req)) { reply.code(403).send({ error: "Only this machine's owner can install or change an app (it reads this machine's folders and git login)." }); return undefined; }

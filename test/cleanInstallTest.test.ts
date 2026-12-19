@@ -296,7 +296,8 @@ describe('a VM that stops by itself (HB-0381)', () => {
 
   it('names no cause: the reason VMs stop is still not known', () => {
     const r = run({ stopAt: 'install' });
-    expect(r.out).not.toMatch(/out of memory|OOM|because of (the )?load|caused by/i);
+    // OOM as a word: the run's temp folder name is random letters, and once held "Oom" (HB-1866).
+    expect(r.out).not.toMatch(/out of memory|\bOOM\b|because of (the )?load|caused by/i);
   });
 
   it('a failed install on a running VM stays the install\'s failure', () => {

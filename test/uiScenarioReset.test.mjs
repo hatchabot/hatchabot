@@ -210,3 +210,114 @@ it('can still cancel the exposed reader between its last chunk and EOF', async (
   await expect(reader.read()).rejects.toMatchObject({ name: 'AbortError' });
   expect(page.__pendingReplies.size).toBe(0);
 });
+
+function heldRequestPage() {
+  const document = new EventTarget();
+  class MutationObserver {
+    constructor(notify) { this.listener = event => notify([{ target: event.dialog }]); }
+    observe(target) { target.addEventListener('open', this.listener); }
+    disconnect() { document.removeEventListener('open', this.listener); }
+  }
+  const page = createContext({ fetch, document, MutationObserver, T: {}, Response, File });
+  page.window = page;
+  installRecorder(page, [], checkReadShape);
+  page.hold = runInContext(readFileSync('scripts/ui/held-reads.js', 'utf8') + '\nheldReads', page);
+  return page;
+}
+
+it('waits for the action’s own request even after an earlier match, then answers a retry immediately', async () => {
+  const page = heldRequestPage();
+  const path = '/v1/agents/import', send = () => page.fetch(path, { method: 'POST' });
+  const earlier = page.hold(path, 'POST');
+  try {
+    const first = send();
+    earlier.waiting.shift().answer({}); await first;
+    await expect(earlier.startedDuring(async () => {})).rejects.toThrow('POST /v1/agents/import');
+  } finally { earlier.end(); }
+
+  const post = page.hold(path, 'POST', { firstOnly: true });
+  try {
+    const ready = Promise.withResolvers();
+    const started = post.startedDuring(() => ready.promise.then(send));
+    expect(post.waiting).toEqual([]);
+    ready.resolve();
+    const { work } = await started;
+    post.waiting.shift().answer({ received: true });
+    expect(await (await work).json()).toEqual({ received: true });
+    const retry = send();
+    expect(post.waiting).toEqual([]);
+    expect((await retry).status).toBe(503);
+  } finally { post.end(); }
+});
+
+it('dismisses a dialog blocking a pending action and reports the missing method and path', async () => {
+  const page = heldRequestPage(), post = page.hold('/v1/agents/import', 'POST');
+  const closed = Promise.withResolvers();
+  const dialog = { id: 'paramFormDlg', open: true, matches: selector => selector === 'dialog[open]', close() { this.open = false; closed.resolve(); } };
+  try {
+    const waiting = post.startedDuring(() => closed.promise);
+    page.document.dispatchEvent(Object.assign(new Event('open'), { dialog }));
+    await expect(waiting).rejects.toThrow(/paramFormDlg.*POST \/v1\/agents\/import/);
+    expect(dialog.open).toBe(false);
+  } finally { closed.resolve(); post.end(); }
+});
+
+it.each(['prefetch', 'blocked sign-in', 'early open', 'next frame'])('the bookmark scenario checks the fleet reply at the actual console opening (%s)', async mode => {
+  const page = heldRequestPage();
+  runInContext(readFileSync('scripts/ui/second-factor-and-import.js', 'utf8'), page);
+  const fleetReceived = Promise.withResolvers();
+  let frame;
+  Object.assign(page, {
+    location: { href: 'file:///fixture', hash: '' }, history: { replaceState(_state, _name, url) { page.location.hash = url; } },
+    $: () => ({ getAttribute: () => '/v1/agents/a1/console-ui/' }), loginDlg: { open: true }, consoleDlg: { open: false },
+    myAccount: {}, appConfig: {}, loginReply() {}, seenReply() {}, loginOpening: Promise.resolve(),
+    calls: (method, path) => page.__calls.filter(c => c.method === method && (typeof path === 'string' ? c.path === path : path.test(c.path))),
+    eq: (description, actual, expected) => expect(actual, description).toEqual(expected), ok: (description, actual) => expect(actual, description).toBeTruthy(),
+    startPageSession: async () => { if (mode === 'prefetch') await page.fetch('/v1/agents'); },
+    async acctSignIn() {
+      if (mode === 'blocked sign-in') {
+        const dialog = { id: 'sfDlg', matches: () => true };
+        page.document.dispatchEvent(Object.assign(new Event('open'), { dialog }));
+        return new Promise(() => {});
+      }
+      if (mode === 'early open') void page.openGateway();
+      await page.fetch('/v1/agents'); fleetReceived.resolve(); await page.fetch('/v1/hosts');
+      if (mode !== 'early open') frame = () => page.openGateway();
+    },
+    __frame() { if (frame) queueMicrotask(frame); },
+    async openGateway() {
+      // The dialog itself can appear later than the call that started it.
+      if (mode === 'early open') await fleetReceived.promise;
+      else await Promise.resolve();
+      page.consoleDlg.open = true; page.consoleAgentId = 'a1';
+    },
+    sfDrop() { page.factorDropped = true; },
+    closeConsole() { page.consoleDlg.open = false; },
+  });
+  page.__override['/v1/agents'] = []; page.__override['/v1/hosts'] = [];
+  const run = page.T.accountReplyConsoleBookmark();
+  if (mode === 'prefetch') await expect(run).rejects.toThrow('before private reads');
+  else if (mode === 'blocked sign-in') {
+    await expect(run).rejects.toThrow('sfDlg while waiting for GET /v1/agents');
+    expect(page.factorDropped).toBe(true);
+  } else if (mode === 'early open') await expect(run).rejects.toThrow('openGateway ran after the verified fleet reply');
+  else await run;
+});
+
+it('the account-switch import scenario reports a stale retry after its conflict', async () => {
+  const page = heldRequestPage();
+  runInContext(readFileSync('scripts/ui/second-factor-and-import.js', 'utf8'), page);
+  const path = '/v1/agents/import';
+  Object.assign(page, {
+    pageHold: fn => fn(), pagePerson: 'first-student', myAccount: {}, pagePersonIs() {}, sfDrop() {},
+    pageReloadTimer: 0, clearTimeout, calls: (method, route) => page.__calls.filter(c => c.method === method && c.path === route),
+    eq: (description, actual, expected) => expect(actual, description).toEqual(expected),
+    async importAgentFile() {
+      const post = () => page.fetch(path, { method: 'POST' });
+      expect((await post()).status).toBe(409);
+      await post();
+    },
+  });
+  await expect(page.T.accountReplyImport()).rejects.toThrow('no question or retry for the previous file');
+  expect(page.__pendingReplies.size).toBe(0);
+});

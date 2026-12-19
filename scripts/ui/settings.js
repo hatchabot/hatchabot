@@ -207,6 +207,69 @@
         await loadMyAccount(); myAccount = account; paintMachineOwnerOnly(); renderAiList();
       }
     },
+    operatorSavesKeepLatestBaseline: async () => {
+      const url = '/v1/operator-profile', held = heldReads(url, 'PUT');
+      const box = $('operatorText'), previous = box.value, saved = operatorSaved;
+      const edit = text => { box.value = text; box.dispatchEvent(new Event('input', { bubbles: true })); };
+      let stored = saved;
+      const commit = row => {
+        stored = JSON.parse(row.body).content;
+        return { content: stored, pushing: 0 };
+      };
+      try {
+        for (const refuseSecond of [false, true]) {
+          edit('First edit'); const first = saveOperator();
+          const a = await held.take(url);
+          edit('Second edit');
+          ok('editing is possible during the first write', !box.disabled && !$('operatorSaveBtn').disabled);
+          const second = saveOperator();
+          // The server can process B first if it was sent too soon. Decide whether
+          // to refuse B before acknowledging A. Keep commit and reply separate.
+          const decideB = row => {
+            eq('the queued write kept its own draft', JSON.parse(row.body).content, 'Second edit');
+            return refuseSecond ? { error: 'Second write refused' } : commit(row);
+          };
+          await sleep(0);
+          const earlyB = held.waiting.find(row => row.url === url);
+          const earlyResult = earlyB && decideB(earlyB);
+          if (earlyB && refuseSecond) earlyB.answer(earlyResult, 409);
+          const receipt = commit(a);
+          a.answer(receipt); await first;
+          const b = await held.take(url);
+          const result = earlyResult ?? decideB(b);
+          b.answer(result, refuseSecond ? 409 : 200);
+          await second;
+          eq('the final stored profile follows commit order', stored, refuseSecond ? 'First edit' : 'Second edit');
+          ok('B waited for A to settle before it reached the server', !earlyB);
+          eq('the edited draft stays visible', box.value, 'Second edit');
+          eq('Save for B follows its own outcome', $('operatorSaveBtn').disabled, !refuseSecond);
+          edit('First edit');
+          eq('A stays the baseline if B was refused', $('operatorSaveBtn').disabled, refuseSecond);
+        }
+      } finally {
+        held.end(); box.value = previous; operatorSaved = saved; $('operatorErr').textContent = ''; syncOperatorBtn();
+      }
+    },
+    operatorReadsKeepNewestBaseline: async () => {
+      const url = '/v1/operator-profile', held = heldReads(url);
+      const box = $('operatorText'), previous = box.value, saved = operatorSaved;
+      try {
+        for (const status of [200, 503]) {
+          const first = loadOperator(), older = await held.take(url);
+          const second = loadOperator(), newer = await held.take(url);
+          newer.answer({ content: 'Changed in another tab' }); await second;
+          older.answer(status === 200 ? { content: 'Old draft' } : { error: 'Old read failed' }, status);
+          await first;
+          eq('the newest successful read stays visible', [box.value, $('operatorErr').textContent],
+            ['Changed in another tab', '']);
+          ok('the newest value is already saved', $('operatorSaveBtn').disabled);
+          box.value = 'Old draft'; syncOperatorBtn();
+          ok('typing the older value is an unsaved edit', !$('operatorSaveBtn').disabled);
+        }
+      } finally {
+        held.end(); box.value = previous; operatorSaved = saved; syncOperatorBtn();
+      }
+    },
     operatorSaveKeepsNewerDraft: async () => {
       // HB-0898: text typed while the operator profile saves stays, an edit not saved yet; and while it is read.
       const h = auditHold(), box = $('operatorText'), was = box.value;

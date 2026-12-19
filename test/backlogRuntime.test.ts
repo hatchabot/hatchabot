@@ -127,7 +127,7 @@ describe('HB-0066: a copy of a volume leaves out what the agent rebuilds by itse
     const tarLine = readFileSync(log, 'utf8').split('\n').find((l) => l.includes(' tar cz '))!;
     expect(tarLine).toContain('tar cz --exclude=./.openclaw/cache/control-ui-assets --exclude=./.openclaw/tmp --exclude=./.npm --exclude=./.cache/pip -C /vol .');
     for (const measure of [true, false]) {
-      const args = portableArchiveArgs('/vol', { slug: 'kitchen', registrationOnly: false }, measure);
+      const args = portableArchiveArgs('/vol', { slug: 'kitchen', purpose: 'keep', registrationOnly: false }, measure);
       expect(args.slice(-STATE_CACHE_EXCLUDES.length)).toEqual(STATE_CACHE_EXCLUDES);
     }
   });

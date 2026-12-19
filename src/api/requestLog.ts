@@ -1,3 +1,4 @@
+import { identityInUrl } from '../domain/consoleIdentityShape.js';
 import { isPublic, publicClientAddress } from './trust.js';
 /**
  * What the per-request log may say about a URL. Fastify's default logged the
@@ -12,7 +13,12 @@ export function redactUrlForLog(url: string | undefined): string {
   if (!url) return '';
   const q = url.indexOf('?');
   const path = q === -1 ? url : url.slice(0, q);
-  const masked = path.replace(/^\/join\/[^/]+/, '/join/…').replace(/\/invites\/[^/]+/g, '/invites/…');
+  let safePath = path;
+  if (identityInUrl(path)) {
+    const root = /^\/v1\/agents\/[^/]+\/(?:ui|console-ui)\//.exec(path)?.[0];
+    safePath = root && !identityInUrl(root) ? root + '…' : '…';
+  }
+  const masked = safePath.replace(/^\/join\/[^/]+/, '/join/…').replace(/\/invites\/[^/]+/g, '/invites/…');
   return q === -1 ? masked : `${masked}?…`;
 }
 

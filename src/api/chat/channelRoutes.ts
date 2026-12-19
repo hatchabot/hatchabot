@@ -7,7 +7,7 @@ import { mayNameWearer, wearerViewer } from '../../domain/botWearer.js';
 import { setTelegramDisplayName } from '../../channels/telegramName.js';
 import { auditBots, type HostBots } from '../../orchestrator/channels/bots.js';
 import { telegramRefusedToken, type ChangeCaller } from '../../orchestrator/channels/botChanges.js';
-import { pairingKind } from '../../orchestrator/channels/knocks.js';
+import { pairingKind, type Knock } from '../../orchestrator/channels/knocks.js';
 import type { SpareKind } from '../../orchestrator/channels/spareBots.js';
 import { AdmitError, announceToMembers, denyPairing, waitingInvitee } from '../../orchestrator/members/members.js';
 import { SecretNotFoundError } from '../../secrets/secretStore.js';
@@ -580,18 +580,19 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, g
     return reply.type('image/svg+xml').send(svg);
   });
 
+  // Both lists offer the same existing seat when a named Telegram invite is waiting.
+  function knockInvitee(agentId: string, knock: Knock) {
+    const member = knock.kind === 'telegram' ? waitingInvitee(store, agentId, 'telegram', knock.id) : undefined;
+    return member && { userId: member.userId, name: member.displayName };
+  }
+
   // Pending pairing requests on a live agent — the app renders these as
   // "someone wants to talk to <agent>" cards for the owner to approve.
   app.get<{ Params: { id: string } }>('/v1/agents/:id/pairing', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef || !store.listChannelsForAgent(agent.id).length) return reply.code(404).send({ error: 'Not found' });
     if (agent.state !== 'RUNNING') return [];
-    // A knock that may be the person a named invite still waits for, writing
-    // from another account: the card asks, and Yes links them to that seat (HB-1519).
-    return (await cachedKnocks(agent)).map((k) => {
-      const invitee = k.kind === 'telegram' ? waitingInvitee(store, agent.id, 'telegram', k.id) : undefined;
-      return invitee ? { ...k, invitee: { userId: invitee.userId, name: invitee.displayName } } : k;
-    });
+    return (await cachedKnocks(agent)).map(k => ({ ...k, invitee: knockInvitee(agent.id, k) }));
   });
 
   // Every pending "wants to join" request across the caller's RUNNING agents,
@@ -614,6 +615,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, g
             kind: r.kind,
             code: r.code,
             channelUserId: r.id,
+            invitee: knockInvitee(a.id, r),
             // Kept for the Telegram management bot, which reads this name.
             ...(r.kind === 'telegram' ? { telegramId: r.id } : {}),
             username: r.meta?.username,

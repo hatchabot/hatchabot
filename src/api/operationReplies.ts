@@ -1,3 +1,4 @@
+import { boundedOperationOutcome } from '../domain/consoleIdentityShape.js';
 import type { AgentView } from '../orchestrator/lifecycle/agentView.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { ownerIdOf } from './principal.js';
@@ -48,7 +49,7 @@ export function createOperationReplies(deps: OperationRepliesDeps): OperationRep
       });
     },
     backgroundError: (err, opId) => {
-      warn({ op: opId, err: String(err instanceof Error ? err.message : err).slice(0, 300) }, 'operation.background_ended');
+      warn({ op: opId, err: boundedOperationOutcome(String(err instanceof Error ? err.message : err), 300) }, 'operation.background_ended');
     },
   };
 }

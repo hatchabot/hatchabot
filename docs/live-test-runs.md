@@ -333,3 +333,24 @@ tests that run on their own.
 | 2026-12-07 | clean-install | pass | v2.203.0 | 8 |  |
 | 2026-12-07 | clean-install-ubuntu-2204 | pass | v2.203.0 | 8 |  |
 | 2026-12-07 | clean-install-debian-12 | pass | v2.203.0 | 8 |  |
+| 2026-12-17 | upgrade-check | pass | v2.206.0 | 1 |  |
+| 2026-12-17 | capabilities | pass | v2.206.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-17 | privacy | pass | v2.206.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-17 | runner-scenarios | pass | v2.206.0 | 11 | OpenClaw 2026.9.8 |
+| 2026-12-17 | transfer | pass | v2.206.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-17 | apps | pass | v2.206.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-17 | console | pass | v2.206.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-17 | browser | pass | v2.206.0 | 5 | OpenClaw 2026.9.8 |
+| 2026-12-17 | google-plain-request | pass | v2.206.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-17 | skills | pass | v2.206.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-17 | core-features | fail | v2.206.0 | 1 | OpenClaw 2026.9.8 |
+| 2026-12-17 | telegram | skip | v2.206.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-17 | candidate-gate | pass | v2.206.0 | 2 | OpenClaw 2026.9.8 |
+| 2026-12-17 | regress-autonomous | pass | v2.206.0 | 6 | OpenClaw 2026.9.8 |
+| 2026-12-17 | restore-drill | pass | v2.206.0 | 3 | OpenClaw 2026.9.8 |
+| 2026-12-17 | smoke-adopt | pass | v2.206.0 | 2 |  |
+| 2026-12-17 | clean-install | pass | v2.206.0 | 8 |  |
+| 2026-12-17 | clean-install-ubuntu-2204 | fail | v2.206.0 | 5 |  |
+| 2026-12-17 | clean-install-debian-12 | pass | v2.206.0 | 8 |  |
+| 2026-12-18 | clean-install-ubuntu-2204 | pass | v2.206.0 | 8 | rerun: the first run's VM stopped by itself at load 2 |
+| 2026-12-18 | core-features | fail | v2.206.0 | 1 | OpenClaw 2026.9.8; rerun: C1 DuckDuckGo turned the machine away again, C2 the home router's DNS answers NXDOMAIN for example.com (HB-1864); C3–C5 pass |

@@ -4,6 +4,7 @@ import { ENV_SETTINGS } from '../src/config/envCatalog.js';
 import { Store } from '../src/store/store.js';
 import { computePosture, diskWarnBytes, riskKeys, diffRisks, measureAgentDisks, runPostureSweep, DISK_MEASURE_SCRIPT, onlyVanished, RISK_KEYS_FORMAT } from '../src/orchestrator/health/posture.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
+import { fixtureBin, fixtureToolPath, scriptEnv } from './helpers/scriptEnv.js';
 
 const OWNER = 'user-a';
 
@@ -439,24 +440,28 @@ describe('agent storage warning', () => {
   });
 
   it('the measurement runs du in the C locale, so its words are the ones onlyVanished knows in any language (HB-0943)', async () => {
-    const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs');
+    const { mkdtempSync, writeFileSync, readFileSync, rmSync, unlinkSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
-    const { join } = await import('node:path');
+    const { join, resolve } = await import('node:path');
     const { spawnSync } = await import('node:child_process');
-    const german = { LANG: 'de_DE.UTF-8', LC_ALL: 'de_DE.UTF-8', LANGUAGE: 'de' };
-    const dir = mkdtempSync(join(tmpdir(), 'hb-du-'));
+    const dir = mkdtempSync(join(resolve(tmpdir()), 'hb-du:locale-'));
+    const cleanup = [dir];
     try {
+      const bin = fixtureBin(dir, cleanup);
+      // POSIX is always available and distinguishable from the literal C passed to du.
+      const env = scriptEnv(dir, fixtureToolPath(bin, ['bash', 'cut', 'du']), { LANG: 'POSIX', LC_ALL: 'POSIX' });
       // A du of its own on PATH that says which locale it was given.
-      writeFileSync(join(dir, 'du'), `#!/bin/sh\nprintf '%s' "$LC_ALL" > ${JSON.stringify(join(dir, 'seen'))}\necho '4096\t/home/node'\n`, { mode: 0o755 });
-      const run = spawnSync('bash', ['-c', DISK_MEASURE_SCRIPT], { encoding: 'utf8', env: { PATH: `${dir}:${process.env.PATH ?? '/usr/bin:/bin'}`, ...german } });
+      writeFileSync(join(bin, 'du'), `#!/bin/sh\nprintf '%s' "$LC_ALL" > seen\necho '4096\t/home/node'\n`, { mode: 0o755 });
+      const run = spawnSync('bash', ['-c', DISK_MEASURE_SCRIPT], { encoding: 'utf8', env, cwd: dir });
       expect(run.status).toBe(0);
       expect(run.stdout.trim()).toBe('4096');
       expect(readFileSync(join(dir, 'seen'), 'utf8')).toBe('C');
-      // And this machine's du, asked in German, for a folder that is not there.
-      const real = spawnSync('bash', ['-c', DISK_MEASURE_SCRIPT.replace('/home/node', join(dir, 'gone-41'))], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...german } });
+      // Let the real du answer for a folder that is not there.
+      unlinkSync(join(bin, 'du'));
+      const real = spawnSync('bash', ['-c', DISK_MEASURE_SCRIPT.replace('/home/node', 'gone-41')], { encoding: 'utf8', env, cwd: dir });
       expect(real.status).not.toBe(0);
       expect(onlyVanished(real.stderr)).toBe(true);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    } finally { for (const path of cleanup) rmSync(path, { recursive: true, force: true }); }
   });
 
   it.skipIf(process.getuid?.() === 0)('the measurement fails when du cannot read part of the volume, instead of printing a short total (HB-0943)', async () => {

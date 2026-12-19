@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import type { Duplex } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import { CONSOLE_SCOPES_HEADER, CONSOLE_USER_HEADER, GUEST_SCOPES } from '../../openclaw/consoleIdentity.js';
-import { redactConsoleJsonText } from '../../domain/consoleIdentityShape.js';
+import { redactConsoleMethod, redactConsoleJsonText } from '../../domain/consoleIdentityShape.js';
 import { withoutTrailingSlashes } from '../../domain/trailingSlashes.js';
 import { controlUiScriptInsertionPoint } from './controlUiHtml.js';
 import { underWay } from '../../util/queues.js';
@@ -792,14 +792,14 @@ const DEFLATE_TAIL = Buffer.from([0, 0, 255, 255]);
 const OWNER_MESSAGE_LIMIT = 100 * 1024 * 1024;
 
 /** The owner can write RPC results back verbatim (notably config.get → config.set).
- * Only hello snapshots and event notifications are display copies. */
+ * Hello snapshots, errors and event notifications are display copies. */
 function ownerDisplayMessage(data: Buffer): Buffer {
   const text = data.toString('utf8');
   const masked = redactConsoleJsonText(text);
   if (masked === text) return data;
   let message;
   try { message = JSON.parse(text); } catch { return data; }
-  if (message?.type === 'event' || (message?.type === 'res' && message.ok === true && message.payload?.type === 'hello-ok')) {
+  if (message?.type === 'event' || (message?.type === 'res' && (message.ok === false || (message.ok === true && message.payload?.type === 'hello-ok')))) {
     return Buffer.from(masked);
   }
   return data;
@@ -1635,9 +1635,10 @@ export function spliceGuest(client: Duplex, upstream: Duplex, opts: GuestSpliceO
         try { parsed = JSON.parse(msg.data.toString('utf8')); } catch { throw new Error('not JSON'); }
         const v = guestRequestVerdict(parsed);
         if (!v.allow) {
-          opts.onRefused?.(v.method);
+          const method = v.method && redactConsoleMethod(v.method);
+          opts.onRefused?.(method);
           if (counted) putBack();
-          toClient(guestRefusal(v.id, v.method), true);
+          toClient(guestRefusal(v.id, method), true);
           continue;
         }
         const method = v.method!;

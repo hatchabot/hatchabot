@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { hangingStep, scriptEnv } from './helpers/scriptEnv.js';
+import { hangingStep, scriptEnv, systemTool } from './helpers/scriptEnv.js';
 import { bounded } from './helpers/scriptRun.js';
 import { until } from './helpers/until.js';
 import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
@@ -59,6 +59,27 @@ describe('scripts/follow-channel.sh', () => {
     const key = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', app], { encoding: 'utf8' }).trim();
     return { root, home, run, follow, log, asked, state, tries: join(state, `follow-channel-tries-${key}`), failed: join(state, `follow-channel-failed-${key}`), channelFile: join(app, 'data', 'channel'), userChannelFile: join(home, '.config', 'hatchabot', 'channel') };
   }
+
+  it.each(['numbered', 'legacy'])('the documented %s recovery lets this checkout reach the release on the next timer decision (HB-1901)', kind => {
+    const w = world(), sibling = world(w, 'other');
+    mkdirSync(w.state, { recursive: true });
+    const app = join(w.root, 'app');
+    const marker = kind === 'legacy' ? join(w.state, 'follow-channel-failed') : w.failed;
+    writeFileSync(marker, 'v1.1.0\n');
+    writeFileSync(sibling.failed, 'v1.1.0\n');
+    writeFileSync(join(app, 'BUNDLE.json'), '{"tag":"v1.0.0"}');
+    const entry = readFileSync('docs/troubleshooting/install-and-upgrade-2.md', 'utf8').split('### One of two installs')[1]!.split('### ')[0]!;
+    const cmd = kind === 'legacy' ? entry.match(/run `([^`]+)` from this checkout/)![1]! : entry.match(/```sh\n([\s\S]*?)```/)![1]!;
+    const script = join(app, 'scripts/upgrade.sh');
+    writeFileSync(script, readFileSync(script, 'utf8').replace('exit "$(cat', `echo '{"tag":"v1.1.0"}' > BUNDLE.json\nexit "$(cat`));
+    writeFileSync(join(w.root, 'app-rc.txt'), '0');
+    const fixed = spawnSync('bash', ['-ec', cmd], { cwd: app, encoding: 'utf8', env: scriptEnv(w.home, join(w.root, 'bin') + ':/usr/bin:/bin') });
+    expect(fixed.status, fixed.stderr).toBe(0);
+    expect(w.run(0).status).toBe(0);
+    expect(lines(w.log)).toEqual([kind === 'legacy' ? 'upgrade stable timer= target=' : 'upgrade stable timer=1 target=v1.1.0']);
+    expect(readFileSync(sibling.failed, 'utf8')).toBe('v1.1.0\n');
+    expect(existsSync(marker)).toBe(kind === 'legacy');
+  });
 
   it('a bundle swap that was cut off with the new BUNDLE.json in is handed to upgrade.sh to repair, not taken as done (HB-0049)', () => {
     const w = world();
@@ -1530,7 +1551,9 @@ exec ${JSON.stringify(REAL_GIT)} "$@"
   });
 
   describe('cut off while it removes a node_modules.prev (HB-0266)', () => {
-    const REAL_RM = spawnSync('sh', ['-c', 'command -v rm'], { encoding: 'utf8' }).stdout.trim();
+    // The system's rm, never the first rm on the caller's PATH: a wrapper there that runs the next rm on PATH
+    // would run this stand-in again, and the two would call each other for ever (HB-1912).
+    const REAL_RM = systemTool('rm');
     /** An rm that, removing a node_modules.prev holding `file`, deletes that one file and signals the deploy. */
     const cutRm = (w: ReturnType<typeof prodWorld>, file: string, signal: string) => writeFileSync(join(w.bin, 'rm'), `#!/usr/bin/env bash
 if [ "$1 $2" = "-rf node_modules.prev" ] && [ -f node_modules.prev/${file} ]; then ${JSON.stringify(REAL_RM)} -f node_modules.prev/${file}; kill -${signal} "$PPID"; exit 1; fi

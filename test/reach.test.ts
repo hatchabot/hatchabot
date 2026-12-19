@@ -16,6 +16,8 @@ import { freePort, Jar, publicApp, type PublicApp } from './helpers/publicApp.js
 import { deferred } from './helpers/agentRoutesWorld.js';
 import { SHIM_DNS, tailscaleShim, type Shim } from './helpers/tailscaleShim.js';
 import { turnOn as switchOn } from './helpers/publicWorld.js';
+import * as proxyListener from '../src/api/proxyListener.js';
+import * as opsServer from '../src/ops/opsServer.js';
 import * as tailnet from '../src/ops/tailnet.js';
 import { publicIntentPath, readPublicIntent, writePublicIntent } from '../src/ops/publicIntent.js';
 import { autoUpgradeStatus } from '../src/ops/autoUpgrade.js';
@@ -49,6 +51,8 @@ vi.mock('node:fs', async original => {
 });
 
 beforeEach(() => {
+  // These injected routes have no running management server to assign an ephemeral port.
+  vi.stubEnv('HATCHABOT_OPS_PORT', '39011');
   shim = tailscaleShim();
   dir = mkdtempSync(join(tmpdir(), 'hb-reach-'));
   envFile = join(dir, '.env');
@@ -58,6 +62,7 @@ afterEach(async () => {
   markUnlink.check = undefined;
   vi.restoreAllMocks();
   await h?.close(); h = undefined;
+  vi.unstubAllEnvs();
   fixtureDb?.close(); fixtureDb = undefined;
   shim.cleanup();
   rmSync(dir, { recursive: true, force: true });
@@ -85,6 +90,424 @@ const turnOn = async (call: Awaited<ReturnType<typeof start>>['call']) => {
   return r;
 };
 const changing = () => shim.calls().filter((c) => c[0] === 'funnel' && c[1] !== 'status');
+
+describe('Off on a shared Funnel port (HB-1853)', () => {
+  beforeEach(() => { vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockResolvedValue(); });
+
+  it.each(['foreground', 'other DNS name'])('leaves mounts the node command cannot address (%s)', async kind => {
+    const { h, call } = await start({}, {}, 0);
+    const hp = SHIM_DNS + ':8443';
+    const foreign = kind === 'foreground' ? hp : 'old.example.com:8443';
+    // A sibling on the published name leaves its TCP listener in use if the root comes off.
+    const owned = { Handlers: {
+      '/': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.config().port },
+      '/other': { Text: 'fixture' },
+    } };
+    const privateWeb = { [hp]: { Handlers: { '/': { Text: 'private fixture' } } } };
+    const publicEntry = { AllowFunnel: { [foreign]: true }, Web: { [foreign]: owned } };
+    const config = kind === 'foreground' ? { Web: privateWeb, Foreground: { session: publicEntry } }
+      : { ...publicEntry, Web: { ...privateWeb, ...publicEntry.Web } };
+    shim.setConfig(config);
+    const off = await call('POST', '/v1/public-access/off');
+    expect(off.statusCode).toBe(409);
+    expect(changing()).toEqual([]);
+    expect(shim.config()).toEqual(config);
+  });
+
+  it('leaves even the configured port alone if its listing cannot be read', async () => {
+    const { call } = await start({}, {}, 0);
+    writeFileSync(join(shim.dir, 'serve.json'), 'unreadable');
+    expect((await call('POST', '/v1/public-access/off')).statusCode).toBe(409);
+    expect(changing()).toEqual([]);
+    expect(readPublicIntent(envFile)).toBeDefined();
+  });
+
+  it('removes a matching raw TCP forward using its TCP port', async () => {
+    const { h, call } = await start({}, {}, 0);
+    const hp = SHIM_DNS + ':443';
+    shim.setConfig({ AllowFunnel: { [hp]: true }, TCP: { 443: { TCPForward: '127.0.0.1:' + h.sessions.publicAccess.config().port } } });
+    expect((await call('POST', '/v1/public-access/off')).statusCode).toBe(200);
+    expect(changing()).toEqual([['funnel', '--tcp=443', 'off']]);
+    expect(shim.config().AllowFunnel).toEqual({});
+  });
+
+  it.each(['elsewhere.example.com', 'localhost'])('leaves a forward whose upstream host is unknown even when its port matches (%s)', async host => {
+    const { h, call } = await start({}, {}, 0);
+    const { port, funnelPort } = h.sessions.publicAccess.config();
+    const hp = SHIM_DNS + ':' + funnelPort;
+    const remote = { '/elsewhere': { Proxy: 'http://' + host + ':' + port } };
+    shim.setConfig({ AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      ...remote, '/local': { Proxy: 'http://127.0.0.1:' + port },
+    } } } });
+    expect((await call('POST', '/v1/public-access/off')).statusCode).toBe(409);
+    expect(shim.config().Web?.[hp]?.Handlers).toEqual(remote);
+    expect(changing()).toEqual([['funnel', '--https=' + funnelPort, '--set-path=/local', 'off']]);
+  });
+
+  it('checks the listener address when another service uses the same port', async () => {
+    const { h, call } = await start({}, {}, 0);
+    const { port } = h.sessions.publicAccess.config();
+    const hp = SHIM_DNS + ':8443';
+    const sibling = { '/other': { Proxy: 'http://127.0.0.2:' + port } };
+    shim.setConfig({ AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      ...sibling, '/app': { Proxy: 'http://127.0.0.1:' + port },
+    } } } });
+    expect((await call('POST', '/v1/public-access/off')).statusCode).toBe(200);
+    expect(changing()).toEqual([['funnel', '--https=8443', '--set-path=/app', 'off']]);
+    expect(shim.config().Web?.[hp]?.Handlers).toEqual(sibling);
+  });
+
+  it.each(['old node', 'foreground'])('doctor explains an unaddressable private mount (%s)', async kind => {
+    await start({}, {}, 0);
+    const hp = SHIM_DNS + ':8443';
+    const old = kind === 'old node' ? 'old.example.com:8443' : hp;
+    const current = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: { '/app': { Text: 'fixture' } } } } };
+    const privateEntry = { AllowFunnel: { [old]: true }, Web: { [old]: { Handlers: { '/app': { Proxy: 'http://127.0.0.1:8094' } } } } };
+    shim.setConfig(kind === 'foreground' ? { ...current, Foreground: { session: privateEntry } }
+      : { AllowFunnel: { ...current.AllowFunnel, ...privateEntry.AllowFunnel }, Web: { ...current.Web, ...privateEntry.Web } });
+    const facts = await publicAccessFacts({}, join(dir, 'missing'), 8080, {
+      autoUpgrade: async () => ({ ok: true }), envPath: envFile,
+    });
+    const fail = publicAccessLines(facts).find(line => line.text.includes('PRIVATE port'));
+    expect(fail?.fix).toMatch(kind === 'foreground' ? /foreground/i : /node name/i);
+    expect(fail?.fix).not.toContain('--set-path');
+    expect(changing()).toEqual([]);
+  });
+
+  it('keeps targeted verification pending when the listener binding is unknown', async () => {
+    await start({}, {}, 0);
+    const hp = SHIM_DNS + ':8443';
+    const cfg = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: { '/app': { Proxy: 'http://127.0.0.1:8091' } } } } };
+    shim.setConfig(cfg);
+    expect(await funnelOff(8091, 8443, { onlyTargeting: true, bindings: [{ port: 8091 }] }))
+      .toMatchObject({ ok: false, command: 'hatchabot reach off', error: expect.stringContaining('unconfirmed listener address') });
+    expect(changing()).toEqual([]);
+    expect(shim.config()).toEqual(cfg);
+  });
+
+  it('takes back a private forward on the recorded HTTPS port and keeps its sibling', async () => {
+    const { h, call } = await start({}, {}, 0);
+    const { port, funnelPort } = h.sessions.publicAccess.config();
+    writePublicIntent({ port, funnelPort }, envFile);
+    const hp = SHIM_DNS + ':' + funnelPort;
+    const other = { '/app': { Proxy: 'http://localhost:3000' } };
+    const proxy = h.sessions.publicAccess.privatePorts().proxy;
+    shim.setConfig({ AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      ...other, '/': { Proxy: 'http://127.0.0.1:' + proxy },
+    } } } });
+    expect((await call('POST', '/v1/public-access/off')).statusCode).toBe(200);
+    expect(shim.config().Web?.[hp]?.Handlers).toEqual(other);
+    expect(shim.config().AllowFunnel).toEqual({ [hp]: true });
+  });
+
+  it.each([
+    [true, 'empty'], [false, 'empty'], [true, 'unknown handler'], [false, 'unknown handler'],
+  ] as const)('checks an unidentifiable published entry according to whether On reached Funnel (beforeFunnel=%s, %s)', async (beforeFunnel, shape) => {
+    const { h } = await start({}, {}, 0);
+    const { port, funnelPort } = h.sessions.publicAccess.config();
+    writePublicIntent({ port, funnelPort, ...(beforeFunnel ? { beforeFunnel } : {}) }, envFile);
+    const hp = SHIM_DNS + ':' + funnelPort;
+    const config = { AllowFunnel: { [hp]: true }, ...(shape === 'empty' ? {} : {
+      Web: { [hp]: { Handlers: { '/app': {}, '/note': { Text: 'fixture' } } } },
+    }) };
+    shim.setConfig(config);
+    const recovery = await h.routes!.recoverPublicAccess('status');
+    if (beforeFunnel) expect(recovery).toEqual({ rolledBack: true });
+    else expect(recovery).toMatchObject({ blockPrivate: true });
+    expect(changing()).toEqual([]);
+    expect(shim.config()).toEqual(config);
+    expect(!!readPublicIntent(envFile)).toBe(!beforeFunnel);
+  });
+
+  it.each(['Off', 'leftover'])('%s removes each matching mount and keeps the other handlers published', async mode => {
+    const { h, call } = await start({}, {}, 0);
+    const hp = SHIM_DNS + ':8443';
+    const mine = { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.config().port };
+    const other = { '/other/': { Proxy: 'http://localhost:3000' }, '/note': { Text: 'fixture' } };
+    const rest = { AllowFunnel: { [hp]: true }, TCP: { 8443: { HTTPS: true } } };
+    shim.setConfig({ ...rest, Web: { [hp]: { Handlers: { '/': mine, ...other, '/chat/': mine } } } });
+    if (mode === 'Off') {
+      const off = await call('POST', '/v1/public-access/off');
+      expect(off.statusCode, off.body).toBe(200);
+    } else {
+      expect(await h.routes!.recoverPublicAccess('startup')).toEqual({ leftoverRemoved: true });
+    }
+    expect(shim.config()).toEqual({ ...rest, Web: { [hp]: { Handlers: other } } });
+    expect(changing()).toEqual([
+      ['funnel', '--https=8443', '--set-path=/', 'off'],
+      ['funnel', '--https=8443', '--set-path=/chat/', 'off'],
+    ]);
+  });
+
+  it.each(['ordinary Off', 'Off with an unfinished On', 'database-only retry'] as const)('keeps a private publication on another port held during %s', async mode => {
+    const { h, call } = await start({}, {}, 0);
+    const { port, funnelPort } = h.sessions.publicAccess.config();
+    const hp = SHIM_DNS + ':443';
+    const privateMount = { '/private': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.privatePorts().proxy } };
+    if (mode === 'Off with an unfinished On') writePublicIntent({ port, funnelPort, beforeFunnel: true }, envFile);
+    const publicMount = mode !== 'database-only retry' ? { '/app': { Proxy: 'http://127.0.0.1:' + port } } : {};
+    shim.setConfig({ AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: { ...publicMount, ...privateMount } } } });
+    if (mode === 'database-only retry') {
+      switchNote.keepCleanupRecord(h.store.publicCleanup, [{ port, funnelPort, verified: true }]);
+      expect(await h.routes!.recoverPublicAccess('startup')).toMatchObject({ blockPrivate: true });
+      expect(switchNote.readCleanupRecord(h.store.publicCleanup)).toBeDefined();
+    } else {
+      expect((await call('POST', '/v1/public-access/off')).statusCode).toBe(409);
+      expect(readPublicIntent(envFile)?.verifyPrivate).toBe(true);
+    }
+    expect(shim.config().Web?.[hp]?.Handlers).toEqual(privateMount);
+  });
+
+  it('retains an unreadable database fallback while a private forward survives', async () => {
+    const { h } = await start({}, {}, 0);
+    h.store.publicCleanup.keepPublicCleanup('incomplete', new Date().toISOString());
+    const hp = SHIM_DNS + ':443';
+    const cfg = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      '/private': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.privatePorts().proxy },
+    } } } };
+    shim.setConfig(cfg);
+    expect(await h.routes!.recoverPublicAccess('startup')).toMatchObject({ blockPrivate: true, warning: expect.stringContaining('EINVAL') });
+    expect(h.store.publicCleanup.publicCleanup()?.targets).toBe('incomplete');
+    expect(shim.config()).toEqual(cfg);
+    expect(changing()).toEqual([]);
+  });
+
+  it('uses the database when an existing before-Funnel note cannot keep private verification', async () => {
+    const { h, call } = await start({}, {}, 0);
+    const { port, funnelPort } = h.sessions.publicAccess.config();
+    writePublicIntent({ port, funnelPort, beforeFunnel: true }, envFile);
+    vi.spyOn(switchNote, 'writePublicIntent').mockImplementation(() => {
+      throw Object.assign(new Error('fixture settings directory is read-only'), { code: 'EACCES' });
+    });
+    const hp = SHIM_DNS + ':443';
+    shim.setConfig({ AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      '/private': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.privatePorts().proxy },
+    } } } });
+    expect((await call('POST', '/v1/public-access/off')).statusCode).toBe(409);
+    expect(readPublicIntent(envFile)?.verifyPrivate).toBeUndefined();
+    expect(switchNote.readCleanupRecord(h.store.publicCleanup)).toBeDefined();
+    expect(await h.routes!.recoverPublicAccess('startup')).toMatchObject({ blockPrivate: true });
+    expect(changing()).toEqual([]);
+  });
+
+  it.each(['both main addresses', 'shared management port', 'assigned management port', 'uncertain dual stack'])('uses the actual listener bindings (%s)', async mode => {
+    const port = 39011;
+    const v4 = { port, address: '127.0.0.1', family: 'IPv4' };
+    const v6 = { port, address: '::1', family: 'IPv6' };
+    const create = opsServer.createOpsListener;
+    const ops = { port: mode === 'assigned management port' ? 39012 : port, address: '127.0.0.2' };
+    vi.spyOn(opsServer, 'createOpsListener').mockImplementation(handlers => ({ ...create(handlers), binding: () => ops }));
+    vi.stubEnv('PORT', String(port));
+    vi.stubEnv('HATCHABOT_OPS_PORT', mode === 'assigned management port' ? '0' : String(port));
+    vi.stubEnv('HATCHABOT_OPS_BIND', ops.address);
+    const { h, call } = await start({}, {}, 0);
+    const primary = mode === 'uncertain dual stack' ? { ...v6, address: '::' } : mode === 'both main addresses' ? v6 : v4;
+    vi.spyOn(h.app.server, 'address').mockReturnValue(primary);
+    vi.spyOn(h.app, 'addresses').mockReturnValue(mode === 'both main addresses' ? [v4, primary] : [primary]);
+    const hp = SHIM_DNS + ':8443';
+    const target = mode === 'assigned management port' ? ops : v4;
+    const cfg = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      '/app': { Proxy: 'http://' + target.address + ':' + target.port }, '/other': { Text: 'fixture' },
+    } } } };
+    shim.setConfig(cfg);
+    const off = await call('POST', '/v1/public-access/off');
+    if (mode === 'uncertain dual stack') {
+      expect(off.statusCode).toBe(409);
+      expect(readPublicIntent(envFile)?.verifyPrivate).toBe(true);
+      expect(shim.config()).toEqual(cfg);
+    } else {
+      expect(off.statusCode, off.body).toBe(200);
+      expect(changing()).toEqual([['funnel', '--https=8443', '--set-path=/app', 'off']]);
+    }
+  });
+
+  it('a status retry uses the assigned main and management ports to release a restored sibling', async () => {
+    const create = opsServer.createOpsListener;
+    const management = { port: 39012, address: '127.0.0.1' };
+    vi.spyOn(opsServer, 'createOpsListener').mockImplementation(handlers => ({ ...create(handlers), binding: () => management }));
+    vi.stubEnv('HATCHABOT_OPS_PORT', '0');
+    const { h, call } = await start({}, {}, 0);
+    const api = h.sessions.publicAccess;
+    vi.spyOn(api, 'privatePorts').mockReturnValue({ ...api.privatePorts(), main: 0, ops: 0 });
+    vi.spyOn(h.app, 'addresses').mockReturnValue([{ port: 39013, address: '127.0.0.1', family: 'IPv4' }]);
+    const { port, funnelPort } = api.config();
+    writePublicIntent({ port, funnelPort, verifyPrivate: true }, envFile);
+    const hp = SHIM_DNS + ':443';
+    const pointAt = (port: number) => shim.setConfig({ AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      '/other': { Proxy: 'http://127.0.0.1:' + port },
+    } } } });
+    for (const assigned of [39013, management.port]) {
+      pointAt(assigned);
+      expect((await call('GET', '/v1/public-access')).json().recovered).toMatchObject({ blockPrivate: true });
+    }
+    pointAt(39004);
+    expect((await call('GET', '/v1/public-access')).json().recovered).toEqual({ rolledBack: true });
+    expect(readPublicIntent(envFile)).toBeUndefined();
+    expect(changing()).toEqual([]);
+  });
+
+  it('leaves the mount of a service occupying the failed proxy binding', async () => {
+    const { h, call } = await start({}, {}, 0);
+    const port = h.sessions.publicAccess.privatePorts().proxy;
+    vi.spyOn(proxyListener, 'proxyListenerState').mockReturnValue({ listening: false, port, error: 'EADDRINUSE' });
+    const hp = SHIM_DNS + ':8443';
+    const cfg = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: { '/other': { Proxy: 'http://127.0.0.1:' + port } } } } };
+    shim.setConfig(cfg);
+    expect((await call('POST', '/v1/public-access/off')).statusCode).toBe(409);
+    expect(changing()).toEqual([]);
+    expect(shim.config()).toEqual(cfg);
+    expect(readPublicIntent(envFile)?.verifyPrivate).toBe(true);
+    // On the next boot no proxy has attempted to bind yet. Its prospective address still belongs to the sibling.
+    vi.mocked(proxyListener.proxyListenerState).mockReturnValue(undefined);
+    expect(await h.routes!.recoverPublicAccess('startup', undefined, { main: 8080, proxy: port })).toMatchObject({ blockPrivate: true });
+    expect(changing()).toEqual([]);
+  });
+
+  it('clears private verification for a foreground service on a distinct address', async () => {
+    const { h } = await start({}, {}, 0);
+    const { port, funnelPort } = h.sessions.publicAccess.config();
+    writePublicIntent({ port, funnelPort, verifyPrivate: true }, envFile);
+    const hp = SHIM_DNS + ':443';
+    const cfg = { Foreground: { fixture: { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      '/other': { Proxy: 'http://127.0.0.2:' + h.sessions.publicAccess.privatePorts().proxy },
+    } } } } } };
+    shim.setConfig(cfg);
+    const facts = await publicAccessFacts({}, join(dir, 'missing'), 8080, { envPath: envFile, autoUpgrade: async () => ({ ok: true }) });
+    expect(facts.privateFunnelAdvice).toBeUndefined();
+    expect(facts.heldPrivateForward).toBe(false);
+    expect(facts.funnel?.toPrivatePort).toBe(false);
+    expect(await h.routes!.recoverPublicAccess('startup')).toEqual({ rolledBack: true });
+    expect(changing()).toEqual([]);
+    expect(shim.config()).toEqual(cfg);
+  });
+
+  it('keeps private verification on a status retry when a refused forward moved to another Funnel port', async () => {
+    const { h, call } = await start({}, {}, 0);
+    const { port, funnelPort } = h.sessions.publicAccess.config();
+    writePublicIntent({ port, funnelPort, verifyPrivate: true }, envFile);
+    const hp = SHIM_DNS + ':443';
+    shim.setConfig({ AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      '/app': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.privatePorts().proxy },
+      '/other': { Text: 'fixture' },
+    } } } });
+    shim.failOff(true);
+    const status = (await call('GET', '/v1/public-access')).json();
+    expect(status.recovered.warning).toMatch(/private|held-Off/i);
+    expect(readPublicIntent(envFile)?.verifyPrivate).toBe(true);
+    expect(shim.config().AllowFunnel).toEqual({ [hp]: true });
+  });
+
+  it('reports a refused mount removal and keeps Off held until a scoped retry succeeds', async () => {
+    const { h, call } = await start({}, {}, 0);
+    const hp = SHIM_DNS + ':8443';
+    const other = { '/': { Proxy: 'http://localhost:3000' } };
+    const config = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      ...other, '/app': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.config().port },
+    } } } };
+    shim.setConfig(config);
+    shim.failOff(true);
+    const off = await call('POST', '/v1/public-access/off');
+    expect(off.statusCode).toBe(409);
+    expect(off.json()).toMatchObject({ serving: false, command: 'hatchabot reach off', warning: expect.stringMatching(/mount.*separately/i) });
+    expect(h.sessions.publicAccess.status().listening).toBe(false);
+    expect(readPublicIntent(envFile)).toBeDefined();
+    expect(changing()).toEqual([['funnel', '--https=8443', '--set-path=/app', 'off']]);
+    expect(shim.config()).toEqual(config);
+    shim.failOff(false);
+    expect(await h.routes!.recoverPublicAccess('startup')).toEqual({ rolledBack: true });
+    expect(shim.config().Web?.[hp]?.Handlers).toEqual(other);
+    expect(readPublicIntent(envFile)).toBeUndefined();
+  });
+
+  it('leaves the last mount alone when another node name uses its TCP listener', async () => {
+    const { h, call } = await start({}, {}, 0);
+    const current = SHIM_DNS + ':8443';
+    const other = 'previous.example.com:8443';
+    const config = { TCP: { 8443: { HTTPS: true } }, AllowFunnel: { [current]: true }, Web: {
+      [current]: { Handlers: { '/app': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.config().port } } },
+      [other]: { Handlers: { '/other': { Text: 'tailnet only' } } },
+    } };
+    shim.setConfig(config);
+    const off = await call('POST', '/v1/public-access/off');
+    expect(off.statusCode).toBe(409);
+    expect(off.json().command).toBe('hatchabot reach off');
+    expect(changing()).toEqual([]);
+    expect(shim.config()).toEqual(config);
+  });
+
+  it.each(['HTTPS', 'HTTP', 'legacy CLI', 'lost sibling', 'lost TCP', 'changed sibling'])('verifies the shared publication and CLI mode (%s)', async mode => {
+    const { h, call } = await start({}, {}, 0);
+    const hp = SHIM_DNS + ':8443';
+    const protocol = mode === 'HTTP' ? 'HTTP' : 'HTTPS';
+    const sibling = { '/other': { Text: 'fixture' } };
+    const cfg = { AllowFunnel: { [hp]: true }, TCP: { 8443: { [protocol]: true } }, Web: { [hp]: { Handlers: {
+      ...sibling, '/app': { Proxy: 'https://127.0.0.1:' + h.sessions.publicAccess.config().port },
+    } } } };
+    shim.setConfig(cfg);
+    if (mode === 'legacy CLI') writeFileSync(join(shim.dir, 'version'), '1.50.0');
+    if (mode === 'lost TCP') writeFileSync(join(shim.dir, 'drop-tcp'), '');
+    if (mode === 'lost sibling') writeFileSync(join(shim.dir, 'drop-publication'), '');
+    if (mode === 'changed sibling') writeFileSync(join(shim.dir, 'replace-sibling'), '');
+    const off = await call('POST', '/v1/public-access/off');
+    expect(off.statusCode, off.body).toBe(mode === 'HTTPS' ? 200 : 409);
+    if (mode === 'HTTP' || mode === 'legacy CLI') {
+      expect(changing()).toEqual([]);
+      expect(shim.config()).toEqual(cfg);
+    } else {
+      expect(changing()).toEqual([['funnel', '--https=8443', '--set-path=/app', 'off']]);
+      expect(shim.config().Web?.[hp]?.Handlers).toEqual(mode === 'changed sibling' ? { '/other': { Text: 'replacement' } } : sibling);
+      if (mode === 'lost sibling' || mode === 'lost TCP' || mode === 'changed sibling') expect(off.json().warning).toMatch(/sibling.*publication|other mount.*published/i);
+      else expect(shim.config().AllowFunnel).toEqual({ [hp]: true });
+    }
+  });
+
+  it('reports both the settings error and the refused mount in local diagnostics', async () => {
+    const { h, call } = await start({}, {}, 0);
+    vi.mocked(publicSettings.verifyPublicSettingsOff).mockRejectedValueOnce(Object.assign(new Error(), { code: 'EBUSY' }));
+    const log = vi.spyOn(h.app.log, 'warn');
+    const hp = SHIM_DNS + ':8443';
+    shim.setConfig({ AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+      '/other': { Proxy: 'http://127.0.0.2:' + h.sessions.publicAccess.config().port },
+      '/app': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.config().port },
+    } } } });
+    shim.failOff(true);
+    const off = await call('POST', '/v1/public-access/off');
+    expect(off.statusCode).toBe(409);
+    expect(off.json().warning).toContain('Verify public settings (EBUSY)');
+    expect(off.json().warning).toContain('Remove Funnel entry');
+    expect(off.json().command).toBe('hatchabot reach off');
+    expect(log).toHaveBeenCalledWith({ detail: expect.stringMatching(/\/app.*access denied: serve config denied/i) }, 'public.funnel_cleanup');
+    expect(off.body).not.toMatch(/access denied|\/other|\/app/);
+  });
+
+  it.each(['repointed', 'renamed'])('checks the next mount again after a change (%s)', async change => {
+    const wrapper = join(shim.dir, 'switch-mount');
+    writeFileSync(wrapper, [
+      '#!/bin/sh', 'dir=${0%/*}', '"$dir/tailscale" "$@" || exit $?',
+      'if [ "$3" = "--set-path=/" ]; then /bin/cp "$dir/replaced.json" "$dir/serve.json"; /bin/cp "$dir/next-node.json" "$dir/status.json"; fi',
+    ].join('\n'), { mode: 0o700 });
+    const { h, call } = await start({ HATCHABOT_TAILSCALE_BIN: wrapper }, {}, 0);
+    const { port, funnelPort } = h.sessions.publicAccess.config();
+    const hp = SHIM_DNS + ':' + funnelPort;
+    const config = (handlers: Record<string, { Proxy: string }>) => ({
+      AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: handlers } },
+    });
+    const mine = { Proxy: 'http://127.0.0.1:' + port };
+    shim.setConfig(config({ '/': mine, '/next': mine }));
+    const nextDns = change === 'renamed' ? 'new.example.com' : SHIM_DNS;
+    writeFileSync(join(shim.dir, 'next-node.json'), JSON.stringify({ Self: { DNSName: nextDns + '.' } }));
+    const other = { Proxy: 'http://localhost:3000' };
+    const replaced = change === 'renamed' ? {
+      AllowFunnel: { [hp]: true, [nextDns + ':' + funnelPort]: true },
+      Web: { [hp]: { Handlers: { '/next': mine, '/sibling': other } }, [nextDns + ':' + funnelPort]: { Handlers: { '/next': other } } },
+    } : config({ '/next': other });
+    writeFileSync(join(shim.dir, 'replaced.json'), JSON.stringify(replaced));
+    const off = await call('POST', '/v1/public-access/off');
+    expect(off.statusCode, off.body).toBe(change === 'renamed' ? 409 : 200);
+    expect(shim.config()).toEqual(replaced);
+    expect(changing()).toEqual([['funnel', '--https=' + funnelPort, '--set-path=/', 'off']]);
+  });
+});
 
 describe('reach on', () => {
   it.each(['success', 'safeguard', 'listener closed', 'unlink'])('holds admission through the final check and mark release (%s, HB-1761)', async outcome => {
@@ -299,18 +722,23 @@ describe('reach on', () => {
     } finally { await new Promise((resolve) => busy.close(resolve)); }
   });
 
-  it('keeps an unrelated Funnel entry when funnelOn refuses before its command (HB-1707)', async () => {
+  it('keeps beforeFunnel at the refusal boundary with a private sibling on the recorded HTTPS port (HB-1707)', async () => {
     // The private forward appears after the safeguards were judged: funnelOn's own last check refuses.
     const { h, call } = await start({}, { funnelOnPrivatePort: async () => false });
     const priv = SHIM_DNS + ':443', other = SHIM_DNS + ':8443';
+    const notes: Array<boolean | undefined> = [];
+    vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockImplementation(async () => {
+      notes.push(readPublicIntent(envFile)?.beforeFunnel);
+    });
     const entry = { AllowFunnel: { [priv]: true, [other]: true }, Web: {
       [priv]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } },
-      [other]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:39004' } } },
+      [other]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:' + h.sessions.publicAccess.privatePorts().proxy } } },
     } };
     shim.setConfig(entry);
     const r = await switchOn({ h, call });
     expect(r.statusCode).toBe(409);
     expect(r.json().error).toBe('Turn on Funnel (EIO)');
+    expect(notes).toEqual([true]);
     expect(changing()).toEqual([]);
     expect(shim.config()).toEqual(entry);
     expect(h.sessions.publicAccess.status()).toMatchObject({ on: false, listening: false });
@@ -332,7 +760,7 @@ describe('reach on', () => {
     shim.failOff(8443);
     const first = await call('POST', '/v1/public-access/off');
     expect(first.statusCode).toBe(409);
-    expect(changing().map((c) => c.join(' '))).toEqual(['funnel --https=8443 off', 'funnel --https=443 off']);
+    expect(changing().map((c) => c.join(' '))).toEqual(['funnel --https=8443 --set-path=/ off', 'funnel --https=443 --set-path=/ off']);
     expect(Object.keys(shim.config().Web ?? {}).sort()).toEqual([other, stale].sort());
     // The note keeps every target, the one verified gone marked (HB-1722 review 2), and still says On never reached Funnel with the first.
     expect(readPublicIntent(envFile)).toMatchObject({ port, funnelPort: 10000, beforeFunnel: true });
@@ -340,7 +768,7 @@ describe('reach on', () => {
     shim.failOff(false);
     const second = await call('POST', '/v1/public-access/off');
     expect(second.statusCode, second.body).toBe(200);
-    expect(changing().map((c) => c.join(' ')).slice(2)).toEqual(['funnel --https=8443 off']);
+    expect(changing().map((c) => c.join(' ')).slice(2)).toEqual(['funnel --https=8443 --set-path=/ off']);
     expect(shim.config().Web).toEqual({ [other]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:39004' } } } });
     expect(shim.config().AllowFunnel).toEqual({ [other]: true });
     expect(existsSync(publicIntentPath(envFile))).toBe(false);
@@ -383,11 +811,14 @@ describe('reach on', () => {
       expect((await call('POST', '/v1/public-access/on', { confirm: true })).json()).toMatchObject({ error: 'Open public listener (EADDRINUSE)' });
       const { port } = h.sessions.publicAccess.config();
       vi.stubEnv('HATCHABOT_PUBLIC_FUNNEL_PORT', '10000');
-      // Nothing comes off in this look: Funnel's configuration cannot be read, and its commands fail. No target
-      // is verified gone, so no later write of the note restores what the one that added the target left out.
+      // The disk has room to journal the new target, then fills before the unreadable listing can add verifyPrivate.
+      const write = switchNote.writePublicIntent;
+      vi.spyOn(switchNote, 'writePublicIntent').mockImplementationOnce(write).mockImplementationOnce(() => {
+        throw Object.assign(new Error('fixture disk full'), { code: 'ENOSPC' });
+      });
       writeFileSync(join(shim.dir, 'serve.json'), 'not a configuration');
       shim.failOff(true);
-      expect((await call('GET', '/v1/public-access')).json().recovered).toMatchObject({ warning: expect.any(String) });
+      expect((await call('GET', '/v1/public-access')).json().recovered.warning).toContain('Update switch note (ENOSPC)');
       expect(readPublicIntent(envFile)).toMatchObject({ port, funnelPort: 8443, beforeFunnel: true, additionalTargets: [{ port, funnelPort: 10000 }] });
       shim.setConfig(entry);
       shim.failOff(false);
@@ -418,7 +849,7 @@ describe('reach on', () => {
     const r = await switchOn({ h, call });
     expect(r.statusCode).toBe(409);
     expect(r.json()).toMatchObject({ error: 'Turn on Funnel (EIO)', warning: expect.stringContaining('Verify public settings (EBUSY)') });
-    expect(changing().map((c) => c.join(' '))).toEqual([`funnel --bg --https=8443 http://127.0.0.1:${h.sessions.publicAccess.config().port}`, 'funnel --https=8443 off']);
+    expect(changing().map((c) => c.join(' '))).toEqual([`funnel --bg --https=8443 http://127.0.0.1:${h.sessions.publicAccess.config().port}`, 'funnel --https=8443 --set-path=/ off']);
     expect(shim.config().AllowFunnel ?? {}).toEqual({});
     // Kept for the retry: once the command ran, whatever is at 8443 may be Hatchabot's.
     const note = readPublicIntent(envFile);
@@ -602,7 +1033,7 @@ describe('reach on', () => {
     } finally { chmodSync(envFile, 0o600); }
     expect(shim.config().AllowFunnel ?? {}).toEqual({});
     expect(h.sessions.publicAccess.status()).toMatchObject({ on: false, listening: false });
-    expect(changing().map((c) => c.join(' '))).toEqual([`funnel --bg --https=8443 http://127.0.0.1:${h.port}`, 'funnel --https=8443 off']);
+    expect(changing().map((c) => c.join(' '))).toEqual([`funnel --bg --https=8443 http://127.0.0.1:${h.port}`, 'funnel --https=8443 --set-path=/ off']);
     expect(existsSync(`${envFile}.public-access-pending`)).toBe(true);
   });
 
@@ -746,6 +1177,7 @@ describe('reach off', () => {
     const off = (await call('POST', '/v1/public-access/off', {})).json();
     expect(off.command).toBe('hatchabot reach off');
     expect(off.warning).toContain('Run hatchabot reach off.');
+    expect(off.warning).toMatch(/mount.*separately/i);
     expect(off.warning).not.toMatch(/tailscale funnel|443|10000/);
   });
 
@@ -755,7 +1187,7 @@ describe('reach off', () => {
     shim.failOff(true);
     const r = (await call('POST', '/v1/public-access/off', {})).json();
     expect(r.on).toBe(false);
-    expect(r.warning).toContain('tailscale funnel --https=8443 off');
+    expect(r.warning).toContain('tailscale funnel --https=8443 --set-path=/ off');
     expect(h.sessions.publicAccess.status().listening).toBe(false);
     await expect(fetch(`http://127.0.0.1:${h.port}/healthz`)).rejects.toThrow();
   });

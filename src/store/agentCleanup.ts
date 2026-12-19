@@ -229,6 +229,7 @@ export const TOMBSTONE: readonly TombstoneColumn[] = [
   { column: 'gateway_token', blank: null },
   { column: 'gateway_handover', blank: null },
   { column: 'pending_gateway_token', blank: null },
+  { column: 'pending_gateway_daemon', blank: null },
   { column: 'gateway_port', blank: null },
   { column: 'class_id', blank: null },
   // What it was set to.

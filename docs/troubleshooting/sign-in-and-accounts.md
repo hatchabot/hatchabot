@@ -551,3 +551,27 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Choose **Rebuild** on the agent’s Overview. An older installation may say the token *may* predate the change when its history is incomplete. A notice that the new token awaits verification means Rebuild issued it and still needs to check the running gateway and its saved configuration. Hatchabot checks the file selected by the gateway’s configuration path or state directory. A restore that cannot verify the key rolls back. For an interrupted restore held at this check, **Put back the copy from before** restores the safety copy. Open the console again from the agent’s page. If Rebuild was interrupted, check its outcome in the Setup log and use **Try again** if offered.
 - **Fixed in:** — (unreleased, HB-1824).
 - **Code:** `src/orchestrator/provisioning/adoptedGateway.ts` — `classifyAdoptedGateway`, `settleGatewayReplacement`, `confirmGatewayReplacement`. `src/orchestrator/provisioning/rebuild.ts` — `markRebuilt`.
+
+### A gateway key renewal asks you to check the agent’s machine after a restart
+
+- **Check:** Open the agent’s Setup log. Look for a message about an unconfirmed Docker daemon, a Docker context endpoint that could not be identified, or a missing gateway container. The gateway-token notice is still on the agent’s card.
+- **Cause:** Rebuild was interrupted before it could confirm which daemon received the seed, or the host, Docker endpoint or engine changed before verification finished. Repointing a named Docker context can cause this even if a cloned machine has the same engine ID. An upgrade can also find a pending key saved by an older release. Even on the original daemon, Docker needs the container to locate the gateway’s config on its volume.
+- **Fix:** Check that Hatchabot is using the intended Docker machine and that the agent’s volume is there. If Docker cannot identify the context endpoint, check the selected context on the machine running Hatchabot, then choose **Try again** on the held operation. Choose **Retry** on the failed agent to issue a fresh key on its saved volume. This also works when the gateway container is gone. If the volume is missing, reconnect it before Retry. If you intend to start with empty history and the agent offers **Rebuild here, empty**, confirm that choice. Hatchabot waits for any previous seed writer to stop before creating the new volume. The notice clears once the running gateway accepts the key and its saved configuration matches.
+- **Fixed in:** — (unreleased, HB-1854).
+- **Code:** `src/orchestrator/provisioning/adoptedGateway.ts` — `stageGatewayReplacement`, `settleGatewayReplacement`. `src/orchestrator/lifecycle/operationsResume.ts` — `resumeOperations`.
+
+### The family-account switch or Tailscale link reverts after restart
+
+- **Check:** On an embedded install that supplies the internal `HATCHABOT_ENV_FILE` override at startup, compare the relevant setting in that file with the one in the working directory’s `.env`. For family accounts look for `HATCHABOT_AUTH=accounts`. For Tailscale look for `HATCHABOT_PUBLIC_URL`.
+- **Cause:** Older versions saved both settings in the working directory even when the service loaded its settings from another file.
+- **Fix:** If the switch already created the owner account, set `HATCHABOT_AUTH=accounts` in the selected settings file and restart. For Tailscale, save the link again after upgrading.
+- **Fixed in:** — (HB-1868, pending release)
+- **Code:** `src/api/routes.ts` uses `envFilePath` from `src/config/envFile.ts` for both writers.
+
+### The claim link from `hatchabot accounts create` points to the wrong listener
+
+- **Check:** With no public URL configured, compare the printed link with the scheme, address and port shown by `hatchabot doctor`. A native HTTPS install or one bound to a specific interface could get a link starting with `http://localhost`.
+- **Cause:** The CLI used only the listener’s port when building the fallback link.
+- **Fix:** For an existing link, replace its origin with the address used to open Hatchabot and keep the claim query private. Without a public URL, open the local link on the machine running Hatchabot. To give someone a link they can open on another device, set `HATCHABOT_PUBLIC_URL` to the address they use. A scoped IPv6 listener requires a browser-usable public URL before account creation.
+- **Fixed in:** — (HB-1891, pending release)
+- **Code:** `src/cli.ts` uses `serviceUrl` from `src/doctor.ts`.

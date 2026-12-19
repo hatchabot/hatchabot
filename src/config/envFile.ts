@@ -70,11 +70,11 @@ export function envValue(raw: string): string {
  */
 export function inlineComments(text: string): string[] {
   const out: string[] = [];
-  for (const [name, raw] of activeValues(text)) if (shellComment(raw)) out.push(name);
+  for (const [name, raw] of activeValues(text)) if (shellCommentIndex(raw) >= 0) out.push(name);
   return out;
 }
-/** Whether a shell reading `NAME=<raw>` takes a comment from it: a space or tab, unquoted and unescaped, then `#`. */
-function shellComment(raw: string): boolean {
+/** Where a shell reading `NAME=<raw>` takes a comment from it: a space or tab, unquoted and unescaped, then `#`. */
+function shellCommentIndex(raw: string): number {
   let quote: string | undefined;
   for (let i = 0; i < raw.length; i++) {
     const c = raw[i]!;
@@ -82,13 +82,37 @@ function shellComment(raw: string): boolean {
     if (c === '\\') { i++; continue; }
     if (quote === '"') { if (c === '"') quote = undefined; continue; }
     if (c === "'" || c === '"') quote = c;
-    else if ((c === ' ' || c === '\t') && raw[i + 1] === '#') return true;
+    else if ((c === ' ' || c === '\t') && raw[i + 1] === '#') return i;
   }
-  return false;
+  return -1;
 }
 
-/** `export NAME=value`: a shell-sourced file (the macOS launcher) assigns it in place, in order. */
-const EXPORTED = /^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
+/** One literal Bash assignment word. A second word, expansion or mixed quoting needs a shell. */
+function sourcedValue(raw: string): string | undefined {
+  const comment = shellCommentIndex(raw);
+  const word = (comment < 0 ? raw : raw.slice(0, comment)).replace(/[ \t]+$/, '');
+  if (/^[a-zA-Z0-9_./:@%+,=#?\[\]-]*$/.test(word)) return word;
+  // Also accept the '\'' embedded apostrophe written by setup-host.sh.
+  if (/^'(?:[^']|'\\'')*'$/.test(word)) return word.slice(1, -1).replace(/'\\''/g, "'");
+  if (/^"(?:[^"$`\\]|\\.)*"$/.test(word)) return word.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
+  return undefined;
+}
+
+/** Read launchd settings without evaluating shell code or including its source in an error. */
+export function launchdValues(text: string): Map<string, string> {
+  const values = new Map<string, string>();
+  for (const [index, line] of text.split('\n').entries()) {
+    if (/^[ \t]*(?:#.*)?$/s.test(line)) continue;
+    const assignment = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(line);
+    const value = assignment && sourcedValue(assignment[2]!);
+    if (value == null) {
+      const setting = assignment?.[1] ?? 'settings';
+      throw new Error(`Unresolved ${setting} in .env on line ${index + 1}. Use one literal assignment per line.`);
+    }
+    values.set(assignment![1]!, value);
+  }
+  return values;
+}
 
 /**
  * The values a shell sourcing the file ends with: plain and exported
@@ -96,13 +120,11 @@ const EXPORTED = /^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
  * "Other settings", after the plain ones: an `export PORT=1` above a later
  * `PORT=2` would then win (#221), though every line compares equal.
  */
-function sourcedValues(text: string): Map<string, string> {
+export function sourcedValues(text: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const line of text.split('\n')) {
-    const m = LINE.exec(line);
-    if (m) { if (!m[1]) out.set(m[2]!, m[3]!); continue; }
-    const e = EXPORTED.exec(line);
-    if (e) out.set(e[1]!, e[2]!);
+    const assignment = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=([^\n]*)$/.exec(line);
+    if (assignment) out.set(assignment[1]!, assignment[2]!);
   }
   return out;
 }

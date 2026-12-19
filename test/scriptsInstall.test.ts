@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -28,6 +28,7 @@ function world(curl: string, folder = 'hatchabot') {
   const log = join(root, 'calls.log');
   shim(bin, 'docker', 'case "$1" in version) echo 27.0 ;; esac; exit 0');
   shim(bin, 'uname', 'case "${1:-}" in -m) echo x86_64 ;; *) echo Linux ;; esac');
+  shim(bin, 'systemctl', 'exit 1');
   shim(bin, 'getconf', 'echo "glibc 2.39"');
   shim(bin, 'curl', curl);
   for (const refuse of ['sudo', 'apt-get', 'brew']) shim(bin, refuse, `echo "${refuse} $*" >> ${JSON.stringify(log)}; exit 1`);
@@ -44,6 +45,27 @@ function world(curl: string, folder = 'hatchabot') {
 const CHANNELS = `case "$*" in *channels.json*) printf '{\\n  "stable": "v2.0.0",\\n  "beta": "v2.1.0"\\n}\\n' ;; *releases/latest*) echo '{"tag_name": "v2.2.0"}' ;; *) exit 22 ;; esac`;
 
 describe('install.sh picks the release, and says so when it cannot (review, 2026-10-09)', () => {
+  it.each([
+    ['Darwin', 'missing'], ['Darwin', 'unreachable'], ['Linux', 'missing'], ['Linux', 'unreachable'],
+  ])('dry run with %s Docker %s reports the prerequisite and install mode without changing the host (HB-1890)', (os, docker) => {
+    const w = world('exit 1');
+    shim(w.bin, 'uname', `[ "$1" = -m ] && echo arm64 || echo ${os}`);
+    shim(w.bin, 'id', 'echo 1000');
+    const system = systemPathWithout(join(w.root, 'system'), ['docker']);
+    if (docker === 'missing') rmSync(join(w.bin, 'docker'));
+    else shim(w.bin, 'docker', `echo "docker $*" >> ${shellWord(w.log)}; exit 1`);
+    for (const tool of ['brew', 'curl', 'open', 'sudo', 'systemctl', 'usermod', 'sg', 'apt-get']) {
+      shim(w.bin, tool, `echo "${tool} $*" >> ${shellWord(w.log)}; exit 1`);
+    }
+    const r = w.run(['v2.0.0'], { PATH: `${w.bin}:${system}`, HATCHABOT_DRY_RUN: '1', HATCHABOT_YES: '1' });
+    expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '').toBe(
+      os === 'Linux' && docker !== 'missing' ? 'systemctl is-active --quiet docker.service\n' : '');
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain(docker === 'missing' ? 'Docker must be installed' : 'Docker must be running and accessible');
+    expect(r.stdout).toContain('· bundle  (dry run: nothing installed)');
+    expect(existsSync(w.dir)).toBe(false);
+  });
+
   it('on musl (no GNU_LIBC_VERSION) it goes on to the native install instead of ending silently', () => {
     const w = world(CHANNELS);
     shim(w.bin, 'getconf', 'exit 1');

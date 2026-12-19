@@ -7,7 +7,7 @@ interface Representation { path: string; digest: string; encoding: 'br' | 'gzip'
 export function consoleAssetRepresentation(copy: Pick<ControlUiCopy, 'digest'>, file: string, header?: string): Representation | undefined {
   const quality = new Map<string, number>();
   for (const field of (header ?? '').toLowerCase().split(',')) {
-    const [name, ...params] = field.trim().split(/\s*;\s*/);
+    const [name, ...params] = field.split(';').map(part => part.trim());
     if (!name) continue;
     const q = /^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(params.join(';'));
     quality.set(name, params.length ? Number(q?.[1] ?? 0) : 1);

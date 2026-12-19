@@ -134,6 +134,19 @@ describe('admitMember', () => {
       }
     });
 
+    it.each(['owner', 'member'])('a returning %s cannot be offered or approved as the named invitee', async who => {
+      const { store, provider, opts } = await setup();
+      invited(store);
+      const card = waitingInvitee(store, 'a1', 'telegram', '555')!;
+      expect(card.userId).toBe('u-rosa');
+      if (who === 'owner') store.setAccountTelegram('u1', '555');
+      else store.insertMembership({ id: 'm2', agentId: 'a1', userId: 'u2', role: 'user', channelUserId: '555', status: 'active' });
+      expect(waitingInvitee(store, 'a1', 'telegram', '555')).toBeUndefined();
+      await expect(admitMember({ store, provider }, { ...opts, asMember: card.userId })).rejects.toThrow(/no longer waiting/);
+      expect(provider.execLog.some(a => a[0] === 'pairing' && a[1] === 'approve')).toBe(false);
+      expect(store.pairingWindows('a1').map(w => w.openedFor)).toEqual(['u-rosa']);
+    });
+
     it('an invite that is no longer waiting for that person is refused before anything is approved', async () => {
       const { store, provider, opts } = await setup();
       invited(store);

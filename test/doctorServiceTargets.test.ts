@@ -12,6 +12,7 @@ import { withServiceSettings } from '../src/config/liveSettings.js';
 import { contextRecordPath, pinDockerContext } from '../src/providers/dockerContext.js';
 import { RUNTIME_MISSING_REASON } from '../src/orchestrator/lifecycle/reconcile.js';
 import { ENV_SETTINGS } from '../src/config/envCatalog.js';
+import { scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { inlineComments } from '../src/config/envFile.js';
 
 /**
@@ -164,24 +165,25 @@ describe('serviceUrl and scripts/restart.sh work out the same listener', () => {
     const part = `${library}${script.slice(from, to)}`;
     const sandbox = mkdtempSync(join(tmpdir(), 'hb-restart-url-'));
     try {
-      // Only what those lines run: grep, sed and uname by shims, and node (env_named reads .env with it on Linux).
+      // Select the service manager explicitly so both readers can be checked on the same machine.
       const bin = join(sandbox, 'bin');
       mkdirSync(bin);
       const bash = execFileSync('sh', ['-c', 'command -v bash'], { encoding: 'utf8' }).trim();
-      for (const tool of ['grep', 'sed', 'uname']) {
+      for (const tool of ['grep', 'sed', 'env']) {
         const real = execFileSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim();
         writeFileSync(join(bin, tool), `#!/bin/sh\nexec ${real} "$@"\n`, { mode: 0o755 });
       }
       symlinkSync(process.execPath, join(bin, 'node'));
-      const listener = (text: string) => {
+      const listener = (text: string, platform: 'linux' | 'darwin' = 'linux') => {
+        writeFileSync(join(bin, 'uname'), `#!/bin/sh\necho ${platform === 'darwin' ? 'Darwin' : 'Linux'}\n`, { mode: 0o755 });
         writeFileSync(join(sandbox, '.env'), text);
         return execFileSync(bash, ['-c', `set -euo pipefail\n${part}\nprintf '%s' "$LISTENER"`], {
-          cwd: sandbox, encoding: 'utf8', env: { HOME: sandbox, PATH: bin },
+          cwd: sandbox, encoding: 'utf8', env: scriptEnv(sandbox, bin),
         });
       };
       for (const text of cases) {
         const shell = listener(text);
-        expect(serviceUrl(envMap(join(sandbox, '.env'))), JSON.stringify(text)).toBe(shell);
+        expect(serviceUrl(envMap(join(sandbox, '.env'), 'linux')), JSON.stringify(text)).toBe(shell);
         expect(inlineComments(text), JSON.stringify(text)).toEqual([]);
       }
       expect(listener(cases.at(-4)!)).toBe('https://192.0.2.10:9137');
@@ -189,10 +191,23 @@ describe('serviceUrl and scripts/restart.sh work out the same listener', () => {
       expect(listener(cases.at(-1)!)).toBe('http://[fe80::5%25eth0]:9137');
       for (const [text, names] of noted) {
         const shell = listener(text);
-        expect(serviceUrl(envMap(join(sandbox, '.env'))), JSON.stringify(text)).toBe(shell);
+        expect(serviceUrl(envMap(join(sandbox, '.env'), 'linux')), JSON.stringify(text)).toBe(shell);
         expect(inlineComments(text), JSON.stringify(text)).toEqual(names);
       }
       expect(listener(noted[0]![0])).toBe('http://localhost:8080');
+      const exported = 'PORT=8123\nexport PORT="9137" # port for launchd\n';
+      for (const platform of ['linux', 'darwin'] as const) {
+        const shell = listener(exported, platform);
+        expect(serviceUrl(envMap(join(sandbox, '.env'), platform))).toBe(shell);
+        expect(shell).toBe(platform === 'darwin' ? 'http://localhost:9137' : 'http://localhost:8123');
+      }
+      for (const text of [
+        `export PORT="91"'37' # listener\n`,
+        'BASE_PORT=9137\nexport PORT=$BASE_PORT\n',
+      ]) {
+        expect(listener(text, 'darwin')).toBe('http://localhost:9137');
+        expect(() => envMap(join(sandbox, '.env'), 'darwin')).toThrow(/unresolved PORT/i);
+      }
     } finally { rmSync(sandbox, { recursive: true, force: true }); }
   });
 });
@@ -242,33 +257,49 @@ describe('doctor asks the service\'s Docker (HB-0550)', () => {
   });
 });
 
+/** Each gatherFacts child probes two HTTP listeners, both owned by this suite. */
+function fixtureListener() {
+  const server = createHttpServer((_req, res) => { res.end('<html><script>HATCHABOT_VERSION="9.8.7"</script></html>'); });
+  beforeAll(() => new Promise<void>((done, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', done);
+  }));
+  afterAll(() => { server.close(); });
+  return () => (server.address() as { port: number }).port;
+}
+
 describe('gatherFacts on a sandboxed machine: the .env\'s listener and Docker (HB-0549, HB-0550)', () => {
-  let dir: string; let server: Server; let port = 0;
-  beforeAll(async () => {
-    dir = mkdtempSync(join(tmpdir(), 'hb-doctor-targets-'));
-    server = createHttpServer((_req, res) => { res.end('<html><script>HATCHABOT_VERSION="9.8.7"</script></html>'); });
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-    port = (server.address() as { port: number }).port;
-  });
-  afterAll(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  let dir: string;
+  beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'hb-doctor-targets-')); });
+  const mainPort = fixtureListener();
+  const proxyPort = fixtureListener();
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   it('probes the .env\'s listener, not the shell\'s, and runs every docker call against the .env\'s Docker only', async () => {
     const bin = mkdtempSync(join(dir, 'bin-'));
     const work = mkdtempSync(join(dir, 'work-'));
     const log = join(dir, 'docker.log');
+    const inspectStatus = join(dir, 'image-inspect-status');
     writeFileSync(log, '');
     // A docker that records who it was asked to talk to; /bin/sh and builtins only.
     writeFileSync(join(bin, 'docker'), `#!/bin/sh
 printf '%s|%s|%s\\n' "$DOCKER_HOST" "\${DOCKER_CONTEXT:-none}" "$*" >> ${JSON.stringify(log)}
+if [ "$*" = 'image inspect --format {{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{.Size}} made-up-service-image:1' ]; then
+  exec 3> ${shellWord(inspectStatus)}
+  trap 'echo "$?" >&3' 0
+  echo 'Error: No such image: made-up-service-image:1' >&2
+  exit 1
+fi
 case "$1" in
   --version) printf 'Docker version 99.0\\n' ;;
   version) printf '99.0|arm64\\n' ;;
+  image) printf 'fixture|1000\\n' ;;
   ps) printf 'made-up-service-kitchen-a1b2c3d4|bridge|running\\nmade-up-shell-garden-e5f6a7b8|bridge|running\\n' ;;
 esac
 exit 0
 `, { mode: 0o755 });
     writeFileSync(join(work, '.env'), [
-      `PORT=${port}`, 'HATCHABOT_BIND=127.0.0.1', 'DOCKER_HOST=unix:///made-up/service.sock',
+      `PORT=${mainPort()}`, `HATCHABOT_PROXY_PORT=${proxyPort()}`, 'HATCHABOT_BIND=127.0.0.1', 'DOCKER_HOST=unix:///made-up/service.sock',
       'HATCHABOT_IMAGE=made-up-service-image:1', 'HATCHABOT_PREFIX=made-up-service', 'HATCHABOT_AGENT_NETWORK=made-up-service-net',
       `HATCHABOT_DB=${join(work, 'service.sqlite')}`, `HATCHABOT_BACKUP_DIR=${join(work, 'service-backups')}`, '',
     ].join('\n'));
@@ -289,12 +320,17 @@ exit 0
     const line = r.stdout.split('\n').find((l) => l.startsWith('FACTS '));
     expect(line, r.stderr).toBeDefined();
     const facts = JSON.parse(line!.slice('FACTS '.length));
-    expect(facts.controlPlane).toEqual({ url: `http://localhost:${port}`, ok: true, version: '9.8.7' });
+    expect(facts.controlPlane).toEqual({ url: `http://localhost:${mainPort()}`, ok: true, version: '9.8.7' });
+    expect(facts.proxyListener).toEqual({ port: proxyPort(), ok: true });
     expect(facts.dockerDaemon).toMatchObject({ ok: true, version: '99.0', arch: 'arm64' });
     const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean);
     expect(calls.length).toBeGreaterThan(2);
     expect(calls.every((c) => c.startsWith('unix:///made-up/service.sock|none|')), calls.join('\n')).toBe(true);
     expect(calls.some((c) => c.includes('image inspect') && c.endsWith(' made-up-service-image:1')), calls.join('\n')).toBe(true);
+    expect(readFileSync(inspectStatus, 'utf8').trim()).toBe('1');
+    expect(doctorReport(facts)).toContainEqual(expect.objectContaining({
+      level: 'fail', text: 'Runtime image made-up-service-image:1 is missing — agents cannot start',
+    }));
     // The .env's prefix and network: its one container, on the old shared network.
     expect(facts.containers).toEqual({ running: 1, total: 1, sharedNetwork: 1 });
     expect(facts.db.path).toBe(join(work, 'service.sqlite'));
@@ -319,7 +355,7 @@ case "$1" in
 esac
 exit 0
 `, { mode: 0o755 });
-    writeFileSync(join(work, '.env'), [`PORT=${port}`, 'HATCHABOT_BIND=127.0.0.1', 'HATCHABOT_IMAGE=', 'HATCHABOT_PREFIX=', `HATCHABOT_DB=${join(work, 'service.sqlite')}`, ''].join('\n'));
+    writeFileSync(join(work, '.env'), [`PORT=${mainPort()}`, `HATCHABOT_PROXY_PORT=${proxyPort()}`, 'HATCHABOT_BIND=127.0.0.1', 'HATCHABOT_IMAGE=', 'HATCHABOT_PREFIX=', `HATCHABOT_DB=${join(work, 'service.sqlite')}`, ''].join('\n'));
     // One agent of this machine, whose volume the Docker has under hatchabot's name (the start's test names it the same).
     const db = new Database(join(work, 'service.sqlite'));
     db.exec("CREATE TABLE agents (id TEXT, name TEXT, runtime_ref TEXT, state TEXT, state_reason TEXT); INSERT INTO agents VALUES ('kitchen', 'kitchen', 'docker://hatchabot-kitchen-1', 'RUNNING', NULL)");
@@ -353,14 +389,14 @@ exit 0
 `, { mode: 0o755 });
     // The file says one thing; the map handed in says another.
     writeFileSync(join(work, '.env'), 'PORT=1\nDOCKER_HOST=unix:///made-up/file.sock\n');
-    const map = { PORT: String(port), DOCKER_HOST: 'unix:///made-up/map.sock' };
+    const map = { PORT: String(mainPort()), HATCHABOT_PROXY_PORT: String(proxyPort()), DOCKER_HOST: 'unix:///made-up/map.sock' };
     const code = `const { gatherFacts } = await import(${JSON.stringify(resolve('src/doctor.ts'))}); process.chdir(${JSON.stringify(work)}); console.log('FACTS ' + JSON.stringify(await gatherFacts(undefined, ${JSON.stringify(map)})));`;
     const r = await new Promise<{ stdout: string; stderr: string }>((done) => execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
       cwd: resolve('.'), encoding: 'utf8', timeout: 60_000, env: { HOME: dir, PATH: bin, HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale') },
     }, (_err, stdout, stderr) => done({ stdout: String(stdout), stderr: String(stderr) })));
     const line = r.stdout.split('\n').find((l) => l.startsWith('FACTS '));
     expect(line, r.stderr).toBeDefined();
-    expect(JSON.parse(line!.slice('FACTS '.length)).controlPlane).toEqual({ url: `http://localhost:${port}`, ok: true, version: '9.8.7' });
+    expect(JSON.parse(line!.slice('FACTS '.length)).controlPlane).toEqual({ url: `http://localhost:${mainPort()}`, ok: true, version: '9.8.7' });
     const hosts = readFileSync(log, 'utf8').split('\n').filter(Boolean);
     expect(hosts.length).toBeGreaterThan(0);
     expect(new Set(hosts)).toEqual(new Set(['unix:///made-up/map.sock']));
@@ -368,14 +404,11 @@ exit 0
 });
 
 describe('the doctor asks the Docker the service runs its agents on, as its start wrote it down, not the docker CLI\'s current context (HB-1728)', () => {
-  let dir: string; let server: Server; let port = 0;
-  beforeAll(async () => {
-    dir = mkdtempSync(join(tmpdir(), 'hb-doctor-context-'));
-    server = createHttpServer((_req, res) => { res.end('<html><script>HATCHABOT_VERSION="9.8.7"</script></html>'); });
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-    port = (server.address() as { port: number }).port;
-  });
-  afterAll(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  let dir: string;
+  beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'hb-doctor-context-')); });
+  const mainPort = fixtureListener();
+  const proxyPort = fixtureListener();
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   /**
    * Docker Engine (`default`) and Docker Desktop (`desktop-linux`) on one
@@ -405,7 +438,7 @@ if [ "$1 $2" = 'volume ls' ] && [ -f ${JSON.stringify(bin)}/vols-"$to" ]; then w
 exit 0
 `, { mode: 0o755 });
     const db = join(work, 'service.sqlite');
-    writeFileSync(join(work, '.env'), `PORT=${port}\nHATCHABOT_BIND=127.0.0.1\nHATCHABOT_DB=${db}\nHATCHABOT_BACKUP_DIR=${join(work, 'backups')}\n`);
+    writeFileSync(join(work, '.env'), `PORT=${mainPort()}\nHATCHABOT_PROXY_PORT=${proxyPort()}\nHATCHABOT_BIND=127.0.0.1\nHATCHABOT_DB=${db}\nHATCHABOT_BACKUP_DIR=${join(work, 'backups')}\n`);
     const calls = () => readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => ({ to: l.slice(0, l.indexOf('|')), args: l.slice(l.indexOf('|') + 1) }));
     return {
       bin, work, db, calls,
@@ -738,7 +771,10 @@ describe('a bind address with a zone is asked by host and port, which Node takes
   // A loopback address with its zone (::1%lo) is the closest to a link-local one a sandbox can listen on.
   let server: Server | undefined; let port = 0;
   beforeAll(async () => {
-    const s = createHttpServer((_req, res) => { res.end('<html><script>HATCHABOT_VERSION="9.9.9"</script></html>'); });
+    const s = createHttpServer((req, res) => {
+      if (req.url === '/disconnect/') res.destroy();
+      else res.end('<html><script>HATCHABOT_VERSION="9.9.9"</script></html>');
+    });
     port = await new Promise<number>((r) => { s.once('error', () => r(0)); s.listen(0, '::1', () => r((s.address() as { port: number }).port)); });
     if (port) server = s;
   });
@@ -749,8 +785,8 @@ describe('a bind address with a zone is asked by host and port, which Node takes
     expect(url).toBe(`http://[::1%25lo]:${port}`);
     expect(() => new URL(url)).toThrow(); // why it is not asked by URL
     expect(await probeControlPlane(url, undefined, '::1%lo')).toEqual({ url, ok: true, version: '9.9.9' });
-    // Nothing listening there: not ok, with a reason, as for any other address.
-    expect(await probeControlPlane(`http://[::1%25lo]:1`, undefined, '::1%lo')).toMatchObject({ ok: false });
+    // The same listener closes this request before replying.
+    expect(await probeControlPlane(`${url}/disconnect`, undefined, '::1%lo')).toMatchObject({ ok: false });
   });
 });
 

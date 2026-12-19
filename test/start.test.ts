@@ -76,7 +76,7 @@ import { createSourceChanges } from '../src/orchestrator/sources/sourceChanges.j
 import { Store } from '../src/store/store.js';
 import { busyWaiters, heldFor, markBusy } from '../src/orchestrator/coordination/busy.js';
 import { testWorld } from './helpers/testWorld.js';
-import { publicAccessFacts, publicAccessLines } from '../src/doctor.js';
+import { envMap, publicAccessFacts, publicAccessLines } from '../src/doctor.js';
 import { PublicCleanupStore } from '../src/store/publicCleanupStore.js';
 import * as envFile from '../src/config/envFile.js';
 import { activeValues, syncEnvText } from '../src/config/envFile.js';
@@ -426,6 +426,8 @@ function observePublicListener() {
   return sync;
 }
 
+const recordedPortCleanup = { bindings: expect.any(Object), privatePorts: expect.arrayContaining([8091, 8093, 8094]) };
+
 it.each([
   ['GET', '/v1/public-access', 200],
   ['POST', '/v1/public-access/on', 400],
@@ -469,7 +471,7 @@ it.each([
     await Promise.race([rollingBack.wait, boot.then(() => { throw new Error('Startup finished before rollback'); })]);
     expect(readsAtBind, 'marker reads before the private bind succeeded').toBe(0);
     expect(answered).not.toHaveBeenCalled();
-    expect(tailnet.funnelOff).toHaveBeenCalledExactlyOnceWith(38123, 8443);
+    expect(tailnet.funnelOff).toHaveBeenCalledExactlyOnceWith(38123, 8443, recordedPortCleanup);
     expect(accessAtRemoval).toBeUndefined();
     expect(sync).not.toHaveBeenCalled();
   } finally {
@@ -625,7 +627,7 @@ it('serves private requests and keeps the public listener closed when the pendin
   expect(on.json().error).toMatch(/Read switch note \(EACCES\)/);
   const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
   expect(off.json()).toMatchObject({ warning: expect.stringMatching(/permissions.*reach off/i) });
-  expect(tailnet.funnelOff).toHaveBeenCalledWith(8092, 8443);
+  expect(tailnet.funnelOff).toHaveBeenCalledWith(8092, 8443, recordedPortCleanup);
   expect(running.publicAccess.config().on).toBe(false);
   expect(intent.clearPublicIntent).not.toHaveBeenCalled();
   expect(sync).not.toHaveBeenCalled();
@@ -644,12 +646,12 @@ it('Off keeps an unreadable note, then status removes both recorded and current 
   expect(off.json().warning).toMatch(/permissions.*reach off/i);
   expect(readFileSync(settings, 'utf8')).not.toMatch(/^AGENTCLAW_PUBLIC_ACCESS/m);
   expect(existsSync(intentReadFault.path)).toBe(true);
-  expect(tailnet.funnelOff).toHaveBeenCalledWith(8092, 8443);
+  expect(tailnet.funnelOff).toHaveBeenCalledWith(8092, 8443, recordedPortCleanup);
   vi.mocked(tailnet.funnelOff).mockClear();
   intentReadFault.path = '';
   expect((await running.app.inject('/v1/public-access')).json().recovered).toEqual({ rolledBack: true });
   // Today's target was verified gone by Off, and the store says so: this time only what lands on the listener goes (HB-1707).
-  expect(vi.mocked(tailnet.funnelOff).mock.calls).toEqual([[38123, 443], [8092, 8443, { onlyTargeting: true }]]);
+  expect(vi.mocked(tailnet.funnelOff).mock.calls).toEqual([[38123, 443, recordedPortCleanup], [8092, 8443, { onlyTargeting: true }]]);
   expect(existsSync(intent.publicIntentPath())).toBe(false);
 });
 
@@ -666,7 +668,7 @@ it.each([true, false])('remembers a failed target across a second port change an
     return { ok: oldRemoved && port === 38001 };
   });
   running = await start(deps);
-  expect(remove.mock.calls).toEqual([[38001, 443], [38002, 8443]]);
+  expect(remove.mock.calls).toEqual([[38001, 443, recordedPortCleanup], [38002, 8443, recordedPortCleanup]]);
   expect(journal[0]).toMatchObject({ port: 38001, funnelPort: 443, additionalTargets: [{ port: 38002, funnelPort: 8443 }] });
   // The note keeps every target, the old one marked once verified gone (HB-1722 review 2), as the record does.
   expect(intent.readPublicIntent(settings)).toEqual(oldRemoved
@@ -679,7 +681,7 @@ it.each([true, false])('remembers a failed target across a second port change an
   remove.mockClear().mockResolvedValue({ ok: true });
   running = await start(deps);
   // Verified gone: only what lands on its listener there goes.
-  expect(remove.mock.calls).toEqual([oldRemoved ? [38001, 443, { onlyTargeting: true }] : [38001, 443], [38002, 8443], [38003, 10000]]);
+  expect(remove.mock.calls).toEqual([oldRemoved ? [38001, 443, { onlyTargeting: true }] : [38001, 443, recordedPortCleanup], [38002, 8443, recordedPortCleanup], [38003, 10000, recordedPortCleanup]]);
   expect(intent.readPublicIntent(settings)).toBeUndefined();
 });
 
@@ -697,7 +699,7 @@ it.each([
     intent.writePublicIntent({ port, funnelPort }, settings);
     expect((await running.app.inject({ method: 'POST', url: '/v1/public-access/off' })).statusCode).toBe(200);
   }
-  expect(vi.mocked(tailnet.funnelOff).mock.calls).toEqual([[port, funnelPort], [8092, 8443]]);
+  expect(vi.mocked(tailnet.funnelOff).mock.calls).toEqual([[port, funnelPort, recordedPortCleanup], [8092, 8443, recordedPortCleanup]]);
 });
 
 it('Off clears current and legacy settings even when the note cannot be read', async () => {
@@ -750,14 +752,13 @@ function fakeFunnel(published: Set<string>, failing: Set<string>) {
   });
 }
 /**
- * What a fake Tailscale publishes, HTTPS port → local port. A removal turns off the entry at its HTTPS port
- * (unless `onlyTargeting`) and every entry that lands on its local port; one in `failing` fails.
+ * One forward per HTTPS port. A recorded port may also have a forward to a private listener.
  */
 function funnelEntries(published: Map<number, number>, failing: Set<string>) {
   return vi.mocked(tailnet.funnelOff).mockImplementation(async (port, funnelPort, opts) => {
     if (failing.has(`${port}:${funnelPort}`)) return { ok: false, command: 'hatchabot reach off' };
     // An entry Tailscale refuses to turn off stays, whichever removal reaches it.
-    for (const [https, to] of [...published]) if ((to === port || (!opts?.onlyTargeting && https === funnelPort)) && !failing.has(`${to}:${https}`)) published.delete(https);
+    for (const [https, to] of [...published]) if ((to === port || (https === funnelPort && opts?.privatePorts?.includes(to))) && !failing.has(`${to}:${https}`)) published.delete(https);
     return { ok: true };
   });
 }
@@ -783,7 +784,7 @@ it('keeps a target Off could not add to an unreadable note through two port chan
   const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
   expect(off.statusCode).toBe(409);
   expect(off.json().warning).toMatch(/Read switch note \(EACCES\)/);
-  expect(remove.mock.calls).toEqual([[38002, 8443]]);
+  expect(remove.mock.calls).toEqual([[38002, 8443, recordedPortCleanup]]);
   expect(JSON.parse(heldCleanup() as string)).toEqual([{ port: 38002, funnelPort: 8443 }]);
   // Two more port changes while the note stays unreadable, then it is repaired.
   await running.stop();
@@ -796,7 +797,7 @@ it('keeps a target Off could not add to an unreadable note through two port chan
   failing.clear();
   remove.mockClear();
   running = await start(deps);
-  expect(remove.mock.calls).toEqual([[38001, 443], [38002, 8443], [38004, 443]]);
+  expect(remove.mock.calls).toEqual([[38001, 443, recordedPortCleanup], [38002, 8443, recordedPortCleanup], [38004, 443, recordedPortCleanup]]);
   expect([...published]).toEqual([]);
   expect(intent.readPublicIntent(settings)).toBeUndefined();
   expect(heldCleanup()).toBeNull();
@@ -822,7 +823,7 @@ it.skipIf(process.getuid?.() === 0).each([true, false])('an Off the settings fol
   const published = new Map([[8443, 8092]]);
   const remove = funnelEntries(published, new Set(funnelFails ? ['8092:8443'] : []));
   // Once verified gone, a target is removed only where it lands on the listener (review 2).
-  const retried = funnelFails ? [8092, 8443] : [8092, 8443, { onlyTargeting: true }];
+  const retried = funnelFails ? [8092, 8443, recordedPortCleanup] : [8092, 8443, { onlyTargeting: true }];
   const enable = vi.spyOn(tailnet, 'funnelOn');
   const register = publicGate.registerPublicAccess;
   const opens = vi.fn();
@@ -1082,7 +1083,7 @@ it.each([
   expect(opens).toHaveBeenCalledTimes(1);
   expect(running.publicAccess.status()).toMatchObject({ listening: false, serving: false });
   // A target verified gone loses only what lands on the public listener: the owner's service at 8443 stays.
-  expect(remove.mock.calls).toEqual([funnelFails ? [8092, 8443] : [8092, 8443, { onlyTargeting: true }]]);
+  expect(remove.mock.calls).toEqual([funnelFails ? [8092, 8443, recordedPortCleanup] : [8092, 8443, { onlyTargeting: true }]]);
   expect(enable).not.toHaveBeenCalled();
   expect([...published]).toEqual([funnelFails ? [8443, 8092] : [8443, 3000]]);
   const on = await running.app.inject({ method: 'POST', url: '/v1/public-access/on', payload: { confirm: true } });
@@ -1315,7 +1316,7 @@ it("a note keeps today's target with its mark while another target stays publish
   const remove = funnelEntries(published, new Set(['8092:10000']));
   const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
   expect(off.statusCode).toBe(409);
-  expect(remove.mock.calls).toEqual([[8092, 10000], [8092, 8443]]);
+  expect(remove.mock.calls).toEqual([[8092, 10000, recordedPortCleanup], [8092, 8443, recordedPortCleanup]]);
   // 8443 verified gone (today's), 10000 still published: the note keeps both.
   expect(intent.readPublicIntent(settings)).toMatchObject({ port: 8092, funnelPort: 10000, additionalTargets: [{ port: 8092, funnelPort: 8443, verified: true }] });
   // The owner publishes another service at 8443. Each look adds today's target again; the note's mark goes with it.
@@ -1323,7 +1324,7 @@ it("a note keeps today's target with its mark while another target stays publish
   for (let look = 0; look < 2; look++) {
     remove.mockClear();
     expect((await running.app.inject('/v1/public-access')).json().recovered.warning).toMatch(/Remove Funnel entry/);
-    expect(remove.mock.calls).toEqual([[8092, 10000], [8092, 8443, { onlyTargeting: true }]]);
+    expect(remove.mock.calls).toEqual([[8092, 10000, recordedPortCleanup], [8092, 8443, { onlyTargeting: true }]]);
   }
   expect([...published]).toEqual([[10000, 8092], [8443, 3000]]);
 });
@@ -1502,7 +1503,46 @@ it('a deferred listing excludes the running service’s own mark after cleanup a
   expect(offMarks()).toEqual([]);
 });
 
-it.each(['main', 'proxy', 'ops', 'embed', 'query', 'empty stdout', 'unreadable', 'removal refused', 'dynamic port', 'changed during cleanup', 'failed final read'])('marked startup verifies Funnel before private admission (%s, HB-1761)', async target => {
+it.each(['switch note', 'database alone'])('keeps the private proxy closed on restart after a refused private mount (%s, HB-1853)', async journal => {
+  const shim = tailscaleShim();
+  symlinkSync('/bin/cat', join(dir, 'cat'));
+  onTestFinished(() => shim.cleanup());
+  vi.stubEnv('HATCHABOT_TAILSCALE_BIN', shim.bin);
+  vi.mocked(tailnet.funnelStatus).mockRestore();
+  vi.mocked(tailnet.funnelOff).mockRestore();
+  vi.spyOn(publicSettings, 'verifyPublicSettingsOff').mockResolvedValue();
+  const settings = deps.env!.HATCHABOT_ENV_FILE!;
+  writeFileSync(settings, '');
+  running = await start(deps);
+  const hp = SHIM_DNS + ':8443';
+  const sibling = { '/other': { Text: 'fixture' } };
+  const config = { AllowFunnel: { [hp]: true }, Web: { [hp]: { Handlers: {
+    ...sibling, '/app': { Proxy: 'http://127.0.0.1:' + running.publicAccess.privatePorts().proxy },
+  } } } };
+  shim.setConfig(config);
+  shim.failOff(true);
+  if (journal === 'database alone') vi.spyOn(intent, 'writePublicIntent').mockImplementation(() => {
+    throw Object.assign(new Error('fixture settings directory is read-only'), { code: 'EACCES' });
+  });
+  const off = await running.app.inject({ method: 'POST', url: '/v1/public-access/off' });
+  expect(off.statusCode).toBe(409);
+  if (journal === 'database alone') {
+    expect(intent.readPublicIntent(settings)).toBeUndefined();
+    expect(heldCleanup()).toBeTruthy();
+  } else expect(intent.readPublicIntent(settings)?.verifyPrivate).toBe(true);
+  await running.stop();
+  running = undefined;
+  vi.mocked(proxy.openProxyListener).mockClear();
+  const moved = SHIM_DNS + ':443';
+  const remaining = journal === 'database alone'
+    ? { AllowFunnel: { [moved]: true }, Web: { [moved]: config.Web[hp] } } : config;
+  shim.setConfig(remaining);
+  await expect(start(deps)).rejects.toThrow(/held-Off startup|private listeners/i);
+  expect(proxy.openProxyListener).not.toHaveBeenCalled();
+  expect(shim.config()).toEqual(remaining);
+});
+
+it.each(['main', 'proxy', 'ops', 'embed', 'query', 'shared port', 'empty stdout', 'unreadable', 'removal refused', 'dynamic port', 'changed during cleanup', 'failed final read'])('marked startup verifies Funnel before private admission (%s, HB-1761)', async target => {
   const shim = tailscaleShim();
   symlinkSync('/bin/cat', join(dir, 'cat')); // The shim reads its fixture JSON with cat on the isolated PATH.
   onTestFinished(() => shim.cleanup());
@@ -1511,11 +1551,15 @@ it.each(['main', 'proxy', 'ops', 'embed', 'query', 'empty stdout', 'unreadable',
   vi.mocked(tailnet.funnelOff).mockRestore();
   deps.port = 39011;
   deps.env!.HATCHABOT_PROXY_PORT = '39014';
+  vi.stubEnv('HATCHABOT_OPS_BIND', '127.0.0.1');
+  vi.stubEnv('HATCHABOT_EMBED_BIND', '127.0.0.1');
+  vi.stubEnv('HATCHABOT_BIND', '127.0.0.1');
   const ports = { main: deps.port, proxy: 39014, ops: 8091, embed: 8093 };
   const port = ports[target as keyof typeof ports] ?? deps.port;
   const mine = SHIM_DNS + ':10000', other = SHIM_DNS + ':8443';
+  const siblings = target === 'shared port' ? { '/other': { Proxy: 'http://localhost:3000' } } : {};
   shim.setConfig({ AllowFunnel: { [mine]: true, [other]: true }, Web: {
-    [mine]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:' + port + (target === 'query' ? '?check=1' : '') } } },
+    [mine]: { Handlers: { ...siblings, '/': { Proxy: 'http://127.0.0.1:' + port + (target === 'query' ? '?check=1' : '') } } },
     [other]: { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } },
   } });
   if (target === 'dynamic port') vi.stubEnv('HATCHABOT_OPS_PORT', '0');
@@ -1555,43 +1599,57 @@ it.each(['main', 'proxy', 'ops', 'embed', 'query', 'empty stdout', 'unreadable',
     expect(await admission).toBe('starting');
     expect(proxy.openProxyListener).not.toHaveBeenCalled();
   } else {
+    const stillPublic = target === 'shared port' ? { [mine]: true, [other]: true } : { [other]: true };
     vi.mocked(proxy.openProxyListener).mockImplementation(async () => {
-      expect(shim.config().AllowFunnel).toEqual({ [other]: true });
+      expect(shim.config().AllowFunnel).toEqual(stillPublic);
+      if (target === 'shared port') expect(shim.config().Web?.[mine]?.Handlers).toEqual(siblings);
       return { listening: true, port: 0, close: async () => {} };
     });
     running = await start(deps);
     expect(proxy.openProxyListener).toHaveBeenCalledOnce();
-    expect(shim.config().AllowFunnel).toEqual({ [other]: true });
+    expect(shim.config().AllowFunnel).toEqual(stillPublic);
   }
   expect(offMarks()).toHaveLength(1);
 });
 
-it.each(['ready', 'pending', 'record', 'unreadable', 'private forward', 'owner On'])('the doctor checks the closed port without changing Funnel (%s, HB-1761)', async result => {
+it.each(['ready', 'pending', 'record', 'unreadable', 'private forward', 'management', 'embed', 'dynamic port', 'private note', 'owner On'])('the doctor checks the closed port without changing Funnel (%s, HB-1761)', async result => {
   const gone = spawnSync(process.execPath, ['-e', '']).pid!;
   const mark = dbPath + '.public-off-unkept.' + gone;
   writeFileSync(mark, '');
   const settings = deps.env!.HATCHABOT_ENV_FILE!;
   writeFileSync(settings, 'HATCHABOT_PUBLIC_ACCESS=funnel\n');
   if (result === 'pending' || result === 'owner On') intent.writePublicIntent({ port: 8092, funnelPort: 8443 }, settings);
+  if (result === 'private note') {
+    rmSync(mark);
+    intent.writePublicIntent({ port: 8092, funnelPort: 8443, verifyPrivate: true }, settings);
+  }
   if (result === 'record') {
     const db = new Database(dbPath);
     try { new Store(db).publicCleanup.keepPublicCleanup('[{"port":8092,"funnelPort":8443}]', 'now'); } finally { db.close(); }
   }
-  const facts = await publicAccessFacts({ HATCHABOT_PUBLIC_ACCESS: 'funnel' }, dbPath, 8080, {
+  const env = { HATCHABOT_PUBLIC_ACCESS: 'funnel', HATCHABOT_OPS_PORT: result === 'dynamic port' ? '0' : '39011', HATCHABOT_EMBED_PORT: '39013' };
+  const destinations: Record<string, string> = { 'private forward': '8080', management: '39011', embed: '39013', 'private note': '39013' };
+  const facts = await publicAccessFacts(env, dbPath, 8080, {
     envPath: settings, autoUpgrade: async () => ({ ok: true }),
     funnel: async () => {
       if (result === 'owner On') { rmSync(mark); rmSync(intent.publicIntentPath(settings)); }
-      return { readable: result !== 'unreadable', entries: [{ hostPort: 'fixture:10000', port: 10000, targets: [result === 'private forward' ? '8080' : '8092'] }] };
+      return { readable: result !== 'unreadable', entries: [{ hostPort: 'fixture:10000', port: 10000, targets: [destinations[result] ?? '8092'] }] };
     },
   });
   expect(tailnet.funnelOff).not.toHaveBeenCalled();
-  expect(facts.on).toBe(false);
+  if (result !== 'private note') expect(facts.on).toBe(false);
   const lines = publicAccessLines(facts);
   const advice = lines.map(l => [l.text, l.fix].join(' ')).join(' ');
+  if (result === 'private note') expect(advice).toMatch(/held.off startup/i);
   if (result === 'ready') expect(advice).toMatch(/reach on/);
-  if (['pending', 'record', 'unreadable', 'private forward'].includes(result)) {
+  if (result === 'unreadable') {
+    expect(lines).toContainEqual(expect.objectContaining({
+      level: 'fail', fix: 'Restore access to tailscale funnel status --json, then restart Hatchabot.',
+    }));
+  }
+  if (['pending', 'record', 'unreadable', 'private forward', 'management', 'embed', 'dynamic port'].includes(result)) {
     expect(advice).not.toMatch(/reach on|turn on public access/i);
-    expect(advice).toMatch(result === 'unreadable' ? /tailscale funnel status/i : result === 'private forward' ? /tailscale funnel reset/ : /reach off/);
+    expect(advice).toMatch(/tailscale funnel status|reach off|held.off/i);
   }
 });
 
@@ -1823,7 +1881,7 @@ it('an Off nothing could keep brings every target, and which were verified gone,
   remove.mockClear();
   expect((await app.inject('/v1/public-access')).json().recovered.warning).toMatch(/^Public cleanup is incomplete\. Clear public settings \(ENOSPC\)\./);
   // Verified gone: only what lands on the public listener is removed there, so the other service stays.
-  expect(remove.mock.calls).toEqual([[8092, 8443, { onlyTargeting: true }], [8092, 10000]]);
+  expect(remove.mock.calls).toEqual([[8092, 8443, { onlyTargeting: true }], [8092, 10000, recordedPortCleanup]]);
   expect([...published]).toEqual([[8443, 3000]]);
   expect(JSON.parse(heldCleanup() as string)).toEqual([{ port: 8092, funnelPort: 8443, verified: true }, { port: 8092, funnelPort: 10000, verified: true }]);
 });
@@ -2518,6 +2576,31 @@ async function signIn(payload: { username?: string; password: string }) {
   expect(login.cookies.length).toBeGreaterThan(0);
   return { cookie: login.cookies.map(({ name, value }) => `${name}=${value}`).join('; ') };
 }
+
+it.each([false, true])('saves both settings in the startup file with checkout .env present=%s (HB-1868)', async present => {
+  const selected = deps.env!.HATCHABOT_ENV_FILE!;
+  const shell = join(dir, 'shell-settings');
+  const checkout = join(dir, '.env');
+  vi.spyOn(process, 'cwd').mockReturnValue(dir);
+  vi.stubEnv('HATCHABOT_ENV_FILE', shell);
+  writeFileSync(selected, 'PORT=9011\nHATCHABOT_AUTH=password\n');
+  writeFileSync(shell, 'PORT=9012\n');
+  if (present) writeFileSync(checkout, 'PORT=9013\n');
+  vi.mocked(tailnet.writeEnvVar).mockRestore();
+  const url = 'https://box.example.org';
+  vi.mocked(tailnet.tailnetInfo).mockResolvedValue({ installed: true, url });
+  running = await start(deps);
+  const link = await running.app.inject({ method: 'POST', url: '/v1/tailscale/use-for-links' });
+  expect(link.statusCode, link.body).toBe(200);
+  const family = await running.app.inject({ method: 'POST', url: '/v1/auth/family-accounts',
+    payload: { username: 'robin', password: 'fixture password' } });
+  expect(family.statusCode, family.body).toBe(200);
+  await running.stop();
+  expect(envMap(selected)).toMatchObject({ PORT: '9011', HATCHABOT_AUTH: 'accounts', HATCHABOT_PUBLIC_URL: url });
+  expect(readFileSync(shell, 'utf8')).toBe('PORT=9012\n');
+  expect(existsSync(checkout)).toBe(present);
+  if (present) expect(readFileSync(checkout, 'utf8')).toBe('PORT=9013\n');
+});
 
 it.each([false, true])('keeps a password install usable when Turn on family accounts finds an identity-owned source (existing local owner: %s)', async (existingOwner) => {
   const db = new Database(dbPath);

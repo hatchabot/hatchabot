@@ -444,6 +444,12 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   { n: 142, additive: true, sql: `UPDATE agents SET gateway_handover = NULL
       WHERE gateway_handover IS NOT NULL AND pending_gateway_token IS NULL
         AND EXISTS (SELECT 1 FROM first_account f WHERE f.owner_id != agents.owner_id)` },
+  { n: 143, additive: true, sql: `ALTER TABLE agents ADD COLUMN pending_gateway_daemon TEXT` },
+  // Those producers used to clip their reason before the store set its mask bit.
+  // Reclassify their existing copies once. A subsequent outcome write sets the bit anew.
+  { n: 144, additive: true, sql: `UPDATE operations SET outcome_masked = 0 WHERE outcome_masked = 1
+    AND ((kind = 'import' AND outcome LIKE 'Import failed and was rolled back%')
+      OR (kind LIKE 'app-%' AND status IN ('failed', 'held', 'rolled_back')))` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];

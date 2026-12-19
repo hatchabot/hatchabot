@@ -192,9 +192,9 @@ export interface AdmitOptions {
  * for, whom this knock may be: their seat active and not linked on the app,
  * their window open, and this id not one the window passed over (people who
  * had written before the join, HB-1221). Nobody when two such invites are
- * open: the card then asks nothing, and a let-in works as before.
+ * open, or when this Telegram already belongs to the owner or an active seat.
  */
-export function waitingInvitee(store: Pick<Store, 'pairingWindows' | 'getMembership' | 'memberIdentities'>, agentId: string, kind: ChannelKind, channelUserId: string): { userId: string; displayName: string; seat: string } | undefined {
+export function waitingInvitee(store: Pick<Store, 'pairingWindows' | 'getMembership' | 'memberIdentities' | 'getAgent' | 'getActiveMembershipByChannelUser' | 'knownChannelUserId'>, agentId: string, kind: ChannelKind, channelUserId: string): { userId: string; displayName: string; seat: string } | undefined {
   const found: Array<{ userId: string; displayName: string; seat: string }> = [];
   for (const w of store.pairingWindows(agentId)) {
     const userId = w.openedFor;
@@ -205,7 +205,12 @@ export function waitingInvitee(store: Pick<Store, 'pairingWindows' | 'getMembers
     if (m?.status !== 'active' || m.role === 'owner' || (kind === 'telegram' && m.channelUserId) || store.memberIdentities(agentId, userId)[kind]) continue;
     found.push({ userId, displayName: m.displayName ?? userId, seat: w.seat });
   }
-  return found.length === 1 ? found[0] : undefined;
+  if (found.length !== 1) return;
+  if (kind === 'telegram') {
+    const agent = store.getAgent(agentId);
+    if (!agent || store.getActiveMembershipByChannelUser(agentId, channelUserId) || store.knownChannelUserId(agent.ownerId) === channelUserId) return;
+  }
+  return found[0];
 }
 
 export interface AdmitResult {
@@ -300,7 +305,7 @@ export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: 
 
   // "Yes, it's <invitee>": still the one that invite waits for, or nothing is approved (HB-1519).
   const INVITE_GONE = 'That invite is no longer waiting for its person. Refresh, and let them in as someone else if it is still them.';
-  if (opts.asMember && !bindingOwner && waitingInvitee(store, opts.agentId, 'telegram', req.id)?.userId !== opts.asMember) throw new AdmitError(INVITE_GONE);
+  if (opts.asMember && (bindingOwner || waitingInvitee(store, opts.agentId, 'telegram', req.id)?.userId !== opts.asMember)) throw new AdmitError(INVITE_GONE);
 
   if (!(await approvePairing(provider, opts.runtimeRef, opts.accountId, opts.code))) {
     throw new AdmitError("Couldn't approve the request — try again.");
@@ -364,7 +369,7 @@ export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: 
   // Re-approval for someone already admitted (e.g. after a rebuild reset the
   // runtime's pairing state) must not mint a second membership.
   const existing = store.getActiveMembershipByChannelUser(opts.agentId, req.id);
-  if (existing) {
+  if (existing && !opts.asMember) {
     return {
       userId: existing.userId,
       displayName: existing.displayName ?? existing.userId,
@@ -377,16 +382,19 @@ export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: 
   // The invitee's own seat, as its window would have linked them had they
   // written from the account it named; the window has then done its job.
   // Read again: the window may have ended, or claimed someone, meanwhile.
-  const invitee = opts.asMember ? waitingInvitee(store, opts.agentId, 'telegram', req.id) : undefined;
-  if (opts.asMember && invitee?.userId !== opts.asMember) return refuseApprovedIdentity(deps, opts, req.id, INVITE_GONE);
   let userId: string, displayName: string;
   try {
-    if (invitee) {
-      if (!store.bindMembershipChannelUser(opts.agentId, invitee.userId, req.id)) {
-        return refuseApprovedIdentity(deps, opts, req.id, "Their Telegram could not be linked to the invited person's seat. Refresh and try again.");
-      }
-      store.closePairingWindow(opts.agentId, invitee.seat);
-      ({ userId, displayName } = invitee);
+    if (opts.asMember) {
+      const linked = store.transact(() => {
+        const invitee = waitingInvitee(store, opts.agentId, 'telegram', req.id);
+        if (!invitee || invitee.userId !== opts.asMember) throw new AdmitError(INVITE_GONE);
+        if (!store.bindMembershipChannelUser(opts.agentId, invitee.userId, req.id)) {
+          throw new AdmitError("Their Telegram could not be linked to the invited person's seat. Refresh and try again.");
+        }
+        store.closePairingWindow(opts.agentId, invitee.seat);
+        return invitee;
+      }, 'immediate');
+      ({ userId, displayName } = linked);
       log('member.invitee_linked', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
     } else {
       displayName =
@@ -410,8 +418,8 @@ export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: 
     // A write that failed (a full disk, the writer lock not had in time):
     // the approval stays in the runtime with no seat to remove it by,
     // unless taken back here, as the owner's link does (HB-1708 review 2).
-    // A refusal (AdmitError) has taken it back already.
-    if (!(error instanceof AdmitError)) await removeUnboundChannelAccess(deps, opts, req.id).catch(() => false);
+    if (error instanceof AdmitError) return refuseApprovedIdentity(deps, opts, req.id, error.userMessage);
+    await removeUnboundChannelAccess(deps, opts, req.id).catch(() => false);
     throw error;
   }
 
@@ -439,7 +447,7 @@ export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: 
     log('member.welcome_failed', { agentId: opts.agentId, userId, stderr: sent.stderr });
   }
 
-  return { userId, displayName, channelUserId: req.id, alreadyMember: false, username: req.meta?.username, ...(invitee ? { linkedInvitee: true as const } : {}) };
+  return { userId, displayName, channelUserId: req.id, alreadyMember: false, username: req.meta?.username, ...(opts.asMember ? { linkedInvitee: true as const } : {}) };
 }
 
 /**

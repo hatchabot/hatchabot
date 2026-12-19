@@ -184,6 +184,7 @@ describe('WebSocket frames', () => {
       { type: 'res', id: 'connect', ok: true, payload: { type: 'hello-ok', snapshot: { presence: roster } } },
       { type: 'event', event: 'presence', seq: 2, stateVersion: { presence: 4, health: 1 }, payload: { presence: roster } },
       { type: 'event', event: 'presence', seq: 3, stateVersion: { presence: 5, health: 1 }, payload: { debug: OWNER } },
+      { type: 'res', id: 'failed', ok: false, error: { message: 'refused ' + OWNER, detail: GUEST } },
       { type: 'res', id: 'admin', ok: true, payload: { allowUsers: [OWNER, GUEST], identityScopes: { [OWNER]: ['operator.admin'] } } },
     ];
     for (const code of [4001, undefined]) {
@@ -210,6 +211,23 @@ describe('WebSocket frames', () => {
         messages.map(m => m.id === 'admin' ? m : JSON.parse(JSON.stringify(m).replaceAll(OWNER, '<redacted>').replaceAll(GUEST, '<redacted>'))));
       expect(frames.at(-1)!.payload).toEqual(code ? Buffer.concat([Buffer.from([15, 161]), Buffer.from('Gateway closed the connection')]) : Buffer.alloc(0));
     }
+  });
+
+  it.each([false, true])('preserves the reassembled config.get reply bytes for the owner editor (compressed %s)', async compressed => {
+    const editable = Buffer.from(`{ "type":"res", "id":"config.get", "ok":true, "payload": { "revision":9007199254740993, "allowUsers":["${OWNER}"] } }\n`);
+    async function* gateway() {
+      const data = compressed ? deflateRawSync(editable, { finishFlush: constants.Z_SYNC_FLUSH }).subarray(0, -4) : editable;
+      const first = encodeFrame(1, data.subarray(0, 30), false);
+      first[0] = compressed ? 0x41 : 1;
+      yield first;
+      yield encodeFrame(0, data.subarray(30), false);
+    }
+    const reader = new FrameReader(4096);
+    const payload = [];
+    for await (const chunk of ownerGatewayFrames(gateway(), compressed ? 'permessage-deflate' : undefined)) {
+      for (const frame of reader.push(chunk)) payload.push(frame.payload);
+    }
+    expect(Buffer.concat(payload)).toEqual(editable);
   });
 
   it('round-trips masked and unmasked frames of every length form, split anywhere', () => {
@@ -254,6 +272,21 @@ describe('a guest socket, spliced', () => {
     const answers = texts(browser.sent);
     expect(answers).toEqual([expect.objectContaining({ type: 'res', id: '2', ok: false, error: expect.objectContaining({ code: 'FORBIDDEN' }) })]);
     expect(refused).toEqual(['logs.tail']);
+  });
+
+  it('uses the masked method in a guest refusal and its journal callback', async () => {
+    const browser = fakeSocket(), gateway = fakeSocket();
+    const names: Array<string | undefined> = [];
+    spliceGuest(browser.s, gateway.s, { identity: GUEST, onRefused: name => names.push(name) });
+    for (const name of [GUEST, encodeURIComponent(GUEST)]) {
+      const message = { type: 'req', id: 'garden', method: 'garden.' + name };
+      browser.feed(encodeFrame(1, Buffer.from(JSON.stringify(message)), true));
+      await tick();
+      expect(texts(browser.sent).at(-1)).toMatchObject({ id: 'garden', ok: false, error: { code: 'FORBIDDEN',
+        message: expect.stringContaining('"garden.<redacted>" is not available to guests') } });
+      expect(names.at(-1)).toBe('garden.<redacted>');
+    }
+    expect(gateway.sent).toEqual([]);
   });
 
   it('a request split over frames is judged whole', async () => {

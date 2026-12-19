@@ -60,7 +60,7 @@ DIR="$PWD"
 # (HB-1634): mark_rolled_back, rolled_back_note (the rollback's note),
 # systemd_major, env_named (.env as the service reads it), service_port
 # (the listener's port).
-HELPERS_BLOB=4706e01b200f180a0a4e6ae6b736a81c18b6b1b6
+HELPERS_BLOB=681586d3410441866f73ff2b74495c3e73645964
 SERVICE_ENV_BLOB=b29487697d4feed52ad370824b3445f5e08a9f36
 if [ -z "${HATCHABOT_UPGRADE_COPY:-}" ]; then
   # This file by its own folder: "$0" names it from where it was started, and
@@ -681,11 +681,7 @@ if [ "$BUNDLED" = 0 ] && [ -f "$FROM_FILE" ]; then
   else echo "An upgrade of $DIR was cut off part-way — putting ${FROM:-the previous release} back first."; fi
   clear_own_index_lock || repair_failed
   repair_tree || { echo "Could not check out ${FROM:-the previous release} (above): node_modules.prev holds its dependencies."; repair_failed; }
-  if [ -d node_modules.prev ]; then
-    deps_lock || { echo "Another install of the dependencies in $DIR has held $DEPS_LOCK for half an hour, so ${FROM:-the previous release}'s are still in node_modules.prev, not put back: the next upgrade puts them back first. If no npm is running there, remove it: rm -r \"$DEPS_LOCK\""; repair_failed; }
-    rm -rf node_modules; mv node_modules.prev node_modules
-    deps_unlock
-  fi
+  restore_deps || repair_failed
   # Written down only if the new release really ran and nothing went back
   # since: a rollback whose restart back did not answer in time kept this
   # record, and the release it went back to may have served since (left_ran).

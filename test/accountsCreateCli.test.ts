@@ -1,11 +1,11 @@
 import { describe, expect, it, afterEach, beforeEach, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import Database from 'better-sqlite3';
-import { cpSync, existsSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { registerInstallSignIn } from '../src/api/routes.js';
 import { Store } from '../src/store/store.js';
-import { fixtureBin, fixtureLauncher, readerHome, scriptEnv } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureLauncher, readerHome, scriptEnv, systemTool } from './helpers/scriptEnv.js';
 
 /**
  * `hatchabot accounts create`: the owner made from a terminal (S1 — a
@@ -25,6 +25,7 @@ describe('accounts CLI', () => {
     cpSync(resolve('src'), join(dir, 'src'), { recursive: true });
     cpSync(resolve('package.json'), join(dir, 'package.json'));
     symlinkSync(resolve('node_modules'), join(dir, 'node_modules'), 'dir');
+    writeFileSync(join(dir, '.env'), 'HATCHABOT_PUBLIC_URL=https://box.example.com\n');
     connection = new Database(db);
     app = Fastify();
     path = fixtureBin(dir, aliases);
@@ -36,15 +37,34 @@ describe('accounts CLI', () => {
     }
   });
 
-  function cli(...args: string[]) {
+  const cli = (...args: string[]) => runCli(['accounts', ...args]);
+
+  function runCli(args: string[], preloads: string[] = []) {
     const launch = fixtureLauncher(dir, dir, path);
-    const r = launch(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'accounts', ...args], {
+    const r = launch(process.execPath, ['--import', 'tsx', ...preloads, 'src/cli.ts', ...args], {
       cwd: dir, encoding: 'utf8', timeout: 20_000,
-      env: scriptEnv(dir, path, { TMPDIR: dir, HATCHABOT_DB: db, HATCHABOT_PUBLIC_URL: 'https://box.example.com', HATCHABOT_AUTH: 'accounts' }),
+      env: scriptEnv(dir, path, { TMPDIR: dir, HATCHABOT_DB: db, HATCHABOT_AUTH: 'accounts', HATCHABOT_TAILSCALE_BIN: join(path, 'no-tailscale') }),
     });
     if (r.error) throw r.error;
     return { code: r.status, out: r.stdout, err: r.stderr };
   }
+
+  it('reports an unresolved macOS export without printing its second assignment in either command (HB-1892)', () => {
+    const password = 'made-up-second-assignment';
+    writeFileSync(join(dir, '.env'), `export HATCHABOT_PUBLIC_URL=https://box.example.com HATCHABOT_PASSWORD=${password}\n`);
+    // Load the native tooling on the host platform, then exercise the CLI's default reader selection.
+    writeFileSync(join(dir, 'darwin.mjs'), "await import('./src/doctor.ts'); Object.defineProperty(process, 'platform', { value: 'darwin' });");
+    for (const args of [['accounts', 'create', 'owner', '--host-owner'], ['doctor', '--url', 'fixture-invalid-url']]) {
+      const result = runCli(args, ['--import', './darwin.mjs']);
+      const output = result.out + result.err;
+      expect(output).not.toContain(password);
+      expect(output).not.toContain('HATCHABOT_PASSWORD=');
+      expect(output).not.toContain('export HATCHABOT_PUBLIC_URL=');
+      expect(output).toMatch(/unresolved HATCHABOT_PUBLIC_URL.*line 1/i);
+      expect(result.code).toBe(1);
+    }
+    expect(new Store(connection).countLocalAccounts()).toBe(0);
+  });
 
   it('makes the owner first, with a link and a CLI token that work', async () => {
     expect(cli('create', 'member').err).toMatch(/Create the owner first/);
@@ -53,6 +73,7 @@ describe('accounts CLI', () => {
     const j = JSON.parse(made.out);
     expect(j).toMatchObject({ username: 'owner@example.com', hostOwner: true, authMode: 'accounts' });
     expect(j.claimUrl).toMatch(/^https:\/\/box\.example\.com\/\?claim=[\w-]{16,}$/);
+    expect(j.claimUrlNote).toBeUndefined();
     expect(j.cliToken).toMatch(/^hatchabot_/);
     // One day unless asked: it is for finishing the setup.
     expect(Date.parse(j.cliTokenExpiresAt) - Date.now()).toBeLessThan(25 * 3600_000);
@@ -72,6 +93,44 @@ describe('accounts CLI', () => {
     // The token authenticates as the owner.
     expect((await app.inject({ method: 'GET', url: '/v1/whoami', headers: { authorization: `Bearer ${j.cliToken}` } })).statusCode).toBe(200);
   }, 60_000);
+
+  it.each([
+    ['0.0.0.0', 'http://localhost:9137', false],
+    ['::', 'https://localhost:9137', true],
+    ['box.example.org', 'http://box.example.org:9137', false],
+    ['192.0.2.8', 'http://192.0.2.8:9137', true],
+    ['fd00::5', 'https://[fd00::5]:9137', false],
+  ] as const)('prints a local-only claim link for %s (HB-1891)', (bind, origin, json) => {
+    const lines = [`HATCHABOT_BIND=${bind}`, 'PORT=9137'];
+    if (origin.startsWith('https:')) {
+      const cert = join(dir, 'server.crt'), key = join(dir, 'server.key');
+      const config = join(dir, 'openssl.cnf');
+      const san = bind === '::' ? 'DNS:localhost' : `IP:${bind}`;
+      writeFileSync(config, `[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=${san}\n`);
+      const pair = fixtureLauncher(dir, dir, path)(systemTool('openssl'), ['req', '-x509', '-newkey', 'rsa:2048',
+        '-nodes', '-days', '1', '-config', config, '-subj', '/CN=fixture', '-out', cert, '-keyout', key],
+      { cwd: dir, env: scriptEnv(dir, path), encoding: 'utf8' });
+      expect(pair.status, pair.stderr).toBe(0);
+      lines.push(`HATCHABOT_TLS_CERT=${cert}`, `HATCHABOT_TLS_KEY=${key}`);
+    }
+    writeFileSync(join(dir, '.env'), lines.join('\n') + '\n');
+    const made = cli('create', 'owner', '--host-owner', ...(json ? ['--json'] : []));
+    expect(made.code, made.err).toBe(0);
+    const result = json ? JSON.parse(made.out) : undefined;
+    const link = new URL(json ? result.claimUrl : made.out.match(/https?:\/\/\S+\?claim=[\w-]+/)![0]);
+    expect(link.origin).toBe(origin);
+    expect(link.searchParams.get('claim')).toBeTruthy();
+    expect(json ? result.claimUrlNote : made.out).toMatch(/opens only on this machine.*set HATCHABOT_PUBLIC_URL for a link to share/i);
+  });
+
+  it('asks for a browser address before creating an account on a scoped IPv6 listener', () => {
+    writeFileSync(join(dir, '.env'), 'HATCHABOT_BIND=fe80::5%fixture0\nPORT=9137\n');
+    const made = cli('create', 'owner', '--host-owner');
+    expect(made.code).toBe(1);
+    expect(made.err).toContain('Set HATCHABOT_PUBLIC_URL');
+    expect(made.out + made.err).not.toMatch(/%25fixture0|\?claim=/);
+    expect(new Store(connection).countLocalAccounts()).toBe(0);
+  });
 
   it('a member made afterwards claims without a recovery code (the owner can reset them)', async () => {
     expect(cli('create', 'owner', '--host-owner').code).toBe(0);

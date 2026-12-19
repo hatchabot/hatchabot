@@ -1,3 +1,4 @@
+import { redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { envSettings } from '../../config/envCatalog.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { runningVersionForMove } from '../machines/buildInputs.js';
@@ -57,12 +58,14 @@ export interface MigrateDeps extends ProvisionDeps {
 }
 
 export class MigrateError extends Error {
+  readonly userMessage: string;
   constructor(
-    readonly userMessage: string,
+    message: string,
     /** The destination's source of the agent's vendor, when it would pass one over: the owner may move onto it. */
     readonly sourceChoice?: SourceChoice,
   ) {
-    super(userMessage);
+    super(redactConsoleIdentities(message));
+    this.userMessage = this.message;
     this.name = 'MigrateError';
   }
 }
@@ -227,12 +230,16 @@ export function preflight(
   };
 }
 
+export function isMoveSourceId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+}
+
 /** The other server's sourceChoice, as far as it is one: shown to the owner and sent back, so bounded. */
 function sourceChoiceFrom(v: unknown): SourceChoice | undefined {
   const c = v as Partial<SourceChoice> | undefined;
   const ok = (x: unknown, max: number) => typeof x === 'string' && x.length > 0 && x.length <= max;
-  return c && ok(c.id, 64) && ok(c.name, 120) && ok(c.vendor, 32) && ok(c.model, 120)
-    ? { id: c.id!, name: c.name!, vendor: c.vendor!, model: c.model! }
+  return c && isMoveSourceId(c.id) && ok(c.name, 120) && ok(c.vendor, 32) && ok(c.model, 120)
+    ? { id: c.id, name: c.name!, vendor: c.vendor!, model: c.model! }
     : undefined;
 }
 
@@ -610,7 +617,7 @@ async function undoSource(
   // A later Stop or export belongs to them, even if the outcome write failed.
   if (row.params.undoStart === 'handed-off') return true;
   if (authority) op.step(row.step ?? 'undo-source', { undoAuthority: authority });
-  log('migrate.rolled_back', { agentId, why });
+  log('migrate.rolled_back', { agentId, why: redactConsoleIdentities(why) });
 
   // Unknown is recoverable, including a start whose reply or verification was lost.
   const pending = () => {
@@ -859,7 +866,7 @@ async function migrateSteps(
       };
     }
     if (landed === 'yes') {
-      log('migrate.landed_despite_error', { agentId, peer: peer.name, error: why });
+      log('migrate.landed_despite_error', { agentId, peer: peer.name, error: redactConsoleIdentities(why) });
       await settleArrived(deps, agentId, peer.name, accountId);
       const e = new MigrateError(
         `${status ? `${peer.name} answered ${status}` : `The connection to ${peer.name} dropped`}, but the ` +
@@ -871,7 +878,7 @@ async function migrateSteps(
     // Can't tell. Leaving the source stopped is recoverable; starting it next
     // to a live copy is not. Held on disk: Start is refused until the other
     // server answers (asked again every 10 minutes) or the owner says.
-    log('migrate.outcome_unknown', { agentId, peer: peer.name, error: why });
+    log('migrate.outcome_unknown', { agentId, peer: peer.name, error: redactConsoleIdentities(why) });
     const e = new MigrateError(
       `The transfer to ${peer.name} failed${status ? ` (it answered ${status})` : ''} and we couldn't ` +
         `confirm whether the agent arrived there. This copy is left stopped to be safe — check ` +
@@ -918,7 +925,7 @@ async function migrateSteps(
       return settleUnanswered(`HTTP ${status}`, status);
     }
     // Preserve the destination's reason when the move confirms nothing landed.
-    p.refusal = [body.error, body.problem].filter((s) => typeof s === 'string').join(' ').slice(0, 300);
+    p.refusal = redactConsoleIdentities([body.error, body.problem].filter((s) => typeof s === 'string').join(' ')).slice(0, 300);
     op.step('answered', { refusal: p.refusal });
     const undone = await undoIfAbsent(`import rejected: ${body.error}`, status);
     // What the destination has of that name, as it says (HB-1515 review):

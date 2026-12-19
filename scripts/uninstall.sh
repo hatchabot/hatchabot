@@ -1018,6 +1018,33 @@ if [ "$PURGE" = 1 ]; then
     done <<<"$1"
     [ "$more" = 0 ] || echo "  …and $more more in $DATA_DIR"
   }
+  # A failed lookup (-e and -L both false) can mean a permission or I/O error.
+  # Check the directory entry itself, including a dangling database link.
+  main_db_gone() {
+    [ -d "$DATA_DIR" ] && [ -x "$DATA_DIR" ] || return 1
+    if [ -n "$CLI_NODE" ]; then
+      node -e 'try { require("fs").lstatSync(process.argv[1]) } catch (e) {
+        if (e.code === "ENOENT") process.exit(0); throw e
+      } process.exit(1)' "$DB_PATH"
+    else
+      python3 -I -c 'import os, sys
+try: os.lstat(sys.argv[1])
+except FileNotFoundError: sys.exit(0)
+sys.exit(1)' "$DB_PATH"
+    fi
+  }
+  purge_incomplete() {
+    echo "Could not confirm removal of $DB_PATH. Kept $ENV_DIR/.env for its key and left the database recovery files and Docker context record in place."
+    exit 1
+  }
+  HAD_DB=0
+  remove_main_db() {
+    if [ -e "$DB_PATH" ] || [ -L "$DB_PATH" ]; then
+      HAD_DB=1
+      rm -f "$DB_PATH" || purge_incomplete
+    fi
+    main_db_gone || purge_incomplete
+  }
   # This install's own: its database, what SQLite keeps beside it, the
   # server's lock (an empty file: src/store/instanceLock.ts), a rollback's
   # note (src/store/rollbackMark.ts) with the one it stood in for (.prev,
@@ -1035,8 +1062,9 @@ if [ "$PURGE" = 1 ]; then
   # the docker context its start pinned (<database>.docker-context, with the
   # .<pid>.tmp of one cut off as it wrote it; HB-1728).
   rm_db() {
-    local f mid had=0 left=""
-    for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal" "$DB_PATH".from-*; do
+    remove_main_db
+    local f mid had="$HAD_DB" left=""
+    for f in "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal" "$DB_PATH".from-*; do
       { [ -e "$f" ] || [ -L "$f" ]; } || continue
       had=1; rm -f "$f" 2>/dev/null || left="$left $f"
     done
@@ -1111,11 +1139,15 @@ if [ "$PURGE" = 1 ]; then
       if [ "$DB_ONLY" = 1 ]; then
         rm_db "$KEEP_DATA_WHY"; say_beside
       elif [ -n "$KEEP_TOP" ]; then
+        remove_main_db
         for e in "$D"/* "$D"/.[!.]* "$D"/..?*; do
           { [ -e "$e" ] || [ -L "$e" ]; } && [ "$e" != "$D/$KEEP_TOP" ] && rm -rf "$e"
         done
         echo "  removed $DATA_DIR, except $KEEP_TOP/ — it holds the backups ($BACKUP_DIR)"
       else
+        # Recursive rm would only unlink a linked folder. Do not delete a database through it.
+        if [ -L "$DATA_DIR" ]; then main_db_gone || purge_incomplete
+        else remove_main_db; fi
         rm -rf "$DATA_DIR" && echo "  removed $DATA_DIR"
       fi ;;
     *) rm_db "the folder is not Hatchabot's own, so it stays"
@@ -1125,8 +1157,10 @@ if [ "$PURGE" = 1 ]; then
   if [ -n "$DB_LED_TO" ] && [ -e "$DB_LED_TO" ]; then
     DB_KEPT="$DB_LED_TO"
     echo "  kept $DB_LED_TO, the database $DB_PATH was a link to, and whichever of its -wal, -shm and .lock are beside it: only the link was removed. Delete them if no install uses that database any more"
+    echo "  Purge incomplete. Kept $ENV_DIR/.env for the database key."
+  elif [ -f "$ENV_DIR/.env" ]; then
+    rm -f "$ENV_DIR/.env" && echo "  removed $ENV_DIR/.env"
   fi
-  [ -f "$ENV_DIR/.env" ] && rm -f "$ENV_DIR/.env" && echo "  removed $ENV_DIR/.env"
   if [ "$BACKUPS" != 1 ] && [ -d "$BACKUP_DIR" ]; then
     echo "  kept $BACKUP_DIR (pass --backups to delete its backup sets too)"
   fi
@@ -1189,4 +1223,4 @@ echo "The clone itself is untouched. To remove it:  rm -rf \"$REPO\""
 echo "Telegram bots are not deletable from here: @BotFather → /mybots → /deletebot."
 # A purge that left volumes behind did not finish its job, nor did a stop
 # Docker did not answer or refused: say so to a caller too.
-[ -z "${VOLS_LEFT:-}" ] && [ "$DOCKER_LOST" = 0 ] && [ -z "$AGENTS_UP" ] || exit 1
+[ -z "${DB_KEPT:-}" ] && [ -z "${VOLS_LEFT:-}" ] && [ "$DOCKER_LOST" = 0 ] && [ -z "$AGENTS_UP" ] || exit 1

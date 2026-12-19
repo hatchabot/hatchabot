@@ -16,6 +16,8 @@ import { machineOwners } from '../store/machineOwner.js';
  * the file that enforces each, so the report shows the whole list.
  */
 
+export const PRIVATE_FUNNEL_FIX = 'Check tailscale funnel status and run hatchabot reach off to retry scoped cleanup. If a forward remains, verify its node name, session and listener address with the Tailscale administrator.';
+
 export interface PublicConfig {
   /** HATCHABOT_PUBLIC_ACCESS: the one switch. Anything but "funnel" is off; an unknown value is ON AND BROKEN (fail closed). */
   on: boolean;
@@ -110,6 +112,7 @@ export interface SafeguardFacts {
   autoUpgrade: { ok: boolean; why?: string };
   /** `tailscale funnel` is pointed at the PRIVATE port (someone ran it by hand). undefined: could not be read. */
   funnelOnPrivatePort?: boolean;
+  privateFunnelAdvice?: string;
   /** Public access is switched on: then Funnel's target must be READABLE, not merely not known to be wrong. */
   publicOn?: boolean;
   loginFailLimit: number;
@@ -174,7 +177,7 @@ export function evaluateSafeguards(f: SafeguardFacts): SafeguardCheck[] {
       : f.funnelOnPrivatePort === true ? `Tailscale Funnel is pointed at a private port (the app's ${f.ports.main}${f.ports.proxy !== undefined ? ` or tailscale serve's ${f.ports.proxy}` : ''}): internet traffic would arrive looking like this machine.`
       : unreadable ? 'Public access is on, but Tailscale Funnel\'s configuration cannot be read, so where it points cannot be confirmed.'
       : `The public listener is 127.0.0.1:${f.ports.public}; everything arriving there is treated as a stranger whatever its headers say.${f.funnelOnPrivatePort === undefined ? ' (Funnel\'s current target could not be read.)' : ''}`,
-    ...(listenerOk ? {} : { fix: f.ownerHeader ? 'Remove HATCHABOT_ALLOW_OWNER_HEADER from .env.' : clash ? 'Choose another HATCHABOT_PUBLIC_PORT.' : unreadable ? 'Check that the tailscale command works for this user (tailscale funnel status), or turn public access off.' : `Run: tailscale funnel reset   (then turn public access on from Hatchabot, which points Funnel at port ${f.ports.public} only).` }),
+    ...(listenerOk ? {} : { fix: f.ownerHeader ? 'Remove HATCHABOT_ALLOW_OWNER_HEADER from .env.' : clash ? 'Choose another HATCHABOT_PUBLIC_PORT.' : unreadable ? 'Check that the tailscale command works for this user (tailscale funnel status), or turn public access off.' : `${f.privateFunnelAdvice ?? PRIVATE_FUNNEL_FIX} Then turn public access on from Hatchabot to publish port ${f.ports.public}.` }),
   });
   out.push({ id: 'route-table', letter: 'e', title: 'Only what outsiders need is served there', ok: true, builtIn: true,
     detail: 'Every route has a class; machine-level and dangerous ones need the second factor again; a route nobody classified is refused (src/api/publicRoutes.ts).' });

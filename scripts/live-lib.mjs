@@ -180,8 +180,13 @@ export async function scenario(name, fn) {
   const t0 = Date.now();
   try {
     const checks = await fn();
+    const secs = Math.round((Date.now() - t0) / 1000);
+    if (checks.skipped) {
+      results.push({ name, skipped: checks.skipped, secs });
+      return;
+    }
     const bad = checks.filter(([, ok]) => !ok);
-    results.push({ name, ok: !bad.length, secs: Math.round((Date.now() - t0) / 1000) });
+    results.push({ name, ok: !bad.length, secs });
     for (const [what, ok, detail] of checks) log(`   ${ok ? '✓' : '✗'} ${what}${!ok && detail ? ` — ${String(detail).slice(0, 400)}` : ''}`);
   } catch (err) {
     results.push({ name, ok: false, secs: Math.round((Date.now() - t0) / 1000) });
@@ -190,8 +195,12 @@ export async function scenario(name, fn) {
 }
 export function summary() {
   console.log('\nSummary');
-  for (const r of results) console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.name}  (${r.secs}s)`);
-  return results.length > 0 && results.every((r) => r.ok);
+  for (const r of results) {
+    // live.mjs reserves uppercase SKIP for an entire run that must stay due.
+    if (r.skipped) console.log(`  Skipped  ${r.name}  — ${r.skipped}`);
+    else console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.name}  (${r.secs}s)`);
+  }
+  return results.some(r => r.ok) && results.every(r => r.ok || r.skipped);
 }
 /** Delete every agent whose name starts with `prefix` (the test's own). */
 export async function cleanupAgents(prefix) {

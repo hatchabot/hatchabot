@@ -10,9 +10,17 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 - **Check:** Look at the installed version and an existing Hatchabot log excerpt. An affected gateway connection line shows an owner or guest address ending in `@hatchabot.invalid`. On a fixed version, the same line shows `<redacted>`. Keep original log text private.
 - **Cause:** OpenClaw prints the authenticated identity on connection and can include it in profiles, presence and refusals. Older Hatchabot versions passed those values to browsers and showed them in stored diagnostic details.
-- **Fix:** Upgrade Hatchabot and reopen the console. Hatchabot masks old and new runtime lines and stored event details when it opens Activity or collects diagnostics. If a Docker capture stops partway through a line, the log view keeps the complete lines. In hello snapshots and live events, owners see the full roster with identities masked. Guests see the gateway and can find their own named row by its browser instance ID. The owner administers the gateway and can see its members’ derived identities in the config editor. Owner RPC results preserve the exact values so saving an unrelated edit keeps the admission list and admin scopes intact. A refused WebSocket upgrade or close with a code uses fixed text. A pairing reply still shows the steps for trying again. Existing agents need no rebuild. Docker's own log files and previously saved copies can still contain the original text. If someone saw an admitted identity, follow the gateway-secret replacement instructions in the membership sync entry below.
+- **Fix:** Upgrade Hatchabot and reopen the console. Hatchabot masks old and new runtime lines and stored event details when it opens Activity or collects diagnostics. If a Docker capture stops partway through a line, the log view keeps the complete lines. In hello snapshots and live events, owners see the full roster with identities masked. Guests see the gateway and can find their own named row by its browser instance ID. The owner administers the gateway and can see its members’ derived identities in the config editor. Successful owner RPC results preserve the exact values so saving an unrelated edit keeps the admission list and admin scopes intact. A refused WebSocket upgrade or close with a code uses fixed text. A pairing reply still shows the steps for trying again. Existing agents need no rebuild. Docker's own log files and previously saved copies can still contain the original text. If someone saw an admitted identity, follow the gateway-secret replacement instructions in the membership sync entry below.
 - **Fixed in:** — unreleased (HB-1839).
 - **Code:** `src/domain/consoleIdentityShape.ts` — `redactConsoleIdentities`. `src/api/machine/healthRoutes.ts` — `registerHealthRoutes`. `src/api/console/consoleProxy.ts` — `scrubPresence`, `ownerGatewayFrames`, `spliceGuest`. `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`.
+
+### A failed restore, an old Activity entry or a console bookmark shows part of a console identity
+
+- **Check:** Inspect the affected operation or its timeline. The text may end inside an owner or guest address, or start with the end of the address after a restore error. An old console bookmark can also include the address in its destination.
+- **Cause:** Moves, imports, restores and app rollbacks shortened some labels and diagnostics before masking them. The volume copy, a rejected snapshot write and a refused stop could also put the address in a failure report. Older events, snapshot labels and inbox rows kept separate copies. The console also copied some paths, gateway handshake headers and RPC errors to the browser or journal.
+- **Fix:** Upgrade Hatchabot and reopen the console. Failed operations keep their explanations with the identity masked. Activity checks historical operation events, restart errors and inbox entries as it reads them. The snapshot list and completed restore history mask old labels. New 64-character labels keep their spelling. If a restore fails, its message names the safety snapshot it actually kept, including a reused copy. Finish and Revert report a file failure while the restore stays held. A backup restore that put the agent back shows which setting failed. A refused move masks the source name on the destination and keeps the retry choice. A bookmark containing an identity opens the console root. A gateway that answers with an invalid handshake is disconnected before its headers reach the browser. Successful owner configuration replies keep the values needed by the editor. Previously saved journal files may still contain the old text.
+- **Fixed in:** — unreleased (HB-1850). Existing agents pick up the change without a rebuild.
+- **Code:** `src/domain/consoleIdentityShape.ts` — `redactOperationOutcome`, `identityInUrl`. `src/api/console/consoleHandshake.ts` — `validConsoleHandshake`. `src/api/operationReplies.ts` — `createOperationReplies`.
 
 ### An operation, health diagnostic or console download shows a gateway identity
 
@@ -590,3 +598,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** if the person should still have access, give them a fresh web chat invite. The fix puts the seat check, invite claim and seat update in the same write transaction.
 - **Fixed in:** — (unreleased, HB-1660).
 - **Code:** `src/orchestrator/members/invite.ts` — `redeemInvite`
+
+### Console asset requests or CLI requests take unusually long to process
+
+- **Symptom:** Hatchabot briefly slows down while handling a request with an unusually long header.
+- **Check:** In a CPU profile from the slow request, look for time spent matching a regular expression in either parser listed below. For CLI requests, use header lengths when diagnosing the issue and keep credential values private.
+- **Cause:** The encoding and bearer parsers could repeatedly scan the same whitespace.
+- **Fix:** Upgrade to a release containing HB-1857. It reads each header in linear time.
+- **Fixed in:** — (unreleased, HB-1857).
+- **Code:** `src/api/console/controlUiAsset.ts` — `consoleAssetRepresentation`, `src/api/principal.ts` — `cliTokenFromHeader`.

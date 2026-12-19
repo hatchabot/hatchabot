@@ -173,7 +173,7 @@ tested, so holding `latest` back for them would hold back the tests
 themselves. `latest` is the channel of what was released (`release.sh`
 tagged it once CI passed), not yet what passed the live tests; the gate on those is the move of `beta` and
 `stable`, which `promote.sh` refuses while a live test is due or failed on
-the release (docs/live-tests.md). An install that chose `latest` takes a
+the release (docs/live-tests.md; the `telegram` test gates nothing). An install that chose `latest` takes a
 release as soon as it is out, as the main machine does.
 
 Promote from a `main` that matches `origin/main` exactly (it refuses

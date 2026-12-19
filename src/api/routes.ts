@@ -1,5 +1,6 @@
 import { routeFactoryStartup } from './bootFactories.js';
 import { createPublicAccessRecord, registerPublicAccess } from './publicAccess.js';
+import { envFilePath } from '../config/envFile.js';
 import { envSettings } from '../config/envCatalog.js';
 import { withSignInAdmission, withRouteShutdown } from './appShutdown.js';
 import type { AppShutdown } from '../util/appShutdown.js';
@@ -150,6 +151,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   const { createAgentSettings, createBackups, createMachines, createConnectionsAndAccess } = factoryStartup;
   const { store, secrets } = deps;
   const sessions = deps.sessions ?? {};
+  const envPath = deps.envPath ?? envFilePath;
   const { throttle } = sessions.publicAccess ?? { throttle: { throttled, noteFailure } };
   // Cancel shared boot waits before individual services begin to stop.
   const routesStop = new AbortController();
@@ -225,7 +227,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     port: deps.mainPort ?? envSettings.appPort.read,
     proxyPort: () => proxyPort(),
     proxyListener: () => proxyListenerState(),
-    envPath: () => resolve('.env'),
+    envPath,
     signinLinkAudience: () => signinLinkAudience(),
     publicStatus: () => sessions.publicAccess?.status(),
     refreshOn: intervals.sweepsOn,
@@ -728,7 +730,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     store, secrets, providerFor, trace,
     warn: (detail, msg) => app.log.warn(detail, msg),
     authMode: () => deps.authMode,
-    envPath: () => resolve('.env'),
+    envPath,
     hashPassword: (password) => hashPassword(password),
     newRecoveryCode, normalizeRecoveryCode,
     ...(deps.restart ?? serviceRestart(shutdown)),
@@ -880,7 +882,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
     resumeAnsweredSteps: lifecycle.queue.resumeAnsweredSteps, runPendingApp,
   };
   const interruptedNotes = { store, providerFor, bootUpWait, notify: opsNotifier.notify, warn: (obj: object, msg: string) => app.log.warn(obj, msg) };
-  const publicSwitch = createPublicSwitch(app, sessions.publicAccess, accounts.security, store.publicCleanup, shutdown);
+  const publicSwitch = createPublicSwitch(app, sessions.publicAccess, accounts.security, store.publicCleanup, shutdown, opsDoor.binding);
   const handle: RoutesHandle = {
     recoverPublicAccess: (when, inspected, bindings) => publicSwitch?.recover(when, undefined, inspected, bindings),
     /**
