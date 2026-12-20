@@ -20,7 +20,7 @@ vi.setConfig({ testTimeout: 30_000 });
 const dirs: string[] = [];
 afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-function repo() {
+function repo(tags = ['v1.0.0', 'v2.0.0', 'v2.5.0', 'v2.6.0']) {
   const root = mkdtempSync(join(tmpdir(), 'hb-upgrade-check-')); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(home);
   const work = join(root, 'work'); mkdirSync(join(work, 'scripts'), { recursive: true });
@@ -37,13 +37,13 @@ function repo() {
   const release = (tag: string) => {
     writeFileSync(join(work, 'v.txt'), tag); git('add', '.'); git('commit', '-q', '-m', tag); git('tag', '-a', tag, '-m', tag);
   };
-  for (const t of ['v1.0.0', 'v2.0.0', 'v2.5.0', 'v2.6.0']) release(t);
+  for (const t of tags) release(t);
   const list = () => {
     const r = spawnSync('bash', [join(work, 'scripts', 'upgrade-check.sh'), '--list'], { cwd: work, env, encoding: 'utf8' });
     if (r.status !== 0) throw new Error(r.stdout + r.stderr);
     return r.stdout.trim().split('\n');
   };
-  return { git, release, list, work };
+  return { git, release, list, work, env };
 }
 
 describe('scripts/upgrade-check.sh fails when a database from an older release could not be built (HB-1076)', () => {
@@ -90,6 +90,14 @@ exit 0
 });
 
 describe('scripts/upgrade-check.sh upgrades from the release installs run now', () => {
+  it.each(['v2.0.0', 'v2.6.0'])('records a skip with only the current tag %s', tag => {
+    const w = repo([tag]);
+    const r = spawnSync('bash', ['scripts/upgrade-check.sh'], { cwd: w.work, env: w.env, encoding: 'utf8' });
+    expect(r.stdout).toContain('SKIP');
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).not.toContain('== upgrading from');
+  });
+
   it('past the newest tag (a pull request, a version commit): the newest tag', () => {
     const w = repo();
     writeFileSync(join(w.work, 'next.txt'), 'x'); w.git('add', '.'); w.git('commit', '-q', '-m', 'next');

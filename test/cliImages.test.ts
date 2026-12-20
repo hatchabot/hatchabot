@@ -97,6 +97,24 @@ describe('a bare image name is the fleet\'s own (HB-1182)', () => {
     expect(sent('POST', '/v1/runtime/images/promote')).toEqual([{ tag: 'example-runtime:2026.9.8' }]);
   }, 120_000);
 
+  it('counts confirmed followers in tags and after promotion with an offline runner', async () => {
+    const runners = [{ name: 'Garden', status: 'unconfirmed' }];
+    handler = req => {
+      if (req.url === '/v1/images') return { json: { base: 'example-runtime:latest', images: [] } };
+      if (req.url?.split('?')[0] === '/v1/runtime/images') return { json: { default: 'example-runtime:latest', tags: [], unpinned: [{}], confirmedFollowers: 2, runners } };
+      if (req.url === '/v1/runtime/images/promote') return { json: { promoted: 'candidate', now: 'example-runtime:latest', followers: [{}, {}], runners } };
+    };
+    const tags = await cliWithin(30000, 'image', 'tags');
+    expect(tags.out).toContain('default on this machine: example-runtime:latest  (2 agent(s) without a pin on confirmed machines)');
+    const promote = await cliWithin(30000, 'image', 'promote', 'candidate');
+    expect(promote.out).toContain('2 agent(s) without a pin on confirmed machines');
+    for (const result of [tags, promote]) {
+      expect(result.code, result.err).toBe(0);
+      expect(result.out).toContain('Garden: unconfirmed');
+      expect(result.out).not.toContain('fleet default');
+    }
+  });
+
   it('a finished build names the image as the server has it', async () => {
     const images = fleet({ base: 'example-runtime:latest', images: [{ name: 'media', tag: 'example-runtime:derived-media', status: 'READY' }] });
     handler = (req, body) => {

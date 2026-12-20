@@ -52,7 +52,7 @@ export interface ChannelConnector {
    * container needed — a farewell reaches people after the agent is gone).
    * True when the platform accepted it.
    */
-  dm?(secret: string, userId: string, text: string): Promise<boolean>;
+  dm?(secret: string, userId: string, text: string, beforeSend?: () => boolean): Promise<boolean>;
 }
 
 export interface RenameOutcome {

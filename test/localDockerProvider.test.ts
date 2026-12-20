@@ -2,6 +2,7 @@ import { describe, expect, it, beforeEach, vi, afterEach, onTestFinished } from 
 import { mkdtempSync, mkdirSync, statSync, watch, readdirSync, symlinkSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { ChildProcess, execFile, execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import Database from 'better-sqlite3';
 import { gunzipSync } from 'node:zlib';
 import { fixtureShell, readerOptions, shellWord } from './helpers/scriptEnv.js';
 import { promisify } from 'node:util';
@@ -80,6 +81,8 @@ writeFileSync(
   stub,
   `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(LOG)}
+if [[ "$*" == 'info --format {{json .}}' ]]; then cat ${shellWord(join(dir, 'cpu-info'))}; fi
+if [[ "$*" == 'image inspect --format {{ index .Config.Labels "org.hatchabot.caps-free" }} test-image:latest' ]]; then echo 1; fi
 if [[ "$1 $2 $3" == 'container inspect --format' && "$4" == ${shellWord(GATEWAY_PATH_INSPECT)} && "$5" == hatchabot-kitchen-helper-df918a55 ]]; then
   printf '%s\\n' '[{"Destination":"/home/node","Type":"volume","Name":"hatchabot-kitchen-helper-df918a55-vol"}]' '"HOME=/home/node"' end
 fi
@@ -385,12 +388,8 @@ describe('HB-1603: optional setup failures are visible and chat routes are requi
   // into the fixture and only the required executables on PATH.
   function stepSandbox(script: string, matches: (line: string) => boolean) {
     const root = mkdtempSync(join(tmpdir(), 'hb-optional-seed-'));
-    const bin = join(root, 'bin');
-    execFileSync('mkdir', ['-p', bin, join(root, '.openclaw')]);
-    for (const tool of ['bash', 'node', 'cat', 'touch', 'tail', 'ls', 'grep']) {
-      const path = tool === 'node' ? process.execPath : execFileSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim();
-      execFileSync('ln', ['-s', path, join(bin, tool)]);
-    }
+    const shell = fixtureShell(root, ['bash', 'node', 'cat', 'touch', 'tail', 'ls', 'grep']);
+    mkdirSync(join(root, '.openclaw'));
     const lines = script.split('\n');
     const picked: string[] = [lines.find((l) => l.startsWith('hb_already()'))!];
     for (let i = 0; i < lines.length; i++) if (lines[i]!.startsWith('__hb_step=') && matches(lines[i]!)) {
@@ -400,7 +399,7 @@ describe('HB-1603: optional setup failures are visible and chat routes are requi
     const body = picked.join('\n').replaceAll('/home/node', root).replaceAll('/opt/hatchabot', join(root, 'opt'));
     return {
       root,
-      run: (stub: string) => spawnSync('bash', ['-c', `set -euo pipefail\nopenclaw() { ${stub}; }\n${body}\necho continued`], { encoding: 'utf8', env: { HOME: root, PATH: bin } }),
+      run: (stub: string) => spawnSync('bash', ['-c', `set -euo pipefail\nopenclaw() { ${stub}; }\n${body}\necho continued`], { encoding: 'utf8', ...shell }),
     };
   }
 
@@ -418,6 +417,51 @@ describe('HB-1603: optional setup failures are visible and chat routes are requi
       expect(fixed.stdout.match(/called/g)).toHaveLength(2);
       expect(readFileSync(join(box.root, '.openclaw/.hb-doctor'), 'utf8')).toBe('2026.9.8');
       expect(box.run('echo called; return 1').stdout).not.toContain('called');
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('enables the reset checkpoint on an existing volume and skips the configured hook on rebuild', async () => {
+    await provider.provision(spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key', openclawVersion: '2026.9.8' } } }) as any);
+    const box = stepSandbox(seed(), s => s.includes('hooks.internal.entries.session-memory'));
+    try {
+      const file = join(box.root, '.openclaw/openclaw.json');
+      mkdirSync(join(box.root, '.openclaw/agents/kitchen-helper/agent'), { recursive: true });
+      writeFileSync(file, '{}');
+      const writes = join(box.root, 'writes');
+      const stub = `echo "$*" >> "$HOME/writes"
+        node -e 'const fs=require("fs"), file=process.env.HOME+"/.openclaw/openclaw.json", c=JSON.parse(fs.readFileSync(file));
+        const path=process.argv[1].split("."), key=path.pop();
+        path.reduce((obj, part) => obj[part] ??= {}, c)[key]=JSON.parse(process.argv[2]);
+        fs.writeFileSync(file, JSON.stringify(c));' "$3" "$4"`;
+      for (let run = 0; run < 2; run++) {
+        const result = box.run(stub);
+        expect(result.status, result.stderr).toBe(0);
+        expect(readFileSync(writes, 'utf8').trim().split('\n')).toEqual([
+          'config set hooks.internal.entries.session-memory {"enabled":true}',
+        ]);
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+          hooks: { internal: { entries: { 'session-memory': { enabled: true } } } },
+        });
+      }
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('silently skips the checkpoint write for unreadable or included hooks and for owner settings', async () => {
+    await provider.provision(spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key', openclawVersion: '2026.9.8' } } }) as any);
+    const box = stepSandbox(seed(), s => s.includes('hooks.internal.entries.session-memory'));
+    try {
+      const dir = join(box.root, '.openclaw');
+      writeFileSync(join(dir, 'hooks.json'), JSON.stringify({ internal: { entries: { 'session-memory': { messages: 40 } } } }));
+      for (const config of [undefined, '{hooks: {},}', '{"hooks":{"$include":"hooks.json"}}',
+        ...[{ enabled: false }, { enabled: true }, { enabled: true, messages: 40 }, { messages: 7 }, {}]
+          .map(entry => JSON.stringify({ hooks: { internal: { entries: { 'session-memory': entry } } } })),
+        '{"hooks":{"internal":{"enabled":true}}}', '{"hooks":{"internal":{"enabled":false}}}']) {
+        if (config !== undefined) writeFileSync(join(dir, 'openclaw.json'), config);
+        const result = box.run('echo unexpected >&2; return 1');
+        expect(result.status, config).toBe(0);
+        expect(result.stderr, config).toBe('');
+        expect(result.stdout, config).toBe('continued\n');
+      }
     } finally { rmSync(box.root, { recursive: true, force: true }); }
   });
 
@@ -451,7 +495,7 @@ describe('HB-1603: optional setup failures are visible and chat routes are requi
       expect(missing.stderr).toContain('__hb_seed_optional_failed__');
       expect(missing.stdout).not.toContain('called');
       const pkg = join(box.root, 'opt/plugins/discord/node_modules/@openclaw/discord');
-      execFileSync('mkdir', ['-p', pkg]);
+      mkdirSync(pkg, { recursive: true });
       writeFileSync(join(pkg, 'package.json'), JSON.stringify({ version: '2026.9.8' }));
       const failed = box.run('echo refused; return 6');
       expect(failed.status).toBe(0);
@@ -772,6 +816,7 @@ exit 0
     const st = join(d, 'docker');
     const names = Object.keys(env).filter((k) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k));
     writeFileSync(st, `#!/usr/bin/env bash
+if [[ "$*" == 'info --format {{json .}}' ]]; then echo '{"NCPU":4,"CpuCfsQuota":true}'; fi
 if [ "$1" = create ]; then
   printf '%s\\0' "$@" > ${JSON.stringify(out('args'))}
   : > ${JSON.stringify(out('client'))}
@@ -1106,20 +1151,108 @@ describe('remote (fleet) provider — points docker at a remote daemon', () => {
   const rdir = mkdtempSync(join(tmpdir(), 'acl-rdocker-'));
   const RLOG = join(rdir, 'argv.log');
   const seedArchive = join(rdir, 'seed.json.gz');
+  const HOST = 'ssh://runner@10.0.0.9';
   const rstub = join(rdir, 'docker');
   writeFileSync(rstub, `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(RLOG)}
+if [[ "$*" == '-H ${HOST} info --format {{json .}}' ]]; then
+  cat ${shellWord(join(rdir, 'cpu-info'))} || exit 1
+fi
+if [[ "$*" == '-H ${HOST} image inspect --format {{ index .Config.Labels "org.hatchabot.caps-free" }} test-image:latest' ]]; then echo 1; fi
 if [[ "$*" == *" run --rm -i "* ]]; then
   cat > ${JSON.stringify(seedArchive)}
 fi
 `, { mode: 0o755 });
   chmodSync(rstub, 0o755);
-  const HOST = 'ssh://runner@10.0.0.9';
   const remote = new LocalDockerProvider({ volumeEvent: () => {}, docker: rstub, image: 'test-image:latest', host: HOST, reachProbe: async () => true });
   const rargv = () => (existsSync(RLOG) ? readFileSync(RLOG, 'utf8') : '');
 
   runnerFixture = { file: rstub, shell: fixtureShell(rdir, ['bash', 'cat']) };
   beforeEach(() => writeFileSync(RLOG, ''));
+
+  function values(argv: readonly string[], flag: string) {
+    return argv.flatMap((arg, i) => arg === flag ? [argv[i + 1]] : arg.startsWith(flag + '=') ? [arg.slice(flag.length + 1)] : []);
+  }
+
+  it.each([false, true])('drops all capabilities and uses the destination daemon’s CPUs on provision and rebuild (runner %s)', async ssh => {
+    vi.stubEnv('HATCHABOT_AGENT_CPUS', undefined);
+    try {
+      const target = ssh ? remote : provider;
+      const prefix = ssh ? ['-H', HOST] : [];
+      let previousRef: string | undefined;
+      for (const count of ssh ? [7, 2] : [1, 9]) {
+        const image = previousRef ? 'test-image:pinned' : 'test-image:latest';
+        writeFileSync(join(ssh ? rdir : dir, 'cpu-info'), JSON.stringify({ NCPU: count, CpuCfsQuota: true }));
+        const before = procs.files.length;
+        ({ runtimeRef: previousRef } = await target.provision(spec({ previousRef, image })));
+        const calls = procs.files.slice(before).map(p => p.argv);
+        expect(calls).toContainEqual([...prefix, 'image', 'inspect', '--format', '{{ index .Config.Labels "org.hatchabot.caps-free" }}', image]);
+        const probe = calls.findIndex(a => a[prefix.length] === 'info' && a.at(-1) === '{{json .}}');
+        expect(probe).toBeGreaterThanOrEqual(0);
+        expect(calls[probe]).toEqual([...prefix, 'info', '--format', '{{json .}}']);
+        expect(calls.findIndex(a => a[prefix.length] === 'rm' && a.at(-1) === target.containerName(previousRef!))).toBeGreaterThan(probe);
+        const args = calls.find(a => a[prefix.length] === 'create')!;
+        expect(args.slice(0, prefix.length)).toEqual(prefix);
+        expect(values(args, '--cap-drop')).toEqual(['ALL']);
+        expect(values(args, '--cap-add')).toEqual(image.endsWith(':pinned') ? ['NET_RAW'] : []);
+        expect(values(args, '--user')).toEqual(['node']);
+        expect(values(args, '--security-opt')).toContain('no-new-privileges');
+        expect(values(args, '--cpus')).toEqual([String(Math.max(1, count / 2))]);
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  const supported = '{"NCPU":2,"CpuCfsQuota":true}';
+  it.each([
+    ['1.25', supported, '1.25'], ['0', supported, undefined], ['bad', supported, '1'], ['-1', supported, '1'],
+    ['4', supported, '2'], ['1.0000000001', supported, '1'], ['0.001', supported, '0.01'],
+    [undefined, undefined, undefined], [undefined, 'unreadable', undefined],
+    ['2', '{"NCPU":0,"CpuCfsQuota":true}', undefined], [undefined, '{"NCPU":4}', undefined],
+    ['2', '{"NCPU":4,"CpuCfsQuota":true,"CpuCfsPeriod":false}', undefined],
+    [undefined, '{"NCPU":4,"CpuCfsQuota":false}', undefined], ['1', '{"NCPU":4,"CpuCfsQuota":false}', undefined],
+  ])('applies the CPU setting %s with runner info %s', async (setting, info, expected) => {
+    vi.stubEnv('HATCHABOT_AGENT_CPUS', setting);
+    try {
+      const file = join(rdir, 'cpu-info');
+      if (info === undefined) rmSync(file, { force: true });
+      else writeFileSync(file, info);
+      const before = procs.files.length;
+      await remote.provision(spec({ previousRef: remote.runtimeRefFor(spec()) }));
+      const args = procs.files.slice(before).map(p => p.argv).find(a => a[2] === 'create')!;
+      expect(values(args, '--cpus')).toEqual(expected === undefined ? [] : [expected]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('carries an unlimited CPU decision through replacement without another probe', async () => {
+    const previousRef = remote.runtimeRefFor(spec());
+    const info = join(rdir, 'cpu-info');
+    vi.stubEnv('HATCHABOT_AGENT_CPUS', '4');
+    try {
+      writeFileSync(info, '{"NCPU":2,"CpuCfsQuota":false}');
+      const cpuLimit = await remote.agentCpuLimit(spec().agentId, previousRef);
+      expect(cpuLimit).toBeNull();
+      writeFileSync(info, supported);
+      const before = procs.files.length;
+      await remote.provision(spec({ previousRef, cpuLimit }));
+      const calls = procs.files.slice(before).map(p => p.argv);
+      expect(calls).not.toContainEqual(['-H', HOST, 'info', '--format', '{{json .}}']);
+      expect(values(calls.find(args => args[2] === 'create')!, '--cpus')).toEqual([]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('logs the CPU decision once for repeated probes with the same reason', async () => {
+    const volumeEvent = vi.fn();
+    const target = new LocalDockerProvider({ docker: rstub, host: HOST, reachProbe: async () => true, volumeEvent });
+    vi.stubEnv('HATCHABOT_AGENT_CPUS', '4');
+    try {
+      for (const [info, reason] of [['{}', 'count unknown'], ['{"NCPU":2,"CpuCfsQuota":false}', 'not enforced'], [supported, 'clamped']]) {
+        writeFileSync(join(rdir, 'cpu-info'), info!);
+        volumeEvent.mockClear();
+        for (let i = 0; i < 2; i++) await target.agentCpuLimit('a1', 'docker://kitchen');
+        expect(volumeEvent.mock.calls).toEqual([['runtime.cpu_limit', expect.objectContaining({ reason: expect.stringContaining(reason!) })]]);
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
 
   it('advertises itself as remote-docker', () => {
     expect(remote.key).toBe('remote-docker');

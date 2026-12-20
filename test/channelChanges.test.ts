@@ -812,6 +812,18 @@ describe('POST /v1/agents/:id/channels/:kind: connecting an app', () => {
     }
   });
 
+  it.each(['slack', 'discord'] as const)('channel setup on %s never seeds its owner from a guest seat', async kind => {
+    const w = await apps();
+    const other = await w.add({ ownerId: 'other-owner' });
+    w.store.insertMembership({ id: 'guest', agentId: other, userId: OWNER, role: 'user', status: 'active' });
+    w.store.bindMemberIdentity(other, OWNER, kind, 'guest-on-app');
+    const manager = await w.add({ ops: kind === 'discord' });
+    const r = await w.inject('POST', `/v1/agents/${manager}/channels/${kind}`, { token: 'ok-good' });
+    expect(r.statusCode, r.body).toBe(202);
+    expect(w.store.memberIdentities(manager, OWNER)[kind]).toBeUndefined();
+    expect(w.store.memberIdentities(other, OWNER)[kind]).toBe('guest-on-app');
+  });
+
   it('a pasted app: the token stored, the row, a parked copy of it removed, the owner known from elsewhere bound; 202 with atNextStart', async () => {
     const w = await apps();
     const elsewhere = await w.add({ name: 'Recipe Box' });
@@ -2203,7 +2215,7 @@ describe('POST /v1/agents/:id/pairing/approve: a knock let in', () => {
     expect(doorLines(w, id)).toEqual([]);
   });
 
-  it('then, holding the agent: its requests unread (502), the agent changed meanwhile, an unknown app, both "That\'s me" and an invitee, an invitee off Telegram, no such app, the Hatchabot agent, a code no longer pending; each lets go of it', async () => {
+  it('then, holding the agent: its requests unread (502), the agent changed meanwhile, an unknown app, both "That\'s me" and an invitee, no such app, the Hatchabot agent, a code no longer pending; each lets go of it', async () => {
     const w = await knocked({ telegram: { requests: [GRAN] }, discord: 'unreadable' });
     const { id } = w;
     w.store.insertChannel({ id: `c-${id}-d`, agentId: id, kind: 'discord', accountId: '1234567890123456789', secretRef: 'z', deepLink: 'z', createdAt: 'now' } as never);
@@ -2216,7 +2228,7 @@ describe('POST /v1/agents/:id/pairing/approve: a knock let in', () => {
     w.store['db'].prepare(`UPDATE agents SET runtime_ref = ? WHERE id = ?`).run(ref, id);
     expect(await ask({ code: 'TGCODE01', kind: 'whatsapp' })).toEqual([400, { error: 'Unknown channel.' }]);
     expect(await ask({ code: 'TGCODE01', asSelf: true, asMember: 'member-x' })).toEqual([400, { error: 'Either this is you, or the person invited: not both.' }]);
-    expect(await ask({ code: 'TGCODE01', kind: 'slack', asMember: 'member-x' })).toEqual([400, { error: 'Only a Telegram request can be linked to an invite.' }]);
+    expect(await ask({ code: 'TGCODE01', kind: 'slack', asMember: 'member-x' })).toEqual([404, { error: 'Not found' }]);
     expect(await ask({ code: 'TGCODE01', kind: 'discord' })).toEqual([404, { error: 'Not found' }]);
     const ops = await w.add({ ops: true });
     await w.withBot(ops, 'poolops');
@@ -2225,6 +2237,38 @@ describe('POST /v1/agents/:id/pairing/approve: a knock let in', () => {
     expect(w.provider.execLog.filter((l) => l[0] === 'pairing')).toEqual([]);
     expect(isBusy(id)).toBe(false);
     expect(doorLines(w, id)).toEqual([]);
+  });
+
+  it.each(['telegram', 'slack', 'discord'] as const)('selects one of two waiting %s invitees on the pairing routes', async kind => {
+    const sender = kind === 'slack' ? 'U0GRAN' : kind === 'discord' ? '123456789012345678' : GRAN.id;
+    const w = await knocked({ [kind]: { requests: [{ ...GRAN, id: sender }] } });
+    const { id, store } = w;
+    if (kind !== 'telegram') store.insertChannel({ id: 'app', agentId: id, kind, accountId: 'app', secretRef: 'fixture', createdAt: 'now', deepLink: 'x' });
+    store.setAllowKnocks(id, true);
+    const names = ['Rosa', 'Ben', 'Other'];
+    for (const name of names) {
+      store.insertMembership({ id: name, agentId: id, userId: name, displayName: 'Guest', role: 'user', status: 'active' });
+      store.openPairingWindow(id, new Date(Date.now() + 60_000).toISOString(), name, { kind: name === 'Other' ? (kind === 'telegram' ? 'slack' : 'telegram') : kind, expect: name });
+    }
+    let generation: string | undefined;
+    for (const path of ['/v1/pending', `/v1/agents/${id}/pairing`]) {
+      const [knock] = (await w.inject('GET', path)).json();
+      expect(knock.invitee).toBeUndefined();
+      generation = knock.invitees.find((p: { handle: string }) => p.handle === 'ben').generation;
+      expect(knock.invitees.map((person: { userId: string }) => person.userId).sort()).toEqual(['Ben', 'Rosa']);
+    }
+    const wrong = await w.inject('POST', `/v1/agents/${id}/pairing/approve`, { kind, code: GRAN.code, asMember: 'Rosa', generation });
+    expect(wrong.statusCode).toBe(400);
+    expect(store.memberIdentities(id, 'Ben')).toEqual({});
+    const yes = await w.inject('POST', `/v1/agents/${id}/pairing/approve`, { kind, code: GRAN.code, asMember: 'Ben', generation });
+    expect(yes.json()).toMatchObject({ approved: true, member: { userId: 'Ben', linkedInvitee: true } });
+    expect(store.memberIdentities(id, 'Ben')[kind]).toBe(sender);
+    expect(store.pairingWindows(id).map(win => win.openedFor).sort()).toEqual(['Other', 'Rosa']);
+    expect(store.memberIdentities(id, 'Other')).toEqual({});
+    expect(store.memberIdentities(id, 'Rosa')).toEqual({});
+    // Only the invited seat has been vouched for, by this agent's owner.
+    expect(kind === 'telegram' ? store.knownChannelUserId('Ben') : store.identityOfUserAnywhere('Ben', kind)).toBeUndefined();
+    expect(store.listMemberships(id).map(m => m.userId).sort()).toEqual(['Ben', 'Other', 'Rosa', OWNER].sort());
   });
 
   it('lets them in: welcomed, a member, the knock window that named them closed (not another), the door rested once none is open; 200 with the member', async () => {

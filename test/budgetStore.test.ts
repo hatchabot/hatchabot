@@ -258,8 +258,8 @@ interface ExpectedBudgetLedger {
   addBudgetPause(agentId: string, month: string, scope: string, at: string,
     cheaper?: { fromModel: string | null; toModel: string }, opts?: { alreadyStopped?: boolean }): void;
   dropCheaperPause(agentId: string, month: string, scope: string): void;
-  spendAlertState(scope: string, month: string): { stepUsd: number; kTold: number; toldAt?: string } | undefined;
-  setSpendAlertState(scope: string, month: string, stepUsd: number, kTold: number, toldAt: string | null): void;
+  spendAlertState(scope: string, month: string): { stepUsd: number; kTold: number; toldAt?: string; kFailed?: number } | undefined;
+  setSpendAlertState(scope: string, month: string, stepUsd: number, kTold: number, toldAt: string | null, kFailed?: number): void;
   pruneSpendAlertState(beforeMonth: string): number;
   setBudgetPauseReplies(agentId: string, month: string, replies: Record<string, { u: number; at: number }>): void;
   disownBudgetPause(agentId: string): boolean;

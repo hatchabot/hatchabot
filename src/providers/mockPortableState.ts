@@ -11,14 +11,14 @@ const exec = promisify(execFile);
 
 /** The mock holds imported volumes compressed. Stage ordinary files in a private directory
  * and run the same archive program as Docker. Other tar entry types require Docker isolation. */
-export async function mockPortableState(data: Buffer, copy: PortableCopyConfig, measure: boolean): Promise<Buffer> {
+export async function mockPortableState(data: Buffer, copy: PortableCopyConfig, measure: boolean | 'inspect', signal?: AbortSignal): Promise<Buffer> {
   const dir = await mkdtemp(join(tmpdir(), 'mock-portable-'));
   try {
     const volume = join(dir, 'volume'), input = join(dir, 'source.tgz');
     await mkdir(volume);
     await writeFile(input, data, { mode: 0o600 });
     const env = { HOME: dir, TMPDIR: dir, PATH: '/usr/bin:/bin', LC_ALL: 'C' };
-    const opts = { cwd: dir, env, timeout: 120_000, maxBuffer: 256 * 1024 * 1024 };
+    const opts = { cwd: dir, env, signal, timeout: 120_000, maxBuffer: 256 * 1024 * 1024 };
     const { stdout } = await exec('tar', ['--numeric-owner', '-tzvf', input], opts);
     let total = 0;
     const limit = (Number(readSetting('HATCHABOT_IMPORT_MAX_GB')) || 8) * 2 ** 30;

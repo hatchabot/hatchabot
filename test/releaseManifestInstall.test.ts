@@ -111,6 +111,8 @@ function publish(w: { root: string; releases: string; log: string }, tag: string
   if (opts.realRestart) {
     writeFileSync(join(tree, 'scripts/restart.sh'), readFileSync('scripts/restart.sh'));
     shim(join(tree, 'scripts'), 'ensure-deps.sh', 'exit 0');
+    writeFileSync(join(tree, 'scripts/upgrade-step.sh'), readFileSync('scripts/upgrade-step.sh', 'utf8')
+      .replace('set -euo pipefail', () => `echo "upgrade step $(cat VERSION) argc=$#" >> ${shellWord(w.log)}\nset -euo pipefail`), { mode: 0o755 });
     writeFileSync(join(tree, 'package.json'), JSON.stringify({ version: tag.slice(1) }));
     writeFileSync(join(tree, '.bundle-files'), 'package.json\n', { flag: 'a' });
   }
@@ -439,7 +441,7 @@ function upgradeWorld() {
     'sort', 'tail', 'tar', 'tee', 'tr', 'wc']);
   shim(bin, 'uname', 'echo Linux');
   shim(bin, 'sleep', 'exit 0');
-  shim(bin, 'systemctl', 'exit 0');
+  shim(bin, 'systemctl', `echo "systemctl $*" >> ${shellWord(log)}`);
   shim(bin, 'npm', 'exit 1');
   const install = bundleTree(join(bin, 'srv'), 'v2.0.0', 'linux-arm64', log);
   writeFileSync(join(install, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
@@ -471,7 +473,8 @@ esac`);
     const r = w.run();
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain(`Now on ${TAG}.`);
-    expect(read(w.log)).toContain(`health\npage 2.0.0\nhealth\npage ${TAG.slice(1)}\n`);
+    expect(r.stderr + r.stdout).toContain('is missing');
+    expect(read(w.log)).toContain(`upgrade step ${TAG} argc=0\nsystemctl --user restart hatchabot\nhealth\npage 2.0.0\nhealth\npage ${TAG.slice(1)}\n`);
     expect(read(w.log)).not.toContain(`${UNAME}.sha256`);
     expect(existsSync(join(w.install, 'data', 'release-manifests', `${TAG}.json`))).toBe(true);
   });

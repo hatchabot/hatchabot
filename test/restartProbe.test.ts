@@ -24,6 +24,7 @@ function restart(env: string, serving: string, os = 'Linux', hangs = false, extr
   const home = join(root, 'home'); mkdirSync(home);
   const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true });
   writeFileSync(join(repo, 'scripts', 'restart.sh'), readFileSync('scripts/restart.sh'), { mode: 0o755 });
+  writeFileSync(join(repo, 'scripts', 'upgrade-step.sh'), '#!/bin/sh\necho "step $*" >> step.calls\n', { mode: 0o755 });
   writeFileSync(join(repo, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
   writeFileSync(join(repo, 'scripts', 'ensure-deps.sh'), `#!/usr/bin/env bash\nexit ${depsRc}\n`, { mode: 0o755 });
   writeFileSync(join(repo, '.env'), env);
@@ -165,6 +166,7 @@ describe('scripts/restart.sh asked only whether it serves (HATCHABOT_RESTART_PRO
     const down = restart('PORT=9090\n', 'nowhere', 'Linux', false, probe, false, 1, '', serves(PAGE('1.0.0')));
     expect(down.status, down.out).toBe(1);
     expect(down.calls).toHaveLength(1);
+    for (const result of [up, down]) expect(existsSync(join(result.repo, 'step.calls'))).toBe(false);
     expect(readFileSync(rec, 'utf8')).toBe(kept);
   });
 
@@ -407,6 +409,7 @@ describe('scripts/restart.sh while the start is busy with its database (<databas
     const home = join(root, 'home'); mkdirSync(home);
     const repo = join(root, 'install'); mkdirSync(join(repo, 'scripts'), { recursive: true }); mkdirSync(join(repo, 'data'));
     writeFileSync(join(repo, 'scripts', 'restart.sh'), readFileSync('scripts/restart.sh'), { mode: 0o755 });
+    writeFileSync(join(repo, 'scripts', 'upgrade-step.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     writeFileSync(join(repo, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
     writeFileSync(join(repo, 'scripts', 'ensure-deps.sh'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
     writeFileSync(join(repo, '.env'), (o.env ?? '').replaceAll('<root>', () => root) + 'PORT=9137\n');

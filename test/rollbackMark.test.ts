@@ -165,7 +165,8 @@ describe('the rollback note beside the database (HB-0840)', () => {
       'ops-tools-listed', // HB-1721
       'capability-alerts', 'judged-image', // HB-1772
       'class-limits', // HB-1819
-      'owed-hook-attempt']; // HB-1848
+      'owed-hook-attempt', // HB-1848
+      'app-stop']; // HB-0270
     const placed = Object.keys(HOLDS_AFTER_ROLLBACK);
     for (const kind of EVER_KEPT) expect(placed, `${kind} was released: retire it only by deleting its rows, or keep it in HOLDS_AFTER_ROLLBACK (src/store/rollbackMark.ts)`).toContain(kind);
     for (const kind of placed) expect(EVER_KEPT, `${kind} is new: add it to EVER_KEPT here once it is placed`).toContain(kind);

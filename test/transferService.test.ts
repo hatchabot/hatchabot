@@ -1,3 +1,4 @@
+import { buffer } from 'node:stream/consumers';
 import { holdChatSecret } from '../src/store/chatSecrets.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -272,7 +273,8 @@ describe('moves: to another machine', () => {
 
   it('an import whose after-start cannot begin keeps what it did: done and running, the failure warned of (HB-1756 review 1 #1)', async () => {
     const source = world();
-    const { data } = await source.svc.copies.download(source.store.getAgent(await seed(source))!);
+    const { data: stream } = await source.svc.copies.download(source.store.getAgent(await seed(source))!);
+    const data = await buffer(stream);
     const there = world();
     await there.secrets.put('ai/p1', 'made-up-key');
     const warned = throwingAfterStart(there);
@@ -458,7 +460,8 @@ describe('moves: another Hatchabot', () => {
     const source = world();
     const agent = source.store.getAgent(await seed(source))!;
     source.local.infoOverride.set(agent.runtimeRef!, { openclawVersion: '2026.8.0' });
-    const { data } = await source.svc.copies.download(agent);
+    const { data: stream } = await source.svc.copies.download(agent);
+    const data = await buffer(stream);
     await expect(w.svc.copies.importCopy(w.store.getHost('h1')!, data, { ownerId: OWNER, onOperation: () => {} })).rejects.toThrow(/2026.7.1.*cannot read/);
   });
 
@@ -481,7 +484,8 @@ describe('copies', () => {
       ? { openclawVersion: 'nightly', buildInputs: 'v1;openclaw=2026.8.0;engine=none;packages=;node=registry.example:5000/node:22;channels=;channel-plugins=;plugins=;plugin-install=link;embed-plugin=;claude-code=;by-hand=;release=' }
       : { openclawVersion: '2026.7.1' };
     dst.local.imageOpenclawVersion = '2026.7.1';
-    const { data } = await src.svc.copies.download(agent);
+    const { data: stream } = await src.svc.copies.download(agent);
+    const data = await buffer(stream);
     await expect(dst.svc.copies.importCopy(dst.store.getHost('h1')!, data, { ownerId: OWNER, onOperation: () => {} }))
       .rejects.toThrow(/saved by OpenClaw 2026.8.0.*2026.7.1/);
   });
@@ -491,7 +495,8 @@ describe('copies', () => {
     const agent = source.store.getAgent(await seed(source))!;
     const release = '2026.100.999-' + 'a'.repeat(32);
     source.local.infoOverride.set(agent.runtimeRef!, { openclawVersion: release });
-    const { data } = await source.svc.copies.download(agent);
+    const { data: stream } = await source.svc.copies.download(agent);
+    const data = await buffer(stream);
     dest.local.imageOpenclawVersion = release;
     await dest.secrets.put('ai/p1', 'made-up-key');
     const restored = await dest.svc.copies.importCopy(dest.store.getHost('h1')!, data, { ownerId: OWNER, onOperation: () => {} });
@@ -523,7 +528,7 @@ describe('copies', () => {
       if (action === 'download') {
         const result = await w.svc.copies.download(agent, machineOwner, 'run-elsewhere');
         expect(result.dropped.includes('telegram')).toBe(!machineOwner);
-        copy = result.data;
+        copy = await buffer(result.data);
       } else {
         const { id: peerId } = await w.svc.moves.peers.add(OWNER, { name: 'Garden', url: 'https://garden.example.test', token: peerToken() });
         w.peer['/v1/agents/preflight'] = { status: 200, body: { ok: true, reasons: [] } };
@@ -547,7 +552,8 @@ describe('copies', () => {
   it('a download is a full copy, read under the busy flag, that another install restores as the same agent', async () => {
     const w = world();
     const id = await seed(w);
-    const { data, filename } = await w.svc.copies.download(w.store.getAgent(id)!);
+    const { data: stream, filename } = await w.svc.copies.download(w.store.getAgent(id)!);
+    const data = await buffer(stream);
     expect(filename).toMatch(/\.hatchabot$/);
     expect(isBusy(id)).toBe(false);
     expect(await w.svc.copies.isTemplate(data)).toBe(false);
@@ -632,7 +638,8 @@ describe('copies', () => {
       const there = world();
       await there.secrets.put('ai/p1', 'made-up-key');
       there.store.setAIProfileModels('p1', menu);
-      const { data } = await w.svc.copies.download(w.store.getAgent(id)!);
+      const { data: stream } = await w.svc.copies.download(w.store.getAgent(id)!);
+      const data = await buffer(stream);
       const restored = await there.svc.copies.importCopy(there.store.getHost('h1')!, data, { ownerId: OWNER, onOperation: () => {} });
       return there.store.getAgent(restored.id)!.model;
     };

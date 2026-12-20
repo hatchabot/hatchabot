@@ -355,9 +355,9 @@ interface MarkOperations {
   quietedCrons(agentId: string): string[];
   addQuietedCron(agentId: string, jobId: string, at: string): void;
   setQuietedCrons(agentId: string, jobIds: readonly string[], at: string, from?: readonly string[]): void;
-  cronNotes(agentId: string): Array<{ jobId: string; sinceMs: number; seenRunMs?: number }>;
+  cronNotes(agentId: string): Array<{ jobId: string; sinceMs: number; seenRunMs?: number; destination?: 'slack' }>;
   agentsWithCronNotes(): Set<string>;
-  setCronNote(agentId: string, jobId: string, on: boolean, sinceMs: number): void;
+  setCronNote(agentId: string, jobId: string, on: boolean | 'slack', sinceMs: number): void;
   forgetCronNote(agentId: string, jobId: string, readAtMs: number): void;
   markCronNoted(agentId: string, jobId: string, runMs: number, sinceMs?: number): boolean;
 }
@@ -461,7 +461,7 @@ it('each schedules service, the template tasks and the model review reach only t
   expectTypeOf<Shape<Omit<Tasks, 'store'>>>().toEqualTypeOf<{
     providerFor: (hostId: string) => RuntimeProvider;
     trace: Trace;
-    noteReach: (ownerId: string) => boolean;
+    noteReach: (ownerId: string, kind?: 'telegram' | 'slack') => boolean;
   }>();
 
   // The permission to run event-triggered tasks: no mark at all.

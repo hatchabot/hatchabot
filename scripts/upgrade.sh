@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Upgrade THIS machine's Hatchabot to the newest release on its channel.
+# Put release-specific upgrade work in scripts/upgrade-step.sh in the target tree.
 #
 #   hatchabot upgrade              # along the channel it was installed on (stable by default)
 #   hatchabot upgrade beta         # switch channel (stable | beta | latest) and upgrade

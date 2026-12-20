@@ -23,9 +23,9 @@ export function portableArchiveProblem(stderr: unknown): string {
   ].includes(diagnostic) ? diagnostic : "Couldn't snapshot the agent's state.";
 }
 
-export function portableArchiveArgs(volume: string, copy: PortableCopyConfig, measure: boolean, stateRoot?: string): string[] {
+export function portableArchiveArgs(volume: string, copy: PortableCopyConfig, measure: boolean | 'inspect', stateRoot?: string): string[] {
   const { slug, purpose, registrationOnly, telegram, telegramDigest, selector, allowedEnv } = copy;
   const workspace = WORKSPACE_DIR_TEMPLATE.replace('{slug}', slug);
-  return ['-e', script, volume, measure ? 'measure' : 'write',
+  return ['-e', script, volume, measure === 'inspect' ? 'inspect' : measure ? 'measure' : 'write',
     JSON.stringify({ slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, allowedEnv, standardEnv: CHANNEL_TOKEN_ENV }), ...STATE_CACHE_EXCLUDES];
 }

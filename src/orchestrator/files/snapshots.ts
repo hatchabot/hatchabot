@@ -314,8 +314,9 @@ export async function captureSnapshot(
   // during the read stored its layer with it.
   const now = store.getAgent(agentId) ?? agent;
   // Its file fields too: the layer's {{placeholders}} are theirs (HB-0966).
+  const fields = (now.parameters ?? []).filter(isFileField);
   const params: SnapshotParams | null = now.paramFiles
-    ? { values: now.paramValues ?? {}, soul: now.paramFiles.soul, agents: now.paramFiles.agents, fields: (now.parameters ?? []).filter(isFileField) }
+    ? { values: now.paramValues ?? {}, soul: now.paramFiles.soul, agents: now.paramFiles.agents, fields }
     : null;
   // An automatic capture identical to the newest snapshot adds nothing: two
   // thirds of them were copies (every fleet rebuild made one), and rotation
@@ -324,7 +325,8 @@ export async function captureSnapshot(
   if (reason !== 'manual') {
     const last = store.latestSnapshot(agentId);
     if (last && filesHash(last.files) === filesHash(files) && last.params !== undefined
-      && JSON.stringify(last.params) === JSON.stringify(params)) {
+      && JSON.stringify(last.params) === JSON.stringify(params)
+      && (params !== null || JSON.stringify(last.fileFields) === JSON.stringify(fields))) {
       log('snapshot.unchanged', { agentId, reason, same: last.id });
       return { id: last.id, label: snapshotLabel(last), reason: last.reason, createdAt: last.createdAt, files: Object.keys(last.files) };
     }
@@ -338,6 +340,7 @@ export async function captureSnapshot(
     files,
     createdAt: new Date().toISOString(),
     params,
+    ...(params === null ? { fileFields: fields } : {}),
   };
   store.insertSnapshot(snapshot);
   // Not one the agent's operation still needs: a restore's safety copy, taken
@@ -473,34 +476,35 @@ function restoreParamLayer(store: Store, agentId: string, snapshot: StoredSnapsh
   const agent = store.getAgent(agentId);
   if (!agent) return;
   const p = snapshot.params;
+  const named = placeholdersIn(p && !p.noLayer ? agent.paramFiles?.persona : undefined);
   if (p === undefined) {
     if (!agent.paramFiles) return;
     const layer = { ...agent.paramFiles };
     if (typeof snapshot.files['SOUL.md'] === 'string') layer.soul = snapshot.files['SOUL.md'];
     if (typeof snapshot.files['AGENTS.md'] === 'string') layer.agents = snapshot.files['AGENTS.md'];
     store.setAgentParamState(agentId, agent.paramValues ?? {}, layer);
-  } else if (p === null) {
+  } else if (p === null || p.noLayer) {
     // It had no layer then: the next value edit seeds one from the restored files.
     if (agent.paramFiles) store.setAgentParamState(agentId, agent.paramValues ?? null, null);
   } else {
-    const named = placeholdersIn(agent.paramFiles?.persona);
     const values = { ...p.values };
     for (const key of named) if (!Object.hasOwn(values, key) && agent.paramValues && Object.hasOwn(agent.paramValues, key)) values[key] = agent.paramValues[key]!;
     store.setAgentParamState(agentId, values, { ...(agent.paramFiles ?? {}), soul: p.soul, agents: p.agents });
-    if (Array.isArray(p.fields)) {
-      const restored = p.fields.filter(isFileField);
-      const fields = (agent.parameters ?? []).flatMap((f) => {
-        if (!isFileField(f)) return [f];
-        const then = restored.find((r) => r.key === f.key);
-        return then ? [then] : named.has(f.key) ? [f] : [];
-      });
-      restored.forEach((f, i) => {
-        if (fields.some((x) => x.key === f.key)) return;
-        const before = restored.slice(0, i).reverse().find((r) => fields.some((x) => x.key === r.key));
-        fields.splice(before ? fields.findIndex((x) => x.key === before.key) + 1 : 0, 0, f);
-      });
-      store.setAgentParameters(agentId, fields.length ? fields : null);
-    }
+  }
+  const savedFields = snapshot.fileFields ?? p?.fields;
+  if (Array.isArray(savedFields)) {
+    const restored = savedFields.filter(isFileField);
+    const fields = (agent.parameters ?? []).flatMap((f) => {
+      if (!isFileField(f)) return [f];
+      const then = restored.find((r) => r.key === f.key);
+      return then ? [then] : named.has(f.key) ? [f] : [];
+    });
+    restored.forEach((f, i) => {
+      if (fields.some((x) => x.key === f.key)) return;
+      const before = restored.slice(0, i).reverse().find((r) => fields.some((x) => x.key === r.key));
+      fields.splice(before ? fields.findIndex((x) => x.key === before.key) + 1 : 0, 0, f);
+    });
+    store.setAgentParameters(agentId, fields.length ? fields : null);
   }
 }
 

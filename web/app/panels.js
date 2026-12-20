@@ -562,11 +562,16 @@ async function loadCrons(s = scheduleSession) {
   s.field('cronErr').textContent = '';
   s.listLoaded = false;
   const confirmedNotes = new Map();
-  await s.run('list', signal => api(`/v1/agents/${s.id}/crons`, { signal }), ({ crons, waiting, notes, noteReach }) => {
+  await s.run('list', signal => api(`/v1/agents/${s.id}/crons`, { signal }), ({ crons, waiting, notes, noteReach, slackReach, slackNotes }) => {
     s.tasks = crons;
     s.listLoaded = true;
     s.notes = new Set(notes || []);
-    for (const [id, on] of confirmedNotes) { if (on) s.notes.add(id); else s.notes.delete(id); }
+    s.slackNotes = new Set(slackNotes || []);
+    s.slackReach = !!slackReach;
+    for (const [id, on] of confirmedNotes) {
+      if (on) s.notes.add(id); else s.notes.delete(id);
+      if (on === 'slack') s.slackNotes.add(id); else s.slackNotes.delete(id);
+    }
     s.noteReach = noteReach !== false;
     cronNoteFormState(s);
     renderCrons(s, crons, waiting || []);
@@ -575,7 +580,7 @@ async function loadCrons(s = scheduleSession) {
 /** A task as Edit puts it in the form: interval in minutes to two places. */
 function cronFormOf(s, c) {
   return { name: c.name || '', message: c.message || '', mode: c.everyMs && !c.scheduleExpr ? 'every' : 'cron',
-    every: c.everyMs ? String(Math.round(c.everyMs / 600) / 100) : '', cron: c.scheduleExpr || '', tz: c.scheduleTz || '', notify: s.notes.has(c.id) };
+    every: c.everyMs ? String(Math.round(c.everyMs / 600) / 100) : '', cron: c.scheduleExpr || '', tz: c.scheduleTz || '', notify: s.notes.has(c.id) && !s.slackNotes?.has(c.id) };
 }
 function fillCronForm(s, draft) {
   s.field('cronName').value = draft.name;
@@ -600,21 +605,27 @@ function cronNoteHint(s) {
   const fix = ops
     ? html`Give your Hatchabot agent a Telegram bot and send it a message, so it knows where you are — <button type="button" class="linkish" ${onAction('click', 'openV2Agent', [`${ops.id ?? ''}`, "messaging"])}>its chat apps</button>.`
     : 'Set up your Hatchabot agent and give it a Telegram bot first.';
-  return html`<div class="sub cron-note-hint" style="margin:6px 0">📱 "Tell me on Telegram when it runs" sends a note from your Hatchabot agent's bot. ${fix}${s.notes.size ? ' Until then, the notes already asked for are not sent.' : ''}</div>`;
+  return html`<div class="sub cron-note-hint" style="margin:6px 0">📱 "Tell me on Telegram when it runs" sends a note from your Hatchabot agent's bot. ${fix}${s.notes.size > (s.slackNotes?.size || 0) ? ' Until then, the Telegram notes already asked for are not sent.' : ''}</div>`;
 }
 async function setCronNote(jobId, on, box) {
   const s = scheduleSession;
+  if (on === 'off') on = false;
+  const slack = on === 'slack';
   box.disabled = true;
   s.field('cronErr').textContent = '';
-  await s.run('note ' + jobId, signal => api(`/v1/agents/${s.id}/crons/${encodeURIComponent(jobId)}`, { method: 'PATCH', body: { notify: on }, signal }), () => {
+  await s.run('note ' + jobId, signal => api(`/v1/agents/${s.id}/crons/${encodeURIComponent(jobId)}`, { method: 'PATCH', body: { notify: !!on, ...(slack ? { destination: 'slack' } : {}) }, signal }), () => {
     if (on) s.notes.add(jobId); else s.notes.delete(jobId);
+    if (slack) s.slackNotes.add(jobId); else s.slackNotes.delete(jobId);
     s.pending.get('list')?.value.set(jobId, on);
-    toast(on ? 'You will get a note on Telegram each time it runs — a link, not the result.' : 'No more notes for this task.', 5000);
+    toast(on ? `You will get a note on ${slack ? 'Slack' : 'Telegram'} each time it runs — a link, not the result.` : 'No more notes for this task.', 5000);
   }, { value: on });
   // Refresh may have replaced the row while the PATCH was out.
   if (s.lifetime.signal.aborted || s.pending.has('note ' + jobId)) return;
   const live = s.root.querySelector('[data-cron-note="' + CSS.escape(jobId) + '"]');
-  if (live) {
+  if (live?.tagName === 'SELECT') {
+    live.value = s.slackNotes.has(jobId) ? 'slack' : s.notes.has(jobId) ? 'telegram' : 'off';
+    live.disabled = false;
+  } else if (live) {
     live.checked = s.notes.has(jobId);
     live.disabled = !s.noteReach && !live.checked;
   }
@@ -771,6 +782,15 @@ async function retryWaitingCrons() {
 function cronNoteBox(s, c) {
   const pending = s.pending.get('note ' + c.id);
   const on = pending?.value ?? s.notes.has(c.id), off = !on && !s.noteReach;
+  if (s.slackReach || s.slackNotes?.has(c.id)) {
+    const selected = pending ? pending.value : s.slackNotes.has(c.id) ? 'slack' : on;
+    return html`<label class="sub cron-note">When this task runs
+      <select data-cron-note="${c.id}" ${pending ? 'disabled' : ''} ${onAction('change', 'setCronNote', [c.id, { $: 'value' }, { $: 'el' }])}>
+        <option value="off" ${!selected ? 'selected' : ''}>No note</option>
+        <option value="telegram" ${selected && selected !== 'slack' ? 'selected' : ''} ${!s.noteReach ? 'disabled' : ''}>Tell me on Telegram</option>
+        <option value="slack" ${selected === 'slack' ? 'selected' : ''} ${!s.slackReach ? 'disabled' : ''}>Tell me on Slack</option>
+      </select></label>`;
+  }
   return html`<label class="sub cron-note" style="display:inline-flex;gap:5px;align-items:center;cursor:${off ? 'default' : 'pointer'};font-weight:400;margin-top:3px${off ? ';opacity:.55' : ''}"
     title="${off ? 'Your Hatchabot agent has no Telegram bot that reaches you yet — see the note above the tasks.' : 'A short message from your Hatchabot agent\'s Telegram bot each time it has run, with a link to the agent. The result itself stays in Hatchabot.'}">
     <input type="checkbox" data-cron-note="${c.id}" style="width:auto;margin:0;flex:none" ${on ? 'checked' : ''} ${off || pending ? 'disabled' : ''} ${onAction('change', 'setCronNote', [`${c.id ?? ''}`, { $: 'checked' }, { $: 'el' }])}> 📱 Tell me on Telegram when it runs</label>`;

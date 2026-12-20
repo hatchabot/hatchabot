@@ -245,6 +245,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.173.0`
 - **Code:** `src/domain/redact.ts` — `redactCredentialFields`; `src/orchestrator/diagnostics/problemReport.ts` — `maskCredentialForms`
 
+### A public report draft shows part of a quoted curl password
+- **Check:** the draft still shows the words after a space inside the curl user option.
+- **Cause:** masking stopped at the space inside the quoted argument.
+- **Fix:** remove the whole value before filing. Upgrade for whole-argument masking, including an empty user name and quoted spaces. The same release masks PuTTY comments with literal backslashes in JSON-escaped blocks. Check the remaining draft as described in docs/field-reports.md.
+- **Fixed in:** `v2.208.0` (HB-0507).
+- **Code:** `src/orchestrator/diagnostics/problemReport.ts` — `maskCredentialForms`
+
 ### Report a problem: the draft shows the install's own web address or backup folder
 - **Check:** the draft's "hatchabot doctor" section has "Public URL https://<your domain>" or "No backup set in /mnt/…".
 - **Cause:** the masking knew agent, member and machine names and tailnet addresses, but not `HATCHABOT_PUBLIC_URL`'s domain, the public access address, or a backup folder outside your home folder.
@@ -391,5 +398,5 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** in Settings → You, save two different edits while the first save is still pending. Reopen About you and compare the stored text with the last successful save. Also check whether an older profile read changes the box or shows an error after reopening You.
 - **Cause:** overlapping writes could commit or reply out of order. An older read could also restore a stale baseline.
 - **Fix:** copy any draft you want to keep, reopen About you, then reapply the draft. With the fix, the page sends saves in press order, keeps the last successful save if the next fails, and ignores superseded reads.
-- **Fixed in:** — pending release (HB-1884).
+- **Fixed in:** `v2.207.0` (HB-1884).
 - **Code:** `web/app/settings.js` — `loadOperator`, `saveOperator`, `syncOperatorBtn`.

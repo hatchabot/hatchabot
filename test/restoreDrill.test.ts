@@ -427,6 +427,20 @@ exec ${shellWord(realTimeout)} "\${o[@]}" "\${k[@]}" "$d" "$@"
     expect(w.lastRecord()).toMatchObject({ result: 'failed', database: 'missing', key: 'failed', volumes: [{ volume: 'hatchabot-kitchen-1-vol', result: 'passed' }] });
   });
 
+  it.each(['incomplete', 'malformed', 'read error', 'missing'])('selects the set using the JSON status (%s)', (kind) => {
+    const w = drillWorld();
+    w.set('2026-10-07', { 'hatchabot-kitchen-vol': LAYOUT }, { state: 'complete' });
+    const dir = w.set('2026-10-08', { 'hatchabot-porch-vol': LAYOUT });
+    const status = join(dir, 'backup-status.json');
+    if (kind === 'read error') mkdirSync(status);
+    if (kind === 'malformed') writeFileSync(status, '{');
+    if (kind === 'incomplete') writeFileSync(status, JSON.stringify({ state: 'incomplete' }, null, 2));
+    const result = w.run();
+    const newer = kind === 'missing';
+    expect(w.lastRecord(), result.stdout + result.stderr).toMatchObject({ set: newer ? '2026-10-08' : '2026-10-07',
+      volumes: [{ volume: newer ? 'hatchabot-porch-vol' : 'hatchabot-kitchen-vol', restored: true }] });
+  });
+
   it('no complete set: recorded with the reason, nothing drilled, docker never called', () => {
     const w = drillWorld();
     w.set('2026-10-08', { 'hatchabot-kitchen-1-vol': LAYOUT }, { state: 'incomplete' });

@@ -373,7 +373,10 @@ export function appVars(m: AppManifest, facts: Pick<AgentFacts, 'slug'>, at: { a
  * and all (HB-0259).
  */
 export function appChat(m: AppManifest, slug: string): string | undefined {
-  return m.chat === undefined ? undefined : expand(m.chat, appVars(m, { slug }));
+  const chat = m.chat && expand(m.chat, appVars(m, { slug }));
+  // Creation chooses chat or description, then trims the chosen persona.
+  // Keep an expanded empty string distinct from an inspection without a name.
+  return (chat || m.description || chat)?.trim();
 }
 
 /** What Hatchabot has no value for, when a required field is filled from it. */

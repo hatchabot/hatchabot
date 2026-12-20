@@ -54,9 +54,9 @@ export interface BackupSets {
 }
 
 /** GET /v1/backups's answer, with or without `?latest=1`. */
-export type BackupList =
+export type BackupList = { unreadable?: string[] } & (
   | { backups: BackupSet[]; missing: ReturnType<typeof agentsMissingFromSet> }
-  | { dir: string; keepDays: number; run: BackupRunState; backups: BackupSet[]; missing: ReturnType<typeof agentsMissingFromSet> };
+  | { dir: string; keepDays: number; run: BackupRunState; backups: BackupSet[]; missing: ReturnType<typeof agentsMissingFromSet> });
 
 /** What the backup sets need from the process they run in. Functions only, so a test hands them fakes. */
 export interface BackupSetsDeps {
@@ -92,13 +92,14 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
       const h = store.getHost(hostId);
       return h && h.kind !== 'local' ? h.name : undefined;
     };
+    const unreadable: string[] = [];
     if (latest) {
       // With who that set does not cover, as the full answer has it: the
       // home screen's machine line reads both (fourteenth review: it fetched
       // every set for them).
-      const [newest] = listBackups(backupsDir(), { limit: 1 });
+      const [newest] = listBackups(backupsDir(), { limit: 1, unreadable });
       const missing = newest && !newest.running ? agentsMissingFromSet(newest, store.listAllActiveAgents(), remoteHost) : [];
-      return { backups: newest ? [{ ...newest, volumes: [] }] : [], missing };
+      return { backups: newest ? [{ ...newest, volumes: [] }] : [], missing, ...(unreadable.length ? { unreadable } : {}) };
     }
     // Match each backed-up volume to a live agent so the panel can offer a
     // per-agent Restore (and show its real name). Backups are machine-level (the
@@ -110,7 +111,7 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
     const byArchive = new Map(all.filter((a) => a.runtimeRef).map((a) => [agentArchiveName(a.runtimeRef!), a]));
     // With the sets made by another install or under an earlier key, labelled
     // (BackupSet.foreign): hidden, an install's own vanished after a key change.
-    const backups = listBackups(backupsDir(), { others: true }).map((set) => ({
+    const backups = listBackups(backupsDir(), { others: true, unreadable }).map((set) => ({
       ...set,
       volumes: set.volumes.map((v) => {
         const a = byArchive.get(v.file);
@@ -122,7 +123,7 @@ export function createBackupSets(deps: BackupSetsDeps): BackupSets {
     // (review, 2026-09-29). The host is named when it is not this machine.
     const newest = backups.find((b) => !b.foreign);
     const missing = newest && !newest.running ? agentsMissingFromSet(newest, all, remoteHost) : [];
-    return { dir: backupsDir(), keepDays: keepDays(), run: backupRunState(), backups, missing };
+    return { dir: backupsDir(), keepDays: keepDays(), run: backupRunState(), backups, missing, ...(unreadable.length ? { unreadable } : {}) };
   };
 
   const runNow = (requestedBy: string): BackupRunState => {

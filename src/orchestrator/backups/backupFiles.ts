@@ -135,7 +135,7 @@ export function readSetStatus(dir: string, now = Date.now()): SetRecord {
   // orphans, which the page counts and nothing decides on, are cut.
   const names = (v: unknown, max = Infinity) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, max) : []);
   const startedAt = typeof r.startedAt === 'string' ? r.startedAt : undefined;
-  const finishedAt = typeof r.finishedAt === 'string' && r.state !== 'running' ? r.finishedAt : undefined;
+  const finishedAt = typeof r.finishedAt === 'string' && (r.state === 'complete' || r.state === 'incomplete') ? r.finishedAt : undefined;
   const out: SetRecord = {
     ...(startedAt ? { startedAt } : {}),
     ...(finishedAt ? { finishedAt } : {}),
@@ -155,6 +155,11 @@ export function readSetStatus(dir: string, now = Date.now()): SetRecord {
   return out;
 }
 
+/** The local calendar date used by the nightly script's date +%F. */
+export function backupDate(day: Date): string {
+  return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+}
+
 export const STATUS_FILE = 'backup-status.json';
 
 function safeStatSize(p: string): number {
@@ -162,6 +167,29 @@ function safeStatSize(p: string): number {
     return statSync(p).size;
   } catch {
     return 0;
+  }
+}
+
+/** Dated sets with a registry, a run record or a modern or legacy volume archive. Report unreadable dates until the newest own set is found. */
+export function* backupDirectories(base: string, mark: string | undefined, opts: { others?: boolean; unreadable?: string[] } = {}) {
+  let foundOwn = false;
+  for (const date of readdirSync(base).filter((name) => DATE_DIR.test(name)).sort().reverse()) {
+    const dir = join(base, date);
+    let files: string[];
+    let hasDb: boolean;
+    try {
+      files = readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name);
+      hasDb = files.includes('hatchabot.sqlite') || files.includes('agentclaw.sqlite');
+      if (!hasDb && !files.includes(STATUS_FILE) && !files.some(f => /-vol(?:-[^/]+)?\.tgz$/.test(f))) continue;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (!foundOwn && code !== 'ENOTDIR' && code !== 'ENOENT') opts.unreadable?.push(date);
+      continue;
+    }
+    const foreign = !!mark && foreignSet(dir, mark);
+    if (foreign && !opts.others) continue;
+    if (!foreign) foundOwn = true;
+    yield { date, dir, files, foreign, hasDb };
   }
 }
 
@@ -174,26 +202,12 @@ function safeStatSize(p: string): number {
  * only when it is reached: the home screen's ?latest=1 read every set's mark
  * (and a legacy set's saved key) for the one it shows (second review of HB-0540).
  */
-export function listBackups(base = backupsDir(), opts: { others?: boolean; limit?: number } = {}): BackupSet[] {
-  if (!existsSync(base)) return [];
+export function listBackups(base = backupsDir(), opts: { others?: boolean; limit?: number; unreadable?: string[] } = {}): BackupSet[] {
+  if (!existsSync(base) || (opts.limit !== undefined && opts.limit <= 0)) return [];
   const prefixes = [`${envSettings.prefix.read()}-`, 'agentclaw-'];
   const mark = ownerMark();
   const sets: BackupSet[] = [];
-  // The names are dates (YYYY-MM-DD): sorted as text, newest first.
-  for (const entry of readdirSync(base).filter((e) => DATE_DIR.test(e)).sort().reverse()) {
-    if (opts.limit !== undefined && sets.length >= opts.limit) break;
-    const dir = join(base, entry);
-    let files: string[];
-    let foreign = false;
-    try {
-      if (!statSync(dir).isDirectory()) continue;
-      foreign = foreignSet(dir, mark);
-      // Another install's, or this one's under an earlier key: only when asked (HB-0540).
-      if (foreign && !opts.others) continue;
-      files = readdirSync(dir);
-    } catch {
-      continue;
-    }
+  for (const { date, dir, files, foreign, hasDb } of backupDirectories(base, mark, opts)) {
     let sizeBytes = 0;
     const volumes: BackupVolume[] = [];
     for (const f of files) {
@@ -210,14 +224,15 @@ export function listBackups(base = backupsDir(), opts: { others?: boolean; limit
     }
     volumes.sort((a, b) => a.name.localeCompare(b.name));
     sets.push({
-      date: entry,
+      date,
       sizeBytes,
-      hasDb: files.includes('hatchabot.sqlite') || files.includes('agentclaw.sqlite'),
+      hasDb,
       hasKey: files.includes('secret-key.env'),
       volumes,
       ...readSetStatus(dir),
       ...(foreign ? { foreign: true } : {}),
     });
+    if (opts.limit !== undefined && sets.length >= opts.limit) break;
   }
   return sets;
 }
@@ -439,7 +454,7 @@ export function backupRunning(base = backupsDir(), now = Date.now()): boolean {
   const d = new Date(now);
   for (const back of [0, 1]) {
     const day = new Date(d.getFullYear(), d.getMonth(), d.getDate() - back);
-    const date = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+    const date = backupDate(day);
     const lock = join(base, date, BACKUP_LOCK);
     let age: number;
     try { age = now - statSync(lock).mtimeMs; } catch { continue; }

@@ -27,11 +27,9 @@
 # publisher pushed the release commit to main and ci.yml ran on it; the dev
 # repo is private and another owner's, so the workflow's token cannot read
 # its runs). It fails closed then: no gh, no answer, no run, or a run that
-# did not pass is a refusal. Without --wait-ci, CI is not asked, and that is
-# how the release workflow runs it for now: the public repo's CI test job
-# does not finish on GitHub's runners (HB-1640), so its run never passes.
-# Until it does, a tag pushed by hand past release.sh, which checks the dev
-# repo's CI before tagging, is not CI-checked (HB-1630; docs/releasing.md).
+# did not pass is a refusal. Without --wait-ci, CI is not asked. The release
+# workflow runs it with --wait-ci since the public CI passed on v2.207.0
+# (HB-1640; docs/releasing.md, "How CI gates a release").
 # On success it prints, for $GITHUB_OUTPUT: version=, tag=, commit=,
 # newest= (true when X.Y.Z is above every release tag and not a
 # pre-release: the `latest` image alias follows it) and prerelease=.

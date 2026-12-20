@@ -111,8 +111,8 @@ cat >> .env <<'EOF'
 HATCHABOT_BIND=127.0.0.1
 HATCHABOT_PUBLIC_URL=https://hatchabot.example.com
 HATCHABOT_BACKUP_DIR=/mnt/data/hatchabot-backups
-# Optional cap so no one account can exhaust the box:
-# HATCHABOT_MAX_AGENTS_PER_ACCOUNT=10
+# Optional lower limit than the default of 10 live agents per member:
+# HATCHABOT_MAX_AGENTS_PER_ACCOUNT=5
 EOF
 systemctl --user restart hatchabot
 ```

@@ -31,7 +31,7 @@ const BUILDS = /\bnpm (ci|install|run)\b|\bnpx\b|\bnode scripts\/|build-bundle\.
 const indentOf = (line) => line.length - line.trimStart().length;
 
 /** The jobs of a workflow: name → its lines (the job's key line excluded). */
-function jobsOf(lines) {
+export function jobsOf(lines) {
   const jobs = new Map();
   const start = lines.findIndex((l) => /^jobs:\s*$/.test(l));
   if (start < 0) return jobs;
@@ -65,7 +65,7 @@ function permissionsAt(lines, indent) {
 const canWrite = (perms) => !!perms && Object.values(perms).some((v) => /write/.test(v));
 
 /** The steps of a job: each step's lines, from its `-` to the next one at that indent. */
-function stepsOf(jobLines) {
+export function stepsOf(jobLines) {
   const steps = [];
   const at = jobLines.findIndex((l) => /^\s+steps:\s*$/.test(l));
   if (at < 0) return steps;

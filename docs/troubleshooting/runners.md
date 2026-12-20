@@ -459,5 +459,5 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** close consoles using the old endpoint, let their requests finish and compare the remaining SSH forward's destination with the runner's current address.
 - **Cause:** earlier releases cached both providers. The old provider still owned the forward.
 - **Fix:** restarting an older control plane releases its forwards. With the fix, resolving the replacement removes the previous provider from the cache and its last user releases its tunnels.
-- **Fixed in:** — pending release (HB-1695).
+- **Fixed in:** `v2.204.0` (HB-1695).
 - **Code:** `src/providers/resolveProvider.ts` — `resolveProvider`; `src/orchestrator/machines/hostProviders.ts` — `createHostProviders`; `src/providers/localDockerProvider.ts` — `dispose`; `test/appShutdown.test.ts`

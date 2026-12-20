@@ -1040,6 +1040,51 @@ describe('the review of the HB-0501 fix: a leak is worse than a lost word', () =
 describe('the second review of the HB-0501 fix', () => {
   const table = (rows: ReadonlyArray<readonly [string, string]>) => { for (const [a, b] of rows) expect(redactForPublic(a, {}), a).toBe(b); };
   const stays = (rows: readonly string[]) => { for (const a of rows) expect(redactForPublic(a, {}), a).toBe(a); };
+  it('masks whole credential values at public report boundaries (HB-0507)', () => {
+    table([
+      ["curl -u 'made:up value' next", "curl -u '***:***' next"],
+      ['curl --user="made:up value" next', 'curl --user="***:***" next'],
+      ['"auth":"made-up identity"', '"auth":"***"'],
+      ['pass=${user}madeup', 'pass=***'],
+      ['"credentials": made:up', '"credentials": ***'],
+      ['password: ”made up”', 'password: ”***”'],
+      ["env('GARDEN_KEY', 'made up')", "env('GARDEN_KEY', '***')"],
+      ['basic A2c', 'basic ***'], ['Bearer b2', 'Bearer ***'],
+      ['Bearer garden_seed', 'Bearer ***'],
+      ['PuTTY-User-Key-File-3: test\nComment: garden\\notes\nPublic-Lines: 1\nAAAA\nPrivate-Lines: 1\nBBBB\nPrivate-MAC: 01\nDone', '{key}\nDone'],
+    ]);
+    expect(redactForPublic("'password' => env('GARDEN', 'hidden fallback')", {})).not.toContain('hidden fallback');
+    expect(redactForPublic('password=${user}madeup', {})).toBe('password=***');
+    stays(['password => abc(123)', 'token => my.secret', 'pass=${user}', "env('GARDEN')"]);
+  });
+  it('masks one curl user argument and preserves the next command', () => {
+    // Built here: written out beside a curl it reads as a credential to gitleaks (.gitleaks.toml).
+    const nodeUser = ['node', 'node'].join(':');
+    table([
+      ["curl --user   'made:up value';echo done", "curl --user   '***:***';echo done"],
+      ['curl -u\t":made up"&&echo done', 'curl -u\t"***:***"&&echo done'],
+      ["curl -umade:'up value'|sort", "curl -u***:***|sort"],
+      [`docker run -u ${nodeUser} x;curl -u ${nodeUser}`, `docker run -u ${nodeUser} x;curl -u ***:***`],
+      ["Here's my command: curl -u 'made:up value';echo done", "Here's my command: curl -u '***:***';echo done"],
+      ["curl docker --user 1000:1000", "curl docker --user ***:***"],
+      ["curl --user \\\n  'made:up value';echo done", "curl --user \\\n  '***:***';echo done"],
+      ["curl -u 'made:up\nvalue';echo done", "curl -u '***:***';echo done"],
+      ["curl --user\n ':made up';echo ready", "curl --user\n '***:***';echo ready"],
+      [String.raw`curl -u made:up\ value\;ok;echo done`, "curl -u ***:***;echo done"],
+    ]);
+  });
+  it('preserves auth modes, logging defaults and prose outside credential context', () => {
+    stays(['"auth":"disabled"', "env('LOG_CHANNEL', 'stderr')", 'Bearer read-only access']);
+    const config = '{"auths":{"registry":{"auth":"disabled"}},"other":{"auth":"disabled"}}';
+    table([[JSON.stringify(config), JSON.stringify(config.replace('"auth":"disabled"', '"auth":"***"'))]]);
+    table([['{"auths":{"registry":{"auth":"disabled"}}}', '{"auths":{"registry":{"auth":"***"}}}'],
+      ["env('DB_PASSWORD','made up')", "env('DB_PASSWORD','***')"],
+      ['Authorization: Bearer read-only', 'Authorization: ***']]);
+  });
+  it('masks a PuTTY comment containing a literal backslash in raw and escaped blocks', () => {
+    const block = ['PuTTY-User-Key-File-3: test', String.raw`Comment: garden\notes here`, 'Public-Lines: 1', 'AAAA', 'Private-Lines: 1', 'BBBB', 'Private-MAC: 01'].join('\n');
+    table([[block + '\nDone', '{key}\nDone'], [JSON.stringify(block + '\nDone'), JSON.stringify('{key}\nDone')]]);
+  });
   it('an unquoted value after a quoted pass or key name goes, whatever it looks like', () => {
     table([['"DB_PASS": Correct.Horse.Battery', '"DB_PASS": ***'], ['- "SMTP_PASS": Spring.Time', '- "SMTP_PASS": ***'], ["'db_pass' => Hunter.Two", "'db_pass' => ***"], ['"DB_PASS": (made2up)', '"DB_PASS": ***)']]);
     stays(["const p = ok ? 'dbPass' : cfg.pass;"]);
@@ -1054,6 +1099,7 @@ describe('the second review of the HB-0501 fix', () => {
   });
   it("docker's auth, PascalCase and pw names, and credentials", () => {
     const auth = Buffer.from('sam:made-up').toString('base64');
+    expect(redactForPublic(`{"auths":"${auth}"}`, {})).toBe('{"auths":"***"}');
     table([[`{"auths":{"registry.example":{"auth":"${auth}"}}}`, '{"auths":{"registry.example":{"auth":"***"}}}'], ['DbPass=made2up', 'DbPass=***'], ['WifiPass: madeup', 'WifiPass: ***'],
       ['adminPASS=x9', 'adminPASS=***'], ['routerPw=made2up', 'routerPw=***'], ['pw=made2up', 'pw=***'], ['"pw": "made2up"', '"pw": "***"'], ['"credentials": "sam:made-up"', '"credentials": "***"']]);
     stays(['"auth": "oauth"', '"auth": true', "fetch(u, { credentials: 'include' })", 'bypass=on', 'SortKey: name']);
@@ -1388,6 +1434,37 @@ describe('check_known_problem (matchKnownProblems)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('compares the release for the original knock failure and the restart during recovery separately', () => {
+    const check = (symptom: string, version = 'v2.192.0') => matchKnownProblems(process.cwd(), symptom, version).matches[0];
+    expect(check('"Anyone can knock" is on, but new people are turned away')).toMatchObject({ fixedIn: 'v2.191.0', fixedInNewerRelease: false });
+    const restart = 'New people cannot knock after a restart during the wait';
+    expect(check(restart)).toMatchObject({ fixedIn: 'v2.193.0', fixedInNewerRelease: true });
+    expect(check(restart, 'v2.193.0')).toMatchObject({ fixedInNewerRelease: false });
+  });
+
+  it('matches the release for an owner describing the runner advice or a restart', () => {
+    for (const symptom of [
+      "Moving my agent says \"no image on … is built the way …'s base is\". It tells me to build it on the runner, but Settings only builds here.",
+      '"Anyone can knock" is on, but new people are turned away. I restarted Hatchabot while the agent was busy.',
+    ]) {
+      const match = matchKnownProblems(process.cwd(), symptom, 'v2.192.0').matches[0];
+      expect(match, symptom).toMatchObject({ fixedIn: 'v2.193.0', fixedInNewerRelease: true });
+      if (symptom.includes('runner')) expect(match?.fixCases?.find(c => c.fixedIn === 'v2.193.0')?.description).toContain('the advice for a runner');
+      expect(knownProblems(process.cwd(), symptom)[0], symptom).toMatchObject({ fixedIn: 'v2.193.0' });
+    }
+  });
+  it('keeps both comparisons when the playbook describes two fixes in one entry', () => {
+    const match = matchKnownProblems(process.cwd(), 'A web chat guest\'s page says "… was not sent: too many requests are waiting for an answer" (or "it has no id", "its id is too long", "got no answer: the agent took too long to answer")', 'v2.175.0').matches[0];
+    expect(match?.fixCases).toEqual([
+      expect.objectContaining({ fixedIn: 'v2.168.0', fixedInNewerRelease: false }),
+      expect.objectContaining({ fixedIn: 'v2.178.0', fixedInNewerRelease: true }),
+    ]);
+    expect(match?.fixedInNewerRelease).toBeUndefined();
+    const draft = knownProblems(process.cwd(), '"got no answer: the agent took too long to answer"').find((entry) => entry.title === match?.title);
+    expect(draft).toBeDefined();
+    expect(draft?.fixedIn).toBeUndefined();
   });
 
   it('a fix in a newer release than the one installed says so', () => {

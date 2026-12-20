@@ -461,7 +461,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Look for the interrupted Base image build in this machine’s Activity and a database write error around the service restart. Compare the candidate and default image IDs in Runtime images.
 - **Cause:** When SQLite refused the image service’s claim on the interrupted build, later operation recovery skipped the tag comparison.
 - **Fix:** Restore database writes and upgrade. Startup or the ten-minute retry pass asks the image service to compare the tags and record how the build ended. The same pass retries a refused result write without restarting Hatchabot. If a newer build is running, further build requests wait for it to finish.
-- **Fixed in:** — pending release (HB-1665).
+- **Fixed in:** `v2.205.0` (HB-1665).
 - **Code:** `src/orchestrator/machines/runtimeImages.ts` — `resumeBaseBuild`. `src/orchestrator/lifecycle/operationsResume.ts` — `retryHeldOperations`.
 
 ### A base image build stays "already running" after it has ended
@@ -691,3 +691,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Restore the configured image on the service’s Docker daemon if it is missing. After upgrading, doctor names the image it inspected.
 - **Fixed in:** — (HB-1893, pending release)
 - **Code:** `src/doctor.ts` — `gatherFacts`, `doctorReport`.
+
+### A runner rebuild still uses the previous default after Promote
+- **Check:** reopen Runtime images. A runner marked behind lacks the selected image as its native default. An unconfirmed runner could not be checked.
+- **Cause:** older releases only retagged the local Docker daemon. A runner may also have been offline during promotion, or its image copy may still be underway.
+- **Fix:** Promote retags an existing copy only when its ID and platform match. For a missing copy, choose Install image on its Hosts row once the runner is reachable. A runner on another CPU can use a different published image ID. Check its install result for differences.
+- **Fixed in:** `v2.208.0` (HB-0107).
+- **Code:** `src/orchestrator/machines/runtimeImages.ts` — `runnerDefaults`; `src/api/machine/imageRoutes.ts` — `registerImageRoutes`

@@ -175,11 +175,18 @@ describe('docs/troubleshooting.md', () => {
   it('runner recovery points from a generic server error to the log and recoverable backups', () => {
     const entry = entries.find(text => text.includes('HB-1792')) ?? '';
     expect(entry).toContain('Settings → Hosts');
-    expect(entries.find(text => text.includes('pending release (HB-1787)'))).toContain('Settings → Advanced → Runtime images');
+    expect(entries.find(text => text.includes('(HB-1787).'))).toContain('Settings → Advanced → Runtime images');
     expect(entry).toMatch(/generic server error/i);
     expect(entry).toMatch(/No such host.*server log/i);
     expect(entry).toMatch(/recover the original runner record/i);
     expect(entry).toMatch(/restore an agent backup/i);
+  });
+
+  it('existing duplicate members can be reconciled after the named invitation expires', () => {
+    const entry = doc.split('### Someone you invited shows twice in Members')[1]?.split('\n### ')[0];
+    expect(entry).toContain('Keep any row used to sign in or for web chat');
+    expect(entry).toContain('remove that chat-only row');
+    expect(entry).toContain('**Let them in again** on the retained seat');
   });
 
   it('the bulk detach tour and playbook disclose invite expiry, recycling failures and rebuild timing', () => {

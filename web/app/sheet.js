@@ -393,11 +393,16 @@ $('v2AgentDlg').addEventListener('close', () => { if ($('v2AgentDlg').open) retu
 // The page redraws on every refresh; what the app is changes only when someone acts, so a
 // reading is reused for 30 s (an action below reloads it).
 let v2AppCache = null;
+const v2AppKey = a => JSON.stringify([a.id, a.state, a.hostId, a.runtimeRef, a.botUsername, a.slug, a.name]);
 async function v2LoadApp(id, fresh = false, session = sheetSession) {
   if (!session?.active || session.id !== id) return;
-  let r = !fresh && v2AppCache && v2AppCache.id === id && Date.now() - v2AppCache.at < 30_000 ? v2AppCache.r : null;
+  const a = v2Find(id); if (!a) return;
+  const key = v2AppKey(a);
+  const turn = latest('app-row');
+  const current = () => session.active && turn.ok() && v2Find(id) && v2AppKey(v2Find(id)) === key;
+  let r = !fresh && v2AppCache && v2AppCache.key === key && Date.now() - v2AppCache.at < 30_000 ? v2AppCache.r : null;
   if (!r) {
-    try { r = await session.request(`/v1/agents/${id}/app`); } catch (e) { if (session.lifetime.signal.aborted) return;
+    try { r = await session.request(`/v1/agents/${id}/app${fresh === 'guidance' ? '?showGuidance=true' : ''}`); } catch (e) { if (!current()) return;
       // The re-read after an action: say so, or the row kept its pressed,
       // disabled "Updating…" until the sheet was reopened (audit 2026-10-23, B20).
       const el = $('v2AppRow');
@@ -406,33 +411,69 @@ async function v2LoadApp(id, fresh = false, session = sheetSession) {
       }
       return;
     }
-    v2AppCache = { id, at: Date.now(), r };
+    if (!current()) return;
+    v2AppCache = { key, at: Date.now(), r };
   }
   const el = $('v2AppRow'); if (!el || session.lifetime.signal.aborted) return;
-  const a = v2Find(id); if (!a) return;
-  const run = a.state === 'RUNNING', can = !!r.canChange;
+  const run = a.state === 'RUNNING' && !!a.runtimeRef, can = !!r.canChange;
   // `extra`: the button's other attributes, written here as html`…`.
   const B = paneButton;
   const row = (v) => html`<div class="v2row"><div class="v2k">App</div><div class="v2v">${v}<div id="v2AppOut" hidden style="flex-basis:100%"></div></div></div>`;
   // What its app wrote (an install's error) goes in as text once the row is placed (HB-1623).
   const texts = untrustedTexts('app');
+  let content;
   if (r.app) {
     const p = r.app;
     const test = p.testOk === true ? 'its tests passed' : p.testOk === false ? 'its tests failed' : '';
-    el.innerHTML = html`${row(html`<span><b>${p.name}</b> · <code>${String(p.sha).slice(0, 12)}</code>
+    content = html`<span><b>${p.name}</b> · <code>${String(p.sha).slice(0, 12)}</code>
         <span class="sub">from ${p.source}${p.ref && p.ref !== 'HEAD' ? ` (${p.ref})` : ''}${test ? ` · ${test}` : ''} · installed ${ago(p.installedAt)}</span></span>
+      ${can && run && p.hasFilledSettings ? html`<span id="v2AppSettings" hidden></span>` : ''}
       ${can && run ? B('⬆ Update', onAction('click', 'v2AppUpdate', [`${id}`, { $: 'el' }]), html`class="primary" id="v2AppUpdateBtn" title="Install the newest commit from where it came; its tests run first, and the running version stays if they fail"`) : ''}
       ${can && run && p.previousSha ? B('↩ Roll back', onAction('click', 'v2AppRollback', [`${id}`, { $: 'el' }]), html`title="Back to ${String(p.previousSha).slice(0, 12)}"`) : ''}
       ${can && run ? B('Stop app', onAction('click', 'v2AppRemove', [`${id}`, `${p.name ?? ''}`, { $: 'el' }]), html`title="Remove its scheduled commands; its code and data stay in the agent"`) : ''}
-      <span class="sub">Runs on a schedule inside this agent: ${p.tasks.join(', ') || 'no tasks'}.</span>`)}`;
-  } else if (r.pending) {
-    el.innerHTML = html`${row(r.pending.error
-      ? html`<span>⚠ Its app could not be installed.</span>${can ? B('Try again', onAction('click', 'v2AppRetry', [`${id}`, { $: 'el' }])) : ''}<pre class="sub" style="white-space:pre-wrap;flex-basis:100%;max-height:220px;overflow:auto;margin:6px 0 0" ${texts.slot(r.pending.error)}></pre>`
-      : html`<span>Installing its app from ${r.pending.source} once it is running…</span>`)}`;
-    texts.fill(el);
-  } else if (can && run && !a.ops) {
-    el.innerHTML = html`${row(html`<span class="sub">None. A program from a repo can run in it on a schedule, using the AI only where it has to.</span>${B('Run an app from a repo…', onAction('click', 'openAppDlg', ["install", `${id}`]))}`)}`;
-  } else el.innerHTML = '';
+      <span class="sub">Runs on a schedule inside this agent: ${p.tasks.join(', ') || 'no tasks'}.</span>`;
+    if (can && p.guidance) {
+      const { reason, text } = p.guidance;
+      content = html`${content}<div style="flex-basis:100%">
+        ${reason === 'changed' ? 'The App instructions changed. Your agent’s notes may still describe the previous release.' : 'Review the App notes in your agent’s instructions.'}
+        ${text === undefined ? B('Show instructions', onAction('click', 'v2LoadApp', [id, 'guidance'])) : text ? html`In SOUL.md, replace any old App notes with these instructions.
+          <div id="v2AppGuidance" style="white-space:pre-wrap;overflow-wrap:anywhere" ${texts.slot(text)}></div>
+          ${B('Copy', onAction('click', 'copyFromEl', ['v2AppGuidance', 'App notes copied.', 'Select and copy the App notes manually.']))}`
+          : 'This release has no App notes. Remove the old App notes from SOUL.md.'}
+        ${B('Dismiss', onAction('click', 'v2AppDismissGuidance', [id, p.sha, { $: 'el' }]))}
+      </div>`;
+    }
+  }
+  if (r.pending) {
+    const pending = r.pending.error
+      ? html`<span>⚠ Its app could not be installed.</span>${can ? B('Try again', onAction('click', 'v2AppRetry', [`${id}`, { $: 'el' }, r.pending.requestId])) : ''}<pre class="sub" style="white-space:pre-wrap;flex-basis:100%;max-height:220px;overflow:auto;margin:6px 0 0" ${texts.slot(r.pending.error)}></pre>`
+      : html`<span>Installing its app from ${r.pending.source} once it is running…</span>`;
+    content = html`${content ?? ''}${pending}${can ? B('Cancel install', onAction('click', 'v2AppRemove', [`${id}`, null, { $: 'el' }, r.pending.requestId])) : ''}`;
+  } else if (!r.app && can && run && !a.ops) {
+    content = html`<span class="sub">None. A program from a repo can run in it on a schedule, using the AI only where it has to.</span>${B('Run an app from a repo…', onAction('click', 'openAppDlg', ["install", `${id}`]))}`;
+  }
+  el.innerHTML = content ? html`${row(content)}` : '';
+  texts.fill(el);
+  const notice = $('v2AppSettings');
+  if (!notice) return;
+  // Paint the stored row first. Its buttons remain usable while the runner reads the config.
+  const cache = v2AppCache;
+  if (!cache.settingsStatus) {
+    if (cache.checkSession !== session) {
+      cache.checkSession = session;
+      cache.check = session.request(`/v1/agents/${id}/app?checkSettings=true`)
+        .then(answer => answer.settingsStatus ?? 'unknown', () => 'unknown');
+    }
+    const status = await cache.check;
+    if (!current() || cache !== v2AppCache) return;
+    cache.settingsStatus = status;
+    delete cache.checkSession;
+    delete cache.check;
+  }
+  const status = cache.settingsStatus;
+  notice.textContent = status === 'update-needed' ? 'Update needed. Settings filled by Hatchabot have changed.'
+    : status === 'unknown' ? 'Couldn’t check the app’s settings. Press Update for details.' : '';
+  notice.hidden = !notice.textContent;
 }
 // What the app printed: as text, the whole content of a marked element (HB-1623). The box holds the page's own form
 // for values too (v2AppAskValues), so the mark is on what it printed, not the box.
@@ -518,20 +559,31 @@ async function v2AppRollback(id, btn) {
   catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 10000); }
   void v2LoadApp(id, true, session);
 }
-async function v2AppRemove(id, name, btn) {
+async function v2AppDismissGuidance(id, sha, btn) {
   const session = sheetSession;
-  if (!session || session.id !== id) return;
-  if (!await session.confirm(`Stop ${name}? Its scheduled commands are removed; its code and data stay in the agent, and Run an app from a repo brings it back.`, { yes: 'Stop', danger: true })) return;
+  if (!session?.active || session.id !== id) return;
   btn.disabled = true;
-  try { const r = await session.request(`/v1/agents/${id}/app`, { method: 'DELETE' }); toast(`${name} stopped (${r.tasks} scheduled command${r.tasks === 1 ? '' : 's'} removed).`); }
+  try { await session.request(`/v1/agents/${id}/app?dismissGuidance=${encodeURIComponent(sha)}`, { method: 'POST', body: {} }); }
   catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 10000); }
   void v2LoadApp(id, true, session);
 }
-async function v2AppRetry(id, btn) {
+async function v2AppRemove(id, name, btn, requestId) {
+  const session = sheetSession;
+  if (!session || session.id !== id) return;
+  const sure = name === null
+    ? session.confirm('Discard the waiting app install? Its source and settings are dropped; an App already running stays.', { yes: 'Discard', danger: true })
+    : session.confirm(`Stop ${name}? Its scheduled commands are removed; its code and data stay in the agent, and Run an app from a repo brings it back.`, { yes: 'Stop', danger: true });
+  if (!await sure) return;
+  btn.disabled = true;
+  try { const r = await session.request(`/v1/agents/${id}/app${name === null ? '/pending?requestId=' + encodeURIComponent(requestId) : ''}`, { method: 'DELETE' }); toast(name === null ? 'Waiting install cancelled.' : `${name} stopped (${r.tasks} scheduled command${r.tasks === 1 ? '' : 's'} removed).`); }
+  catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 10000); }
+  void v2LoadApp(id, true, session);
+}
+async function v2AppRetry(id, btn, requestId) {
   const session = sheetSession;
   if (!session || session.id !== id) return;
   btn.disabled = true;
-  try { await session.request(`/v1/agents/${id}/app/pending`, { method: 'POST', body: {} }); toast('Trying the install again — its tests run first.', 8000); }
+  try { await session.request(`/v1/agents/${id}/app/pending`, { method: 'POST', body: { requestId } }); toast('Trying the install again — its tests run first.', 8000); }
   catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 10000); }
   const retry = setTimeout(() => void v2LoadApp(id, true, session), 1500);
   session.lifetime.signal.addEventListener('abort', () => clearTimeout(retry), { once: true });
@@ -698,15 +750,15 @@ async function appGo() {
         const { name } = form;
         const local = hosts.find(h => h.kind === 'local') || hosts[0];
         // Its chat with {app_dir}, {agent}… filled in for this agent, as its tasks are: they reached SOUL.md as written (HB-0259).
-        let chat = m.chat;
-        if (chat && /\{(app_dir|data_dir|agent|name|env)\}/.test(chat)) chat = (await api('/v1/apps/inspect', { method: 'POST', body: { source: insp.source, name } })).chat ?? chat;
-        const a = created = await api('/v1/agents', { method: 'POST', body: { name, persona: chat || m.description || undefined,
+        let chat = (m.chat || m.description)?.trim();
+        if (m.chat && /\{(app_dir|data_dir|agent|name|env)\}/.test(m.chat)) chat = (await api('/v1/apps/inspect', { method: 'POST', body: { source: insp.source, name } })).chat ?? chat;
+        const a = created = await api('/v1/agents', { method: 'POST', body: { name, persona: chat || undefined,
           aiProfileId: form.profile, hostId: local?.id,
           telegram: form.telegram } });
         if (m.model) { try { await api(`/v1/agents/${a.id}/model`, { method: 'POST', body: { model: m.model } }); } catch { /* the source's default stays */ } }
         // Its account goes on before it first runs (it is materialized as the agent comes up).
         if (connId) { const problem = appAttachProblem(await api(`/v1/agents/${a.id}/connections/attach`, { method: 'POST', body: { connectionId: connId } }), false, connEmail); if (problem) throw new Error(problem); }
-        await api(`/v1/agents/${a.id}/app/pending`, { method: 'POST', body: { source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
+        await api(`/v1/agents/${a.id}/app/pending`, { method: 'POST', body: { fromCreation: true, source: insp.source, values, ...(shared.allowShared ? { allowShared: true } : {}) } });
         created = null; // made whole: nothing below undoes it
         if (here()) $('appDlg').close();
         toast(`Creating "${name}" — ${m.name} installs as soon as it is running (its tests run first).`, 12000);
@@ -1395,7 +1447,7 @@ function renderV2Pane(a, tab, texts) {
       ${row('Name & icon', html`<span>${a.name}</span>${B('Change icon', onAction('click', 'openV2Icon', [`${a.id}`]))}${a.state !== 'ARCHIVED' ? B('Rename…', goto('personality')) : ''}
         ${a.persona ? html`<span class="sub">${a.persona}</span>` : ''}`)}
       ${a.state !== 'ARCHIVED' ? row('AI', html`<span>${src?.name || 'unknown'}${a.model ? ' · ' + a.model : ''}</span>${B('Change…', goto('ai'))}`) : ''}
-      ${a.state !== 'ARCHIVED' && built ? html`<div id="v2AppRow"></div>` : ''}
+      ${a.state !== 'ARCHIVED' ? html`<div id="v2AppRow"></div>` : ''}
       ${a.state !== 'ARCHIVED' ? row('Group', html`<select id="v2GroupSel" data-saves ${onAction('change', 'v2SetGroup', [`${a.id}`, { $: 'value' }])} style="width:auto">
           <option value="">${groups.length ? 'Default' : 'No group'}</option>${groups.map(g => html`<option value="${g}">${g}</option>`)}
           <option value="${V2_NEW_GROUP}">＋ New group…</option></select><span class="sub">Or drag its icon on the home screen.</span>`, 'v2GroupSel') : ''}
@@ -1544,7 +1596,7 @@ registerPageHooks('sheet', {
 });
 
 registerActions({
-  appConnPicked, appGo, appRead, openAppDlg, openV2Agent, openWebChat, v2AddTelegram, v2AppRemove,
+  appConnPicked, appGo, appRead, openAppDlg, openV2Agent, openWebChat, v2AddTelegram, v2AppDismissGuidance, v2AppRemove,
   v2AppRetry, v2AppRollback, v2AppUpdate, v2AppUpdateWith, v2Close, v2FilesSortBy, v2LoadApp,
   v2LoadFiles, v2OpenFile, v2SwitchAgent, v2UploadFiles, webChatSend,
 });

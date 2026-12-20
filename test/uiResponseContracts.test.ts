@@ -68,6 +68,7 @@ beforeAll(async () => {
   mkdirSync(backup, { recursive: true });
   const { agentArchiveName } = await import('../src/orchestrator/backups/backupFiles.js');
   writeFileSync(join(backup, agentArchiveName(world.store.getAgent('a1')!.runtimeRef!)), 'fixture');
+  writeFileSync(join(backup, 'hatchabot.sqlite'), 'fixture registry');
   writeFileSync(join(backup, 'backup-status.json'), JSON.stringify({ state: 'complete', complete: true }));
   services = await world.register();
   runInNewContext(STUB, { window, Response, URLSearchParams });
@@ -115,7 +116,7 @@ it('the home card fixture matches named and ordinary knocks from the fleet route
       const userId = a === agent ? 'u-rosa' : 'u-ben';
       store.insertMembership({ id: 'seat-' + a.id, agentId: a.id, userId, role: 'user', displayName: a === agent ? 'Aunt Rosa' : 'Ben', status: 'active' });
       store.openPairingWindow(a.id, new Date(Date.now() + 60_000).toISOString(), userId,
-        { kind: 'telegram', expect: 'invited_person', excludeIds: ['78'] });
+        { kind: 'telegram', expect: a === agent ? 'rosa' : 'ben', excludeIds: ['78'] });
     }
     // The ordinary member and guest both have seats on the other owner's agent. Only the guest has web chat alone.
     for (const userId of [agent.ownerId, 'ordinary-member', 'chat-guest']) {
@@ -129,15 +130,17 @@ it('the home card fixture matches named and ordinary knocks from the fleet route
     ]);
     runInNewContext(toolkit + '\nnamedInviteKnocks(agent.id, agent.name)', { ...scenarioContext, agent });
     const fixture = await (await window.fetch('/v1/pending')).json() as Array<Record<string, unknown>>;
-    expect(fixture[0]?.invitee).toEqual({ userId: 'u-rosa', name: 'Aunt Rosa' });
+    expect(fixture[0]?.invitee).toEqual({ userId: 'u-rosa', name: 'Aunt Rosa', generation: 'window-rosa', handle: 'rosa' });
     const pending = async (caller: string) => {
       const response = await f.inject({ url: '/v1/pending', headers: { 'x-hatchabot-owner': caller } });
       expect(response.statusCode).toBe(200);
       return response.json();
     };
-    expect(await pending(agent.ownerId)).toEqual(fixture);
+    // The store names each window with a fresh generation; the page only carries it back.
+    const anyGeneration = (k: Record<string, unknown>) => k.invitee ? { ...k, invitee: { ...(k.invitee as object), generation: expect.any(String) } } : k;
+    expect(await pending(agent.ownerId)).toEqual(fixture.map(anyGeneration));
     expect(await pending(other.ownerId)).toEqual([
-      { ...fixture[0], agentId: other.id, agentName: other.name, invitee: { userId: 'u-ben', name: 'Ben' } },
+      { ...fixture[0], agentId: other.id, agentName: other.name, invitee: { userId: 'u-ben', name: 'Ben', generation: expect.any(String), handle: 'ben' } },
       { ...fixture[1], agentId: other.id, agentName: other.name },
     ]);
     expect(await pending('ordinary-member')).toEqual([]);

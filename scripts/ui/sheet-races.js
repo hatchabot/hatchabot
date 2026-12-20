@@ -290,7 +290,7 @@
       const app = '/v1/agents/a1/app', timer = window.setTimeout;
       let reread;
       try {
-        window.__override[app] = { canChange: true, pending: { error: 'A made-up error.' } };
+        window.__override[app] = { canChange: true, pending: { requestId: 'waiting-one', error: 'A made-up error.' } };
         scenarioReply('POST ' + app + '/pending', { ok: true });
         v2AppCache = null; openV2Agent('a1', 'overview');
         const retry = await until(() => byText('#v2AppRow button', 'Try again'));
@@ -298,7 +298,9 @@
           if (ms === 1500) { reread = fn; return 0; }
           return timer.call(window, fn, ms, ...args);
         };
-        await v2AppRetry('a1', retry);
+        retry.click();
+        await until(() => typeof reread === 'function');
+        eq('Try again submits the request displayed by its button', calls('POST', app + '/pending').at(-1).body, { requestId: 'waiting-one' });
         window.setTimeout = timer;
         ok('Try again scheduled its reread', typeof reread === 'function');
         v2Close(); openV2Agent('a1', 'overview');

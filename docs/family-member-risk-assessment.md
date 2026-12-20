@@ -71,15 +71,21 @@ cross-owner data breach, and it's a local privilege-escalation from B to you.
   a dedicated metered/revocable API-key profile). Decide the fleet keys
   consciously — unset them if you don't want members reading them.
 
-### 3. Missing resource / isolation containment on the shared box
-Members run model-generated code as containers on your machine, and today there
-is: **no** `--cap-drop=ALL` / `--security-opt=no-new-privileges`; a **shared
-Docker bridge** (B's container can reach A's containers by IP); **no disk quota**
-(a member can fill the disk and take down everything, including the control
-plane); **no CPU limit**; and `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` **defaults to 0
-= unlimited**. RAM (`--memory 2g`) and pids are capped; GPU is not exposed.
-- **Fix:** set the agent cap (setting); add `no-new-privileges`, `--cpus`, and
-  ideally cap-drop + a per-owner network (code).
+### 3. Resource limits on the shared machine
+
+New and rebuilt agent containers drop all Linux capabilities. Older images
+retain only `NET_RAW` in the bounding set for their packaged ping. Agents
+run as the image’s non-root user with privilege escalation disabled and an
+isolated network. Memory and PID limits apply. When Docker reports its CPU
+count and enforces quotas, the default CPU ceiling is half the count (at least one).
+Otherwise the host leaves CPU unlimited. The machine owner can set `HATCHABOT_AGENT_CPUS` to a decimal
+CPU count or 0 for unlimited CPU. Existing agents take it at their next rebuild.
+
+A member can have 10 live agents by default. `HATCHABOT_MAX_AGENTS_PER_ACCOUNT`
+changes that ceiling, with 0 disabling it. The machine owner is exempt.
+An account above the cap keeps its agents. Disk growth remains a shared-host
+risk. The daily volume measurement warns when an agent passes the configured
+size, and writes can continue beyond it.
 
 ### 4. Setup-time traps
 - **Identity mode is required.** In password mode every caller is the same
@@ -117,7 +123,7 @@ plane); **no CPU limit**; and `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` **defaults to 0
    local host** (Settings → hosts shows it as yours) — i.e. you signed in first.
 2. **Never mark a machine-login AI source Shared.** Share only setup-token — or
    better, give the member their own API-key profile.
-3. **Set `HATCHABOT_MAX_AGENTS_PER_ACCOUNT`** to a sane number (e.g. 3–5).
+3. **Review the 10-agent member limit.** Set `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` lower if needed.
 4. **Add the member as a management VIEWER** (`HATCHABOT_MGMT_VIEWERS`), never to
    `HATCHABOT_MGMT_ALLOWLIST`. (The viewer tier shipped in v0.119.0.)
 
@@ -133,8 +139,7 @@ plane); **no CPU limit**; and `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` **defaults to 0
 **P2 — code hardening (defense-in-depth):**
 8. Restore the machine-login owner guard + refuse sharing a machine-login profile
    (makes #1 a guarantee, not a discipline). Safe to apply now.
-9. Add `--security-opt=no-new-privileges`, `--cpus`, and (with a compatibility
-   check) `--cap-drop=ALL` and a per-owner Docker network to the runtime.
+9. Existing agents pick up the CPU and capability limits at their next rebuild (§3).
 10. Remember **sharing is a one-way door**: un-sharing a profile does NOT revoke
     agents already on it — rotate the underlying credential if you ever shared the
     wrong source.

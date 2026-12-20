@@ -9,7 +9,7 @@ import { auditBots, type HostBots } from '../../orchestrator/channels/bots.js';
 import { telegramRefusedToken, type ChangeCaller } from '../../orchestrator/channels/botChanges.js';
 import { pairingKind, type Knock } from '../../orchestrator/channels/knocks.js';
 import type { SpareKind } from '../../orchestrator/channels/spareBots.js';
-import { AdmitError, announceToMembers, denyPairing, waitingInvitee } from '../../orchestrator/members/members.js';
+import { AdmitError, announceToMembers, denyPairing, waitingInvitees } from '../../orchestrator/members/members.js';
 import { SecretNotFoundError } from '../../secrets/secretStore.js';
 import { pinnedPeerFetch } from '../../util/peerAddress.js';
 import { sixAtATime } from '../../util/queues.js';
@@ -36,7 +36,8 @@ const ApprovePairing = z.object({
   code: z.string().optional(),
   kind: z.string().optional(),
   asSelf: z.boolean().optional(),
-  /** "Yes, it's <invitee>": the member a named invite still waits for (members.ts waitingInvitee, HB-1519). */
+  /** "Yes, it's <invitee>": the member a named invite still waits for (members.ts waitingInvitees, HB-1519). */
+  generation: z.string().min(1).max(200).optional(),
   asMember: z.string().min(1).max(200).optional(),
 });
 
@@ -580,10 +581,11 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, g
     return reply.type('image/svg+xml').send(svg);
   });
 
-  // Both lists offer the same existing seat when a named Telegram invite is waiting.
+  // Preserve the single-invite response for clients that already know it.
   function knockInvitee(agentId: string, knock: Knock) {
-    const member = knock.kind === 'telegram' ? waitingInvitee(store, agentId, 'telegram', knock.id) : undefined;
-    return member && { userId: member.userId, name: member.displayName };
+    const choices = waitingInvitees(store, agentId, knock.kind, knock.id)
+      .map(member => ({ userId: member.userId, name: member.displayName, generation: member.generation, handle: member.handle }));
+    return choices.length > 1 ? { invitees: choices } : { invitee: choices[0] };
   }
 
   // Pending pairing requests on a live agent — the app renders these as
@@ -592,7 +594,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, g
     const agent = ownedAgent(req, req.params.id);
     if (!agent?.runtimeRef || !store.listChannelsForAgent(agent.id).length) return reply.code(404).send({ error: 'Not found' });
     if (agent.state !== 'RUNNING') return [];
-    return (await cachedKnocks(agent)).map(k => ({ ...k, invitee: knockInvitee(agent.id, k) }));
+    return (await cachedKnocks(agent)).map(k => ({ ...k, ...knockInvitee(agent.id, k) }));
   });
 
   // Every pending "wants to join" request across the caller's RUNNING agents,
@@ -615,7 +617,7 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, g
             kind: r.kind,
             code: r.code,
             channelUserId: r.id,
-            invitee: knockInvitee(a.id, r),
+            ...knockInvitee(a.id, r),
             // Kept for the Telegram management bot, which reads this name.
             ...(r.kind === 'telegram' ? { telegramId: r.id } : {}),
             username: r.meta?.username,

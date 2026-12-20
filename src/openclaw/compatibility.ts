@@ -44,6 +44,11 @@ export function supportsTalkAgentDefault(version: string | undefined): boolean {
   return atLeast(version, [2026, 9, 8], 'stable') === true;
 }
 
+/** The 2026.9.7 bundled-hook docs verify manual and automatic capture and the incognito exclusion. */
+export function supportsSessionMemoryHook(version: string | undefined): boolean {
+  return atLeast(version, [2026, 9, 7], 'stable') === true;
+}
+
 const FIRST_PROMPT_WITHOUT_TOOLS = [2026, 9, 6] as const;
 export const TOOLS_MD_LEFT_OUT_FROM = FIRST_PROMPT_WITHOUT_TOOLS.join('.');
 

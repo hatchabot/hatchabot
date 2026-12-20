@@ -44,7 +44,7 @@
         window.__answer = { 'POST /v1/runtime/images/promote': [{ status: 200, body: { promoted: 'hatchabot-runtime:2026.9.9', followers: [] } }] };
         await loadRuntimeImages();
         const again = await until(() => [...document.querySelectorAll('#rtList button')].find((b) => b.textContent.includes('Promote')));
-        ok('its tooltip is the usual one: ' + again.title, again.title.startsWith('Point the fleet default at this image'));
+        ok('its tooltip is the usual one: ' + again.title, again.title.includes('update its runners'));
         again.click();
         await until(() => calls('POST', /\/v1\/runtime\/images\/promote$/).length === posts + 1);
         eq('asked first', window.__confirms.length, confirms + 1);
@@ -52,6 +52,24 @@
         if (had === undefined) delete window.__override['/v1/runtime/images']; else window.__override['/v1/runtime/images'] = had;
         window.__answer = {};
         if (aiDlg.open) aiDlg.close();
+      }
+    },
+    runnerDefaultsAfterPromotion: async () => {
+      const saved = window.__override['/v1/runtime/images'];
+      const base = { default: 'hatchabot-runtime:latest', tags: [], unpinned: [], hasRunners: true };
+      window.__override['/v1/runtime/images'] = base;
+      window.__routes ??= {};
+      window.__routes['GET /v1/runtime/images?runnerDefaults=1'] = { status: 200, body: { ...base, runners: [
+        { name: 'Garden', status: 'behind' }, { name: 'Studio', status: 'unconfirmed' }, { name: 'Desk', status: 'current' }] } };
+      try {
+        const mark = window.__calls.length;
+        await loadRuntimeImages();
+        eq('one inventory supplies the page and runner statuses', window.__calls.slice(mark).filter(c => c.path === '/v1/runtime/images').map(c => c.url), ['/v1/runtime/images?runnerDefaults=1']);
+        ok('the page identifies both runners still to check', !$('rtBase').hidden && /Garden: behind/.test($('rtBase').textContent) && /Studio: unconfirmed/.test($('rtBase').textContent));
+        ok('the updated machine needs no action', !$('rtBase').textContent.includes('Desk'));
+      } finally {
+        if (saved === undefined) delete window.__override['/v1/runtime/images']; else window.__override['/v1/runtime/images'] = saved;
+        delete window.__routes['GET /v1/runtime/images?runnerDefaults=1'];
       }
     },
     rebuildWithoutBasePackages: async () => {

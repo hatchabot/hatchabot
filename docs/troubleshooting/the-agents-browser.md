@@ -159,7 +159,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** in an isolated host, hold an admitted open request before its handler, start shutdown, then release the request. The fixed service answers 503 and opens zero relays.
 - **Cause:** cleanup revoked opens already known to the panel service. The held request reached the panel service after cleanup.
 - **Fix:** restart the affected browser to end its relay. A build containing the fix refuses new panel opens as soon as shutdown stops the panel service.
-- **Fixed in:** — unreleased (HB-1651).
+- **Fixed in:** `v2.204.0` (HB-1651).
 - **Code:** `src/orchestrator/console/signInPanels.ts` — `pendingPanelOpen`; `src/api/console/browserRoutes.ts` — `registerBrowserRoutes`; `test/browserPanel.test.ts`.
 
 ### Browser replacement continues after Docker refuses to remove the old browser

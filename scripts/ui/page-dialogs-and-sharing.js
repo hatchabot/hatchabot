@@ -465,7 +465,7 @@
       }
     },
     taskPhoneNote: async () => {
-      window.__answer['PATCH /v1/agents/a1/crons/c8'] = [{ body: { ok: true, notify: true } }];
+      window.__answer['PATCH /v1/agents/a1/crons/c8'] = [{ body: { ok: true, notify: true } }, { body: { ok: true, notify: true } }];
       window.__answer['POST /v1/agents/a1/crons'] = [{ status: 201, body: { created: true, id: 'c10', notify: true } }];
       // HB-0537: a task's run reached the phone only through an agent's own bot. Each task, and the add form,
       // has "Tell me on Telegram when it runs"; with no bot to reach the owner it says how to get one.
@@ -483,6 +483,14 @@
         await until(() => document.getElementById('toastBox').textContent.includes('a link, not the result'));
         ok('and says what comes: ' + document.getElementById('toastBox').textContent, true);
 
+        window.__override['/v1/agents/a1/crons'].slackReach = true;
+        await loadCrons();
+        const dest = document.querySelector('select[data-cron-note="c8"]');
+        ok('Slack is an explicit task choice', dest.textContent.includes('Tell me on Slack'));
+        dest.value = 'slack'; dest.dispatchEvent(new Event('change', { bubbles: true }));
+        const selected = await until(() => calls('PATCH', /\/v1\/agents\/a1\/crons\/c8$/)[before + 1]);
+        eq('Slack only for this task', selected.body, { notify: true, destination: 'slack' });
+        await until(() => document.getElementById('toastBox').textContent.includes('on Slack each time'));
         // A new task can be added with it on.
         document.getElementById('cronMode').value = 'cron'; cronModeChanged();
         document.getElementById('cronName').value = 'Evening report';

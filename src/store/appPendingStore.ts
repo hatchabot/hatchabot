@@ -10,6 +10,7 @@ export interface AppPending {
   source: string;
   ref: string;
   values: Record<string, unknown>;
+  fromCreation?: boolean;
   createdAt: string;
   error?: string;
   gen: string | null;
@@ -40,16 +41,25 @@ export class AppPendingStore {
 
   getAppPending(agentId: string): AppPending | undefined {
     const r = this.db.prepare(`SELECT * FROM agent_app_pending WHERE agent_id = ?`).get(agentId) as Record<string, any> | undefined;
-    return r ? { source: r.source, ref: r.ref, values: JSON.parse(r.vals), createdAt: r.created_at, error: r.error ?? undefined, gen: r.gen ?? null } : undefined;
+    if (!r) return;
+    const { __fromCreation, ...values } = JSON.parse(r.vals);
+    return { source: r.source, ref: r.ref, values, ...(typeof __fromCreation === 'boolean' ? { fromCreation: __fromCreation } : {}),
+      createdAt: r.created_at, error: r.error ?? undefined, gen: r.gen ?? null };
   }
 
   /** Save the waiting install, replacing any before it; its new `gen`. */
-  setAppPending(agentId: string, p: { source: string; ref: string; values: Record<string, unknown> }): string {
-    const gen = randomUUID();
-    this.db.prepare(`INSERT INTO agent_app_pending (agent_id, source, ref, vals, created_at, error, gen) VALUES (?, ?, ?, ?, ?, NULL, ?)
-       ON CONFLICT(agent_id) DO UPDATE SET source=excluded.source, ref=excluded.ref, vals=excluded.vals, created_at=excluded.created_at, error=NULL, gen=excluded.gen`)
-      .run(agentId, p.source, p.ref, JSON.stringify(p.values), new Date().toISOString(), gen);
-    return gen;
+  setAppPending(agentId: string, p: { source: string; ref: string; values: Record<string, unknown>; fromCreation?: boolean }): string {
+    return this.db.transaction(() => {
+      // A replacement can follow a run already reading its source. After Stop
+      // deletes the row, a fresh request must never revive that older run.
+      const previous = this.db.prepare('SELECT gen FROM agent_app_pending WHERE agent_id = ?').get(agentId) as { gen: string | null } | undefined;
+      const first = previous?.gen?.split(':')[0];
+      const gen = first ? `${first}:${randomUUID()}` : randomUUID();
+      this.db.prepare(`INSERT INTO agent_app_pending (agent_id, source, ref, vals, created_at, error, gen) VALUES (?, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET source=excluded.source, ref=excluded.ref, vals=excluded.vals, created_at=excluded.created_at, error=NULL, gen=excluded.gen`)
+        .run(agentId, p.source, p.ref, JSON.stringify({ ...p.values, __fromCreation: p.fromCreation }), new Date().toISOString(), gen);
+      return gen;
+    }).immediate();
   }
 
   /** Every waiting app install, its values as stored (the boot's secrets migration). */
@@ -71,8 +81,8 @@ export class AppPendingStore {
    */
   setAppPendingError(agentId: string, error: string | null, gen?: string | null): boolean {
     return (gen === undefined
-      ? this.db.prepare(`UPDATE agent_app_pending SET error = ? WHERE agent_id = ?`).run(error, agentId)
-      : this.db.prepare(`UPDATE agent_app_pending SET error = ? WHERE agent_id = ? AND gen IS ?`).run(error, agentId, gen)).changes > 0;
+      ? this.db.prepare(`UPDATE agent_app_pending SET error = ?, gen = COALESCE(gen, ?) WHERE agent_id = ?`).run(error, error === null ? randomUUID() : null, agentId)
+      : this.db.prepare(`UPDATE agent_app_pending SET error = ?, gen = COALESCE(gen, ?) WHERE agent_id = ? AND gen IS ?`).run(error, error === null ? randomUUID() : null, agentId, gen)).changes > 0;
   }
 
   /** With `gen`: only while the row is still that request. */

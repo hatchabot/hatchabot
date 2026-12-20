@@ -35,23 +35,10 @@ DOCKER_BIN="$(command -v docker)" || { echo "docker not found on PATH — instal
 SERVICE_PATH="$(dirname "$NODE_BIN"):$(dirname "$DOCKER_BIN"):/usr/local/bin:/usr/bin:/bin"
 
 mkdir -p ~/.config/systemd/user
-# Substitute the real repo location — the units used to hardcode ~/hatchabot,
-# so any other clone path failed silently at boot. Escape sed-replacement
-# metacharacters (& | \) so a clone path containing them can't corrupt the
-# generated unit.
-sed_escape() { printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'; }
-# The PATH goes inside the units' quoted Environment="PATH=…" (audit #044), and
-# the install folder where each goes (audit, 2026-10-29): systemd_quoted,
-# systemd_arg and systemd_path, shared by every unit writer.
 . scripts/systemd-quote.sh
-DIR_ESC="$(sed_escape "$(systemd_path "$(pwd)")")"
-EXE_DIR_ESC="$(sed_escape "$(systemd_quoted "$(pwd)")")"
-ARG_DIR_ESC="$(sed_escape "$(systemd_arg "$(pwd)")")"
-PATH_ESC="$(sed_escape "$(systemd_quoted "$SERVICE_PATH")")"
+quoted_path="$(systemd_quoted "$SERVICE_PATH")"
 for u in hatchabot.service hatchabot-backup.service; do
-  sed -e "/^ExecStart=/s|__HATCHABOT_DIR__|$EXE_DIR_ESC|" -e "/^ExecStart=/s|__HATCHABOT_DIR__|$ARG_DIR_ESC|g" \
-    -e "s|__HATCHABOT_DIR__|$DIR_ESC|g" -e "s|__HATCHABOT_PATH__|$PATH_ESC|g" \
-    "deploy/$u" > ~/.config/systemd/user/"$u"
+  render_systemd_unit "deploy/$u" "$PWD" "$quoted_path" > ~/.config/systemd/user/"$u"
 done
 cp deploy/hatchabot-backup.timer ~/.config/systemd/user/hatchabot-backup.timer
 systemctl --user daemon-reload

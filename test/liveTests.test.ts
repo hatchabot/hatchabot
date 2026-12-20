@@ -59,7 +59,7 @@ describe('the register', () => {
       if (reached.has(f)) continue;
       reached.add(f);
       const code = readFileSync(f, 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).map((l) => l.replace(/\s#\s.*$/, '')).join('\n');
-      for (const m of code.matchAll(/(?:^|[\s"'/(=])(?:scripts\/)?([a-z0-9][a-z0-9-]*\.(?:sh|mjs|cjs))\b/g)) {
+      for (const m of code.matchAll(/(?:^|[\s"'/(=])(?:scripts\/)?([a-z0-9][a-z0-9-]*\.(?:sh|mjs|cjs|ts))\b/g)) {
         if (existsSync(`scripts/${m[1]}`)) queue.push(`scripts/${m[1]}`);
       }
     }
@@ -67,16 +67,36 @@ describe('the register', () => {
     const covered = (file: string) => paths.some((a) => file === a || file.startsWith(a.replace(/\/?$/, '/')));
     for (const f of reached) if (!NOT_LIVE[f]) expect(covered(f), `${f} is run by the install or an upgrade, and no live test's area names it (scripts/live.mjs)`).toBe(true);
     for (const f of Object.keys(NOT_LIVE)) expect(reached.has(f), `${f} is in NOT_LIVE but nothing the install or an upgrade runs names it`).toBe(true);
-    // The ones the review named, in each clean install's own area: it runs `hbt upgrade`.
+    // Named by the extractor above, but used by separate scenarios: one is the backup unit’s command,
+    // the other prepares the Debian VM only. Everything else the installer follows belongs to each clean install.
     const clean = tests.filter((t) => t.name.startsWith('clean-install'));
     expect(clean).toHaveLength(3);
     for (const t of clean) {
-      for (const f of ['scripts/upgrade.sh', 'scripts/upgrade-helpers.sh', 'scripts/service-env.sh', 'scripts/restart.sh', 'scripts/deploy-release.sh', 'scripts/follow-channel.sh', 'scripts/follow-latest.sh', 'scripts/follow-tries.sh', 'scripts/uninstall.sh']) {
+      for (const f of reached) {
+        if (NOT_LIVE[f] || f === 'scripts/backup-volumes.sh' || f === 'scripts/make-debian-test-image.sh') continue;
         expect(t.area, `${t.name}: ${f}`).toContain(f);
       }
     }
     // And the scripts the backups source are in the drill's.
     for (const f of ['scripts/backup-owner.sh', 'scripts/service-env.sh']) expect(tests.find((t) => t.name === 'restore-drill')!.area).toContain(f);
+  });
+
+  it('classifies every tracked source and deployment file in a live area or a documented exception', () => {
+    const listed = spawnSync('git', ['ls-files', '-z', '--', 'src/', 'deploy/'], { encoding: 'utf8' });
+    expect(listed.status, listed.stderr).toBe(0);
+    const files = listed.stdout.split('\0').filter(Boolean);
+    expect(files).toContain('src/index.ts');
+    const areas = (LIVE_TESTS as Array<{ area: Area; onHold?: string }>).filter(t => !t.onHold).flatMap(t => t.area);
+    const outside = files.filter(file => {
+      const code = readFileSync(file, 'utf8').split('\n').filter(l => !/^\s*(?:\/\/|\/\*|\*)/.test(l));
+      return !areas.some(area => {
+        const path = typeof area === 'string' ? area : area.path;
+        return (file === path || file.startsWith(path.replace(/\/?$/, '/'))) &&
+          (typeof area === 'string' || code.some(line => area.near.test(line)));
+      });
+    });
+    const exceptions = readFileSync('test/fixtures/no-live-test.txt', 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
+    expect(outside.sort()).toEqual(exceptions.sort());
   });
 
   it('the record parses, and every test it names is in the register', () => {
@@ -335,15 +355,17 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
     expect(endedOn('no summary at all')).toBeNull();
     expect(endedOn('── 3 passed, 0 failed, 120s ──')).toBeNull(); // the regression's own line
   });
-  it('resultOf: another version or none is a skip; the same is a pass; a non-zero exit stays a fail; without a release nothing changes', () => {
+  it('resultOf: another version or none fails; the same is a pass; a non-zero exit stays a fail; without a release nothing changes', () => {
     expect(resultOf(0, END('v2.171.0'), 'v2.171.0')).toBe('pass');
-    expect(resultOf(0, END('v2.170.1'), 'v2.171.0')).toBe('skip');
-    expect(resultOf(0, END('v2.171.0'), 'v2.171.00')).toBe('skip');
-    expect(resultOf(0, END('release unknown'), 'v2.171.0')).toBe('skip');
-    expect(resultOf(0, 'nothing', 'v2.171.0')).toBe('skip');
+    expect(resultOf(0, END('v2.170.1'), 'v2.171.0')).toBe('fail');
+    expect(resultOf(0, END('v2.171.0'), 'v2.171.00')).toBe('fail');
+    expect(resultOf(0, END('release unknown'), 'v2.171.0')).toBe('fail');
+    expect(resultOf(0, 'nothing', 'v2.171.0')).toBe('fail');
     expect(resultOf(1, END('v2.171.0'), 'v2.171.0')).toBe('fail');
     expect(resultOf(1, END('v2.170.1'), 'v2.171.0')).toBe('fail');
     expect(resultOf(0, `SKIP: nothing to test\n${END('v2.171.0')}`, 'v2.171.0')).toBe('skip');
+    expect(resultOf(0, `SKIP: one step\n${END('release unknown')}`, 'v2.171.0')).toBe('fail');
+    expect(resultOf(0, `SKIP: one step\n${END('v2.170.1')}`, 'v2.171.0')).toBe('fail');
     expect(resultOf(0, END('v2.170.1'))).toBe('pass');
   });
   it('all three clean installs are held to it, and nothing else', () => {
@@ -354,20 +376,86 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
   const dirs: string[] = [];
   afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
   /** `live.mjs run clean-install` from a copy, its script a stand-in saying `body`, the checkout at 2.171.0. */
-  function runIt(body: string) {
+  function runIt(body: string, tags = ['v2.171.0']) {
     const root = mkdtempSync(join(tmpdir(), 'hb-live-end-')); dirs.push(root);
     mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'docs'));
     writeFileSync(join(root, 'scripts', 'live.mjs'), readFileSync('scripts/live.mjs'));
     writeFileSync(join(root, 'scripts', 'clean-install-test.sh'), body);
     writeFileSync(join(root, 'package.json'), '{"version":"2.171.0"}\n');
     writeFileSync(join(root, 'docs', 'live-test-runs.md'), '');
-    const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'clean-install'], {
-      cwd: root, encoding: 'utf8',
-      env: { HOME: root, PATH: '/usr/bin:/bin', GIT_CEILING_DIRECTORIES: tmpdir(), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
-    });
+    const env = scriptEnv(root, fixtureToolPath(fixtureBin(root, dirs), ['git', 'bash']));
+    const options = { cwd: root, env, encoding: 'utf8' as const };
+    for (const args of [['init', '-q'], ['add', '.'], ['commit', '-qm', 'release'], ...tags.map((tag) => ['tag', tag])]) {
+      const git = spawnSync('git', args, options);
+      expect(git.status, git.stderr).toBe(0);
+    }
+    const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'clean-install', '--tag', 'v2.171.0'], options);
     return { code: r.status, out: r.stdout + r.stderr, rows: readRuns(readFileSync(join(root, 'docs', 'live-test-runs.md'), 'utf8')) };
   }
   const say = (v: string) => `echo; echo "── 18 passed, 0 failed · ${v} · logs: /x ──"; echo deleted\n`;
+
+  it('records the release when a promotion tag shares HEAD, and refuses a promotion-only checkout before running', () => {
+    const both = runIt(say('v2.171.0'), ['channels-latest', 'v2.171.0']);
+    expect(both.code, both.out).toBe(0);
+    expect(both.rows).toEqual([expect.objectContaining({ release: 'v2.171.0', result: 'pass' })]);
+    const promotion = runIt('echo TEST_STARTED', ['channels-latest']);
+    expect(promotion.code).toBe(2);
+    expect(promotion.out).toContain('No release tag');
+    expect(promotion.out).not.toContain('TEST_STARTED');
+    expect(promotion.rows).toEqual([]);
+  });
+
+  it('runs the due checks from main past the deployed tag, using clean tagged source and recording on main', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-live-main-')); dirs.push(root);
+    const bin = fixtureBin(root, dirs);
+    const env = scriptEnv(root, fixtureToolPath(bin, ['git', 'bash']), {
+      NODE_OPTIONS: '--require=' + join(root, 'diagnostics.cjs'),
+    });
+    const options = { cwd: root, env, encoding: 'utf8' as const };
+    const git = (...args: string[]) => {
+      const r = spawnSync('git', args, options);
+      expect(r.status, r.stderr).toBe(0);
+      return r.stdout;
+    };
+    const live = (args: string[], code = 0) => {
+      const r = spawnSync(process.execPath, ['scripts/live.mjs', ...args], options);
+      expect(r.status, r.stderr + r.stdout).toBe(code);
+      return r.stdout;
+    };
+    git('init', '-q', '-b', 'main');
+    mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'docs'));
+    const ledger = join(root, 'docs/live-test-runs.md');
+    writeFileSync(ledger, '');
+    writeFileSync(join(root, 'scripts/live.mjs'), readFileSync('scripts/live.mjs'));
+    writeFileSync(join(root, 'scripts/clean-install-test.sh'), say('v2.171.0'));
+    writeFileSync(join(root, 'diagnostics.cjs'), "global.fetch = async () => ({json: async () => ({version:'v2.171.0'})});");
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '2.171.0', dependencies: { tsx: '4.0.0' } }));
+    writeFileSync(join(bin, 'npm'), '#!/bin/sh\n[ "$*" = "ci --prefer-offline --omit=dev --no-audit --no-fund" ] && echo installed > dependency\n', { mode: 0o700 });
+    const source = (name: string, body: string) => writeFileSync(join(root, 'scripts', name), body);
+    source('upgrade-check.sh', '[[ -f dependency && ! -e dirty ]] || exit 1\n');
+    source('smoke.sh', 'exit 1\n'); // A fix after the tag must never earn it a pass.
+    git('add', '.'); git('commit', '-qm', 'release'); git('tag', 'v2.171.0');
+    source('smoke.sh', 'exit 0\n');
+    git('commit', '-qam', 'later smoke fix');
+    writeFileSync(join(root, 'dirty'), '');
+    source('upgrade-check.sh', 'exit 1\n');
+    const due = live(['due']);
+    const names = ['upgrade-check', 'smoke-adopt', 'clean-install', 'clean-install-ubuntu-2204', 'clean-install-debian-12'];
+    for (const name of names) {
+      const failed = name === 'smoke-adopt';
+      live(['run', name], failed ? 1 : 0);
+      expect(readRuns(readFileSync(ledger, 'utf8')).at(-1)).toMatchObject({
+        test: name, release: 'v2.171.0', result: failed ? 'fail' : 'pass',
+      });
+    }
+    const recorded = readFileSync(ledger, 'utf8');
+    git('tag', 'v2.172.0', 'v2.171.0');
+    live(['run', 'upgrade-check', '--tag', 'v2.172.0'], 2);
+    expect(readFileSync(ledger, 'utf8')).toBe(recorded);
+    expect(git('worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(1);
+    for (const name of names) expect(due).toContain(name);
+    expect(live(['due'])).not.toMatch(/^  (?:upgrade-check|clean-install)/m);
+  }, 30_000);
 
   it('run: ended on the release: a pass', () => {
     const r = runIt(say('v2.171.0'));
@@ -375,22 +463,22 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
     expect(r.code, r.out).toBe(0);
     expect(r.out).not.toMatch(/Not a pass/);
   }, 30_000);
-  it('run: ended on another release: recorded as a skip with why, says so, and does not exit 0', () => {
+  it('run: ended on another release: recorded as a failure with why, says so, and does not exit 0', () => {
     const r = runIt(say('v2.170.1'));
-    expect(r.rows).toEqual([expect.objectContaining({ result: 'skip', release: 'v2.171.0', note: 'ended on v2.170.1, not v2.171.0' })]);
+    expect(r.rows).toEqual([expect.objectContaining({ result: 'fail', release: 'v2.170.1', note: 'ended on v2.170.1, not v2.171.0' })]);
     expect(r.out).toMatch(/Not a pass: this run ended on v2\.170\.1, and the release under test is v2\.171\.0/);
     expect(r.code).toBe(1);
   }, 30_000);
   it('run: names no version: not a pass either', () => {
     const r = runIt(say('release unknown'));
-    expect(r.rows).toEqual([expect.objectContaining({ result: 'skip', note: 'ended on an unknown version, not v2.171.0' })]);
+    expect(r.rows).toEqual([expect.objectContaining({ result: 'fail', note: 'ended on an unknown version, not v2.171.0' })]);
     expect(r.code).toBe(1);
   }, 30_000);
   it('run: its own failure and its own SKIP behave as before', () => {
     const failed = runIt(`${say('v2.170.1')}exit 1\n`);
-    expect(failed.rows).toEqual([expect.objectContaining({ result: 'fail', note: '' })]);
+    expect(failed.rows).toEqual([expect.objectContaining({ result: 'fail', release: 'v2.170.1', note: 'ended on v2.170.1, not v2.171.0' })]);
     expect(failed.code).toBe(1);
-    expect(failed.out).not.toMatch(/Not a pass/);
+    expect(failed.out).toContain('Not a pass');
     const skipped = runIt('echo "SKIP: nothing to test"\n');
     expect(skipped.rows).toEqual([expect.objectContaining({ result: 'skip', note: '' })]);
     expect(skipped.code).toBe(0);
@@ -402,10 +490,15 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
       GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
     const git = (...a: string[]) => { const r = spawnSync('git', a, { cwd: dir, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); };
     git('init', '-q', '-b', 'main');
-    writeFileSync(join(dir, 'install.sh'), 'x'); git('add', '.'); git('commit', '-q', '-m', 'x'); git('tag', 'v2');
-    const T = [{ name: 'alpha', cmd: ['bash', 'a.sh'], area: ['install.sh'], endsOnRelease: true }];
-    const row = { date: '2026-10-31', test: 'alpha', result: resultOf(0, END('v1'), 'v2'), release: 'v2', minutes: 2, note: '' };
-    expect(dueFor('v2', [row], T, dir)).toEqual([{ test: 'alpha', why: expect.stringMatching(/never passed/) }]);
+    git('commit', '-qm', 'target', '--allow-empty'); git('tag', 'v2.0.0');
+    git('commit', '-qm', 'published latest', '--allow-empty'); git('tag', 'v2.1.0');
+    const T = [{ name: 'clean-install', cmd: ['bash', 'a.sh'], area: ['install.sh'], endsOnRelease: true }];
+    const row = { date: '2026-10-31', test: 'clean-install', result: 'pass', release: 'v2.0.0', minutes: 2, note: '' };
+    const failed = { ...row, release: 'v2.1.0', result: 'fail', note: 'ended on v2.1.0, not v2.0.0' };
+    const rows = [row, { ...row, release: 'v2.1.0' }, failed];
+    expect(dueFor('v2.0.0', rows, T, dir)).toEqual([{ test: 'clean-install', why: 'its latest run on v2.0.0 failed' }]);
+    expect(dueFor('v2.1.0', rows, T, dir)).toEqual([]);
+    expect(dueFor('v2.0.0', [...rows, { ...row }], T, dir)).toEqual([]);
   });
 });
 
@@ -520,6 +613,7 @@ exit 0
       const url = req.url ?? '';
       if (url === '/v1/hosts') return send([{ id: 'local', kind: 'local', name: 'This machine' }, { id: 'r1', kind: 'cloud', name: 'Test runner', settings: { dockerHost: 'ssh://runner.test' } }]);
       if (url === '/v1/agents' && req.method === 'GET') return send([]);
+      if (url === '/v1/security/posture') return send({ report: { limits: { agentCap: 10, liveAgents: 7 } } });
       if (url === '/v1/hosts/r1/ping') return send(ping(pings++));
       if (url === '/v1/ai-profiles') return send([{ id: 'p1', defaultSource: true }]);
       if (url === '/v1/agents' && req.method === 'POST') { onCreate?.(child!); return; } // never answers
@@ -657,6 +751,60 @@ describe('review of 2026-10-09: when a test is due', () => {
     expect(dueFor('v2', [{ ...pass('v1'), test: 'browser' }], browser, r.dir))
       .toEqual([{ test: 'browser', why: expect.stringContaining(file) }]);
     expect(browser[0]!.area).toContain('src/providers/dockerClient.ts');
+  });
+
+  it.each(['src/index.ts', 'src/api/signIn/accountsRoutes.ts', 'deploy/hatchabot.service', 'deploy/hatchabot-backup.service',
+    'deploy/hatchabot-backup.timer', 'bin/hatchabot.mjs', 'scripts/env-sync.ts',
+    'src/store/accountStore.ts', 'src/openclaw/releaseLabel.mjs', 'src/store/machineOwner.ts',
+    'src/orchestrator/backups/backups.ts', 'src/orchestrator/lifecycle/classChanges.ts', 'src/orchestrator/google/connectionVault.ts'])('a change to %s alone makes every clean install due', file => {
+    const r = repo();
+    mkdirSync(dirname(join(r.dir, file)), { recursive: true });
+    r.commit(file, 'previous release', 'v1');
+    r.commit(file, 'changed', 'v2');
+    const clean = tests.filter(t => t.name.startsWith('clean-install'));
+    const passes = clean.map(t => ({ ...pass('v1'), test: t.name }));
+    expect(dueFor('v2', passes, clean, r.dir)).toEqual(clean.map(t => ({ test: t.name, why: expect.stringContaining(file) })));
+  });
+
+  it.each([
+    ['clean-install', 'src/cli.ts', 'console.log(`default on this machine:', 'console.log(`default image:', 'const facts = await gatherFacts(target?', "const facts = await gatherFacts((target ?? 'http://localhost')?"],
+    ['clean-install', 'src/api/routes.ts', 'registerReleaseNotesRoutes(app, page);', '', 'registerAccountsRoutes(app, ctx);', ''],
+    ['skills', 'src/api/usage/usageRoutes.ts', 'const days = p ? p.hours / 24', 'const days = p ? p.hours / 12', 'agent.slug, { strict: true }', 'agent.slug, { strict: false }'],
+    ['transfer', 'src/api/ops/problemReportRoutes.ts', 'return reports.knownFor(symptom)', "return reports.knownFor('')", 'reports.reportFacts(callerOf(req), req.query.agent)', 'reports.reportFacts(callerOf(req), undefined)'],
+  ])('%s becomes due for the exercised lines of %s and stays current for unrelated lines', (name, file, unrelated, otherValue, relevant, newValue) => {
+    const r = repo();
+    const original = readFileSync(file, 'utf8');
+    const edit = (src: string, text: string, replacement: string) => {
+      expect(src.split('\n').filter(line => line.includes(text))).toHaveLength(1);
+      return src.replace(text, replacement);
+    };
+    mkdirSync(dirname(join(r.dir, file)), { recursive: true });
+    r.commit(file, original, 'v1');
+    const other = edit(original, unrelated, otherValue);
+    r.commit(file, other, 'v2');
+    r.commit(file, edit(other, relevant, newValue), 'v3');
+    const scenarios = tests.filter(t => name === 'clean-install' ? t.name.startsWith(name) : t.name === name);
+    const rows = scenarios.map(t => ({ ...pass('v1'), test: t.name }));
+    expect(dueFor('v2', rows, scenarios, r.dir)).toEqual([]);
+    expect(dueFor('v3', rows, scenarios, r.dir)).toEqual(scenarios.map(t => ({ test: t.name, why: expect.stringContaining(file) })));
+  });
+
+  it.each([
+    ['regress-autonomous', 'src/orchestrator/consult/answers.ts'],
+    ['runner-scenarios', 'src/channels/notify.ts'],
+    ['browser', 'src/orchestrator/lifecycle/sourceHolds.ts'],
+    ['skills', 'src/orchestrator/skills/imageGenerationStatus.ts'],
+    ['smoke-adopt', 'src/orchestrator/diagnostics/inspect.ts'],
+    ['smoke-adopt', 'src/orchestrator/lifecycle/archive.ts'],
+    ['smoke-adopt', 'src/api/agents/modelRoutes.ts'],
+  ])('runs %s again when its dependency %s changes alone', (name, file) => {
+    const r = repo();
+    mkdirSync(dirname(join(r.dir, file)), { recursive: true });
+    r.commit(file, 'before', 'v1');
+    r.commit(file, 'after', 'v2');
+    const scenarios = tests.filter(t => t.name === name);
+    expect(dueFor('v2', [{ ...pass('v1'), test: name }], scenarios, r.dir))
+      .toEqual([{ test: name, why: expect.stringContaining(file) }]);
   });
 
   it('a change to the browser switch of PATCH /v1/agents/:id, in the agent edits service, makes the browser test due (HB-0825)', () => {

@@ -87,7 +87,7 @@ describe('token checks share the login throttle', () => {
     }
   });
 
-  it('a machine that cannot reach the platform does not count against the allowance either (HB-1155)', async () => {
+  it('an unreachable Discord or a busy user or application lookup preserves the allowance (HB-1155, HB-1879)', async () => {
     const prev = process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '2';
     _resetLoginThrottle();
     try {
@@ -95,8 +95,13 @@ describe('token checks share the login throttle', () => {
       store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
       // The real Discord connector, over a link that is down and then back.
       let down = true;
+      let busyPath = '', busyStatus = 503, brokenStream = false;
       const reach = async (url: string) => {
         if (down) throw new TypeError('fetch failed');
+        if (busyPath && url.endsWith(busyPath)) {
+          if (brokenStream) return new Response(new ReadableStream({ start(c) { c.error(new Error('body read timed out')); } }));
+          return new Response(busyStatus === 200 ? '{' : '{}', { status: busyStatus });
+        }
         const body = url.endsWith('/users/@me') ? { id: '999000999000999000', username: 'budgetbot', bot: true }
           : url.endsWith('/applications/@me') ? { id: '1234567890123456789', name: 'Budget Tracker', flags: 1 << 19 }
           : [];
@@ -114,6 +119,19 @@ describe('token checks share the login throttle', () => {
         expect(r.json().error).toMatch(/Couldn't reach Discord/);
       }
       down = false;
+      for (busyPath of ['/users/@me', '/applications/@me']) {
+        for (const failure of [429, 503, 'truncated', 'unreadable'] as const) {
+          busyStatus = typeof failure === 'number' ? failure : 200;
+          brokenStream = failure === 'unreadable';
+          _resetLoginThrottle();
+          for (let n = 0; n < 3; n++) {
+            const retry = await park();
+            expect(retry.statusCode).toBe(400);
+            expect(retry.json().error).toContain(busyStatus === 200 ? 'readable answer' : `Discord is busy right now (${busyStatus})`);
+          }
+        }
+      }
+      busyPath = '';
       const after = await park();
       expect(after.statusCode, after.body).toBe(200);
     } finally {

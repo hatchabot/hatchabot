@@ -15,10 +15,10 @@ import { until } from './helpers/until.js';
 const OWNER = 'user-owner';
 const as = { 'x-hatchabot-owner': OWNER };
 
-async function world() {
+async function world(machineOwner = OWNER) {
   const { store, provider, f, register } = testWorld();
   store.insertHost({
-    id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock',
+    id: 'h1', ownerId: machineOwner, kind: 'local', provider: 'mock',
     name: 'box', settings: {}, createdAt: 'now',
   });
   store.insertAIProfile({
@@ -109,21 +109,51 @@ describe('moved-away agents cannot be resurrected', () => {
 });
 
 describe('per-account agent cap', () => {
-  it('refuses to create past HATCHABOT_MAX_AGENTS_PER_ACCOUNT with 429', async () => {
-    const { f } = await world(); // world() already seeds profile p1 and agent a1
-    const prev = process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT;
-    process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = '1'; // world() already has a1
+  it('refuses a member’s eleventh live agent by default, exempts the machine owner, and honors 0', async () => {
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', undefined);
     try {
-      const res = await f.inject({
-        method: 'POST', url: '/v1/agents', headers: as,
-        payload: { name: 'Second', aiProfileId: 'p1', hostId: 'h1' },
-      });
-      expect(res.statusCode).toBe(429);
-      expect(res.json().error).toMatch(/limit of 1 agents/);
-    } finally {
-      if (prev === undefined) delete process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT;
-      else process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = prev;
-    }
+      for (const machineOwner of ['user-host', OWNER]) {
+        const { store, f } = await world(machineOwner);
+        const first = store.getAgent('a1')!;
+        for (let n = 2; n <= 10; n++) {
+          store.insertAgent({ ...first, id: `a${n}`, name: `Agent ${n}`, slug: `agent-${n}` });
+        }
+        const create = (name: string) => f.inject({
+          method: 'POST', url: '/v1/agents', headers: as, payload: { name, aiProfileId: 'p1', hostId: 'h1' },
+        });
+        if (machineOwner !== OWNER) {
+          const refused = await create('Eleventh');
+          expect(refused.statusCode).toBe(429);
+          expect(refused.json().error).toBe("You've reached the limit of 10 agents on this server. Delete one first.");
+          vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '0');
+        }
+        const eleventh = await create('Eleventh');
+        expect(eleventh.statusCode).toBe(202);
+        vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', undefined);
+        if (machineOwner !== OWNER) {
+          expect((await create('Twelfth')).statusCode).toBe(429);
+          expect(store.listAgents(OWNER).map(a => a.id)).toContain(eleventh.json().id);
+          expect(store.getAgent('a1')?.state).toBe('RUNNING');
+        }
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('an archived row leaves the last slot available and needs a slot to return', async () => {
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '2');
+    try {
+      for (const machineOwner of ['user-host', OWNER]) {
+        const { store, f } = await world(machineOwner);
+        const first = store.getAgent('a1')!;
+        store.insertAgent({ ...first, id: 'archived', slug: 'garden', name: 'Garden', state: 'ARCHIVED' });
+        const made = await f.inject({ method: 'POST', url: '/v1/agents', headers: as,
+          payload: { name: 'Second', aiProfileId: 'p1', hostId: 'h1', telegram: false } });
+        expect(made.statusCode, made.body).toBe(202);
+        const restore = await f.inject({ method: 'POST', url: '/v1/agents/archived/restore', headers: as, payload: {} });
+        expect(restore.statusCode, restore.body).toBe(machineOwner === OWNER ? 202 : 429);
+        expect(store.getAgent('archived')?.state === 'ARCHIVED').toBe(machineOwner !== OWNER);
+      }
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('HATCHABOT_MAX_AGENTS_PER_MEMBER caps non-host-owner accounts only', async () => {
@@ -167,7 +197,7 @@ describe('per-account agent cap', () => {
   });
 
   it('a request that passed the cap and then failed gives its place back with its answer: the next is let in (HB-1619)', async () => {
-    const { f, store } = await world();
+    const { f, store } = await world('user-host');
     store.setAgentState('a1', 'ARCHIVED'); // no live agent: one place under a cap of 1
     process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = '1';
     try {
@@ -183,7 +213,7 @@ describe('per-account agent cap', () => {
   });
 
   it('does NOT count archived agents toward the cap (they hold no bot/container)', async () => {
-    const { f, store } = await world();
+    const { f, store } = await world('user-host');
     const prev = process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT;
     process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = '1';
     store.setAgentState('a1', 'ARCHIVED'); // the one seeded agent is now archived

@@ -186,21 +186,37 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** one named invite is waiting for its member to link Telegram. The agent’s pairing response identifies that member for this request, but the home card only offers generic admission.
 - **Cause:** the fleet response and the home refresh both dropped the invitee’s name and member ID.
 - **Fix:** use a build containing HB-1883 and refresh Home. If you recognize the sender, choose **Yes, it's …** to link them to the existing seat. **Someone else** admits a separate member.
-- **Fixed in:** — pending release (HB-1883).
+- **Fixed in:** `v2.207.0` (HB-1883).
 - **Code:** `src/api/chat/channelRoutes.ts` — `knockInvitee`; `web/app/cards.js` — `refreshNow`, `renderV2Joins`.
+
+### Overview or the Telegram panel admits an invited person as a second member
+
+- **Check:** the same knock offers **Yes, it's …** on Home and only **Let them in** on the agent's page.
+- **Cause:** the agent's two views omitted the invited seat when submitting the approval.
+- **Fix:** use the named button on Home. After upgrading, Home, Overview and the Telegram panel all offer it. Choose **Someone else** when the request is from a different person.
+- **Fixed in:** `v2.208.0` (HB-1905).
+- **Code:** `web/app/cards.js` — `knockAdmission`, `approve`.
 
 ### Home offers the invited seat to a returning Telegram sender
 
 - **Check:** the sender already has a Telegram seat on the agent, or uses the owner's linked Telegram. Another person's named invitation is waiting. On an affected version, confirming the name restores the sender's existing access and the invitation stays open.
 - **Cause:** the card checked the waiting seat without checking who already held the sender's Telegram identity.
 - **Fix:** refresh Home. A fixed version offers the named action only for an unbound sender. If the sender was linked after the card appeared, the server asks you to refresh and preserves the invitation.
-- **Fixed in:** — pending release (HB-1883).
-- **Code:** `src/orchestrator/members/members.ts` — `waitingInvitee`, `admitMember`.
+- **Fixed in:** `v2.207.0` (HB-1883).
+- **Code:** `src/orchestrator/members/members.ts` — `waitingInvitees`, `admitMember`.
 
 ### A named invitation remains visible at sign-in or in a demo screenshot
 
 - **Check:** let the session end with a named join request on Home, or open Home with `?demo` and check the confirmation button and toast.
 - **Cause:** a session ending left the last join list and its pending read alive. The button and toast also repeated the invitee's name outside the question's screenshot mask.
 - **Fix:** on an affected version, reload the page before sharing the screen. The fix clears the list at session end, reads it again after sign-in, blurs the button name in demo mode and confirms admission without repeating the name.
-- **Fixed in:** — pending release (HB-1883).
+- **Fixed in:** `v2.207.0` (HB-1883).
 - **Code:** `web/app/cards.js` — `pairingsDrop`, `renderV2Joins`, `approve`.
+
+### Discord setup says it could not describe the application, then limits token checks
+
+- **Check:** either Discord credential lookup reports HTTP 429 or 5xx, or Discord returns success but its response cannot be read.
+- **Cause:** Hatchabot counted a temporary lookup failure or an incomplete response as a refused token.
+- **Fix:** retry after Discord recovers. On an older release, a spent token-check allowance must also expire.
+- **Fixed in:** `v2.208.0` (HB-1879).
+- **Code:** `src/channels/discord.ts` — `discordConnector`.

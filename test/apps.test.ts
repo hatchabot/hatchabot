@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlink
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
-import type { ExecResult } from '../src/providers/provider.js';
+import { WORKSPACE_DIR_TEMPLATE, type ExecResult } from '../src/providers/provider.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import type { Store } from '../src/store/store.js';
 import { busyWaiters, clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
@@ -16,6 +16,7 @@ import {
   AppError, checkCodeSize, codeSizeBound, fieldsToAsk, gitOnHost, hostGit, installRelease, manifestAt, mergeConfig, mirrorDir, parseManifest, parseSource, releaseTar, removeTasks, repoFor, resolveRelease, staleFilledFields, switchTo, syncTasks, taskTransitionPending, type AgentFacts,
 } from '../src/orchestrator/apps/apps.js';
 import { until } from './helpers/until.js';
+import { deferred } from './helpers/agentRoutesWorld.js';
 import { turnWatch } from './helpers/lockTurns.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 import { testWorld } from './helpers/testWorld.js';
@@ -792,6 +793,111 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     expect(provider.calls.some((c) => c.what.startsWith('["cron","rm"'))).toBe(true);
   });
 
+  it('keeps the expanded App guidance on its row until dismissed, through updates and rollbacks (HB-0269)', async () => {
+    const { f, store, provider } = await app();
+    const notes = 'Owner notes: keep the garden journal in date order.';
+    store.setAgentPersona('a1', notes);
+    const home = provider.root('mock://a1');
+    const workspacePath = WORKSPACE_DIR_TEMPLATE.replace('{slug}', 'demo-agent');
+    const workspace = join(home, workspacePath.slice('/home/node/'.length));
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'SOUL.md'), notes);
+    writeFileSync(join(workspace, 'journal.md'), 'Keep this separate file too.');
+    provider.breakScript = script => script.replaceAll(workspacePath, workspace);
+    const files = () => readdirSync(workspace, { recursive: true, encoding: 'utf8' }).sort().map(name => {
+      const file = join(workspace, name);
+      return [name, statSync(file).isDirectory() ? null : readFileSync(file)];
+    });
+    const original = files();
+    const base = '/v1/agents/a1/app';
+    const manifest = { app: 'demoapp', name: 'Demo App', chat: 'Use {env} for {name} as {agent}.', env: { MODE: 'first' } };
+    const dir = repo(manifest);
+    const first = "Use MODE='first' for Demo App as demo-agent.";
+    const second = first.replace('first', 'second');
+    const post = async (suffix = '', payload = {}) => {
+      const reply = await f.inject({ method: 'POST', url: base + suffix, headers: as, payload });
+      expect(reply.statusCode, reply.body).toBe(200);
+      expect(store.getAgent('a1')!.persona).toBe(notes);
+      expect(files()).toEqual(original);
+      return reply.json();
+    };
+    const row = async () => (await f.inject({ method: 'GET', url: base, headers: as })).json().app;
+    const dismiss = (sha: string) => post('?dismissGuidance=' + sha);
+    const { app: installed } = await post('', { source: dir });
+    expect(installed.guidance).toEqual({ reason: 'current', text: first });
+    await dismiss(installed.sha);
+    expect((await row()).guidance).toBeUndefined();
+
+    // Different manifest text, identical instructions after filling the placeholders.
+    commit(dir, { ...manifest, chat: first });
+    expect((await post('/update')).app.guidance).toBeUndefined();
+    commit(dir, { ...manifest, env: { MODE: 'second' } });
+    const changed = await post('/update');
+    expect(changed.app.guidance).toEqual({ reason: 'changed', text: second });
+    expect((await post('/rollback')).app.guidance).toEqual({ reason: 'changed', text: first });
+    expect((await post('/rollback')).app.guidance).toEqual({ reason: 'changed', text: second });
+    commit(dir);
+    const sameText = await post('/update');
+    expect((await row()).guidance).toEqual({ reason: 'changed', text: second });
+    const stale = await f.inject({ method: 'POST', url: base + '?dismissGuidance=' + changed.app.sha, headers: as });
+    expect(stale.statusCode).toBe(409);
+    expect((await row()).guidance).toEqual(sameText.app.guidance);
+
+    // Dismissing during a same-text update survives the commit of its new row.
+    commit(dir);
+    provider.before = async () => { provider.before = undefined; await dismiss(sameText.app.sha); };
+    expect((await post('/update')).app.guidance).toBeUndefined();
+    const before = store.getAgentApp('a1')!;
+    const at = provider.calls.length;
+    const same = await post('/update');
+    expect(same).toMatchObject({ unchanged: true, app: { guidance: { reason: 'current', text: second } } });
+    expect(store.getAgentApp('a1')).toEqual({ ...before, guidanceNotice: 'current' });
+    expect(provider.calls.slice(at)).toEqual([]);
+
+    await dismiss(same.app.sha);
+    const calls = provider.calls.length;
+    expect(await post('/update', { values: {} })).toMatchObject({ unchanged: true, app: { guidance: { reason: 'current', text: second } } });
+    expect(provider.calls.slice(calls)).toEqual([]);
+
+    commit(dir, { ...manifest, chat: '' });
+    const empty = await post('/update');
+    expect(empty.app.guidance).toEqual({ reason: 'changed', text: '' });
+    expect((await post('/update')).app.guidance).toEqual(empty.app.guidance);
+    await dismiss(empty.app.sha);
+    expect((await post('/update')).app.guidance).toEqual({ reason: 'current', text: '' });
+    await f.close();
+  });
+
+  it('keeps the first CLI install quiet when creation supplied the persona (HB-0269)', async () => {
+    const { f, store } = await app();
+    const source = repo({ app: 'demoapp', name: 'Demo App', chat: 'Use {agent}.' });
+    store.setAgentPersona('a1', 'Use demo-agent.');
+    const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/app', headers: as, payload: { source, fromCreation: true } });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(res.json().app.guidance).toBeUndefined();
+    expect(store.getAgent('a1')!.persona).toBe('Use demo-agent.');
+    await f.close();
+  });
+
+  it('requires both machine and agent ownership to dismiss guidance or install from creation (HB-0269)', async () => {
+    const { f, store } = await app();
+    const ownerId = 'other-household-account';
+    store.insertAgent({ ...store.getAgent('a1')!, id: 'a2', slug: 'garden', ownerId });
+    const record = { agentId: 'a2', app: 'garden', sha: 'a'.repeat(40), installedAt: 'now', source: '/apps/garden', ref: 'HEAD',
+      manifest: { app: 'garden', name: 'Garden', tasks: [] }, guidanceNotice: 'changed' } as const;
+    store.setAgentApp(record);
+    for (const [caller, refusal] of [[ownerId, 403], [OWNER, 404]] as const) {
+      for (const suffix of ['?dismissGuidance=' + record.sha, '', '/pending']) {
+        const reply = await f.inject({ method: 'POST', url: '/v1/agents/a2/app' + suffix,
+          headers: { 'x-hatchabot-owner': caller }, payload: { fromCreation: true, source: '/apps/garden' } });
+        expect(reply.statusCode, reply.body).toBe(refusal);
+        expect(store.getAgentApp('a2')).toMatchObject(record);
+        expect(store.getAppPending('a2')).toBeUndefined();
+      }
+    }
+    await f.close();
+  });
+
   it('an update and a roll back replace its files: each counts once, inside its take; one its take finds changed, or with nothing new, counts nothing (HB-1465)', async () => {
     // The release is fetched before the take: what changes meanwhile is judged in it (appStillAsWas).
     let fetching: (() => void) | undefined;
@@ -865,6 +971,48 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     expect(provider.calls).toEqual([]);
   });
 
+  it('stored App details return while the settings check is held, and a stopped agent receives no exec (HB-0462)', async () => {
+    const { f, store, provider } = await app();
+    store.setAgentApp({ agentId: 'a1', app: MANIFEST.app, source: '/srv/meal-plan', ref: 'HEAD', sha: 'c'.repeat(40), manifest: MANIFEST, installedAt: 'now' });
+    const file = provider.configFile('mock://a1');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '{}');
+    const reading = deferred(), release = deferred();
+    provider.before = async () => { reading.resolve(); await release.promise; };
+    const row = (query = '') => f.inject({ method: 'GET', url: '/v1/agents/a1/app' + query, headers: as });
+    const live = row('?checkSettings=true').then(r => r.json());
+    await reading.promise;
+    try {
+      expect((await row()).json()).toMatchObject({ app: { name: MANIFEST.name, hasFilledSettings: true }, canChange: true });
+    } finally { release.resolve(); }
+    expect((await live).settingsStatus).toBe('update-needed');
+    store.setAgentState('a1', 'STOPPED');
+    const sent = provider.calls.length;
+    expect((await row('?checkSettings=true')).json()).not.toHaveProperty('settingsStatus');
+    expect(provider.calls.slice(sent)).toEqual([]);
+    await f.close();
+  });
+
+  it('the App row distinguishes bot drift from an unreadable config without fetching a release (HB-0462)', async () => {
+    const git = vi.fn<typeof hostGit>();
+    const { f, store, provider, routes } = await app(git);
+    const agent = store.getAgent('a1')!;
+    const manifest = { ...MANIFEST, config: { fields: [{ key: 'bot', from: 'agent.telegramAccount' }] } };
+    store.setAgentApp({ agentId: agent.id, app: MANIFEST.app, source: provider.root(agent.runtimeRef!), ref: 'HEAD', sha: 'c'.repeat(40), manifest, installedAt: 'now' });
+    const file = provider.configFile(agent.runtimeRef!);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ bot: 'gardenbot' }));
+    const status = () => routes.services.apps.installed.settingsStatus(agent);
+    expect(await status()).toBe('update-needed');
+    store.insertChannel({ id: 'test-bot', agentId: agent.id, accountId: 'gardenbot', kind: 'telegram', secretRef: 'test-channel', deepLink: '', createdAt: 'now' });
+    expect(await status()).toBe('current');
+    rmSync(file);
+    mkdirSync(file); // The path exists, but cat cannot read it as a file.
+    expect(await status()).toBe('unknown');
+    expect(git).not.toHaveBeenCalled();
+    await f.close();
+  });
+
   it('Update on the same commit refreshes what Hatchabot fills once the fact has changed; otherwise it says nothing is new (HB-0426)', async () => {
     const { f, store, provider } = await app();
     const dir = repo({ ...MANIFEST, config: { fields: [...MANIFEST.config.fields, { key: 'telegram_account', from: 'agent.telegramAccount' }] } });
@@ -877,16 +1025,21 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     // Nothing changed: nothing to do, and nothing installed.
     const same = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as, payload: {} });
     expect(same.json()).toMatchObject({ unchanged: true });
+    const status = async () => (await f.inject({ method: 'GET', url: '/v1/agents/a1/app?checkSettings=true', headers: as })).json().settingsStatus;
+    expect(await status()).toBe('current');
     // The agent's bot was swapped: the app's copy is stale.
     store.deleteChannelForAgent('a1');
     bot('c2', 'secondbot');
-    const upd = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as, payload: {} });
+    expect(await status()).toBe('update-needed');
+    expect(config().telegram_account).toBe('firstbot');
+    const upd = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as, payload: { values: {} } });
     expect(upd.statusCode).toBe(200);
     expect(upd.json().unchanged).toBeUndefined();
     expect(upd.json().refreshed).toEqual(['telegram_account']);
     expect(config()).toMatchObject({ telegram_account: 'secondbot', mailbox: 'demo@example.org', mode: 'shadow' });
     expect(store.getAgentApp('a1')).toMatchObject({ sha });
     expect((await f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as, payload: {} })).json()).toMatchObject({ unchanged: true });
+    expect(await status()).toBe('current');
     // The bot removed: an optional field empties.
     store.deleteChannelForAgent('a1');
     const gone = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as, payload: {} });
@@ -1257,13 +1410,33 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     expect(provider.jobs.some((j) => j.name.startsWith('otherapp-'))).toBe(false);
   });
 
-  it('a failing test is a 400 with the output, and nothing is recorded', async () => {
+  it('the failed-first-install playbook keeps the source and settings and selects the repaired ref (HB-1900)', () => {
+    const playbook = readFileSync('docs/troubleshooting/apps-in-agents.md', 'utf8');
+    const fix = playbook.split('### `hatchabot app install` or `update` stops')[1]!.split('###')[0]!;
+    expect(fix).toMatch(/original source and settings/i);
+    expect(fix).toMatch(/hatchabot app install <agent> <dir\|url> --ref <fixed-ref>/);
+    expect(fix).toMatch(/containing the fix/i);
+  });
+
+  it('a failed first install reports its tests and Update directs the owner to repeat Install with the source (HB-1900)', async () => {
     const { f, store, provider } = await app();
-    provider.testCode = 1;
-    const r = await f.inject({ method: 'POST', url: '/v1/agents/a1/app', headers: as, payload: { source: repo(), values: { mailbox: 'demo@example.org' } } });
+    const source = repo({ ...MANIFEST, test: ['false'] });
+    const broken = gitIn(source, 'rev-parse', 'HEAD').toString().trim();
+    commit(source, { ...MANIFEST, test: ['true'] });
+    const fixed = gitIn(source, 'rev-parse', 'HEAD').toString().trim();
+    const values = { mailbox: 'demo@example.org', mode: 'live' };
+    const install = (ref: string) => f.inject({ method: 'POST', url: '/v1/agents/a1/app', headers: as, payload: { source, ref, values } });
+    const r = await install(broken);
     expect(r.statusCode).toBe(400);
-    expect(r.json().test.output).toMatch(/FAILED/);
+    expect(r.json().test.ok).toBe(false);
     expect(store.getAgentApp('a1')).toBeUndefined();
+    const update = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: as });
+    expect(update.statusCode).toBe(404);
+    expect(update.json().error).toContain('hatchabot app install demo-agent <dir|url>');
+    expect(update.json().error).toContain('--ref');
+    expect((await install(broken)).statusCode).toBe(400);
+    expect((await install(fixed)).json().app).toMatchObject({ source, ref: fixed, sha: fixed });
+    expect(JSON.parse(readFileSync(provider.configFile('mock://a1'), 'utf8'))).toMatchObject(values);
   });
 
   it.each([
@@ -1316,6 +1489,61 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     await f.close();
   });
 
+  it('cancels a waiting first install and its saved secrets while the agent is stopped (HB-0270)', async () => {
+    const secrets = await planSecret();
+    const { f, store, provider, routes } = await app(hostGit, secrets);
+    store.setAgentState('a1', 'STOPPED');
+    const source = repo({ ...MANIFEST, config: { fields: [{ key: 'password', secret: true }] } });
+    const url = '/v1/agents/a1/app';
+    const save = await f.inject({ method: 'POST', url: url + '/pending', headers: as, payload: { source, values: { password: 'made-up' } } });
+    expect(save.statusCode).toBe(200);
+    const ref = (store.getAppPending('a1')!.values.password as { $secretRef: string }).$secretRef;
+    expect(secrets.map.get(ref)).toBe(JSON.stringify('made-up'));
+    expect((await f.inject({ method: 'DELETE', url, headers: { 'x-hatchabot-owner': 'another-owner' } })).statusCode).toBe(403);
+    expect((await f.inject({ method: 'DELETE', url, headers: as })).json()).toEqual({ removed: true, tasks: 0 });
+    expect(secrets.map.has(ref)).toBe(false);
+    expect(store.getAppPending('a1')).toBeUndefined();
+    store.setAgentState('a1', 'RUNNING');
+    await routes.services.apps.installed.runPendingApp('a1');
+    expect(store.getAgentApp('a1')).toBeUndefined();
+    expect(provider.calls).toEqual([]);
+    await f.close();
+  });
+
+  it.each(['/pending?requestId=', '?pendingOnly=true&requestId='])('Cancel (%s) and retry affect only the displayed request (HB-0270)', async cancelPath => {
+    const { f, store } = await app();
+    const url = '/v1/agents/a1/app';
+    const displayed = async () => (await f.inject({ method: 'GET', url, headers: as })).json().pending.requestId as string;
+    const cancel = (id: string) => f.inject({ method: 'DELETE', url: url + cancelPath + encodeURIComponent(id), headers: as });
+    const retry = (id: string) => f.inject({ method: 'POST', url: url + '/pending', headers: as, payload: { requestId: id } });
+    const request = { source: '/srv/meal-plan', ref: 'HEAD', values: {} };
+    store.setAppPending('a1', request);
+    const first = await displayed();
+    store.setAppPending('a1', request);
+    store.setAppPendingError('a1', 'waiting for confirmation');
+    const second = await displayed();
+    expect(second).not.toBe(first);
+    expect((await cancel(first)).statusCode).toBe(409);
+    expect((await retry(first)).statusCode).toBe(409);
+    expect(store.getAppPending('a1')).toMatchObject({ gen: second, error: 'waiting for confirmation' });
+
+    // The displayed install completes in another tab before confirmation.
+    store.setAgentApp({ agentId: 'a1', app: MANIFEST.app, source: request.source, ref: 'HEAD', sha: 'c'.repeat(40), manifest: MANIFEST, installedAt: 'now' });
+    store.deleteAppPending('a1', second);
+    const installed = store.getAgentApp('a1');
+    expect((await cancel(second)).statusCode).toBe(409);
+    expect((await retry(second)).statusCode).toBe(409);
+    expect(store.getAgentApp('a1')).toEqual(installed);
+
+    // A waiting replacement can be cancelled on its own, even while stopped.
+    store.setAgentState('a1', 'STOPPED');
+    store.setAppPending('a1', request);
+    expect((await cancel(await displayed())).statusCode).toBe(200);
+    expect(store.getAppPending('a1')).toBeUndefined();
+    expect(store.getAgentApp('a1')).toEqual(installed);
+    await f.close();
+  });
+
   it('Try again with nothing waiting any more says so: not retried, and not taken for an install with no repo given', async () => {
     const { f, store } = await app();
     store.setAgentState('a1', 'STOPPED');
@@ -1324,14 +1552,15 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     store.setAppPendingError('a1', 'its tests failed (made-up)');
     // The page shows the failure and Try again; pressed, it is retried.
     expect((await f.inject({ method: 'GET', url: '/v1/agents/a1/app', headers: as })).json().pending).toMatchObject({ source: dir, error: 'its tests failed (made-up)' });
-    const again = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: {} });
+    const requestId = store.getAppPending('a1')!.gen;
+    const again = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: { requestId } });
     expect(again.statusCode).toBe(200);
     expect(again.json()).toEqual({ pending: true, retried: true });
     expect(store.getAppPending('a1')?.error).toBeUndefined();
     // Then it goes (it went in, or was stopped or replaced) while the page still offers Try again.
     store.setAppPendingError('a1', 'its tests failed (made-up)');
     store.deleteAppPending('a1');
-    const late = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: {} });
+    const late = await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: { requestId } });
     expect(late.statusCode).toBe(409);
     expect(late.json()).toEqual({ error: 'Nothing is waiting to install in it any more: it went in, or was stopped or replaced.' });
     expect(store.getAppPending('a1')).toBeUndefined();
@@ -1380,13 +1609,13 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     // A failed install keeps it waiting, and its secret with it.
     provider.testCode = 1;
     store.setAgentState('a1', 'RUNNING');
-    await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: {} });
+    await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: { requestId: store.getAppPending('a1')!.gen } });
     for (let i = 0; i < 50 && !store.getAppPending('a1')?.error; i++) await new Promise((r) => setTimeout(r, 20));
     expect(store.getAppPending('a1')?.error).toMatch(/tests failed/);
     expect(kept.size).toBe(1);
     // It goes in: the app's config has the value; the row and the secret are gone.
     provider.testCode = 0;
-    await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: {} });
+    await f.inject({ method: 'POST', url: '/v1/agents/a1/app/pending', headers: as, payload: { requestId: store.getAppPending('a1')!.gen } });
     for (let i = 0; i < 50 && !store.getAgentApp('a1'); i++) await new Promise((r) => setTimeout(r, 20));
     expect(JSON.parse(provider.live('mock://a1').config!)).toMatchObject({ app_password: PASSWORD });
     for (let i = 0; i < 50 && store.getAppPending('a1'); i++) await new Promise((r) => setTimeout(r, 20));
@@ -1545,6 +1774,24 @@ describe('the app routes', { timeout: INTEGRATION_TIMEOUT }, () => {
     return { run, arm: () => { armed = true; }, inFetch, letGo };
   };
 
+  it('Stop on an installed App fences a save still reading its source even with no waiting row (HB-0270)', async () => {
+    const source = repo();
+    const fetch = gatedFetch();
+    const { f, store, routes } = await app(fetch.run);
+    const apps = routes.services.apps.installed;
+    const agent = store.getAgent('a1')!;
+    store.setAgentApp({ agentId: agent.id, app: MANIFEST.app, source, ref: 'HEAD', sha: 'c'.repeat(40), manifest: MANIFEST, installedAt: 'now' });
+    const had = store.getAgentApp(agent.id)!;
+    fetch.arm();
+    const saving = apps.savePending(agent, { source, ref: 'HEAD', values: { mailbox: 'demo@example.org' }, allowShared: false });
+    await fetch.inFetch;
+    try { await apps.remove(agent, had); } finally { fetch.letGo(); }
+    await expect(saving).rejects.toMatchObject({ stale: true });
+    expect(store.getAgentApp(agent.id)).toBeUndefined();
+    expect(store.getAppPending(agent.id)).toBeUndefined();
+    await f.close();
+  });
+
   it('an update judges the agent and its app again once it holds the lock (2026-10-09)', async () => {
     const g = gatedFetch();
     const { f, store, provider } = await app(g.run);
@@ -1602,7 +1849,7 @@ describe('an app change whose final record fails (HB-1575)', { timeout: INTEGRAT
   const SECOND = { ...MANIFEST, tasks: [{ name: 'digest', every: '5m', command: ['python3', '-m', 'demo', 'digest'] }] };
   const close: Array<() => Promise<void>> = [];
   afterEach(async () => { setStepHookForTests(undefined); clearBusy('a1'); for (const fn of close.splice(0)) await fn(); });
-  async function world() {
+  async function world(initialState: 'PROVISIONING' | 'RUNNING' | 'STOPPED' = 'RUNNING') {
     const dir = mkdtempSync(join(tmpdir(), 'hb-app-record-')); tmp.push(dir);
     const database = join(dir, 'store.sqlite');
     const provider = new FakeAgent(); provider.jobs = [];
@@ -1613,11 +1860,11 @@ describe('an app change whose final record fails (HB-1575)', { timeout: INTEGRAT
     let { db, store, f } = w;
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
     store.insertAIProfile({ id: 'p', ownerId: OWNER, name: 'Plan', vendor: 'anthropic', kind: 'subscription', model: 'claude-sonnet-5', secretRef: 'ai/p', createdAt: 'now' } as never);
-    store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Demo', slug: 'demo-agent', state: 'RUNNING', runtimeRef: 'mock://a1', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
+    store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Demo', slug: 'demo-agent', state: initialState, runtimeRef: 'mock://a1', aiProfileId: 'p', hostId: 'h1', persona: '', sharedMemory: true, webOnly: true, createdAt: 'now', updatedAt: 'now' } as never);
     let routes = await w.register({ appGit: hostGit });
     close.push(async () => { await f.close(); db.close(); });
     return {
-      provider, source: repo(), get store() { return store; },
+      provider, source: repo(), runPending: () => routes.services.apps.installed.runPendingApp('a1'), get store() { return store; },
       post: (path: string, payload: Record<string, unknown> = {}) => f.inject({ method: 'POST', url: `/v1/agents/a1/app${path}`, headers: hdr, payload }),
       recover: (id: string, action: string) => f.inject({ method: 'POST', url: `/v1/operations/${id}/recover`, headers: hdr, payload: { action } }),
       restart: async () => {
@@ -1627,6 +1874,72 @@ describe('an app change whose final record fails (HB-1575)', { timeout: INTEGRAT
       },
     };
   }
+  const creationNotes = 'Record the harvest for demo-agent.';
+  const withNotes = { ...MANIFEST, chat: 'Record the harvest for {agent}.' };
+  it.each(['creation', 'legacy creation', 'ordinary'] as const)('remembers a queued %s install after reopening the store (HB-0269)', async origin => {
+    const w = await world(origin === 'ordinary' ? 'STOPPED' : 'PROVISIONING');
+    commit(w.source, withNotes);
+    // Even an identical persona cannot turn an explicitly ordinary submission into creation.
+    w.store.setAgentPersona('a1', creationNotes);
+    const request = { source: w.source, ref: 'HEAD', values: { mailbox: 'garden@example.org' } };
+    if (origin === 'legacy creation') w.store.setAppPending('a1', request);
+    else expect((await w.post('/pending', { ...request, fromCreation: origin === 'creation' })).statusCode).toBe(200);
+    w.store.setAgentState('a1', 'RUNNING');
+    await w.restart();
+    expect(w.store.getAgentApp('a1')).toMatchObject({ app: 'demoapp', guidanceNotice: origin === 'ordinary' ? 'current' : undefined });
+    expect(w.store.getAppPending('a1')).toBeUndefined();
+    expect(w.store.getAgent('a1')!.persona).toBe(creationNotes);
+  });
+
+  it.each(['before record', 'legacy before record', 'after commit'] as const)('finishes the same creation request once after a crash %s (HB-0269)', async boundary => {
+    const w = await world('PROVISIONING');
+    commit(w.source, withNotes);
+    w.store.setAgentPersona('a1', creationNotes);
+    const request = { source: w.source, ref: 'HEAD', values: { mailbox: 'garden@example.org' } };
+    if (boundary === 'legacy before record') w.store.setAppPending('a1', request);
+    else expect((await w.post('/pending', { ...request, fromCreation: true })).statusCode).toBe(200);
+    const gen = w.store.getAppPending('a1')!.gen;
+    w.store.setAgentState('a1', 'RUNNING');
+    if (boundary === 'after commit') {
+      // Stop immediately after the transaction containing the App row became durable.
+      const transact = w.store.transact.bind(w.store);
+      w.store.transact = (fn, mode) => {
+        const result = transact(fn, mode);
+        if (!w.store.rawDb().inTransaction && w.store.getAgentApp('a1')) {
+          w.store.transact = transact;
+          throw new SimulatedCrash();
+        }
+        return result;
+      };
+    } else {
+      w.store.setAgentApp = () => { throw new SimulatedCrash(); };
+    }
+    await w.runPending();
+    const op = w.store.listOperations(['a1'])[0]!;
+    if (boundary === 'after commit') {
+      expect(op.status).toBe('succeeded');
+      expect(w.store.getAppPending('a1')).toBeUndefined();
+    } else {
+      expect(w.store.getAgentApp('a1')).toBeUndefined();
+      expect(w.store.getAppPending('a1')!.gen).toBe(gen);
+      if (boundary === 'legacy before record') {
+        const { fromCreation, pendingGen, ...legacy } = op.params;
+        w.store.updateOperation(op.id, { params: legacy });
+      }
+    }
+    await w.restart();
+    if (boundary !== 'after commit') {
+      expect(w.store.getOperation(op.id)!.status).toBe('held');
+      const accepted = await w.recover(op.id, 'use-new');
+      expect(accepted.statusCode, accepted.body).toBe(200);
+    }
+    await w.restart();
+    expect(w.store.listOperations(['a1']).filter(o => o.kind === 'app-install').map(o => [o.id, o.status])).toEqual([[op.id, 'succeeded']]);
+    expect(w.store.getAppPending('a1')).toBeUndefined();
+    expect(w.store.getAgentApp('a1')).toMatchObject({ app: 'demoapp', guidanceNotice: undefined });
+    expect(w.store.getAgent('a1')!.persona).toBe(creationNotes);
+  });
+
   for (const kind of ['install', 'update', 'rollback'] as const) {
     for (const failure of ['app record', 'after app record', 'operation completion'] as const) {
       for (const action of ['go-back', 'use-new'] as const) {
@@ -1850,7 +2163,7 @@ describe('an app change cut off by a restart (kill at every step)', { timeout: I
     const w = await world();
     expect((await w.install()).statusCode).toBe(200);
     const first = w.agrees()!;
-    commit(w.dir, { ...SECOND, tasks: [{ ...SECOND.tasks[0]!, command: ['python3', '-m', 'demo', 'new-tick'] }] });
+    commit(w.dir, { ...SECOND, chat: 'Run new-tick.', tasks: [{ ...SECOND.tasks[0]!, command: ['python3', '-m', 'demo', 'new-tick'] }] });
     crashAt('tasks');
     expect((await w.f.inject({ method: 'POST', url: '/v1/agents/a1/app/update', headers: hdr, payload: {} })).statusCode).toBeGreaterThanOrEqual(500);
     expect(w.store.getAgentApp('a1')!.sha).toBe(first.sha);
@@ -1870,6 +2183,7 @@ describe('an app change cut off by a restart (kill at every step)', { timeout: I
     const recovered = await w.f.inject({ method: 'POST', url: `/v1/operations/${op.id}/recover`, headers: hdr, payload: { action: 'use-new' } });
     expect(recovered.statusCode, recovered.body).toBe(200);
     expect(w.agrees()!.sha).not.toBe(first.sha);
+    expect(w.store.getAgentApp('a1')!.guidanceNotice).toBe('changed');
   });
 
   for (const key of ['unpacked', 'configured', 'tested', 'switching', 'switched', 'tasks', '#succeeded']) {
@@ -3055,7 +3369,7 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
     w.store.setAgentState('a1', 'RUNNING');
     // Its run reads `first`, then waits reading `second` (its own place for it: HB-1735).
     hold = (w.store.getAppPending('a1')!.values.second as { $secretRef: string }).$secretRef;
-    expect((await w.post('/pending', {})).json()).toMatchObject({ retried: true });
+    expect((await w.post('/pending', { requestId: w.store.getAppPending('a1')!.gen })).json()).toMatchObject({ retried: true });
     await inRead;
     // A replacement request is saved meanwhile, with secrets of its own.
     const turns = turnWatch();
@@ -3263,7 +3577,7 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
     let letWaiting!: () => void;
     gateWaiting = new Promise<void>((r) => { letWaiting = r; });
     const inWaiting = new Promise<void>((r) => { waitingRead = r; });
-    expect((await w.post('/pending', {})).json()).toMatchObject({ retried: true });
+    expect((await w.post('/pending', { requestId: w.store.getAppPending('a1')!.gen })).json()).toMatchObject({ retried: true });
     await inWaiting;
     // 2. The direct install takes the agent, and waits in it.
     let letDirect!: () => void;
@@ -3329,7 +3643,7 @@ describe('apps: what the 2026-11-23 audit found', { timeout: INTEGRATION_TIMEOUT
     let letWaiting!: () => void;
     gateWaiting = new Promise<void>((r) => { letWaiting = r; });
     const inWaiting = new Promise<void>((r) => { waitingRead = r; });
-    expect((await w.post('/pending', {})).json()).toMatchObject({ retried: true });
+    expect((await w.post('/pending', { requestId: w.store.getAppPending('a1')!.gen })).json()).toMatchObject({ retried: true });
     await inWaiting;
     // 2. The direct install, its mailbox left blank, takes the agent, and waits in it.
     let letDirect!: () => void;

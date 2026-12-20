@@ -163,9 +163,8 @@ export type FolderRoom = (dir: string) => { bavail: number | bigint; bsize: numb
 /** What a start is about to do: copy `file`, as it stands at `from`, before the steps `due`. */
 interface CopyPlan { file: string; from: number; due: number[] }
 
-function copyPlan(db: Database.Database, steps: readonly SchemaStep[]): CopyPlan | undefined {
+function copyPlan(db: Database.Database, steps: readonly SchemaStep[], from = userVersion(db)): CopyPlan | undefined {
   if (db.memory || db.readonly) return undefined;
-  const from = userVersion(db);
   const due = steps.filter((s) => s.n > from && !s.additive).map((s) => s.n);
   if (!due.length) return undefined;
   // A new database: nothing in it to go back to.
@@ -190,7 +189,7 @@ export interface SchemaWork {
  * know.
  */
 export function beginSchemaWork(db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS,
-  log: (message: string) => void = (m) => console.log(`[store] ${m}`)): SchemaWork | undefined {
+  log: (message: string) => void = (m) => console.log(`[store] ${m}`), from?: number): SchemaWork | undefined {
   if (db.memory) return undefined;
   const file = resolve(db.name);
   const marker = `${file}${SCHEMA_WORK_SUFFIX}.${process.pid}`;
@@ -201,7 +200,7 @@ export function beginSchemaWork(db: Database.Database, steps: readonly SchemaSte
       if (m && !writerRunning(Number(m[1]), mtimeOf(join(dir, f)))) { try { rmSync(join(dir, f), { force: true }); } catch { /* left: a wait passes it over */ } }
     }
   } catch { /* a folder that cannot be read: the start says what is wrong with it */ }
-  const plan = copyPlan(db, steps);
+  const plan = copyPlan(db, steps, from);
   if (!plan) return undefined;
   const since = new Date().toISOString();
   let said = false;
@@ -233,8 +232,8 @@ export function beginSchemaWork(db: Database.Database, steps: readonly SchemaSte
  * when it could not be made. `statfs` is the tests' fs.statfsSync.
  */
 export function copyBeforeSchemaSteps(db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS,
-  opts: { now?: Date; keep?: number; log?: (message: string) => void; statfs?: FolderRoom } = {}): string | undefined {
-  const plan = copyPlan(db, steps);
+  opts: { now?: Date; keep?: number; log?: (message: string) => void; statfs?: FolderRoom } = {}, fromVersion?: number): string | undefined {
+  const plan = copyPlan(db, steps, fromVersion);
   if (!plan) return undefined;
   const { file, from, due } = plan;
   const log = opts.log ?? ((m: string) => console.log(`[store] ${m}`));

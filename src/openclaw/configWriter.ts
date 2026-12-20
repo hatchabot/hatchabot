@@ -1,4 +1,4 @@
-import { channelMediaLimitKey, configKeys, memoryKeyPrefix, needsPortHeal, supportsModelPolicy, supportsTalkAgentDefault } from './compatibility.js';
+import { channelMediaLimitKey, configKeys, memoryKeyPrefix, needsPortHeal, supportsModelPolicy, supportsSessionMemoryHook, supportsTalkAgentDefault } from './compatibility.js';
 export { memoryKeyPrefix, moveCrossesDown, needsPortHeal, supportsModelPolicy as hasModelPolicy } from './compatibility.js';
 import { BROWSER_CDP_URL, BROWSER_PROFILE } from '../providers/browserContainer.js';
 import { filesMb, FILES_MB_DEFAULT } from '../domain/filesLimit.js';
@@ -68,7 +68,8 @@ export interface ConfigCommand {
   verify?: string;
   /**
    * Skip the command when this JavaScript expression, run against the
-   * parsed openclaw.json as `c`, is true: the thing is already so. On 2026.9
+   * parsed openclaw.json as `c`, is true: the thing is already so.
+   * `configUnreadable` distinguishes a failed read from an empty object. On 2026.9
    * each `openclaw` start costs 4–8 s (plugin loading), and most seed steps
    * re-do what an existing volume already has — a rebuild spent ~50 s on
    * them (2026-09-28). Static text only, like rawShell.
@@ -259,6 +260,7 @@ export function batchConfigCommands(cmds: ConfigCommand[]): ConfigCommand[] {
     const plainSet =
       !c.rawShell &&
       !c.stdin &&
+      !c.skipIf &&
       c.argv[0] === 'config' &&
       c.argv[1] === 'set' &&
       typeof c.argv[2] === 'string' &&
@@ -461,6 +463,24 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
       stdin: JSON.stringify({ gateway: { roles: null, trustedProxies: null } }),
       skipIf: '!(c.gateway && (c.gateway.roles || c.gateway.trustedProxies))',
       optional: true,
+    });
+  }
+  // Checkpoint the outgoing session with the bundled hook's defaults (15 messages,
+  // timestamp filename). Keep the guarded step before the batch of plain sets.
+  if (supportsSessionMemoryHook(patch.openclawVersion)) {
+    // A first named entry turns open discovery into an allowlist, so a master
+    // switch the owner turned on with no named entries (open discovery, or
+    // hook packs they installed) is theirs to manage: leave it. Named entries
+    // are already an allowlist, and this one joins it.
+    cmds.push({
+      argv: ['config', 'set', 'hooks.internal.entries.session-memory', '{"enabled":true}'],
+      skipIf: `(() => {
+        if (configUnreadable) return true;
+        const h = c.hooks?.internal;
+        if ([c, c.hooks, h, h?.entries, h?.installs].some(v => v && Object.hasOwn(v, "$include"))) return true;
+        if (h?.enabled === false || Object.hasOwn(h?.entries ?? {}, "session-memory")) return true;
+        return h?.enabled === true && !Object.keys(h.entries ?? {}).length;
+      })()`.replace(/\n\s*/g, ' '),
     });
   }
   cmds.push({ argv: ['config', 'set', 'gateway.mode', 'local'] });

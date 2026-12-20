@@ -87,6 +87,7 @@ account POST /v1/slack-apps
 account POST /v1/usage/alerts/dismiss
 account PUT /v1/operator-profile
 machine-owner DELETE /v1/agents/:id/app
+machine-owner DELETE /v1/agents/:id/app/pending
 machine-owner DELETE /v1/backups/:date
 machine-owner DELETE /v1/embedder/guests/:name
 machine-owner DELETE /v1/google-oauth/client

@@ -283,7 +283,7 @@ describe('the drill schedule', () => {
   });
   it('in the quiet hours, after today\'s backup, one at a time, once a period (a failed one again the next morning)', () => {
     const now = at(5);
-    const base = { every: 'weekly' as const, now, newestSet: { date: today(now) }, backupRunning: false, drillRunning: false };
+    const base = { every: 'weekly' as const, now, newestSet: { date: today(now), finishedAt: now.toISOString() }, backupRunning: false, drillRunning: false };
     expect(drillDue(base)).toEqual({ due: true, why: 'due' });
     expect(drillDue({ ...base, every: 'off' }).due).toBe(false);
     expect(drillDue({ ...base, now: at(3), newestSet: { date: today(at(3)) } }).why).toBe('outside the quiet hours');
@@ -318,9 +318,10 @@ describe('GET /v1/backups/readiness and the drill routes', () => {
     await seedRunningAgent(w, { id: 'a1', name: 'Test Agent', slug: 'test-agent' });
     await seedRunningAgent(w, { id: 'a2', name: 'Other Agent', slug: 'other-agent', owner: 'someone-else', accountId: 'otherbot' });
     mkdirSync(join(bdir, day(0)), { recursive: true });
+    writeFileSync(join(bdir, day(0), 'hatchabot.sqlite'), 'db');
     writeFileSync(join(bdir, day(0), 'a1-vol.tgz'), 'archive');
     writeFileSync(join(bdir, day(0), 'a2-vol.tgz'), 'archive');
-    writeFileSync(join(bdir, day(0), 'backup-status.json'), JSON.stringify({ state: 'complete', startedAt: new Date().toISOString(), captured: ['a1-vol', 'a2-vol'] }));
+    writeFileSync(join(bdir, day(0), 'backup-status.json'), JSON.stringify({ state: 'complete', startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), captured: ['a1-vol', 'a2-vol'] }));
     return w;
   }
 
@@ -338,7 +339,7 @@ describe('GET /v1/backups/readiness and the drill routes', () => {
     // One agent, with the sets a restore can use: only one the caller may see.
     const one = (await w.f.inject({ method: 'GET', url: '/v1/backups/readiness?agentId=a1', headers: as() })).json();
     expect(one.agents).toHaveLength(1);
-    expect(one.agents[0].restorable).toEqual([{ date: day(0), sizeBytes: 7, complete: true }]);
+    expect(one.agents[0].restorable).toEqual([{ date: day(0), sizeBytes: 7, complete: true, hasDb: true }]);
     const notTheirs = (await w.f.inject({ method: 'GET', url: '/v1/backups/readiness?agentId=a1', headers: as('someone-else') })).json();
     expect(notTheirs.agents).toEqual([]);
   });

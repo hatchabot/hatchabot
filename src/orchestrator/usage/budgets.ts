@@ -1191,16 +1191,22 @@ export async function runBudgets(deps: BudgetDeps, now = Date.now(), opts: { rec
     const agent = al.scope === MACHINE ? agents.find((a) => a.ownerId === al.ownerId && a.ops) : byId.get(al.scope);
     if (!agent) continue;
     const ok = await deps.tell(al.ownerId, agent, stepMessage(al, spent, month, agent, now, tz)).catch(() => false);
-    deps.log?.('budget.step_told', { agentId: agent.id, scope: al.scope === MACHINE ? MACHINE : 'agent', spent: r2(spent), every: al.stepUsd, told: ok });
-    // Not delivered: still due, so the next pass tries again (#62).
-    if (!ok) continue;
-    store.transact(() => {
-      if (!currentSetting()) return;
+    // A failed step stays due. Record the first failure separately from delivery
+    // so retries (including after a restart) can reach the owner without repeating the log.
+    const changed = store.transact(() => {
+      if (!currentSetting()) return false;
       const progress = store.budgets.spendAlertState(al.scope, month);
-      if (!progress || (progress.stepUsd === al.stepUsd && progress.kTold < k)) {
-        store.budgets.setSpendAlertState(al.scope, month, al.stepUsd, k, nowIso);
+      if (progress && (progress.stepUsd !== al.stepUsd || progress.kTold >= k)) return false;
+      if (ok) store.budgets.setSpendAlertState(al.scope, month, al.stepUsd, k, nowIso,
+        progress?.kFailed && progress.kFailed > k ? progress.kFailed : undefined);
+      else {
+        if ((progress?.kFailed ?? 0) >= k) return false;
+        store.budgets.setSpendAlertState(al.scope, month, al.stepUsd, progress?.kTold ?? 0, progress?.toldAt ?? null, k);
       }
+      return true;
     }, 'immediate');
+    if (changed) deps.log?.('budget.step_told', { agentId: agent.id, scope: al.scope === MACHINE ? MACHINE : 'agent', spent: r2(spent), every: al.stepUsd, told: ok });
+    if (!ok) continue;
     told++;
   }
   store.budgets.pruneSpendAlertState(prevMonth(prevMonth(month)));

@@ -188,7 +188,7 @@ it('keeps the entry point and its startup sequence limited to wiring and boot ac
   for (const [name, calls] of Object.entries({
     registerInstallSignIn: ['withSignInAdmission', 'buildSignInServices', 'registerSignInPrelude', 'registerPublicAccess', 'registerAuth'],
     registerRoutes: ['withRouteShutdown', 'startRoutes'],
-    startRoutes: ['loadHeldTokens', 'registerCompression', 'shutdown.assertRunning', 'buildRouteServices', 'registerFeatures', 'startRouteBackgroundWork', 'services.acceptProviders'],
+    startRoutes: ['loadHeldTokens', 'registerCompression', 'shutdown.assertRunning', 'buildRouteServices', 'registerFeatures', 'app.after', 'startRouteBackgroundWork', 'services.acceptProviders'],
   })) {
     const issues: string[] = [];
     walk(functionOf(root, name).body!, n => {

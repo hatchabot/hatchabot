@@ -494,7 +494,7 @@ describe('the app dialog: Install (HB-0283)', () => {
     await going;
     const made = calls.find((x) => x.url === '/v1/agents');
     expect(made?.body).toMatchObject({ name: 'Garden Helper', aiProfileId: 'p2', telegram: false });
-    expect(calls.find((x) => x.url === '/v1/agents/new1/app/pending')?.body).toEqual({ source: '~/demoapp', values: {} });
+    expect(calls.find((x) => x.url === '/v1/agents/new1/app/pending')?.body).toEqual({ source: '~/demoapp', values: {}, fromCreation: true });
     expect(c.appDlg.open).toBe(true);
   });
 });

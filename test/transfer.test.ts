@@ -1271,6 +1271,8 @@ describe("HB-0076: an imported agent's new owner is not left a pairing request t
     await seedSourceAgent(src);
     const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
     const dst = await installation('importer');
+    // Their own seat on an agent they own: a guest seat on someone else's agent would not count (HB-1519).
+    dst.store.insertAgent({ id: 'earlier-agent', ownerId: 'importer', name: 'Earlier', slug: 'earlier', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: 'x', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
     dst.store.insertMembership({ id: 'mx', agentId: 'earlier-agent', userId: 'importer', role: 'owner', status: 'active', channelUserId: '333', joinedAt: '2026-10-01T00:00:00.000Z' });
     const watched: string[] = [];
     const a = await importAgent(dst.deps, data, { afterStart: () => {}, ownerId: 'importer', watchOwner: (agent) => { watched.push(agent.id); } });

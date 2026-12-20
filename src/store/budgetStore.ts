@@ -65,14 +65,14 @@ export class BudgetStore {
         row.alreadyStopped ? 1 : 0, row.fromModel ?? null, row.toModel ?? null).changes > 0;
   }
 
-  spendAlertState(scope: string, month: string): { stepUsd: number; kTold: number; toldAt?: string } | undefined {
-    const r = this.db.prepare(`SELECT step_usd, k_told, told_at FROM spend_alert_state WHERE scope = ? AND month = ?`).get(scope, month) as { step_usd: number; k_told: number; told_at: string | null } | undefined;
-    return r ? { stepUsd: r.step_usd, kTold: r.k_told, ...(r.told_at ? { toldAt: r.told_at } : {}) } : undefined;
+  spendAlertState(scope: string, month: string): { stepUsd: number; kTold: number; toldAt?: string; kFailed?: number } | undefined {
+    const r = this.db.prepare(`SELECT step_usd, k_told, told_at, k_failed FROM spend_alert_state WHERE scope = ? AND month = ?`).get(scope, month) as { step_usd: number; k_told: number; told_at: string | null; k_failed: number | null } | undefined;
+    return r ? { stepUsd: r.step_usd, kTold: r.k_told, ...(r.k_failed === null ? {} : { kFailed: r.k_failed }), ...(r.told_at ? { toldAt: r.told_at } : {}) } : undefined;
   }
 
-  setSpendAlertState(scope: string, month: string, stepUsd: number, kTold: number, toldAt: string | null): void {
-    this.db.prepare(`INSERT INTO spend_alert_state (scope, month, step_usd, k_told, told_at) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(scope, month) DO UPDATE SET step_usd = excluded.step_usd, k_told = excluded.k_told, told_at = excluded.told_at`).run(scope, month, stepUsd, kTold, toldAt);
+  setSpendAlertState(scope: string, month: string, stepUsd: number, kTold: number, toldAt: string | null, kFailed?: number): void {
+    this.db.prepare(`INSERT INTO spend_alert_state (scope, month, step_usd, k_told, told_at, k_failed) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(scope, month) DO UPDATE SET step_usd = excluded.step_usd, k_told = excluded.k_told, told_at = excluded.told_at, k_failed = excluded.k_failed`).run(scope, month, stepUsd, kTold, toldAt, kFailed ?? null);
   }
 
   pruneSpendAlertState(beforeMonth: string): number {

@@ -29,6 +29,35 @@ const healthy = () => ({
 });
 const IMAGE = { engine: 'none', baked: ['slack', 'discord', 'duckduckgo', 'brave'] };
 
+it('checks live-test room against the signed-in account’s limit, including the machine owner’s exemption', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'hb-live-room-'));
+  vi.stubEnv('HOME', home);
+  let status = 200;
+  let limits: Record<string, unknown> = { liveAgents: 7, agentCap: 10 };
+  vi.stubGlobal('fetch', async (url: string) => {
+    expect(new URL(url).pathname).toBe('/v1/security/posture');
+    return Response.json({ report: { limits } }, { status });
+  });
+  try {
+    // @ts-expect-error a plain script module, no types
+    const { requireRoom } = await import('../scripts/live-lib.mjs');
+    await expect(requireRoom(3)).resolves.toBeUndefined();
+    await expect(requireRoom(4)).rejects.toThrow('Archive or delete 1');
+    limits.agentCap = 0;
+    await expect(requireRoom(4)).resolves.toBeUndefined();
+    status = 500;
+    await expect(requireRoom(3)).rejects.toThrow('HTTP 500');
+    status = 200;
+    for (limits of [{}, { agentCap: 0 }, { liveAgents: 0 }, { agentCap: '0', liveAgents: 0 },
+      { agentCap: -1, liveAgents: 0 }, { agentCap: 0, liveAgents: 1.5 }]) {
+      await expect(requireRoom(3)).rejects.toThrow('incomplete limits');
+    }
+  } finally {
+    vi.unstubAllGlobals(); vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it('imports the candidate search helper in an isolated checkout without a linked source tree', async () => {
   const root = mkdtempSync(join(tmpdir(), 'hb-core-helper-'));
   try {
@@ -40,10 +69,11 @@ it('imports the candidate search helper in an isolated checkout without a linked
 });
 
 describe('which provider an agent should search with', () => {
-  it('is the one its config names, else Brave with a key, else DuckDuckGo', () => {
-    expect(expectedSearchProvider({ named: '', hasKey: true })).toBe('brave');
-    expect(expectedSearchProvider({ named: '', hasKey: false })).toBe('duckduckgo');
-    expect(expectedSearchProvider({ named: 'duckduckgo', hasKey: true })).toBe('duckduckgo');
+  it('follows the active fleet selection and key availability, including fallback with an exhausted key', () => {
+    expect(expectedSearchProvider({ active: 'brave', keySet: true })).toBe('brave');
+    expect(expectedSearchProvider({ active: 'brave', keySet: false })).toBe('duckduckgo');
+    expect(expectedSearchProvider({ active: 'duckduckgo', keySet: true, brave: { status: 'exhausted' } })).toBe('duckduckgo');
+    expect(() => expectedSearchProvider({})).toThrow(/fleet search/);
   });
 });
 
@@ -147,7 +177,7 @@ describe('the core-features live web checks (HB-1864)', () => {
       const agent = { id: 'fixture-agent' };
       const gateway = vi.fn().mockResolvedValueOnce({ ...page('DuckDuckGo challenge page'), data: { provider: 'duckduckgo', error: 'provider_error' } })
         .mockResolvedValueOnce(page('Reserved Top Level DNS Names'));
-      await coreWebScenarios(agent, 'duckduckgo', gateway);
+      await coreWebScenarios(agent, 'duckduckgo', async () => 'duckduckgo', async () => ({ configured: 'duckduckgo', braveKey: true }), gateway);
       expect(gateway.mock.calls).toEqual([
         [agent, 'web_search', { query: 'weather forecast', count: 3 }],
         [agent, 'web_fetch', { url: 'https://www.rfc-editor.org/rfc/rfc2606.txt' }],
@@ -165,6 +195,66 @@ describe('the core-features live web checks (HB-1864)', () => {
       results.length = 0;
     } finally {
       log.mockRestore(); vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('core-features entry point', () => {
+  it('checks fleet access before creation and judges fresh container settings across quota changes', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'hb-core-entry-'));
+    vi.stubEnv('HOME', home);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const api = vi.fn(), inAgent = vi.fn(), gatewayTool = vi.fn();
+    const createAgent = vi.fn().mockResolvedValue({ id: 'fixture' });
+    // C1 and C2 run their real checks. Later scenarios would spend a model turn or inspect Docker.
+    const checks: Record<string, boolean> = {};
+    vi.resetModules();
+    vi.doMock('../scripts/live-lib.mjs', () => ({
+      api, inAgent, gatewayTool, createAgent, requireRoom: async () => {}, log: console.log,
+      cleanupAgents: vi.fn(), summary: vi.fn(), workspaceOf: vi.fn(),
+      scenario: async (name: string, fn: () => Promise<Array<[string, boolean]>>) => {
+        if (/^C[12] /.test(name)) checks[name.slice(0, 2)] = (await fn()).every(([, ok]) => ok);
+      },
+    }));
+    try {
+      // @ts-expect-error a plain script module, no types
+      const { main } = await import('../scripts/core-scenarios.mjs');
+      api.mockResolvedValue({ status: 403, json: {} });
+      await expect(main()).rejects.toThrow(/403.*machine-owner/);
+      api.mockResolvedValue({ status: 200, json: {} });
+      await expect(main()).rejects.toThrow(/fleet search/);
+      expect(createAgent).not.toHaveBeenCalled();
+      expect(inAgent).not.toHaveBeenCalled();
+      const fleet = (active: string, keySet: boolean) => ({ status: 200, json: { active, keySet } });
+      for (const row of [
+        { active: 'brave', key: true, setting: 'brave', answered: 'brave', pass: false },
+        { active: 'brave', key: true, setting: '', answered: 'brave', pass: true },
+        { active: 'brave', key: false, setting: '', answered: 'brave', pass: false },
+        { active: 'brave', key: true, setting: 'duckduckgo', answered: 'duckduckgo', pass: false },
+        { active: 'brave', key: false, fleetKey: false, setting: 'duckduckgo', answered: 'duckduckgo', pass: true },
+        { active: 'duckduckgo', key: true, setting: '', answered: 'duckduckgo', pass: false },
+        { active: 'duckduckgo', key: true, setting: 'duckduckgo', answered: 'duckduckgo', pass: true, transition: true },
+      ]) {
+        api.mockReset().mockImplementation(async path => {
+          expect(path).toBe('/v1/web-search');
+          return fleet(row.active, row.fleetKey ?? true);
+        });
+        if (row.transition) api.mockResolvedValueOnce(fleet('brave', true));
+        inAgent.mockClear().mockImplementation(async (_agent, args) => ({
+          code: 0, out: args[0] === 'sh' ? row.key ? 'yes' : 'no' : row.setting,
+        }));
+        gatewayTool.mockImplementation(async (_agent, tool) => tool === 'web_search'
+          ? { status: 200, ok: true, text: '', data: { provider: row.answered, count: 1 } }
+          : { status: 200, ok: true, text: 'Reserved Top Level DNS Names' });
+        await main();
+        expect(checks.C1, JSON.stringify(row)).toBe(row.pass);
+        expect(inAgent.mock.calls.some(([, args]) => args[0] === 'node' && args[2].includes('openclaw.json'))).toBe(true);
+        if (row.transition) expect(api.mock.calls.length).toBeGreaterThanOrEqual(3);
+      }
+    } finally {
+      vi.doUnmock('../scripts/live-lib.mjs'); vi.resetModules();
+      vi.unstubAllEnvs(); log.mockRestore();
       rmSync(home, { recursive: true, force: true });
     }
   });

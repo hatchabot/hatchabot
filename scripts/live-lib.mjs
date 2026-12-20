@@ -72,10 +72,12 @@ export async function requireVersion(min) {
  * its later checks failed for that reason only (2026-10-09).
  */
 export async function requireRoom(n, requestOptions) {
-  const max = Number((await api('/v1/config', requestOptions)).json?.maxAgentsPerAccount || 0);
-  if (!max) return;
-  const mine = ((await api('/v1/agents', requestOptions)).json ?? []).filter((a) => (a.role ? a.role === 'owner' : true) && a.state !== 'ARCHIVED' && a.state !== 'DELETED').length;
-  if (max - mine < n) {
+  const { status, json } = await api('/v1/security/posture', requestOptions);
+  const { agentCap: max, liveAgents: mine } = json?.report?.limits ?? {};
+  if (status !== 200 || !Number.isFinite(max) || max < 0 || !Number.isSafeInteger(mine) || mine < 0) {
+    throw new Error(`Could not check room for ${n} agent(s): security posture returned HTTP ${status} or incomplete limits.`);
+  }
+  if (max && max - mine < n) {
     throw new Error(`This test makes ${n} agent(s) at once; this account has ${mine} of its ${max} (HATCHABOT_MAX_AGENTS_PER_ACCOUNT). Archive or delete ${n - (max - mine)}, or raise the limit, then run it again.`);
   }
 }

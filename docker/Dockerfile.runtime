@@ -68,7 +68,7 @@ RUN apt-get update \
       # asks about its own network, and the answer used to need a derived
       # image. ping and dig are a few hundred KB and tell nobody anything
       # curl could not already say.
-      iputils-ping dnsutils \
+      iputils-ping dnsutils libcap2-bin \
       # A C/C++ toolchain (gcc, g++, make, libc headers), in the BASE on
       # purpose: agents cannot apt-get (they are unprivileged), and without
       # it every `pip install` with a C extension, every native npm module
@@ -92,7 +92,10 @@ RUN apt-get update \
       pandoc fonts-liberation \
       libpango-1.0-0 libpangocairo-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 shared-mime-info \
  && if [ -n "${EXTRA_PACKAGES}" ]; then apt-get install -y --no-install-recommends ${EXTRA_PACKAGES}; fi \
+ && if [ -n "$(getcap /usr/bin/ping)" ]; then setcap -r /usr/bin/ping; fi \
  && rm -rf /var/lib/apt/lists/*
+# ping uses unprivileged ICMP sockets when the agent drops all capabilities.
+LABEL org.hatchabot.caps-free="1"
 
 # PEP 668: bookworm's python is "externally managed"; these are app-level
 # tools, not Debian-managed libs, and the image is single-purpose.

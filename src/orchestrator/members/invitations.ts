@@ -9,7 +9,7 @@ import { checkInvite, createInvite, InviteInvalidError, redeemInvite, refuseOnRe
 import type { MemberData, MemberRefusal, MemberServiceDeps } from './memberServiceTypes.js';
 
 export interface InvitationsDeps extends MemberServiceDeps {
-  store: ClaimDeps['store'] & Parameters<typeof redeemInvite>[0] & MemberData<'insertInvite' | 'setInviteRedeemedVia',
+  store: ClaimDeps['store'] & Parameters<typeof redeemInvite>[0] & MemberData<'insertInvite' | 'setInviteRedeemedVia' | 'inviteJoinFor',
     'adoption' | 'agentHolds' | 'identityOfUserAnywhere' | 'knownChannelUserId' | 'listAgents' | 'listChannelsForAgent' | 'replaceAgentHold'>;
   /** The bots' tokens for looking up Telegram handles and messages waiting in the queue. */
   secrets: Pick<SecretStore, 'get'>;
@@ -252,7 +252,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
     }
   };
 
-  /** Who someone signed in here is on a chat app, from another of the agents they are on. */
+  /** The signed-in account's linked Telegram or its identity on an agent it owns. */
   const knownOn = (accountId: string | undefined, kind: Channel['kind']): string | undefined =>
     !accountId ? undefined : kind === 'telegram' ? store.knownChannelUserId(accountId) : store.identityOfUserAnywhere(accountId, kind);
 
@@ -280,9 +280,13 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
       // used the invite and made a member nothing would ever let in, since a
       // bot attached later opens a window for its owner only. Someone known
       // on that app is not anyone: their window is for them.
+      const invite = store.members.getInviteByCode(code.trim().toUpperCase());
+      if (invite?.expectHandle && invite.expectApp !== joinKind) {
+        return conflict('This invitation names a Telegram handle. Choose Telegram, or ask the owner to approve you separately on the other app. Your invite is still good.');
+      }
       const target = store.getAgent(pre.agentId);
       if (target && waitsForItsOwner(target)
-          && !store.members.getInviteByCode(code.trim().toUpperCase())?.expectHandle && !knownOn(accountId, joinKind)) {
+          && !invite?.expectHandle && !knownOn(accountId, joinKind)) {
         return conflict(`${target.name} isn't running right now. Ask its owner to start it, then open this invite again: it is still good.`);
       }
       return undefined;
@@ -681,6 +685,11 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
         // join kept before its watch said its window's generation is taken as
         // its own, as before.
         if (join.generation && row && row.generation !== join.generation) { letJoinGo(agentId, join); continue; }
+        if (join.expect && join.kind !== 'telegram' && store.members.inviteJoinFor(agentId, join.userId).handle === NAMES_NOBODY) {
+          if (row) store.closePairingWindow(agentId, seat);
+          letJoinGo(agentId, join);
+          continue;
+        }
         // The up-time its window had left (HB-0838): at its last look, less the
         // time since unless the agent was down then. A join kept before its
         // watch said so has its whole half hour, as before.

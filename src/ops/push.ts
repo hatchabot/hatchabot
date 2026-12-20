@@ -24,6 +24,9 @@ export interface OpsPushDeps {
   sendDiscord?(ownerId: string, text: string, beforeSend?: () => boolean): Promise<boolean>;
   /** Whether that Discord DM has anywhere to go (the manager has a Discord bot and the owner is linked there). */
   discordLinked?(ownerId: string): boolean;
+  /** A DM through the manager's Slack app to its linked owner. */
+  sendSlack?(ownerId: string, text: string, beforeSend?: () => boolean): Promise<boolean>;
+  slackLinked?(ownerId: string): boolean;
   /** How many pushes an owner may get per hour (a flood of knocks must not become a flood of pushes). */
   perHour?: number;
   fetchImpl?: typeof fetch;
@@ -62,7 +65,7 @@ export interface OpsPush {
   /** Fire-and-forget; resolves false when there was nowhere to send. */
   /** `note`: something to know, with nothing to confirm. `tail`: the last line in place of the app's address (a link of its own). */
   /** `beforeSend`: revalidate/claim a notification after credential waits, immediately before handing it to the transport. */
-  waiting(ownerId: string, headline: string, detail?: string, opts?: { note?: boolean; tail?: string; beforeSend?: () => boolean }): Promise<boolean>;
+  waiting(ownerId: string, headline: string, detail?: string, opts?: { note?: boolean; tail?: string; destination?: 'telegram' | 'slack'; onLimited?: () => void; beforeSend?: () => boolean }): Promise<boolean>;
 }
 
 /**
@@ -113,53 +116,61 @@ export function createOpsPush(deps: OpsPushDeps): OpsPush {
   return {
     async waiting(ownerId, headline, detail, opts) {
       // Its callers fire and forget: a store that fails here must not end the process.
-      let chatId: ReturnType<OpsPushDeps['chatId']>;
-      try { chatId = deps.chatId(ownerId); }
-      catch (err) { deps.log?.('ops.push', { ok: false, error: String((err as Error)?.message ?? err).slice(0, 160) }); return false; }
-      const token = chatId ? await deps.botToken(ownerId).catch(() => undefined) : undefined;
-      // Nowhere to push to: not counted, so an owner with no manager bot does
-      // not have their hour spent on pushes that could never be sent.
-      if (!token && (!deps.sendDiscord || deps.discordLinked?.(ownerId) === false)) return false;
-      const at = budget.now();
-      const slot = budget.take(ownerId, at);
-      if (slot === 'drop') { deps.log?.('ops.push', { ok: false, error: 'hourly push limit; more is waiting in the app' }); return false; }
-      // A push its caller calls off at the last check sends nothing, so it
-      // gives its slot back: six of them used the hour, and the next real
-      // one was dropped (HB-0938).
-      let calledOff = false;
-      const deadline = currentShutdown()?.deadlineSignal;
-      const beforeSend = (deadline || opts?.beforeSend) && (() => {
-        const go = !deadline?.aborted && (opts?.beforeSend?.() ?? true);
-        if (!go && !calledOff) { calledOff = true; budget.giveBack(ownerId, at); }
-        return go;
-      });
-      const where = deps.appUrl?.();
-      const text = pushText(headline, detail, [
-        slot === 'last' ? 'That is the last of these for this hour — anything more waits in the app.' : '',
-        opts?.tail !== undefined ? opts.tail
-          : opts?.note ? (where ? `Hatchabot: ${where}` : '') : where ? `Confirm it in Hatchabot: ${where}` : 'Confirm it in the Hatchabot app.',
-      ]);
-      if (!token) {
-        // No Telegram to carry it: the manager's Discord bot, when the owner is linked there.
-        const ok = await deps.sendDiscord!(ownerId, text, beforeSend).catch(() => false);
-        if (calledOff) return false;
-        deps.log?.('ops.push', { ok, via: 'discord', ...(ok ? {} : { error: 'no Discord to carry it' }) });
-        return ok;
-      }
       try {
-        if (beforeSend && !beforeSend()) return false;
-        const send = deps.fetchImpl ?? fetch;
-        const res = await send(`https://api.telegram.org/bot${token}/sendMessage`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          // No link preview and no parse mode: the text is not ours to trust as
-          // markup (an agent's summary can contain anything).
-          body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
-          signal: AbortSignal.timeout(8000),
+        const chatId = opts?.destination === 'slack' ? undefined : deps.chatId(ownerId);
+        const token = chatId ? await deps.botToken(ownerId).catch(() => undefined) : undefined;
+        // Nowhere to push to: not counted, so an owner with no manager bot does
+        // not have their hour spent on pushes that could never be sent.
+        const discord = opts?.destination !== 'slack' && deps.sendDiscord && deps.discordLinked?.(ownerId) !== false;
+        const slack = opts?.destination !== 'telegram' && deps.sendSlack && deps.slackLinked?.(ownerId) !== false;
+        if (!token && !discord && !slack) return false;
+        const at = budget.now();
+        const slot = budget.take(ownerId, at);
+        if (slot === 'drop') {
+          opts?.onLimited?.();
+          deps.log?.('ops.push', { ok: false, error: 'hourly push limit; more is waiting in the app' });
+          return false;
+        }
+        // A push its caller calls off at the last check sends nothing, so it
+        // gives its slot back: six of them used the hour, and the next real
+        // one was dropped (HB-0938).
+        let calledOff = false;
+        const deadline = currentShutdown()?.deadlineSignal;
+        const beforeSend = (deadline || opts?.beforeSend) && (() => {
+          const go = !deadline?.aborted && (opts?.beforeSend?.() ?? true);
+          if (!go && !calledOff) { calledOff = true; budget.giveBack(ownerId, at); }
+          return go;
         });
-        const body = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
-        deps.log?.('ops.push', { ok: body.ok === true, ...(body.ok === true ? {} : { error: String(body.description ?? res.status).slice(0, 160) }) });
-        return body.ok === true;
+        const where = deps.appUrl?.();
+        const text = pushText(headline, detail, [
+          slot === 'last' ? 'That is the last of these for this hour — anything more waits in the app.' : '',
+          opts?.tail !== undefined ? opts.tail
+            : opts?.note ? (where ? `Hatchabot: ${where}` : '') : where ? `Confirm it in Hatchabot: ${where}` : 'Confirm it in the Hatchabot app.',
+        ]);
+        if (token && deps.chatId(ownerId) === chatId) {
+          if (beforeSend && !beforeSend()) return false;
+          const send = deps.fetchImpl ?? fetch;
+          const res = await send(`https://api.telegram.org/bot${token}/sendMessage`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            // No link preview and no parse mode: the text is not ours to trust as
+            // markup (an agent's summary can contain anything).
+            body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+            signal: AbortSignal.timeout(8000),
+          });
+          const body = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+          deps.log?.('ops.push', { ok: body.ok === true, ...(body.ok === true ? {} : { error: String(body.description ?? res.status).slice(0, 160) }) });
+          if (body.ok === true) return true;
+          if (body.ok !== false && !(res.status >= 400 && res.status < 500)) return false; // Receipt unknown.
+        }
+        for (const [kind, send] of [['discord', discord && deps.sendDiscord], ['slack', slack && deps.sendSlack]] as const) {
+          if (!send) continue;
+          const ok = await send(ownerId, text, beforeSend);
+          if (calledOff) return false;
+          deps.log?.('ops.push', { ok, via: kind, ...(ok ? {} : { error: `no ${kind} to carry it` }) });
+          if (ok) return true;
+        }
+        return false;
       } catch (err) {
         deps.log?.('ops.push', { ok: false, error: String((err as Error)?.message ?? err).slice(0, 160) });
         return false;

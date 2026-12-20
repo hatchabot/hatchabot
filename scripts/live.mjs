@@ -8,7 +8,7 @@
  *
  *   node scripts/live.mjs list
  *   node scripts/live.mjs due [<tag>]               what is due for that release (default: what the live install runs)
- *   node scripts/live.mjs run <name> [--note <text>] [-- <the test's own arguments>]
+ *   node scripts/live.mjs run <name> [--tag <release>] [--note <text>] [-- <the test's own arguments>]
  *   node scripts/live.mjs gate <tag>                exit 1 when anything that gates is due (promote.sh)
  *
  * A test is due for a release when it has never passed, when a file in its
@@ -17,7 +17,7 @@
  * is still listed as due and run by run-due, but holds no release back.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, createWriteStream, existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { appendFileSync, createWriteStream, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +27,7 @@ export const RECORD = join(ROOT, 'docs', 'live-test-runs.md');
 
 /**
  * Every live test. `against`: what the release under test is — the live
- * install (`install`: the version it reports) or this checkout (`checkout`).
+ * install (`install`: the version it reports) a release worktree (`checkout`), or a published bundle (`published`).
  * `area`: git pathspecs whose change makes it due again, or `{ path, near }`
  * for a big file most releases touch (routes.ts, cli.ts, store.ts): there a
  * change counts only when a changed line, or the route or command it sits in
@@ -66,9 +66,72 @@ const PROVISION = ['src/orchestrator/provisioning', 'src/orchestrator/files/agen
  * due (HB-1630); test/liveTests.test.ts fails when a script the install or
  * an upgrade runs is in no test's area.
  */
-const INSTALL = ['install.sh', 'scripts/setup-host.sh', 'scripts/install-service.sh', 'scripts/systemd-quote.sh', 'scripts/with-docker.sh', 'scripts/build-bundle.sh',
+// Boot phases called by both a fresh install and the isolated adoption server.
+const BOOT_PHASES = [
+  'src/orchestrator/backups/backups.ts', 'src/orchestrator/google/connectionVault.ts',
+  'src/orchestrator/google/connectionsAndAccess.ts', 'src/orchestrator/lifecycle/classChanges.ts',
+  'src/orchestrator/lifecycle/agentSettings.ts', 'src/orchestrator/machines/machines.ts', 'src/orchestrator/machines/runtimeImages.ts',
+  { path: 'src/api/machine/reachRoutes.ts', near: /createPublicSwitch|const recover =|when === 'startup'/ },
+  { path: 'src/orchestrator/backups/restoreDrills.ts', near: /createRestoreDrills|drillSweepEveryMs|sweepTimer/ },
+  { path: 'src/orchestrator/google/clientSecretDelivery.ts', near: /createClientSecretDelivery|clientSecretSweep|sweepTimer/ },
+  { path: 'src/orchestrator/usage/modelChanges.ts', near: /atStart|backfillModelLedger|pruneModelChanges/ },
+  { path: 'src/orchestrator/usage/modelLedger.ts', near: /function backfillModelLedger/ },
+  { path: 'src/mgmt/tools.ts', near: /MANIFEST|name:|description:|input_schema|tier:/ },
+  { path: 'src/mgmt/restTools.ts', near: /REST_TOOLS|name:|description:|input_schema|tier:/ },
+  { path: 'src/ops/opsWeb.ts', near: /OPS_WEB_TOOLS|name: 'ops_|inputSchema:|description:/ },
+  { path: 'src/orchestrator/ops/mgmtCards.ts', near: /createMgmtCards|markInterruptedConfirms|tellInterruptedConfirms/ },
+  { path: 'src/mgmt/pendingStore.ts', near: /constructor\(opts: PendingStoreOptions/ },
+  { path: 'src/orchestrator/ops/hatchabotAgent.ts', near: /createOpsTurns|createHatchabotAgent|driftTimer|createOpsNotifier/ },
+  { path: 'src/ops/notify.ts', near: /createOpsNotifier|const chains =|const queued =/ },
+  { path: 'src/orchestrator/usage/agentCosts.ts', near: /class TtlCache|constructor\(private readonly ttlMs/ },
+];
+const ASK = ['src/orchestrator/memory/memoryTurns.ts', 'src/orchestrator/consult/answers.ts',
+  { path: 'src/orchestrator/consult/consults.ts', near: /a2aInFlight|AgentTurns|turns\b/ }];
+const INSTALL = [
+  ...BOOT_PHASES, ...ASK, 'src/openclaw/releaseLabel.mjs', 'src/store/accountStore.ts',
+  'src/store/machineOwner.ts', 'src/store/folderMark.ts', 'src/store/instanceLock.ts', 'src/store/rollbackMark.ts',
+  'src/store/schemaCopy.ts', 'src/store/schemaVersion.ts', 'src/store/aiSourceStore.ts', 'src/store/tokenHash.ts',
+  'src/store/adoptOwnerColumns.ts', 'src/store/adoptionRecovery.ts', 'src/store/publicCleanupStore.ts',
+  { path: STORE, near: /constructor\(|first_account|local_accounts|accountStore|pinFirstAccount|adoptLocalOwnerData|localOwnerHas|mayTakeOverInstall|recordAccount|installOwner/ },
+  { path: 'src/ops/opsDrift.ts', near: /checkOpsDrift|deps.store.listOpsAgents/ },
+  'src/orchestrator/usage/usageSampler.ts', 'src/orchestrator/usage/usageAndBudgets.ts',
+  'src/orchestrator/usage/sourceUsage.ts', 'src/orchestrator/usage/fleetUsage.ts', 'src/orchestrator/usage/tokenWatch.ts',
+  'src/orchestrator/usage/tokenHealth.ts', 'src/orchestrator/usage/usageAlerts.ts', 'src/orchestrator/coordination/compactionState.ts',
+  'src/orchestrator/backups/backupFiles.ts', 'src/providers/dockerContext.ts', 'src/domain/dockerNames.ts',
+  'src/api/trust.ts', 'src/api/publicAccess.ts', 'src/api/proxyListener.ts', 'src/api/machine/pageRoutes.ts',
+  'src/api/signIn/identity.ts', 'src/orchestrator/accounts/secondFactors.ts',
+  'src/orchestrator/reach/reach.ts', 'src/orchestrator/reach/tailscaleSetup.ts',
+  'src/util/appShutdown.ts', 'scripts/service-loader.mjs',
+  { path: 'src/orchestrator/console/browser.ts', near: /browserImage|browserRefreshDate/ },
+  'deploy/hatchabot.service', 'deploy/hatchabot-backup.service', 'deploy/hatchabot-backup.timer', 'bin/hatchabot.mjs',
+  'scripts/env-sync.ts', 'src/index.ts', 'src/envCompat.ts', 'src/doctor.ts', 'src/api/appShutdown.ts',
+  'src/api/bootFactories.ts', 'src/api/bootListeners.ts', 'src/api/bootManagement.ts', 'src/api/bootSchedules.ts',
+  'src/api/checkpoint.mjs', 'src/api/databaseShutdown.ts', 'src/api/httpPolicy.ts', 'src/api/latePorts.ts',
+  'src/api/principal.ts', 'src/api/publicStartup.ts', 'src/api/requestOrigin.ts', 'src/api/routeContext.ts',
+  'src/api/routedPath.ts', 'src/api/safeguards.ts', 'src/api/requestLog.ts', 'src/api/machine/configRoutes.ts',
+  'src/api/signIn/accountsAuth.ts', 'src/api/signIn/accountsRoutes.ts', 'src/api/signIn/auth.ts',
+  'src/api/signIn/firstAccount.ts', 'src/api/signIn/sessionCookie.ts', 'src/api/signIn/signInGuards.ts',
+  'src/api/usage/aiSourceRoutes.ts', 'src/config/envCatalog.ts', 'src/config/envFile.ts',
+  'src/config/firstOwnerSetup.ts', 'src/config/fleetImage.ts', 'src/config/installTls.ts', 'src/config/legacyEnv.ts',
+  'src/config/liveSettings.ts', 'src/domain/appVersion.ts', 'src/domain/localOwner.ts', 'src/domain/processAlive.ts',
+  'src/domain/swap.ts', 'src/ops/autoUpgrade.ts', 'src/ops/opsServer.ts', 'src/ops/peerUser.ts',
+  'src/ops/publicIntent.ts', 'src/ops/publicOffMark.ts', 'src/ops/tailnet.ts', 'src/orchestrator/accounts/accounts.ts',
+  'src/orchestrator/accounts/cliTokens.ts', 'src/orchestrator/accounts/localAccounts.ts',
+  'src/orchestrator/accounts/security.ts', 'src/orchestrator/accounts/signInChanges.ts',
+  'src/orchestrator/backups/recoveryReadiness.ts', 'src/orchestrator/lifecycle/bootRecovery.ts',
+  'src/orchestrator/lifecycle/operationsResume.ts', 'src/orchestrator/lifecycle/reconcile.ts',
+  'src/orchestrator/reach/appConfig.ts', 'src/orchestrator/sources/aiSources.ts',
+  'src/orchestrator/sources/sourceChanges.ts', 'src/secrets/localSecretStore.ts', 'src/secrets/secretStore.ts',
+  'src/util/adoptionBarrier.ts', 'src/util/servingWriteFence.ts', 'src/util/startPhases.ts', 'src/api/errorHandler.ts',
+  { path: ROUTES, near: /function (buildSignInServices|registerInstallSignIn|registerRoutes|startRoutes)\b|register(Accounts|Config|Page|Lifecycle|Schedule|Memory|AiSource)Routes|create(Accounts|SignIn|Security)|routeFactoryStartup/ },
+  'src/ops/opsTools.ts', 'src/orchestrator/settings/machineDefaults.ts',
+  'src/orchestrator/sources/runtimePins.ts', 'src/channels/telegramLeaseRecovery.ts',
+  { path: CLI, near: /cmd === '(help|login|doctor|upgrade)'|case '(create|list|delete|start|stop|ask|tasks?)'|function (configDefaults|configPath|readConfigFile|writeConfigValues?|installRequest|serverConfig|doLogin|repoDir|parseArgs|api|agents|resolveAgent|matchAgent|matchTask|pollJson|pickProfile|durationMinutes|invokedAsCli)\b|hbt is the same command/ },
+  'scripts/backup-owner.sh', 'scripts/regress-autonomous.sh', 'scripts/build-runtime-image.sh', 'scripts/runtime-pins.mjs',
+  'src/orchestrator/coordination/afterRestart.ts',
+  'install.sh', 'scripts/setup-host.sh', 'scripts/install-service.sh', 'scripts/systemd-quote.sh', 'scripts/with-docker.sh', 'scripts/build-bundle.sh',
   'scripts/ensure-deps.sh', 'scripts/sqlite-driver.sh', 'scripts/link-cli.sh', 'scripts/cli-launcher.sh', 'scripts/first-run-link.sh', 'scripts/clean-install-test.sh', 'package.json', 'package-lock.json',
-  'scripts/upgrade.sh', 'scripts/upgrade-helpers.sh', 'scripts/service-env.sh', 'scripts/restart.sh', 'scripts/release-target.sh', 'scripts/release-manifest.sh',
+  'scripts/upgrade.sh', 'scripts/upgrade-helpers.sh', 'scripts/service-env.sh', 'scripts/restart.sh', 'scripts/upgrade-step.sh', 'scripts/release-target.sh', 'scripts/release-manifest.sh',
   'scripts/follow-channel.sh', 'scripts/follow-tries.sh', 'scripts/follow-latest.sh', 'scripts/deploy-release.sh', 'scripts/uninstall.sh'];
 export const LIVE_TESTS = [
   {
@@ -83,7 +146,9 @@ export const LIVE_TESTS = [
     name: 'capabilities', cmd: ['node', 'scripts/capability-scenario.mjs'], against: 'install', minutes: '1', aiTurns: false,
     needs: 'a running owned agent with identifiable search settings; --agent <id> selects one',
     proves: 'the health probe checks search installation and the activation evidence available on this release, memory, chat connections and routes, plugins and added commands',
-    area: ['src/openclaw/capabilityProbe.cjs', 'src/openclaw/capabilityRead.ts', 'src/openclaw/releaseLabel.mjs', 'src/openclaw/searchSelection.cjs', 'src/config/containerEnvironment.cjs',
+    area: [
+      'src/orchestrator/health/health.ts',
+      'src/openclaw/capabilityProbe.cjs', 'src/openclaw/capabilityRead.ts', 'src/openclaw/releaseLabel.mjs', 'src/openclaw/searchSelection.cjs', 'src/config/containerEnvironment.cjs',
       'src/api/machine/healthRoutes.ts', 'src/orchestrator/health/capabilities.ts',
       'src/orchestrator/health/healthChecks.ts', 'scripts/capability-scenario.mjs', LIB],
   },
@@ -91,8 +156,25 @@ export const LIVE_TESTS = [
     name: 'runner-scenarios', cmd: ['node', 'scripts/runner-scenarios.mjs'], against: 'install', minutes: '20–40', aiTurns: false,
     needs: 'a runner (Settings → Hosts); pass -- --runner "<name>", and --old-image <a pre-2026.8 image on it> once it is current',
     proves: 'moves and rebuilds between this machine and a runner across OpenClaw versions; each machine\'s memory search; Install image',
-    area: ['src/orchestrator/transfer/moveHost.ts', 'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/machines/runnerSetup.ts', 'src/orchestrator/machines/hosts.ts', 'src/orchestrator/machines/imageInstalls.ts', ...PROVISION, 'src/embedder', 'src/orchestrator/memorySearch/memorySearch.ts', 'src/providers', 'src/domain/dockerNames.ts', 'src/domain/embedding.ts', 'src/domain/runtimeHost.ts', 'src/domain/seedOutput.ts', 'src/openclaw/seedScript.ts', 'src/openclaw/configWriter.ts', 'scripts/runner-scenarios.mjs',
-      { path: ROUTES, near: /'\/v1\/agents\/:id\/(rebuild|events)'/ }, { path: 'src/api/machine/embedderRoutes.ts', near: /'\/v1\/(embedder|embed-)/ }, { path: 'src/api/machine/machineRoutes.ts', near: /'\/v1\/hosts/ }, { path: 'src/api/machine/healthRoutes.ts', near: /'\/v1\/agents\/:id\/events'/ },
+    area: [
+      'src/channels/notify.ts', 'src/orchestrator/memory/transcript.ts', 'src/orchestrator/usage/sourceUsage.ts',
+      'src/domain/modelCallLines.ts', 'src/domain/loopLines.ts',
+      'src/api/agentChecks.ts', 'src/api/operationReplies.ts', 'src/api/requestHolds.ts', 'src/api/data/fileRoutes.ts',
+      'src/api/data/fileServices.ts', 'src/domain/imageRepository.ts', 'src/domain/rebuildPolicy.ts',
+      'src/orchestrator/coordination/agentWork.ts', 'src/orchestrator/coordination/busy.ts',
+      'src/orchestrator/coordination/dockerHold.ts', 'src/orchestrator/coordination/lockOrder.ts',
+      'src/orchestrator/coordination/operations.ts', 'src/orchestrator/coordination/quiesce.ts',
+      'src/orchestrator/coordination/reservations.ts', 'src/orchestrator/coordination/trace.ts',
+      'src/orchestrator/files/agentFiles.ts', 'src/orchestrator/files/agentHome.ts', 'src/orchestrator/files/files.ts',
+      'src/orchestrator/health/eventLabels.ts', 'src/orchestrator/lifecycle/agentSettings.ts',
+      'src/orchestrator/lifecycle/autoRebuilds.ts', 'src/orchestrator/machines/runtimeImages.ts', 'src/orchestrator/machines/hostProviders.ts',
+      'src/orchestrator/machines/machines.ts', 'src/orchestrator/machines/runtimeCaps.ts', 'src/util/queues.ts',
+      'src/orchestrator/machines/buildInputs.ts', 'src/orchestrator/machines/imageRecipe.ts',
+      'src/orchestrator/machines/derivedImage.ts', 'src/orchestrator/files/snapshots.ts',
+      'src/orchestrator/google/googleConnections.ts', 'src/orchestrator/google/accessOverview.ts',
+      'src/orchestrator/files/coreFiles.ts',
+      'src/orchestrator/transfer/moveHost.ts', 'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/machines/runnerSetup.ts', 'src/orchestrator/machines/hosts.ts', 'src/orchestrator/machines/imageInstalls.ts', ...PROVISION, 'src/embedder', 'src/orchestrator/memorySearch/memorySearch.ts', 'src/providers', 'src/domain/dockerNames.ts', 'src/domain/embedding.ts', 'src/domain/runtimeHost.ts', 'src/domain/seedOutput.ts', 'src/openclaw/seedScript.ts', 'src/openclaw/configWriter.ts', 'scripts/runner-scenarios.mjs', LIB,
+      { path: ROUTES, near: /buildRebuildServices|registerHealthRoutes|registerLifecycleRoutes/ }, { path: 'src/api/machine/embedderRoutes.ts', near: /'\/v1\/(embedder|embed-)/ }, { path: 'src/api/machine/machineRoutes.ts', near: /'\/v1\/hosts/ }, { path: 'src/api/machine/healthRoutes.ts', near: /'\/v1\/agents\/:id\/events'/ },
       // Move-host's route and its rules moved to the moves, import and export service (HB-0808 step 12).
       'src/orchestrator/transfer/moves.ts', { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/:id\/move-host'/ },
       // Rebuild's route moved with the agent lifecycle (HB-0808 step 11).
@@ -103,21 +185,42 @@ export const LIVE_TESTS = [
     needs: 'room for 3 agents under the account\'s agent limit; Hatchabot 2.150.0+ (web-only clones)',
     proves: 'clone, a template shared with its memory and imported, and download → delete → restore: each copy runs web-only and still finds its notes by meaning',
     // Clone, export, download, import and restore are the moves, import and export service's (HB-0808 step 12).
-    area: ['src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/template.ts', 'src/orchestrator/transfer/templateLimits.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', LIB,
+    area: [
+      { path: 'src/api/ops/problemReportRoutes.ts', near: /reportVersion|reportFacts|\/v1\/diagnostics/ },
+      'src/orchestrator/diagnostics/problemReports.ts', { path: 'src/orchestrator/diagnostics/problemReport.ts', near: /boundInput/ },
+      { path: 'src/orchestrator/transfer/migrate.ts', near: /receiveMove|moveIdFrom|isMoveSourceId/ },
+      'src/domain/envPolicy.ts', 'src/domain/templateParams.ts', 'src/orchestrator/coordination/classDetach.ts',
+      'src/orchestrator/transfer/transfers.ts', 'src/domain/personalData.ts', 'src/domain/regexpEscape.ts',
+      'src/orchestrator/machines/buildInputs.ts', 'src/orchestrator/machines/derivedImage.ts',
+      'src/orchestrator/machines/imageRecipe.ts', 'src/orchestrator/homeScreen/agentIcons.ts',
+      'src/orchestrator/files/snapshots.ts',
+      'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/downloadFile.ts', 'src/orchestrator/transfer/template.ts', 'src/orchestrator/transfer/templateLimits.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', LIB,
       { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/(:id\/)?(clone|export|backup|import|restore)'/ }, { path: CLI, near: /case '(clone|share|export|import|download|backup|restore)'/ }],
   },
   {
     name: 'apps', cmd: ['node', 'scripts/app-scenarios.mjs'], against: 'install', minutes: '10–15', aiTurns: false,
     needs: 'room for 1 agent under the account\'s agent limit',
     proves: 'an app installs into an agent (its tests run there), its scheduled command runs by itself, updates keep its config, a release with failing tests is refused, rollback and stop work',
-    area: ['src/orchestrator/apps/apps.ts', 'src/orchestrator/apps/agentApps.ts', 'scripts/app-scenarios.mjs', LIB,
+    area: [
+      'src/orchestrator/apps/appOperations.ts', 'src/orchestrator/apps/appPending.ts', 'src/orchestrator/apps/gitSource.ts',
+      'src/orchestrator/files/coreFileTurns.ts', 'src/orchestrator/files/docsSync.ts', 'src/domain/pendingSecretRefs.ts',
+      'src/orchestrator/apps/apps.ts', 'src/orchestrator/apps/agentApps.ts', 'scripts/app-scenarios.mjs', LIB,
       { path: 'src/api/data/appRoutes.ts', near: /'\/v1\/(agents\/:id\/app|apps)\b/ }, { path: CLI, near: /case '(app|data)'/ }],
   },
   {
     name: 'console', cmd: ['node', 'scripts/console-scenarios.mjs'], against: 'install', minutes: '2–5', aiTurns: false,
     needs: 'HATCHABOT_PUBLIC_URL (the HTTPS address other devices use); room for 1 agent',
     proves: 'the app\'s own page at the public address runs whole under its policy, which runs no inline script (signed out, with Google\'s sign-in in identity mode, and signed in; HB-0812); a real browser opens an agent\'s console there: a secure context, its app starts, its live connection to the agent opens and carries messages',
-    area: ['src/api/publicAccess.ts', 'src/api/machine/pageRoutes.ts', 'web/sw.js', 'src/api/console/consoleProxy.ts', 'src/api/console/controlUiRebase.ts', 'src/api/console/controlUiMath.ts', 'web/control-ui-math.js', 'web/control-ui-math-source.js', 'web/control-ui-math.css', 'src/api/console/consoleRoutes.ts', 'src/orchestrator/console/consoleGate.ts', 'src/orchestrator/console/consoleSockets.ts', 'src/orchestrator/console/consoleAccess.ts', 'src/orchestrator/voice/voice.ts', 'src/orchestrator/voice/agentVoice.ts', 'src/api/console/voiceRoutes.ts', 'src/openclaw/configWriter.ts', 'scripts/console-scenarios.mjs', LIB,
+    area: [
+      'src/api/proxyListener.ts', 'src/api/requestOrigin.ts', 'src/api/trust.ts', 'src/api/publicRoutes.ts',
+      'src/api/console/consoleHandshake.ts', 'src/api/console/consoleRelay.ts', 'src/api/console/consoleResponseBytes.ts',
+      'src/api/console/consoleSessionEvents.ts', 'src/api/console/consoleWorkerStub.ts', 'src/api/console/controlUiAsset.ts',
+      'src/api/console/controlUiDocument.ts', 'src/api/console/controlUiHtml.ts', 'src/api/signIn/signinLink.ts',
+      'src/domain/consoleIdentityShape.ts', 'src/orchestrator/console/consoles.ts',
+      'src/orchestrator/console/controlUiCopies.ts', 'src/orchestrator/console/pairing.ts',
+      'src/orchestrator/reach/appAddress.ts', 'src/util/escapeHtml.ts', 'src/util/peerAddress.ts', 'src/util/safeEqual.ts',
+      'src/domain/trailingSlashes.ts',
+      'src/api/publicAccess.ts', 'src/api/machine/pageRoutes.ts', 'web/sw.js', 'src/api/console/consoleProxy.ts', 'src/api/console/controlUiRebase.ts', 'src/api/console/controlUiMath.ts', 'web/control-ui-math.js', 'web/control-ui-math-source.js', 'web/control-ui-math.css', 'src/api/console/consoleRoutes.ts', 'src/orchestrator/console/consoleGate.ts', 'src/orchestrator/console/consoleSockets.ts', 'src/orchestrator/console/consoleAccess.ts', 'src/orchestrator/voice/voice.ts', 'src/orchestrator/voice/agentVoice.ts', 'src/api/console/voiceRoutes.ts', 'src/openclaw/configWriter.ts', 'scripts/console-scenarios.mjs', LIB,
       { path: ROUTES, near: /\/voice|readVoiceStatus/ }, { path: 'web/index.html', near: /voice|Voice|openGateway|pageSessionEnded|<script|<meta/ }, { path: 'web/app/', near: /voice|Voice|openGateway|pageSessionEnded|HATCHABOT_VERSION|hatchabot-version|accounts\.google/ }],
   },
   {
@@ -125,6 +228,7 @@ export const LIVE_TESTS = [
     needs: 'room for 1 agent; internet from the agents; HATCHABOT_PUBLIC_URL (HTTPS) and --signin-key <file>.key or ~/.config/hatchabot/signin-live-test.key for the sign-in panel and kept-logins checks (otherwise SKIP)',
     proves: 'an agent\'s own browser: off by default, switched on it opens and reads a real page, holds none of the agent\'s files, refuses scripts and private addresses, can be signed in to a site through the sign-in panel (the agent then carries on signed in), keeps that sign-in through a restart with Keep its logins on and loses it after Forget logins, follows an agent restart, and is removed when switched off, its kept logins with it',
     area: ['src/api/agents/rebuildServices.ts', 'src/orchestrator/console/browser.ts', 'src/orchestrator/console/agentBrowsers.ts', 'src/orchestrator/console/signInPanels.ts', 'src/orchestrator/console/browserPanel.ts', 'src/orchestrator/console/browserLogins.ts', 'docker/Dockerfile.browser', 'src/providers/browserContainer.ts', 'src/providers/localDockerProvider.ts', 'src/providers/dockerClient.ts', 'src/openclaw/seedScript.ts', 'src/domain/seedOutput.ts', 'src/openclaw/configWriter.ts', 'scripts/browser-scenarios.mjs', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs', LIB,
+      'src/orchestrator/lifecycle/sourceHolds.ts',
       { path: ROUTES, near: /browser/i }, { path: 'src/orchestrator/lifecycle/agentEdits.ts', near: /browser/i }, { path: 'src/api/console/browserRoutes.ts', near: /browser/i }, { path: 'src/orchestrator/lifecycle/rebuildQueue.ts', near: /browser/i }, { path: 'src/orchestrator/provisioning/', near: /browser/i }, { path: CLI, near: /case '(start|stop)'/ }],
   },
   {
@@ -137,8 +241,12 @@ export const LIVE_TESTS = [
     name: 'skills', cmd: ['node_modules/.bin/tsx', 'scripts/skills-scenarios.mjs'], against: 'install', minutes: '10–18', aiTurns: 'two',
     needs: 'room for 1 web-only agent and a configured AI source; no Google account or external browser service',
     proves: 'selection reaches the runtime, customized instructions survive disable/re-enable and explicit replacement/rollback, a plain Code Mode task invokes its skill fixture, and isolated practice observes skill and sample reads, its tokens in the agent\'s usage exactly once',
-    area: ['src/openclaw/skills.ts', 'src/openclaw/workspace.ts', 'src/openclaw/configWriter.ts', 'src/orchestrator/skills/skillsStatus.ts', 'src/orchestrator/skills/skillFiles.ts', 'src/orchestrator/skills/skillTrials.ts', 'src/orchestrator/skills/skills.ts', 'src/api/data/skillRoutes.ts', ...PROVISION, 'scripts/skills-scenarios.mjs', LIB,
-      'src/domain/redact.ts', 'src/orchestrator/usage/practiceUsage.ts', 'src/domain/practiceSpent.ts', { path: 'src/api/usage/usageRoutes.ts', near: /practice/i },
+    area: [
+      'src/domain/modelOptions.ts',
+      'src/orchestrator/skills/imageGenerationStatus.ts', 'src/orchestrator/usage/usage.ts',
+      'src/orchestrator/usage/usageReadings.ts', 'src/orchestrator/usage/pricing.ts',
+      'src/openclaw/skills.ts', 'src/openclaw/workspace.ts', 'src/openclaw/configWriter.ts', 'src/orchestrator/skills/skillsStatus.ts', 'src/orchestrator/skills/skillFiles.ts', 'src/orchestrator/skills/skillTrials.ts', 'src/orchestrator/skills/skills.ts', 'src/api/data/skillRoutes.ts', ...PROVISION, 'scripts/skills-scenarios.mjs', LIB,
+      'src/domain/redact.ts', 'src/orchestrator/usage/practiceUsage.ts', 'src/domain/practiceSpent.ts', { path: 'src/api/usage/usageRoutes.ts', near: /'\/v1\/agents\/:id\/usage'|practice/i },
       { path: ROUTES, near: /\/skills|readSkillsStatus/ }, { path: STORE, near: /curatedSkills|curated_skills/i }],
   },
   {
@@ -146,9 +254,13 @@ export const LIVE_TESTS = [
     // change anywhere in the build can take away without a failing test
     // (HB-1597 went unseen for weeks; HB-1600).
     name: 'core-features', cmd: ['node_modules/.bin/tsx', 'scripts/core-scenarios.mjs'], against: 'install', minutes: '4–8', aiTurns: 'one', everyRelease: true,
-    needs: 'room for 1 agent; internet from the agents; one search query (Brave\'s when the fleet has a key)',
-    proves: 'a new agent, through its running gateway: its web search is answered by the provider it was built for (Brave with the fleet\'s key), it reads a web page, its memory search tool finds a note by meaning, every plugin Hatchabot relies on is on it, and one model turn reads and writes a file',
-    area: ['docker', 'src/openclaw', ...PROVISION, 'src/providers/localDockerProvider.ts', 'src/orchestrator/settings/webSearch.ts',
+    needs: 'a machine-owner token; room for 1 agent; internet from the agents; one search query (Brave\'s when the fleet has a key)',
+    proves: 'a new agent, through its running gateway: its web search is answered by the provider selected by the fleet and its available key, it reads a web page, its memory search tool finds a note by meaning, every plugin Hatchabot relies on is on it, and one model turn reads and writes a file',
+    area: [
+      'src/config/claudePlan.ts', 'src/api/machine/machineSettingsRoutes.ts', 'src/orchestrator/settings/fleetSearch.ts',
+      'src/orchestrator/settings/machineSettings.ts', 'src/orchestrator/channels/channelTimeout.ts',
+      'src/domain/searchAdvice.ts',
+      'docker', 'src/openclaw', ...PROVISION, 'src/providers/localDockerProvider.ts', 'src/orchestrator/settings/webSearch.ts',
       'scripts/core-scenarios.mjs', 'scripts/core-live-helpers.mjs', 'scripts/gateway-tool.cjs', LIB],
   },
   {
@@ -161,22 +273,33 @@ export const LIVE_TESTS = [
     name: 'telegram', cmd: ['node', 'scripts/telegram-scenarios.mjs'], against: 'install', minutes: '4–8', aiTurns: 'none (one with --inbound)',
     needs: 'room for 1 agent; a throwaway @BotFather bot\'s token in ~/.config/hatchabot/telegram-live-test.token (otherwise SKIP); for the message in: -- --inbound and the owner at their phone (otherwise that part is a SKIP)',
     proves: 'an agent given a Telegram bot rebuilds with it, its gateway reports the channel connected, its chats are routed to this agent and to no bot that is gone, and its gateway sends a message to the owner; with --inbound, a message from the owner reaches the agent (a pairing request approved) and is answered',
-    area: ['src/channels/channel.ts', 'src/channels/composite.ts', 'src/channels/telegramManual.ts', 'src/channels/telegramPool.ts', 'src/openclaw/configWriter.ts',
+    area: [
+      'src/channels/credentialPatterns.ts', 'src/channels/telegramSpare.ts', 'src/domain/botWearer.ts',
+      'src/domain/channelIds.ts', 'src/domain/detachOutcome.ts', 'src/orchestrator/channels/bots.ts',
+      'src/orchestrator/channels/channels.ts', 'src/orchestrator/channels/chatBots.ts',
+      'src/orchestrator/channels/knocks.ts', 'src/orchestrator/channels/spareBots.ts',
+      'src/orchestrator/coordination/dmPolicyMemo.ts', 'src/orchestrator/members/claim.ts',
+      'src/orchestrator/members/pairingRequests.ts', 'src/orchestrator/members/members.ts', 'src/domain/filesLimit.ts',
+      'src/channels/telegramName.ts',
+      'src/channels/channel.ts', 'src/channels/composite.ts', 'src/channels/telegramManual.ts', 'src/channels/telegramPool.ts', 'src/openclaw/configWriter.ts',
       'scripts/telegram-scenarios.mjs', 'scripts/telegram-live-helpers.mjs', LIB,
       { path: 'src/api/chat/channelRoutes.ts', near: /'\/v1\/agents\/:id\/(telegram|pairing)/ }, /* the whole file: its Telegram steps are `const … = async` inside one factory, which no anchor line names */ 'src/orchestrator/channels/botChanges.ts',
       { path: 'src/orchestrator/channels/pairingChanges.ts', near: /function approve\b/ }, { path: 'src/orchestrator/provisioning/', near: /telegram/i }, { path: 'src/orchestrator/members/commandOwners.ts', near: /telegram/i }],
   },
   {
     name: 'candidate-gate', cmd: ['bash', 'scripts/candidate-gate.sh'], defaultArgs: ['hatchabot-runtime:latest'], against: 'install', fromInstall: true, minutes: '5–10', aiTurns: 'two',
-    needs: 'the image to check (default: this machine\'s default image)',
+    needs: 'a machine-owner token; the image to check (default: this machine\'s default image)',
     proves: 'an agent on that image builds, answers, and keeps its memory search and tools; every plugin Hatchabot relies on is still on it, and a web search through its running gateway is answered by the provider it was built for; and whether one practice turn on its OpenClaw keeps its transcript where Practice reads it and is counted once, so Practice may move to that release (HB-1418; only a warning when not)',
     // The practice turn: the practice script, the usage reader it counts the agent's own calls with, and its check (HB-1418).
-    area: ['docker', 'scripts/build-runtime-image.sh', 'scripts/runtime-pins.mjs', 'scripts/candidate-gate.sh', 'src/openclaw', ...PROVISION,
+    area: [
+      'src/orchestrator/sources/runtimePins.ts',
+      'docker', 'scripts/build-runtime-image.sh', 'scripts/runtime-pins.mjs', 'scripts/candidate-gate.sh', 'src/openclaw', ...PROVISION,
       'src/orchestrator/skills/skillTrials.ts', 'src/orchestrator/usage/usage.ts', 'scripts/practice-check.ts',
       // What the run spent, as the check reads it (it was in skillTrials.ts, HB-1620).
       'src/domain/practiceSpent.ts',
       // Its last two steps: the relied-on plugins and the search through the running gateway (HB-1601).
-      'scripts/core-live-helpers.mjs', 'scripts/gateway-tool.cjs', 'scripts/relied-plugins.ts'],
+      'scripts/core-live-helpers.mjs', LIB, 'src/api/machine/machineSettingsRoutes.ts', 'src/orchestrator/settings/fleetSearch.ts',
+      'src/orchestrator/settings/webSearch.ts', 'scripts/gateway-tool.cjs', 'scripts/relied-plugins.ts'],
   },
   {
     name: 'regress-autonomous', cmd: ['bash', 'scripts/regress-autonomous.sh'], against: 'install', minutes: '10–15', aiTurns: 'about eight',
@@ -185,15 +308,31 @@ export const LIVE_TESTS = [
     // The CLI's `tasks` drives the cron routes (scheduleRoutes.ts) and the service's tasks (HB-0808).
     // Its create, list and delete are the agent lifecycle service's records and list (HB-0808 step 11).
     // Its `ask` is the memory service's turn (memoryTurns.ts) behind POST /v1/agents/:id/ask (memoryRoutes.ts, HB-0808 step 13).
-    area: ['src/openclaw', ...PROVISION, 'src/orchestrator/schedules/crons.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/api/data/scheduleRoutes.ts', 'src/orchestrator/schedules/tasks.ts', 'src/cli.ts', 'scripts/regress-autonomous.sh',
+    area: [
+      ...ASK, 'src/orchestrator/conversation/recent.ts', 'src/orchestrator/lifecycle/selfRestarts.ts',
+      'src/orchestrator/lifecycle/hibernation.ts', 'src/orchestrator/lifecycle/hibernate.ts',
+      'src/orchestrator/lifecycle/memoryLimits.ts', 'src/orchestrator/settings/searchUsage.ts',
+      'src/orchestrator/conversation/conversations.ts', 'src/orchestrator/conversation/lastActivity.ts',
+      'src/orchestrator/conversation/unread.ts', 'src/orchestrator/lifecycle/defaultAliases.ts',
+      'src/orchestrator/sources/warmModels.ts', 'src/orchestrator/usage/monthlyBudgets.ts',
+      'src/api/chat/memoryServices.ts', 'src/domain/budgetRules.ts', 'src/domain/stateMachine.ts',
+      'src/orchestrator/lifecycle/afterStart.ts', 'src/orchestrator/lifecycle/agentLifecycle.ts',
+      'src/orchestrator/lifecycle/agentView.ts', 'src/orchestrator/lifecycle/capacity.ts',
+      'src/orchestrator/lifecycle/power.ts', 'src/orchestrator/memory/agentMemory.ts',
+      'src/orchestrator/schedules/schedules.ts', 'src/orchestrator/schedules/timezone.ts',
+      'src/orchestrator/usage/budgets.ts', 'src/util/backoffWait.ts', 'src/api/ownerReplies.ts',
+      'src/domain/hibernateAfter.ts', 'src/orchestrator/schedules/sweeps.ts', 'src/orchestrator/usage/modelReview.ts',
+      'src/orchestrator/memory/compaction.ts', 'src/orchestrator/health/posture.ts',
+      'src/openclaw', ...PROVISION, 'src/orchestrator/schedules/crons.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/api/data/scheduleRoutes.ts', 'src/orchestrator/schedules/tasks.ts', 'src/cli.ts', 'scripts/regress-autonomous.sh',
       'src/orchestrator/lifecycle/agentRecords.ts', 'src/domain/sourceRules.ts', 'src/orchestrator/lifecycle/agentList.ts', { path: 'src/api/agents/lifecycleRoutes.ts', near: /'\/v1\/agents(\/:id)?'/ },
-      'src/orchestrator/memory/memoryTurns.ts', { path: 'src/api/chat/memoryRoutes.ts', near: /'\/v1\/agents\/:id\/ask'/ }],
+      { path: 'src/api/chat/memoryRoutes.ts', near: /'\/v1\/agents\/:id\/ask'/ }],
   },
   {
     name: 'restore-drill', cmd: ['bash', 'scripts/restore-drill.sh'], against: 'install', fromInstall: true, minutes: '10–60', aiTurns: false,
     needs: 'a nightly backup set (newest by default)',
     proves: 'the newest complete backup restores, every agent\'s archive into its own throwaway volume with no network, without touching the live system; its record lands under <backups>/drills',
-    area: ['scripts/backup-volumes.sh', 'scripts/restore-drill.sh', 'scripts/backup-owner.sh', 'scripts/service-env.sh', 'src/orchestrator/backups/backupFiles.ts', 'src/orchestrator/backups/drills.ts', 'src/orchestrator/transfer/transfer.ts'],
+    area: [
+      'src/secrets/localSecretStore.ts', 'src/secrets/secretStore.ts','scripts/backup-volumes.sh', 'scripts/restore-drill.sh', 'scripts/backup-owner.sh', 'scripts/service-env.sh', 'src/orchestrator/backups/backupFiles.ts', 'src/orchestrator/backups/drills.ts', 'src/orchestrator/transfer/transfer.ts'],
   },
   {
     name: 'upgrade-check', cmd: ['bash', 'scripts/upgrade-check.sh'], against: 'checkout', minutes: '2–5', aiTurns: false, parallel: true,
@@ -203,25 +342,37 @@ export const LIVE_TESTS = [
   },
   {
     name: 'smoke-adopt', cmd: ['bash', 'scripts/smoke.sh'], against: 'checkout', minutes: '5–10', aiTurns: false,
-    needs: 'nothing (a throwaway control plane on its own ports); -- --with-telegram also takes over a bot from .env.smoke',
-    proves: 'switching to Hatchabot: an OpenClaw agent is found and adopted web-only, its workspace and tasks arrive, its console answers, its data folder mounts',
+    needs: 'nothing (a throwaway control plane on its own ports); -- --with-telegram also takes over a bot from HATCHABOT_SMOKE_BOT_TOKEN',
+    proves: 'switching to Hatchabot: an OpenClaw agent is found and adopted web-only, its workspace and tasks arrive, its console answers, its data folder mounts, a live model change is recorded and its archived workspace can be inspected',
     // The adopt routes and the deferred adopts are the moves, import and export service's (HB-0808 step 12).
-    area: ['src/orchestrator/transfer/adopt.ts', 'src/orchestrator/transfer/botPollState.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/orchestrator/transfer/adopts.ts', 'src/api/data/adoptRoutes.ts', 'scripts/smoke.sh', 'scripts/smoke-adopt-full.ts', 'scripts/smoke-adopt-scenario.ts', 'scripts/smoke-service.ts', 'scripts/service-loader.mjs', 'src/util/appShutdown.ts'],
+    area: [
+      ...BOOT_PHASES, 'src/api/agents/inspectRoutes.ts', 'src/orchestrator/diagnostics/inspect.ts',
+      'src/orchestrator/lifecycle/archive.ts', 'src/orchestrator/lifecycle/agentRecords.ts',
+      { path: 'src/api/agents/lifecycleRoutes.ts', near: /archive|records\.archive/ },
+      'src/api/agents/modelRoutes.ts', 'src/api/usage/modelChangeRoutes.ts', 'src/api/usage/requestLedger.ts',
+      'src/orchestrator/usage/modelChanges.ts', 'src/orchestrator/usage/modelLedger.ts', 'src/store/modelLedgerStore.ts',
+      'src/orchestrator/lifecycle/modelRuntime.ts', 'src/orchestrator/coordination/judgedImage.ts',
+      'src/api/agents/agentSecretRoutes.ts', 'src/orchestrator/agentSecrets/agentSecrets.ts',
+      'src/orchestrator/agentSecrets/botTokenStep.ts',
+      'src/orchestrator/apps/appsAndSources.ts', 'src/orchestrator/apps/dataSourceLimits.ts',
+      'src/orchestrator/apps/dataSources.ts', 'src/orchestrator/transfer/dataPaths.ts',
+      'src/orchestrator/transfer/openclawImport.ts',
+      'src/orchestrator/transfer/adopt.ts', 'src/orchestrator/transfer/botPollState.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/orchestrator/transfer/adopts.ts', 'src/api/data/adoptRoutes.ts', 'scripts/smoke.sh', 'scripts/smoke-adopt-full.ts', 'scripts/smoke-adopt-scenario.ts', 'scripts/smoke-service.ts', 'scripts/service-loader.mjs', 'src/util/appShutdown.ts'],
   },
   {
-    name: 'clean-install', cmd: ['bash', 'scripts/clean-install-test.sh'], against: 'checkout', endsOnRelease: true, minutes: '20–40', aiTurns: 'about eight',
+    name: 'clean-install', cmd: ['bash', 'scripts/clean-install-test.sh'], against: 'published', endsOnRelease: true, minutes: '20–40', aiTurns: 'about eight',
     needs: 'LXD on this machine; pass -- --ai-source "<an AI source name>"; stop the VM afterwards',
     proves: 'a stranger\'s install on a brand-new Linux machine, and the first things a new owner does',
     area: INSTALL,
   },
   {
-    name: 'clean-install-ubuntu-2204', cmd: ['bash', 'scripts/clean-install-test.sh'], args: ['--image', 'ubuntu:22.04'], against: 'checkout', endsOnRelease: true, minutes: '20–40', aiTurns: 'about eight',
+    name: 'clean-install-ubuntu-2204', cmd: ['bash', 'scripts/clean-install-test.sh'], args: ['--image', 'ubuntu:22.04'], against: 'published', endsOnRelease: true, minutes: '20–40', aiTurns: 'about eight',
     needs: 'as clean-install; the oldest glibc the bundle supports (2.35)',
     proves: 'the clean install on Ubuntu 22.04 (a glibc bug broke stable there once)',
     area: INSTALL,
   },
   {
-    name: 'clean-install-debian-12', cmd: ['bash', 'scripts/clean-install-test.sh'], args: ['--image', 'hb-debian-12'], against: 'checkout', endsOnRelease: true, minutes: '5–40', aiTurns: 'about eight',
+    name: 'clean-install-debian-12', cmd: ['bash', 'scripts/clean-install-test.sh'], args: ['--image', 'hb-debian-12'], against: 'published', endsOnRelease: true, minutes: '5–40', aiTurns: 'about eight',
     // LXD's image server has no arm64 Debian 12 VM image; Debian's own cloud
     // image, prepared once into a local LXD image, runs on either CPU (2026-10-09).
     needs: 'as clean-install, plus the local LXD image hb-debian-12 (scripts/make-debian-test-image.sh, once)',
@@ -287,7 +438,7 @@ function versionOnly(git, a, b, file) {
 }
 
 /** The line a route or a CLI command starts on, or a function or method. */
-const ANCHOR = /^\s*(?:app\.(?:get|post|put|patch|delete|all)\b|case\s+'[^']*'\s*:)|^ {2}[A-Za-z_$][\w$]*\([^)]*\)[^;=]*\{\s*$|^(?:export\s+)?(?:async\s+)?function\b/;
+const ANCHOR = /^\s*(?:app\.(?:get|post|put|patch|delete|all)\b|case\s+'[^']*'\s*:)|^  if \(.*\bcmd === '[^']+'|^ {2}[A-Za-z_$][\w$]*\([^)]*\)[^;=]*\{\s*$|^(?:export\s+)?(?:async\s+)?function\b/;
 
 /**
  * Did `file` change between a and b in what `near` names? A changed line
@@ -334,7 +485,12 @@ export function dueFor(tag, runs, tests = LIVE_TESTS, cwd = ROOT, arch = process
     if (t.onHold) continue;
     const manual = t.arch && t.arch !== arch ? { manual: `runs on an ${t.arch} machine, not this one (${arch})` } : {};
     // Its runs on this release and the ones before it (a skip tests nothing).
-    const runsUpTo = runs.filter((r) => r.test === t.name && r.result !== 'skip' && tagExists(r.release) && atOrBefore(r.release, tag));
+    const history = runs.filter(r => r.test === t.name && r.result !== 'skip').map(r => {
+      // A clean install records what it installed. A mismatch failed the requested release's gate.
+      const mismatch = t.endsOnRelease && r.result === 'fail' && /(?:^|; )ended on (v[\d.]+), not (v[\d.]+)$/.exec(r.note);
+      return mismatch && mismatch[1] === r.release ? { ...r, release: mismatch[2] } : r;
+    });
+    const runsUpTo = history.filter(r => tagExists(r.release) && atOrBefore(r.release, tag));
     const passes = runsUpTo.filter((r) => r.result === 'pass');
     if (!passes.length) { out.push({ test: t.name, why: 'it has never passed (on this release or an earlier one)', ...manual }); continue; }
     // The latest pass: the release nearest the one being promoted.
@@ -343,8 +499,8 @@ export function dueFor(tag, runs, tests = LIVE_TESTS, cwd = ROOT, arch = process
     // this one: what failed there is not cleared by the earlier pass (audit,
     // 2026-10-20) — nor forgotten by a later release that changed nothing in
     // its area (HB-1069). Rows are in the order they ran.
-    const lastAt = runs.indexOf(last);
-    const since = runsUpTo.filter((r) => r.result === 'fail' && (r.release === last.release ? runs.indexOf(r) > lastAt : atOrBefore(last.release, r.release)));
+    const lastAt = history.indexOf(last);
+    const since = runsUpTo.filter((r) => r.result === 'fail' && (r.release === last.release ? history.indexOf(r) > lastAt : atOrBefore(last.release, r.release)));
     const latestFail = since.length ? since.reduce((a, b) => (atOrBefore(a.release, b.release) ? b : a)) : null;
     const failed = latestFail
       ? { test: t.name, why: latestFail.release === tag ? `its latest run on ${tag} failed` : `its latest run on ${latestFail.release} failed, and it has not passed since`, ...manual } : null;
@@ -398,9 +554,13 @@ const saysSkip = (output) => /(^|\W)SKIP\b/.test(output.replace(/\x1b\[[0-9;]*m/
  * The version a clean install ended on, from its last summary line
  * (`── N passed, 0 failed · vX · logs: … ──`). Null when it names none.
  */
-export function endedOn(output) {
+function installSummary(output) {
   const lines = [...output.replace(/\x1b\[[0-9;]*m/g, '').matchAll(/^── \d+ passed, \d+ failed · (v\d[^\s·]*|release unknown) ·/gm)];
-  const v = lines.at(-1)?.[1];
+  return lines.at(-1)?.[1];
+}
+
+export function endedOn(output) {
+  const v = installSummary(output);
   return v && v !== 'release unknown' ? v : null;
 }
 
@@ -409,12 +569,14 @@ export function endedOn(output) {
  * nothing to test exits 0 and says SKIP: not a pass. Colour codes are
  * stripped first ("\x1b[33mSKIP" hid the word, 2026-10-08). With `release`,
  * the test must also have ended on that version: a clean run of other code
- * tested nothing about this release, so it is a skip too (HB-0378).
+ * fails to verify the target release (HB-0378).
  */
 export function resultOf(code, output, release) {
   if (code !== 0) return 'fail';
-  if (saysSkip(output)) return 'skip';
-  return release && endedOn(output) !== release ? 'skip' : 'pass';
+  const skipped = saysSkip(output);
+  const summary = release && installSummary(output);
+  if (release && summary !== release && (summary || !skipped)) return 'fail';
+  return skipped ? 'skip' : 'pass';
 }
 
 // ---- the live install --------------------------------------------------------
@@ -462,10 +624,31 @@ export function installFolderProblem(t, dir, version) {
   }
   return undefined;
 }
-function checkoutVersion() {
-  const exact = git('describe', '--tags', '--exact-match').stdout.trim();
-  if (exact) return exact;
-  return `v${JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version}`;
+/** Build dependencies from the tag's lockfile, using npm's cache for unchanged packages. */
+async function inReleaseWorktree(tag, run) {
+  // smoke-adopt shares a folder under its cwd; the discovery scan excludes /tmp and hidden folders.
+  const temp = mkdtempSync(join(homedir(), 'hb-release-'));
+  const cwd = join(temp, 'checkout');
+  const worktree = (...args) => {
+    const r = git('worktree', ...args);
+    if (r.status !== 0) throw new Error(r.stderr || 'git worktree failed');
+  };
+  try {
+    worktree('add', '--quiet', '--detach', cwd, `refs/tags/${tag}`);
+    try {
+      // Both checks run through tsx. Older tags may keep it with their development tools.
+      const pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
+      if (`v${pkg.version}` !== tag) throw new Error(`Release tag ${tag} contains package version ${pkg.version}.`);
+      const depSet = pkg.dependencies?.tsx ? '--omit=dev' : '--include=dev';
+      const deps = spawnSync('npm', ['ci', '--prefer-offline', depSet, '--no-audit', '--no-fund'], { cwd, stdio: 'inherit' });
+      if (deps.status !== 0) throw new Error(`Could not install dependencies for ${tag}`);
+      return await run(cwd);
+    } finally {
+      worktree('remove', '--force', cwd);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -573,9 +756,16 @@ async function main() {
     const before = dash >= 0 ? rest.slice(1, dash) : rest.slice(1);
     const ni = before.indexOf('--note');
     const note = ni >= 0 ? String(before[ni + 1] ?? '') : '';
-    const release = t.against === 'install' ? (await installVersion()) : { version: checkoutVersion() };
-    if (!release.version) { console.error('Could not ask the live install for its version (HATCHABOT_URL / HATCHABOT_TOKEN).'); process.exit(2); }
-    const argv = [...t.cmd, ...(t.args ?? []), ...own];
+    const tagAt = before.indexOf('--tag');
+    const named = tagAt < 0 ? undefined : before[tagAt + 1];
+    const release = t.against === 'install' || tagAt < 0 ? await installVersion() : { version: named };
+    if (!release.version) { console.error('Could not determine the target release (HATCHABOT_URL / HATCHABOT_TOKEN or --tag <release>).'); process.exit(2); }
+    if (tagAt >= 0 && (!named || named !== release.version)) { console.error(`The live install must be on the requested release ${named}.`); process.exit(2); }
+    if (t.against !== 'install' && (!/^v\d+\.\d+\.\d+$/.test(release.version) || !tagExists(release.version))) {
+      console.error(`No release tag ${release.version} here (git fetch --tags).`); process.exit(2);
+    }
+    const upgrade = t.endsOnRelease && named && !own.includes('--upgrade-to') ? ['--upgrade-to', named] : [];
+    const argv = [...t.cmd, ...(t.args ?? []), ...upgrade, ...own];
     // The install's own copy, from its folder, as its service runs there (HB-1759).
     const cwd = t.fromInstall ? installFolder() : ROOT;
     const wrong = t.fromInstall ? installFolderProblem(t, cwd, release.version) : undefined;
@@ -583,7 +773,7 @@ async function main() {
     console.log(`▶ ${t.name} on ${release.version}${release.openclaw ? ` (OpenClaw ${release.openclaw})` : ''}: ${argv.join(' ')}${t.fromInstall ? ` (in ${cwd})` : ''}`);
     const t0 = Date.now();
     let tail = '';
-    const code = await new Promise((resolve) => {
+    const run = (cwd) => new Promise((resolve) => {
       const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ['inherit', 'pipe', 'pipe'] });
       const keep = (c) => { tail = (tail + c).slice(-20_000); };
       child.stdout.on('data', (c) => { process.stdout.write(c); keep(String(c)); });
@@ -591,26 +781,28 @@ async function main() {
       child.on('close', (c) => resolve(c ?? 1));
       child.on('error', () => resolve(127));
     });
+    const code = t.against === 'checkout' ? await inReleaseWorktree(release.version, run) : await run(cwd);
     const minutes = Math.max(1, Math.round((Date.now() - t0) / 60_000));
     // A test that had nothing to test (no token, no runner) says SKIP: that is not a pass.
     const result = resultOf(code, tail, t.endsOnRelease ? release.version : undefined);
-    // It ran clean, on something else: recorded as a skip and said plainly, and
-    // not a ✓ in run-due's list, where the gate cleared on older code (HB-0378).
-    const ended = t.endsOnRelease && result === 'skip' && !saysSkip(tail) ? (endedOn(tail) ?? 'an unknown version') : null;
+    const installed = t.endsOnRelease ? endedOn(tail) : null;
+    const ended = t.endsOnRelease && installed !== release.version && result !== 'skip' ? installed ?? 'an unknown version' : null;
     const rowNote = [
       t.name === 'core-features' ? coreSearchNote(tail) : '',
       release.openclaw ? `OpenClaw ${release.openclaw}` : '',
       note,
       ended ? `ended on ${ended}, not ${release.version}` : '',
     ].filter(Boolean).join('; ').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
-    const row = `| ${new Date().toISOString().slice(0, 10)} | ${t.name} | ${result} | ${release.version} | ${minutes} | ${rowNote} |\n`;
+    const row = `| ${new Date().toISOString().slice(0, 10)} | ${t.name} | ${result} | ${installed ?? release.version} | ${minutes} | ${rowNote} |\n`;
     appendFileSync(RECORD, row);
     console.log(`\n${result === 'pass' ? '✓' : result === 'skip' ? '–' : '✗'} ${t.name}: ${result} (${minutes} min). Recorded in docs/live-test-runs.md — commit it.`);
     if (ended) console.log(`Not a pass: this run ended on ${ended}, and the release under test is ${release.version}. It installs the public stable and upgrades to the public latest, so it says nothing about ${release.version} until that is published. Publish it and run this again (published but not the latest: pass -- --upgrade-to ${release.version}).`);
-    process.exit(code === 0 && !ended ? 0 : 1);
+    process.exit(result === 'fail' ? 1 : 0);
   }
-  console.error('usage: live.mjs list | due [<tag>] | run <name> [--note <text>] [-- args] | run-due [<tag>] [--ai-source <name>] [--args <name>="<args>"]… | gate <tag>');
+  console.error('usage: live.mjs list | due [<tag>] | run <name> [--tag <release>] [--note <text>] [-- args] | run-due [<tag>] [--ai-source <name>] [--args <name>="<args>"]… | gate <tag>');
   process.exit(2);
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) void main();
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main().catch(err => { console.error(err.message); process.exitCode = 2; });
+}

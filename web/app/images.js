@@ -8,7 +8,7 @@
 let rtData = null, rtBuildPoll = null;
 async function loadRuntimeImages() {
   try {
-    const imgs = await api('/v1/runtime/images');
+    const imgs = await api('/v1/runtime/images?runnerDefaults=1');
     rtData = imgs;
     // Only what asks something of you: agents that still need a Rebuild.
     // Versions, upgrades and building a newer OpenClaw are the Hatchabot agent's.
@@ -16,6 +16,11 @@ async function loadRuntimeImages() {
     $('rtBase').textContent = lag ? `${lag} agent${lag > 1 ? 's' : ''} still need${lag > 1 ? '' : 's'} a Rebuild (each one's Overview says why).` : '';
     $('rtBase').hidden = !lag;
     renderRuntimeList();
+    const pending = (imgs.runners ?? []).filter(r => r.status !== 'current');
+    if (pending.length) {
+      $('rtBase').textContent += (lag ? ' ' : '') + pending.map(r => `${r.name}: ${r.status}`).join(' · ');
+      $('rtBase').hidden = false;
+    }
   } catch (e) { $('rtList').innerHTML = html`<div class="sub">${e.message}</div>`; }
 }
 function renderRuntimeList() {
@@ -41,9 +46,9 @@ function renderRuntimeList() {
       ? html`<b>${t.openclawVersion}</b>${defV && t.openclawVersion !== defV && !t.isDefault ? html`<div class="sub">default: ${defV}</div>` : ''}`
       : html`<span class="sub">unknown</span>`;
     const built = !t.exists ? '' : [t.size || '', t.createdAt ? `built ${t.createdAt.slice(0, 10)}` : ''].filter(Boolean).join(' · ');
-    const kind = t.isDefault ? html`⭐ <b>fleet default</b>${d.defaultInfo?.resolvesTo?.length ? html`<div class="sub">also tagged ${d.defaultInfo.resolvesTo.map((x, i) => html`${i ? ', ' : ''}<code>${imageTagOf(x)}</code>`)}</div>` : ''}`
+    const kind = t.isDefault ? html`⭐ <b>default on this machine</b>${d.defaultInfo?.resolvesTo?.length ? html`<div class="sub">also tagged ${d.defaultInfo.resolvesTo.map((x, i) => html`${i ? ', ' : ''}<code>${imageTagOf(x)}</code>`)}</div>` : ''}`
       : t.derived ? html`<b>derived</b> · ${t.derived.status.toLowerCase()}<div class="sub">FROM ${imageTagOf(t.derived.base)}</div>`
-      : t.relation === 'same' ? html`<b>= fleet default</b><div class="sub">same image, another name</div>`
+      : t.relation === 'same' ? html`<b>= local default</b><div class="sub">same image, another name</div>`
       : t.tag.includes(':derived-') ? html`<b>leftover</b><div class="sub">a derived image whose record is gone — safe to delete</div>`
       : t.relation === 'newer' ? html`<b>candidate</b><div class="sub">newer than the default</div>`
       : t.relation === 'older' ? html`older build<div class="sub">a previous default</div>`
@@ -65,7 +70,7 @@ function renderRuntimeList() {
     const acts = [
       t.exists ? html`<button ${onAction('click', 'toggleImageDetails', [`${t.tag ?? ''}`, `${key}`])} title="What is baked into this image (its build steps)">🔎</button>` : '',
       t.exists && !t.isDefault ? html`<button ${onAction('click', 'tryOnAgent', [`${t.tag ?? ''}`])} title="Try it on one agent: pin that agent to this image and rebuild it (memory kept)">🧪</button>` : '',
-      canPromote ? html`<button class="primary" ${onAction('click', 'promoteImage', [`${t.tag ?? ''}`])} title="${d.promoteRefused || 'Point the fleet default at this image; agents without a pin pick it up on their next rebuild'}">⬆ Promote</button>` : '',
+      canPromote ? html`<button class="primary" ${onAction('click', 'promoteImage', [`${t.tag ?? ''}`])} title="${d.promoteRefused || 'Set the default on this machine and update its runners'}">⬆ Promote</button>` : '',
       t.derived ? html`<button ${onAction('click', 'rebuildDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻</button><button ${onAction('click', 'showDerivedLogFromList', [`${t.derived.name ?? ''}`])}>Log</button><button class="danger" ${onAction('click', 'deleteDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Delete this derived image">🗑</button>` : '',
       canDelete ? html`<button class="danger" ${onAction('click', 'deleteImageTag', [`${t.tag ?? ''}`])} title="Delete this tag (refused while Used by lists anything)">🗑</button>` : '',
     ];
@@ -240,17 +245,18 @@ async function promoteImage(tag) {
   // HATCHABOT_IMAGE pins the fleet default to a version tag or a digest: the
   // server refuses a promote, so it is said here, before a confirm (HB-1256).
   if (rtData?.promoteRefused) { $('rtErr').textContent = rtData.promoteRefused; return; }
-  if (!await askConfirm(`Make ${tag} the fleet default?\n\nNothing restarts by itself: every agent without a pin shows "newer image available" and moves over when you rebuild it (Bulk actions → Needs rebuild).`)) return;
+  if (!await askConfirm(`Make ${tag} the default on this machine and update its runners?\n\nAgents without a pin adopt the image on rebuild once their machine has it.`)) return;
   try {
     const r = await api('/v1/runtime/images/promote', { method: 'POST', body: { tag } });
-    toast(`${r.promoted} is now the fleet default — ${r.followers.length} agent${r.followers.length === 1 ? '' : 's'} will adopt it on rebuild.`, 9000);
+    const pending = (r.runners ?? []).filter(h => h.status !== 'current').map(h => `${h.name}: ${h.status}${h.reason ? ' — ' + h.reason : ''}`);
+    toast(`${r.promoted} is now the default on this machine — ${r.followers.length} agent${r.followers.length === 1 ? '' : 's'} will adopt it on rebuild. ${pending.join(' · ')}`.trim(), 9000);
     await refresh(false); await loadRuntimeImages();
     // The promote's own answer names the followers; the list's "needs rebuild"
     // flag lags behind it (the image check is cached a few seconds), so ticking
     // by that flag selected nobody (Chris, 2026-09-24).
-    if (r.followers.length && await askConfirm(`Open Bulk actions with the ${r.followers.length} agent${r.followers.length === 1 ? '' : 's'} that follow the fleet default selected?`)) {
+    if (r.followers.length && await askConfirm(`Open Bulk actions with the ${r.followers.length} agent${r.followers.length === 1 ? '' : 's'} that follow the updated default selected?`)) {
       $('aiDlg').close();
-      await openFleetActions({ ids: r.followers.filter(f => f.mine !== false).map(f => f.id), label: 'Following the fleet default' });
+      await openFleetActions({ ids: r.followers.filter(f => f.mine !== false).map(f => f.id), label: 'Following the updated default' });
     }
   } catch (e) { $('rtErr').textContent = e.message; }
 }

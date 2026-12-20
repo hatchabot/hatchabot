@@ -691,16 +691,22 @@ describe('HB-1739: an agent that had a volume, whose volume is not on this Docke
     expect(await w.provider.volumesThere([refOf(w, garden)])).toEqual(new Set());
   });
 
-  it('one failed for another reason (an interrupted rebuild), which the sweep leaves as it is, is refused at its Retry all the same', async () => {
-    const { w, garden, words } = await split();
-    w.store.setAgentState(garden, 'FAILED', 'The rebuild was interrupted — tap Retry.');
-    await onAnotherDocker(w, garden);
+  it('the sweep holds an interrupted rebuild with a missing volume before the nightly backup or any Retry (HB-1743)', async () => {
+    const { w, porch, words } = await split();
+    w.store.setAgentState(porch, 'FAILED', 'The rebuild was interrupted — tap Retry.');
+    const ref = refOf(w, porch);
+    await w.provider.stop(ref);
+    w.provider.goneVolumes.add(ref);
     await reconcile(w, 'desktop-linux');
-    expect(dockerHoldOf(w.store, garden)).toBeUndefined();
+    expect(dockerHoldOf(w.store, porch)).toMatchObject({ was: 'FAILED', alone: true });
     const made = vi.spyOn(w.provider, 'provision');
-    expect((await runProvisionSteps(deps(w), garden)).agent).toMatchObject({ state: 'FAILED', stateReason: words(garden) });
-    expect(dockerHoldOf(w.store, garden)).toMatchObject({ alone: true });
+    expect((await runProvisionSteps(deps(w), porch)).agent).toMatchObject({ state: 'FAILED', stateReason: words(porch) });
+    expect(dockerHoldOf(w.store, porch)).toMatchObject({ alone: true });
     expect(made).not.toHaveBeenCalled();
+    w.provider.goneVolumes.delete(ref);
+    await reconcile(w, 'desktop-linux');
+    expect(dockerHoldOf(w.store, porch)).toBeUndefined();
+    expect(w.store.getAgent(porch)).toMatchObject({ state: 'FAILED', stateReason: 'The rebuild was interrupted — tap Retry.' });
   });
 
   it('a rebuild (the owner\'s, one owed at a start or a wake, the rebuild policy\'s), the boot\'s resumed setup and a restore\'s second provision ask too, before any sweep: refused with its words, held by itself, nothing made', async () => {
@@ -848,6 +854,7 @@ describe('HB-1739 review 1', () => {
 
   it('#2: a trail as long as EVENTS_KEPT is as long as the store keeps: its oldest may be gone', async () => {
     const { w, shed } = await preMarkFailedSetup();
+    const earlier = w.store.getAgent(shed)!.stateReason;
     for (let n = 0; n <= EVENTS_KEPT; n++) w.store.recordEvent(shed, 'memory.cap_set', { agentId: shed });
     expect(w.store.listEvents([shed], EVENTS_KEPT + 10)).toHaveLength(EVENTS_KEPT);
   });
@@ -948,6 +955,7 @@ describe('HB-1739 review 1', () => {
 
   it('#2: one left unmarked is held at its Retry, its setup\'s own error shown beside the hold\'s words, and let go with its state put back once its volume is there', async () => {
     const { w, shed } = await preMarkFailedSetup();
+    const earlier = w.store.getAgent(shed)!.stateReason;
     for (let n = w.store.listEvents([shed], EVENTS_KEPT).length; n < EVENTS_KEPT; n++) w.store.recordEvent(shed, 'memory.cap_set', { agentId: shed });
     expect(markFailedFirstSetups(w.store)).toEqual([]);
     const reason = w.store.listEvents([shed], EVENTS_KEPT, { eventLike: ['provision.failed'] })[0]!.detail!.reason as string;
@@ -960,7 +968,7 @@ describe('HB-1739 review 1', () => {
     await w.provider.importState(refOf(w, shed), Buffer.from('made-up shed notes'));
     await reconcile(w, 'desktop-linux');
     expect(dockerHoldOf(w.store, shed)).toBeUndefined();
-    expect(w.store.getAgent(shed)).toMatchObject({ state: 'FAILED', stateReason: RUNTIME_MISSING_REASON });
+    expect(w.store.getAgent(shed)).toMatchObject({ state: 'FAILED', stateReason: earlier });
   });
 
   it('#3: the words give the move only where the others\' volumes are too, else the copy of its volume, named, with Hatchabot and its container stopped, as its playbook entry says, else "Rebuild here, empty" then its newest backup; the doctor only where it looks, on a context', () => {

@@ -1,0 +1,123 @@
+# Files outside the scenarios in docs/live-tests.md. List exact tracked paths only.
+
+# Type declarations disappear at runtime.
+src/api/apiDeps.ts
+src/api/ops/mgmtCompletion.ts
+src/config/containerEnvironment.d.cts
+src/domain/capOutcome.ts
+src/domain/types.ts
+src/mgmt/toolDefinition.ts
+src/orchestrator/diagnostics/headings.d.mts
+src/orchestrator/members/memberServiceTypes.ts
+
+# The manager route coverage ledger is checked by the route-coverage unit test.
+src/mgmt/coverage.ts
+
+# The active scenarios have no manager turn or notification recipient. Only the on-hold shared-host test provisions a manager.
+src/api/ops/cliChatModel.ts
+src/api/ops/mgmtChat.ts
+src/api/ops/mgmtLlm.ts
+src/api/ops/opsAgentRoutes.ts
+src/mgmt/anthropicModel.ts
+src/mgmt/apiClient.ts
+src/mgmt/broker.ts
+src/mgmt/llm.ts
+src/ops/opsAgent.ts
+src/ops/push.ts
+src/orchestrator/ops/opsToolsRefresh.ts
+src/orchestrator/ops/ownerNotes.ts
+
+# The install tests use password accounts and recovery codes. No live scenario enrolls a second factor, switches account mode or recovers through Telegram or Google.
+src/api/signIn/secondFactor.ts
+src/api/signIn/totp.ts
+src/api/signIn/webauthn.ts
+src/orchestrator/accounts/familyAccounts.ts
+src/orchestrator/accounts/telegramRecovery.ts
+
+# Live tests use an existing public address. They do not enable or disable public access or reconfigure Tailscale.
+src/api/machine/tailscaleRoutes.ts
+src/ops/publicSettings.ts
+
+# The Telegram scenario attaches a throwaway bot. None attaches Slack or Discord or configures per-agent secrets through Settings.
+src/channels/connector.ts
+src/channels/discord.ts
+src/channels/slack.ts
+src/orchestrator/agentSecrets/envValues.ts
+src/orchestrator/channels/discordPool.ts
+
+# No live test invites another person, reviews the roster, starts a guest session or uses household web chat.
+src/api/chat/memberRoutes.ts
+src/api/chat/webChat.ts
+src/api/console/guestConsoleLog.ts
+src/orchestrator/accounts/people.ts
+src/orchestrator/conversation/webChat.ts
+src/orchestrator/members/invitations.ts
+src/orchestrator/members/invite.ts
+src/orchestrator/members/membersAndInvites.ts
+src/orchestrator/members/roster.ts
+
+# The console test opens the gateway chat. No scenario checks conversation activity, unread badges or the recent list.
+src/api/chat/conversationRoutes.ts
+
+# No scenario changes agent classes, definitions or setup values.
+src/api/agents/classRoutes.ts
+src/api/agents/definitionRoutes.ts
+src/orchestrator/definition/agentDefinition.ts
+src/orchestrator/definition/definitionPush.ts
+src/orchestrator/definition/setupValues.ts
+
+# No live test asks agents to consult peers, submits a memory proposal or checks a recovered conversation.
+src/api/chat/consultRoutes.ts
+src/orchestrator/consult/peers.ts
+src/orchestrator/memory/contextRecovery.ts
+src/orchestrator/memory/proposals.ts
+src/orchestrator/memory/tokenSteward.ts
+
+# The restore drill reads nightly archives directly. No live scenario drives the backup, drill-management or manual file snapshot APIs.
+src/api/data/backupRoutes.ts
+src/orchestrator/backups/agentSnapshots.ts
+src/orchestrator/backups/backupSets.ts
+
+# The Google scenario installs a stand-in mailbox tool. There is no live OAuth account, consent or credential delivery.
+src/api/data/googleRoutes.ts
+src/orchestrator/google/accessChecks.ts
+src/orchestrator/google/googleClient.ts
+
+# No live scenario submits a field report, reads release notes or searches the support playbook.
+src/api/machine/releaseNotesRoutes.ts
+src/orchestrator/diagnostics/headings.mjs
+src/orchestrator/diagnostics/playbook.ts
+
+# No live scenario edits the home screen, sorts its cards or adds a planned agent.
+src/api/agents/homeScreenRoutes.ts
+src/orchestrator/homeScreen/homeIcons.ts
+src/orchestrator/homeScreen/homeOrder.ts
+src/orchestrator/homeScreen/homeScreen.ts
+src/orchestrator/homeScreen/plannedAgents.ts
+
+# No scenario changes the agent file-size ceiling.
+src/orchestrator/lifecycle/filesCap.ts
+
+# The image gate runs a supplied image. No scenario builds a custom runtime, cancels the build or samples host resource charts.
+src/api/machine/imageRoutes.ts
+src/domain/derivedImageName.ts
+src/orchestrator/machines/buildFailure.ts
+src/orchestrator/machines/resources.ts
+src/util/processTree.ts
+
+# Model recommendation, price breakdowns, source switching and scoring over time need usage history beyond the disposable agent’s model change.
+src/orchestrator/sources/runtimeModels.ts
+src/orchestrator/usage/modelScorecard.ts
+src/orchestrator/usage/recommendations.ts
+src/orchestrator/usage/recommended.ts
+
+# Live tests use the configured machine defaults. None edits them.
+src/orchestrator/settings/defaults.ts
+
+# No scenario enables voice calls, delivers task notifications or changes the cron trigger switch.
+src/orchestrator/schedules/taskNotes.ts
+src/orchestrator/schedules/triggers.ts
+src/orchestrator/voice/voiceNetwork.ts
+
+# Transfer runs within one install. No scenario moves agents between control planes or sends an agent to a different account’s inbox.
+src/orchestrator/transfer/inbox.ts

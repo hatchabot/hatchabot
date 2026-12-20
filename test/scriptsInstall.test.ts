@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -270,13 +270,13 @@ describe('the units\' PATH holds a folder with a space in its name (audit #044)'
   const verify = (home: string, unit: string) => spawnSync(ANALYZE, ['verify', '--man=no', '--generators=no', '--recursive-errors=no', unit], {
     encoding: 'utf8', env: scriptEnv(home, '/usr/bin:/bin', { SYSTEMD_UNIT_PATH: dirname(unit), SYSTEMD_ENVIRONMENT_GENERATOR_PATH: '/dev/null', SYSTEMD_LOG_COLOR: '0' }),
   });
-  function units() {
-    const root = mkdtempSync(join(tmpdir(), 'hb-unit-path-')); dirs.push(root);
+  function units(legacy = false) {
+    const root = mkdtempSync(join(legacy ? '/tmp' : tmpdir(), 'hb-unit-path-')); dirs.push(root);
     const home = join(root, 'home'); mkdirSync(home);
-    const bin = join(root, 'bin'); mkdirSync(bin);
+    const bin = fixtureBin(root, dirs);
     // Node where a bundle install in such a folder keeps it (made-up names; a quote, a % and a
     // backslash too, the three characters the scripts escape for systemd).
-    const nodeDir = join(root, 'node "binaries" 100% back\\slash'); mkdirSync(nodeDir);
+    const nodeDir = join(bin, legacy ? 'service-node' : 'node "binaries" 100% back\\slash'); mkdirSync(nodeDir);
     symlinkSync(process.execPath, join(nodeDir, 'node'));
     for (const t of ['systemctl', 'docker']) shim(bin, t, 'exit 0');
     for (const t of ['getent', 'pgrep']) shim(bin, t, 'exit 1');
@@ -286,9 +286,10 @@ describe('the units\' PATH holds a folder with a space in its name (audit #044)'
     for (const u of ['hatchabot.service', 'hatchabot-backup.service', 'hatchabot-backup.timer']) writeFileSync(join(app, 'deploy', u), readFileSync(join('deploy', u)));
     for (const f of ['scripts/with-docker.sh', 'scripts/backup-volumes.sh']) shim(app, f, 'exit 0');
     writeFileSync(join(app, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
-    const env = scriptEnv(home, `${nodeDir}:${bin}:/usr/bin:/bin`);
+    const path = fixtureToolPath(bin, ['bash', 'cat', 'chmod', 'cp', 'cut', 'dirname', 'grep', 'id', 'mkdir', 'sed']);
+    const env = scriptEnv(home, `${nodeDir}:${path}`);
     const run = (script: string, ...args: string[]) => spawnSync('bash', [join(app, 'scripts', script), ...args], { encoding: 'utf8', input: '', env });
-    return { home, app, bin, nodeDir, run, unit: (name: string) => join(home, '.config', 'systemd', 'user', name) };
+    return { home, app, bin, path, nodeDir, run, unit: (name: string) => join(home, '.config', 'systemd', 'user', name) };
   }
 
   it('is written quoted whole, the quote, the backslash and the % escaped for systemd', () => {
@@ -306,21 +307,31 @@ describe('the units\' PATH holds a folder with a space in its name (audit #044)'
     }
   });
 
-  it('the exit-143 playbook repair keeps the installed Node and Docker when the shell selects others', () => {
-    const w = units();
+  it.each([false, true])('the exit-143 playbook repair keeps the installed Node and Docker (legacy PATH: %s)', legacy => {
+    const w = units(legacy);
     expect(w.run('install-service.sh').status).toBe(0);
     const installed = readFileSync(w.unit('hatchabot.service'), 'utf8');
-    const unitPath = installed.match(/^Environment="PATH=(.*)"$/m)![1]!.replace(/%%/g, '%').replace(/\\(["\\])/g, '$1');
-    const shellBin = join(w.home, 'other-bin');
+    const stale = installed.replace('node --import ./node_modules/tsx/dist/loader.mjs', 'node_modules/.bin/tsx');
+    writeFileSync(w.unit('hatchabot.service'), legacy ? stale.replace(/^Environment="(PATH=.*)"$/m, 'Environment=$1') : stale);
+    shim(w.bin, 'systemctl', 'if [ "$*" = "--user cat hatchabot.service" ]; then cat "$HOME/.config/systemd/user/hatchabot.service"; else [ "$1" = --user ]; fi');
+    const shellBin = join(w.bin, 'other-bin');
     mkdirSync(shellBin);
     for (const name of ['node', 'docker']) shim(shellBin, name, 'exit 0');
     const playbook = readFileSync('docs/troubleshooting/install-and-upgrade-3.md', 'utf8');
     const entry = playbook.split('### The service exits 143 on stop or upgrade')[1]!.split('\n### ')[0]!;
-    const repair = entry.match(/`([^`]*\.\/scripts\/install-service\.sh)`/)![1]!;
-    const result = spawnSync('bash', ['-c', repair], { cwd: w.app, encoding: 'utf8',
-      env: scriptEnv(w.home, `${shellBin}:${w.bin}:/usr/bin:/bin`, { unit_path: unitPath }) });
+    const repair = entry.split('```bash\n')[1]!.split('```')[0]!;
+    const runRepair = () => spawnSync('bash', ['-c', repair], { cwd: w.app, encoding: 'utf8',
+      env: scriptEnv(w.home, `${shellBin}:${w.path}`) });
+    const result = runRepair();
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(w.unit('hatchabot.service'), 'utf8')).toBe(installed);
+    for (const bad of [stale.replace(/^Environment="PATH=.*"$/m, ''), stale + 'Environment=PATH=/other\n']) {
+      writeFileSync(w.unit('hatchabot.service'), bad);
+      const refused = runRepair();
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain('No single installer PATH found');
+      expect(readFileSync(w.unit('hatchabot.service'), 'utf8')).toBe(bad);
+    }
   });
 
   it.skipIf(!existsSync(ANALYZE))('systemd reads it as one assignment (systemd-analyze verify)', () => {

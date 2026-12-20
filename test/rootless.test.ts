@@ -87,7 +87,8 @@ describe('the Docker provider under rootless Docker', () => {
     expect(await provider.containerUserFor(process.getuid!() + 1, 5)).toBe(`${process.getuid!() + 1}:5`);
     // Asked once: the second answer comes from memory.
     await provider.rootless();
-    expect(argv().split('\n').filter((l) => l.startsWith('info --format')).length).toBe(1);
+    // (The CPU limit asks `info --format {{json .}}` on each create; that is not this question.)
+    expect(argv().split('\n').filter((l) => l.startsWith('info --format') && !l.includes('{{json .}}')).length).toBe(1);
   });
 
   it('Docker Desktop: no bridge address to bind (the doors take loopback), agents reach the machine as host.docker.internal', async () => {

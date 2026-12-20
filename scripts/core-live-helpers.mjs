@@ -25,13 +25,19 @@ export function parseToolLine(text) {
   return undefined;
 }
 
-/**
- * The provider an agent's search should use: the one its config names, else
- * Brave when it was built with a key, else the keyless DuckDuckGo.
- */
-export function expectedSearchProvider({ named, hasKey }) {
-  const n = String(named ?? '').trim().toLowerCase();
-  return n || (hasKey ? 'brave' : 'duckduckgo');
+// A fresh test agent has no personal search key. The fleet's active selection
+// already includes quota fallback, even while its exhausted Brave key is set.
+export function expectedSearchProvider(fleet) {
+  if (!['brave', 'duckduckgo'].includes(fleet?.active) || typeof fleet.keySet !== 'boolean') {
+    throw new Error('Could not read the fleet search provider and key availability');
+  }
+  return fleet.keySet ? fleet.active : 'duckduckgo';
+}
+
+export async function fleetSearchProvider(api) {
+  const r = await api('/v1/web-search');
+  if (r.status !== 200) throw new Error(`Fleet search settings returned HTTP ${r.status}; use a machine-owner token.`);
+  return expectedSearchProvider(r.json);
 }
 
 /** Only an attributed upstream refusal can excuse a live search. Keep its public ledger reason short. */
@@ -141,7 +147,10 @@ function readStdin() { try { return readFileSync(0, 'utf8'); } catch { return ''
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [what, ...rest] = process.argv.slice(2);
   const say = (verdict, detail) => { process.stdout.write(`${verdict}\t${detail}\n`); };
-  if (what === 'search') {
+  if (what === 'fleet-provider') {
+    const { api } = await import('./live-lib.mjs');
+    try { console.log(await fleetSearchProvider(api)); } catch (err) { console.error(err.message); process.exitCode = 1; }
+  } else if (what === 'search') {
     const r = judgeSearch(parseToolLine(readStdin()), rest[0] || 'duckduckgo');
     say(r.verdict, r.detail);
   } else if (what === 'plugins') {

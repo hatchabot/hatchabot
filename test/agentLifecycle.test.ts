@@ -695,21 +695,19 @@ describe('the agent caps', () => {
     process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = '3';
     const w = world();
     w.agent('a');
-    let asked = 0;
-    const owner = () => { asked++; return true; };
-    expect(w.life.capacity.claim('r1', OWNER, owner)).toBeUndefined();
+    const member = vi.fn(() => false);
+    expect(w.life.capacity.claim('r1', OWNER, member)).toBeUndefined();
     // The same request again takes no second place: one more still fits.
-    expect(w.life.capacity.claim('r1', OWNER, owner)).toBeUndefined();
-    expect(w.life.capacity.claim('r2', OWNER, owner)).toBeUndefined();
-    expect(w.life.capacity.claim('r3', OWNER, owner)).toBe("You've reached the limit of 3 agents on this server. Delete one first.");
-    expect(asked).toBe(0);
+    expect(w.life.capacity.claim('r1', OWNER, member)).toBeUndefined();
+    expect(w.life.capacity.claim('r2', OWNER, member)).toBeUndefined();
+    expect(member).not.toHaveBeenCalled();
+    expect(w.life.capacity.claim('r3', OWNER, member)).toBe("You've reached the limit of 3 agents on this server. Delete one first.");
     w.life.capacity.release('r1');
-    expect(w.life.capacity.claim('r3', OWNER, owner)).toBeUndefined();
+    expect(w.life.capacity.claim('r3', OWNER, member)).toBeUndefined();
     w.life.capacity.release('r2'); w.life.capacity.release('r3');
     process.env.HATCHABOT_MAX_AGENTS_PER_MEMBER = '1';
     expect(w.life.capacity.claim('r4', OWNER, () => false)).toBe('Members may run up to 1 agents on this server. Delete one first, or ask the host owner.');
-    expect(w.life.capacity.claim('r5', OWNER, owner)).toBeUndefined();
-    expect(asked).toBe(1);
+    expect(w.life.capacity.claim('r5', OWNER, () => true)).toBeUndefined();
   });
 });
 

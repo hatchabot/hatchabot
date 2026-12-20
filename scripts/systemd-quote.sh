@@ -14,3 +14,15 @@ systemd_quoted() { printf '%s' "$1" | sed -e 's/[\\"]/\\&/g' -e 's/%/%%/g'; }
 systemd_arg() { systemd_quoted "$1" | sed -e 's/\$/$$/g'; }
 # A path setting that is not quoted (WorkingDirectory=, EnvironmentFile=): % doubled.
 systemd_path() { printf '%s' "$1" | sed -e 's/%/%%/g'; }
+
+# Escape a value for the replacement side of s|…|…|.
+sed_replacement() { printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'; }
+render_systemd_unit() {
+  local dir exe arg path
+  dir="$(sed_replacement "$(systemd_path "$2")")"
+  exe="$(sed_replacement "$(systemd_quoted "$2")")"
+  arg="$(sed_replacement "$(systemd_arg "$2")")"
+  path="$(sed_replacement "$3")"
+  sed -e "/^ExecStart=/s|__HATCHABOT_DIR__|$exe|" -e "/^ExecStart=/s|__HATCHABOT_DIR__|$arg|g" \
+    -e "s|__HATCHABOT_DIR__|$dir|g" -e "s|__HATCHABOT_PATH__|$path|g" "$1"
+}

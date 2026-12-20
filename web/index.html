@@ -2376,7 +2376,7 @@
     <div id="bkRun" class="sub" style="margin:8px 0" hidden></div>
     <h4 style="margin:18px 0 4px">Can each agent be brought back?</h4>
     <div class="sub">For each agent, the newest backup a restore could use, and the last restore drill that checked it.
-      A drill restores each agent's copy into a throwaway volume with no network, then removes it — nothing live is touched.</div>
+      A drill checks one backup set. An agent found only in an older set is skipped. Each restore uses a throwaway volume with no network. The time limit can leave an archive unextracted.</div>
     <div class="actions" id="bkDrillRow" style="justify-content:flex-start;align-items:center;gap:10px;margin:8px 0 4px;flex-wrap:wrap">
       <label style="margin:0">Restore drills <select id="bkDrillEvery" data-on-change="setDrillEvery" data-on-change-args="[{&quot;$&quot;:&quot;value&quot;}]">
         <option value="off">Off</option><option value="weekly">Weekly</option><option value="daily">Daily</option></select></label>

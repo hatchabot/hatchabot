@@ -280,9 +280,13 @@ async function archive() {
       files.push(name);
     }
     const args = ['cz', ...excludes, '--exclude=./.env', '--exclude=./.openclaw/.env'];
-    const measuring = operation === 'measure';
+    const measuring = operation !== 'write';
     try { await stagePairing(volume, stage, stateRoot, carried, approvalStems, args, files, measuring); }
     catch { throw Error('The channel pairing data could not be read for the portable copy.'); }
+    if (operation === 'inspect') {
+      fs.writeFileSync(1, JSON.stringify({ bytes: 0, omittedEnv: [...omitted], telegramEnv: !!telegramEnv }));
+      return;
+    }
     for (const name of hidden) {
       if (name === legacy || name === modern) args.push('--exclude=./' + name + '*');
       else for (const suffix of ['', '.bak*', '.agentclaw-bak', '.hatchabot-*.tmp']) args.push('--exclude=./' + name + suffix);

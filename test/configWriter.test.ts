@@ -474,8 +474,78 @@ describe('an agent without a bot converges: Telegram off, accounts emptied', () 
   });
 });
 
-describe('session continuity (idle window + active-memory)', () => {
+describe('session continuity', () => {
   const base = { agentId: 'swim-team-agent', model: 'm', authMode: 'api-key' as const, provider: 'ollama' as const, gatewayToken: 'x' };
+  const ownerEntries = { 'command-logger': { enabled: true, env: { LABEL: 'fixture' } } };
+  const ownerInternal = { enabled: true, entries: ownerEntries };
+  // Replay config operations after batching, so a sibling or master change in
+  // a batch or a later stdin merge patch is visible in the final subtree.
+  function seededInternal(openclawVersion: string | undefined, internal: object) {
+    const c = structuredClone({ hooks: { internal } });
+    function merge(target: Record<string, any>, patch: Record<string, any>) {
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) delete target[key];
+        else if (typeof value === 'object' && !Array.isArray(value)) merge(target[key] ??= {}, value);
+        else target[key] = value;
+      }
+    }
+    for (const cmd of batchConfigCommands(buildConfigCommands({ ...base, openclawVersion }))) {
+      const [verb, op, path, raw] = cmd.argv;
+      if (verb !== 'config' || (cmd.skipIf && runInNewContext(cmd.skipIf, { c, configUnreadable: false }))) continue;
+      if (op === 'patch') {
+        merge(c, JSON.parse(cmd.stdin!));
+        continue;
+      }
+      const set = (path: string, value: unknown) => {
+        const parts = path.split('.');
+        const key = parts.pop()!;
+        let parent: Record<string, any> = c;
+        for (const part of parts) parent = parent[part] ??= {};
+        if (op === 'unset') delete parent[key];
+        else parent[key] = value;
+      };
+      if (path === '--batch-json') {
+        for (const entry of JSON.parse(raw!)) set(entry.path, entry.value);
+      } else {
+        let value: unknown = raw;
+        if (raw !== undefined) {
+          try { value = JSON.parse(raw); } catch { /* A bare CLI string. */ }
+        }
+        set(path!, value);
+      }
+    }
+    return c.hooks.internal;
+  }
+
+  it.each(['2026.9.7', '2026.9.7-2', '2026.9.8', '2026.10.1'])('adds only the missing entry on %s', version => {
+    const cmds = batchConfigCommands(buildConfigCommands({ ...base, openclawVersion: version }));
+    expect(cmds.find(cmd => cmd.argv[2] === 'hooks.internal.entries.session-memory')?.argv).toEqual(
+      ['config', 'set', 'hooks.internal.entries.session-memory', '{"enabled":true}']);
+    expect(seededInternal(version, ownerInternal)).toEqual({
+      enabled: true, entries: { ...ownerEntries, 'session-memory': { enabled: true } },
+    });
+  });
+
+  it.each([undefined, 'latest', '2026.7.1-2', '2026.9', '2026.9.6', '2026.9.7-rc.1', '2026.10.1-beta.2'])(
+    'leaves all internal hooks alone on %s', version => {
+      expect(seededInternal(version, ownerInternal)).toEqual(ownerInternal);
+    });
+
+  it.each([{ enabled: false }, { enabled: true }, { enabled: false, messages: 9 },
+    { enabled: true, messages: 40 }, { messages: 5 }, {}])('preserves the existing entry %j', entry => {
+    const internal = { enabled: true, entries: { ...ownerEntries, 'session-memory': entry } };
+    expect(seededInternal('2026.9.7', internal)).toEqual(internal);
+  });
+
+  it.each([{ enabled: false, entries: ownerEntries }, { enabled: true }, { enabled: true, entries: {}, installs: {} }])(
+    'preserves the master switch and its selection %j', internal => {
+      expect(seededInternal('2026.9.7', internal)).toEqual(internal);
+    });
+
+  it('leaves hook packs the owner installed under the master switch alone', () => {
+    const internal = { enabled: true, installs: { pack: { hooks: ['command-logger'] } } };
+    expect(seededInternal('2026.9.7', internal)).toEqual(internal);
+  });
   it('writes a 30-day idle reset window so overnight gaps resume, not reset', () => {
     const v = argFor(buildConfigCommands(base), 'session.reset');
     expect(JSON.parse(v!)).toEqual({ mode: 'idle', idleMinutes: 43200 });

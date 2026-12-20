@@ -659,7 +659,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** it was turned on while the agent was rebuilding (or starting, or moving).
 - **Cause:** the door was opened only on an agent that was running when the setting changed.
 - **Fix:** before upgrading, turn it off and on again while the agent runs, or Rebuild. After upgrading the door opens once the agent is free; if the timeline then says `anyone may knock, but its <app> did not take the change once the agent was free again …`, Rebuild it once its machine answers. Until `v2.193.0` a restart of Hatchabot during that wait lost it, and the door stayed shut until the next build; since then the next start opens it.
-- **Fixed in:** `v2.191.0` (HB-1156); `v2.193.0` for a restart during the wait (HB-1264).
+- **Fixed in:** `v2.191.0` when new people are turned away after enabling knocks during a rebuild (HB-1156); `v2.193.0` for a restart during the wait (HB-1264).
 - **Code:** `src/api/chat/channelRoutes.ts` — `'/v1/agents/:id/allow-knocks'`; `src/orchestrator/channels/pairingChanges.ts` — `setAllowKnocks`; `src/orchestrator/channels/knocks.ts` — `openDoor`, `openDoorWhenFree`, `resumeKnockDoors`
 
 ### Re-check says the Telegram token was refused, but the bot still answers
@@ -799,12 +799,15 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Code:** `src/orchestrator/channels/chatBots.ts` — `stopForBotHandover`, `handoversCutOff`
 
 ### Someone you invited shows twice in Members, and you were told they never messaged
-- **Symptom:** you invited a person by their Telegram handle, let them in under Alerts, and Members now lists them twice; half an hour later a note says they "never messaged".
-- **Check:** they wrote from another Telegram account than the handle the invite named. One of the two rows has no Telegram linked.
+- **Symptom:** you invited a person by name, let them in under Alerts, and Members now lists them twice; half an hour later a note says they "never messaged".
+- **Check:** one row is linked to the sender on the app where they knocked. The invited row still waits for that app.
 - **Cause:** the invite's window takes only the handle it names. A let-in under Alerts made a new member of the person, and the seat the invite had made stayed unlinked.
-- **Fix:** remove the row with no Telegram linked. After upgrading, the Alerts card asks "is this <name>, whom you invited?": **Yes** lets them in on the invite's own seat and ends the invite.
-- **Fixed in:** `v2.199.0` (HB-1519). Telegram only.
-- **Code:** `src/orchestrator/members/members.ts` — `waitingInvitee`, `admitMember`; `web/app/cards.js` — `renderV2Joins`
+- **Fix:** for existing duplicates, under **Sharing → Members**, ask the person which chat account they use and check which row has it. Keep any row used to sign in or for web chat. If the other row has no chat or account access, remove that empty duplicate. If the chat is on a separate chat-only row, agree a time with the person, remove that chat-only row, then use **Let them in again** on the retained seat and have them message from their verified handle. Check their chat access and web sign-in before considering it resolved. If either row has other linked apps, identify those with the person before removing it.
+- **For a new knock:** compare the name and handle on the button with the invitation you sent. If two invitations expect the same handle, neither seat is offered, even when the display names differ. **Someone else** creates a separate member. If the window was reopened, refresh Alerts and confirm the current invitation.
+- A handle entered in the Telegram invite dialog belongs to Telegram. Choosing another app leaves that link available. Use Telegram to redeem it or explicitly approve the person's knock on the other app after checking their identity.
+- Confirming a guest on your agent links only that seat. For their own manager and account recovery, the person signs in and links their own chat account. If a manager was already set up using the wrong identity, disconnect that identity and pair the correct account before using it for private messages.
+- **Fixed in:** `v2.199.0` for a single Telegram invite. Slack, Discord and overlapping named invitations are fixed pending release (HB-1519).
+- **Code:** `src/orchestrator/members/members.ts` — `waitingInvitees`, `admitMember`; `web/app/cards.js` — `renderV2Joins`
 
 ### Someone invited to a sleeping agent was never let in
 - **Symptom:** you are told `⏳ Someone opened your invite to "<agent>", but no message from them was let in.`, though the person says they wrote to the agent.

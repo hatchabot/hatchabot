@@ -8,7 +8,7 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { MemSecrets, testWorld } from './helpers/testWorld.js';
 import { createMembersAndInvites, type MembersAndInvites } from '../src/orchestrator/members/membersAndInvites.js';
 import { checkInvite, createInvite } from '../src/orchestrator/members/invite.js';
-import { revokeMember } from '../src/orchestrator/members/members.js';
+import { admitMember, revokeMember } from '../src/orchestrator/members/members.js';
 import { claimFirstContact, resumeFirstContacts } from '../src/orchestrator/members/claim.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -679,6 +679,7 @@ describe('a join to an agent that is not running (HB-0992)', () => {
         m.start(store, ref);
       } });
       ref = await m.agent(life.store, { asleep });
+      life.store.setAccountTelegram('acct-joiner', JOINER_TG);
       // They are on another of the owner's agents, their Telegram linked there.
       life.store.insertAgent({ id: 'a2', ownerId: OWNER, name: 'Garden Club', slug: 'a2', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1',
         persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' } as never);
@@ -851,13 +852,36 @@ describe('a join to an agent that is not running (HB-0992)', () => {
 });
 
 describe('what the owner is told when a join ends (HB-1219, HB-1223, HB-1412)', () => {
+  it.each(['slack', 'discord'] as const)('expiry after named admission on %s leaves the linked seat alone and sends no notice', async kind => {
+    const m = machine(), life = m.boot({ dead: true });
+    const ref = await m.agent(life.store);
+    m.start(life.store, ref);
+    life.store.insertChannel({ id: 'app', agentId: 'a1', kind, accountId: 'hatchabot', secretRef: 'fixture', deepLink: 'x', createdAt: 'now' });
+    const { code } = createInvite(life.store, 'a1', OWNER);
+    const joined = await life.members.invites.joinOnApp({ code, name: 'Guest', accountId: 'guest', joinKind: kind, pre: checkInvite(life.store, code) });
+    expect(joined).toMatchObject({ channel: kind });
+    const generation = life.store.openPairingWindow('a1', new Date(Date.now() + MIN).toISOString(), 'guest', { kind, expect: 'guest_handle' });
+    const sender = kind === 'slack' ? 'U0GUEST' : '100000000000000001';
+    m.theyWrite(sender, 'other_handle');
+    await admitMember({ store: life.store, provider: m.provider }, { agentId: 'a1', runtimeRef: ref, accountId: 'hatchabot',
+      agentName: 'Homework Helper', sharedMemory: true, kind, code: 'CODE' + sender.slice(-4), asMember: 'guest', generation });
+    expect(life.store.memberIdentities('a1', 'guest')).toEqual({ [kind]: sender });
+    vi.setSystemTime(Date.now() + 2 * 60 * MIN);
+    const next = m.boot();
+    next.members.invites.resumePendingJoins();
+    await settle(() => !next.store.agentHold('a1', 'pending-joins'));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(next.store.pairingWindows('a1')).toEqual([]);
+    expect(next.told).toEqual([]);
+  });
+
   it('HB-1219: a Discord join nobody wrote to points the owner to the agent\'s Members, under Sharing, not to its Telegram tab', async () => {
     const m = machine();
     const life = m.boot();
     const ref = await m.agent(life.store);
     life.store.insertChannel({ id: 'ch-a1-d', agentId: 'a1', kind: 'discord', accountId: 'hatchabot', secretRef: 'channel/a1/discord', deepLink: 'https://discord.com/users/100000000000000001', createdAt: 'now' });
     m.start(life.store, ref);
-    const { code } = createInvite(life.store, 'a1', OWNER, '@made_up_guest');
+    const { code } = createInvite(life.store, 'a1', OWNER);
     await life.members.invites.joinOnApp({ code, name: 'Guest', accountId: undefined, joinKind: 'discord', pre: checkInvite(life.store, code) });
     await settle(() => life.told.length > 0, 200_000);
     expect(life.told).toEqual([NEVER_MESSAGED]);

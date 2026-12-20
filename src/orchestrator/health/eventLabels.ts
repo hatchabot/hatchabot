@@ -261,6 +261,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'claim.approve_failed': (d) => `letting someone in failed: ${String(d.error ?? '')}`.trim(),
   'claim.bound': 'its owner linked from the first message',
   'claim.read_failed': 'waiting for a first message: its pairing requests could not be read; trying again',
+  'runtime.cpu_limit': (d) => String(d.reason ?? 'Docker CPU limit adjusted.'),
   'runtime.env_left_out': (d) => `built without its variable ${String(d.names ?? '')}: a value with a line break under that name would be a setting of the docker client that builds it, not only the agent's. Put it on one line, or give it another name, under Advanced → Extra credentials`,
   'agent.import_env_left_out': (d) => `imported without its variable ${String(d.names ?? '')}: a value with a line break under that name would be a setting of the docker client that builds it. Add it again on one line, or under another name, under Advanced → Extra credentials`,
   'volume.writers_unlisted': (d) => `before a write to its files, the copies that might still be writing there could not be listed; written anyway: ${String(d.error ?? '')}`.trim(),
@@ -415,7 +416,9 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'budget.paused_reply_queue_full': () => "100 messages wait for it on Telegram: whoever writes after them gets no paused reply until it is back",
   'budget.step_set': (d) => d.every ? `spending alert: tell the owner every $${d.every}` : 'spending alert removed',
   'budget.machine_step_set': (d) => d.every ? `the machine's spending alert: every $${d.every}` : "the machine's spending alert removed",
-  'budget.step_told': (d) => `told the owner it has spent $${d.spent} this month (alerts every $${d.every})`,
+  'budget.step_told': (d) => d.told === false
+    ? `could not reach the owner about this month's $${d.spent} spend (alerts every $${d.every})`
+    : `told the owner it has spent $${d.spent} this month (alerts every $${d.every})`,
   'budget.told': (d) => `told about its budget at ${d.level}%`,
   'token.context_cap_set': (d) => d.tokens ? `context cap set to ${Math.round(Number(d.tokens) / 1000)}K tokens` : 'context cap removed',
   'token.context_cap_applied': (d) => d.tokens ? `context cap written for ${String(d.model ?? 'its model')}` : 'context cap taken out of its settings',

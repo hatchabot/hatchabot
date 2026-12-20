@@ -169,7 +169,8 @@ export async function run() {
   await startServer();
 
   step('Create an AI source on the throwaway server');
-  const prof = await api('POST', '/v1/ai-profiles', { kind: 'api_key', name: 'Smoke AI', vendor: 'anthropic', model: 'claude-opus-4-8', apiKey: AI_KEY });
+  const secondModel = 'claude-sonnet-4-6';
+  const prof = await api('POST', '/v1/ai-profiles', { kind: 'api_key', name: 'Smoke AI', vendor: 'anthropic', model: 'claude-opus-4-8', models: ['claude-opus-4-8', secondModel], apiKey: AI_KEY });
   assert(prof.status === 201 || prof.status === 200, `ai-profile create failed: ${prof.status} ${JSON.stringify(prof.json)}`);
   const aiProfileId = prof.json.id;
   ok(`AI source ${aiProfileId}`);
@@ -267,6 +268,25 @@ export async function run() {
   }, 20, 1500);
   assert(mounted, `external folder did not mount at its host path ${extDir}`);
   ok(`folder is mounted read-only at ${extDir} inside the container`);
+
+  step('Switch models on the adopted agent and read back its change');
+  await poll(async () => {
+    const r = await api('GET', `/v1/agents/${agentId}`);
+    return r.json.state === 'RUNNING' && !r.json.busy ? true : undefined;
+  });
+  const changed = await api('POST', `/v1/agents/${agentId}/model`, { model: secondModel });
+  assert(changed.status === 200 && changed.json.live && changed.json.model === secondModel, 'model switch did not apply live');
+  const ledger = await api('GET', `/v1/model-changes?agent=${agentId}`);
+  assert(ledger.status === 200 && ledger.json.changes?.some((row: { agentId: string; to: string }) =>
+    row.agentId === agentId && row.to === secondModel), 'model switch missing from the ledger');
+  ok('model switch applied and recorded');
+
+  step('Archive the adopted agent and inspect its saved workspace');
+  const archived = await api('POST', `/v1/agents/${agentId}/archive`, { checkpoint: false });
+  assert(archived.status === 200 && archived.json.state === 'ARCHIVED', 'archive did not finish');
+  const file = await api('GET', `/v1/agents/${agentId}/inspect/file/SOUL.md`);
+  assert(file.status === 200 && file.json.content?.includes('Smoke Agent'), 'Inspect lost the adopted SOUL.md');
+  ok('Inspect reads the saved workspace after archive');
 }
 
 export async function cleanup() {

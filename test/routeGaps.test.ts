@@ -171,7 +171,7 @@ it('keeps the reason and recovery copy when a snapshot write rejects', async () 
   const { store, f, provider } = await liveWorld();
   answerSnapshotRead(provider);
   store.insertSnapshot({ id: 'good', agentId: 'a1', label: 'good copy', reason: 'manual', files: { 'MEMORY.md': 'old notes' }, createdAt: 'now' });
-  store.insertSnapshot({ id: 'reuse', agentId: 'a1', label: 'known good', reason: 'manual', params: null,
+  store.insertSnapshot({ id: 'reuse', agentId: 'a1', label: 'known good', reason: 'manual', params: null, fileFields: [],
     files: { 'SOUL.md': 'soul text', 'AGENTS.md': 'soul text', 'MEMORY.md': 'soul text' }, createdAt: 'then' });
   const identity = rejectSnapshotChange(provider, 'writeSnapshot');
   const journal = vi.spyOn(f.log, 'info');

@@ -39,6 +39,21 @@ const within = <T>(ms: number, what: string, p: Promise<T>): Promise<T> => {
 };
 
 describe('creating the management agent', () => {
+  it('checks the member cap for management-agent creation and exempts the machine owner', async () => {
+    const { store, f } = await world();
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '1');
+    try {
+      for (const ownerId of ['member', OWNER]) {
+        store.insertAgent({ id: `existing-${ownerId}`, ownerId, slug: 'garden', name: 'Garden', state: 'STOPPED',
+          aiProfileId: `p-${OWNER}`, hostId: `h-${OWNER}`, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+        const res = await f.inject({ method: 'POST', url: '/v1/ops-agent', headers: { 'x-hatchabot-owner': ownerId }, payload: {} });
+        expect(res.statusCode, res.body).toBe(ownerId === OWNER ? 202 : 429);
+        if (ownerId === OWNER) expect(store.getOpsAgent(ownerId)?.id).toBe(res.json().id);
+        else expect(res.json().error).toContain('limit of 1 agents');
+      }
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('works on a non-Claude source, is web-only, one per account, with Hatchabot’s definition', async () => {
     const { store, f } = await world();
     const r = await f.inject({ method: 'POST', url: '/v1/ops-agent', headers: H, payload: {} });

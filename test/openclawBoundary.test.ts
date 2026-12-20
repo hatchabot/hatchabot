@@ -76,7 +76,6 @@ it('ratchets files with OpenClaw config literals or release parsers outside the 
   expect(found).toEqual([
     "scripts/browser-cost.mjs",
     "scripts/browser-scenarios.mjs",
-    "scripts/candidate-gate.sh",
     "scripts/core-scenarios.mjs",
     "scripts/google-scenarios.mjs",
     "scripts/release-manifest.mjs",

@@ -398,7 +398,7 @@ or rebuild make a new, empty volume here (docs/troubleshooting/docker-disk-and-m
 | step-up | Skill practice tasks using installed instructions (owner only; metered AI) |
 | step-up | Folders of this machine given to an agent, and bringing in workspaces |
 | signed-in | Apps in agents: which app an agent runs |
-| step-up | Apps in agents: install, update, roll back or remove (reads this machine's folders and git login) |
+| step-up | Apps in agents: install, cancel a waiting install, update, roll back or remove (reads this machine's folders and git login) |
 | step-up | Moving an agent to another machine |
 | step-up | Opening the sign-in panel on an agent's browser (what is typed there is a password) |
 | step-up | Keep its logins on an agent's browser, on or off (its sign-ins then outlive a restart) |

@@ -182,12 +182,8 @@ export function createAgentRecords(deps: AgentRecordsDeps, activity = createReco
     const modelProblem = modelOverrideProblem(profile, data.model);
     if (modelProblem) return { ok: false, status: 400, error: modelProblem };
 
-    // Optional per-account ceiling: on a shared box this bounds how many
-    // agents (and pool bots, ports, containers) one account can consume.
-    // Unset = no limit, preserving the single-owner default. ARCHIVED agents
-    // are excluded — they hold no bot, container, or port, so they don't
-    // consume the resources this cap protects (an owner can keep old archives
-    // without eating their live-agent budget).
+    // Members default to ten live agents. Archives take no slot, and the
+    // machine owner is exempt from the per-account and member ceilings.
     const capErr = guards.capProblem();
     if (capErr) return { ok: false, status: 429, error: capErr };
 

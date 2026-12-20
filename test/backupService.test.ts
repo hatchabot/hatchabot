@@ -1,10 +1,10 @@
 import { scriptEnv } from './helpers/scriptEnv.js';
-import { envMap } from '../src/doctor.js';
+import { backupFacts, envMap } from '../src/doctor.js';
 import { setLiveSetting } from '../src/config/liveSettings.js';
 import { drillEvery, drillRunState } from '../src/orchestrator/backups/drills.js';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
@@ -192,6 +192,51 @@ describe('snapshots', () => {
 });
 
 describe('backup sets', () => {
+  it('doctor and both app listings recognize the legacy registry and name newer unreadable folders (HB-1351)', () => {
+    const w = world();
+    const own = '2026-11-20';
+    const dir = join(base, own);
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'agentclaw.sqlite'), 'legacy registry');
+    mkdirSync(join(base, '2026-11-21'));
+    writeFileSync(join(base, '2026-11-21', 'other.sqlite'), 'unrelated database');
+    mkdirSync(join(base, '2026-11-22', 'hatchabot.sqlite'), { recursive: true });
+    // ELOOP makes directory reads fail even if the test runs as root.
+    for (const date of ['2026-11-19', '2026-11-23']) symlinkSync(date, join(base, date));
+    const check = (dates: string[], unreadable: string[]) => {
+      const facts = backupFacts(base, Date.now(), undefined);
+      expect(facts.lastSet).toBe(dates[0]);
+      expect(facts.unreadable).toEqual(unreadable);
+      for (const latest of [true, false]) {
+        const listed = w.backups.sets.list({ latest });
+        expect(listed.backups.map(b => b.date)).toEqual(dates);
+        expect(listed.unreadable).toEqual(unreadable);
+      }
+    };
+    check([own], ['2026-11-23']);
+    rmSync(join(dir, 'agentclaw.sqlite'));
+    check([], ['2026-11-23', '2026-11-19']);
+  });
+
+  it('lists a failed database copy and offers an archive-only set for the agent (HB-1351)', async () => {
+    const w = world();
+    w.agent('a1');
+    const archive = '2026-11-20', failed = '2026-11-21';
+    set(archive, ['hatchabot-a1-vol']);
+    rmSync(join(base, archive, 'hatchabot.sqlite'));
+    rmSync(join(base, archive, 'backup-status.json'));
+    expect(backupFacts(base, Date.now(), undefined)).toMatchObject({ lastSet: archive, hasDb: false });
+    set(failed, [], { state: 'incomplete' });
+    rmSync(join(base, failed, 'hatchabot.sqlite'));
+    expect(backupFacts(base, Date.now(), undefined)).toMatchObject({ lastSet: failed, complete: false, hasDb: false });
+    expect(w.backups.sets.list({ latest: false }).backups).toMatchObject([
+      { date: failed, complete: false, hasDb: false }, { date: archive, hasDb: false },
+    ]);
+    expect(await w.backups.drills.readiness({ admin: true, ownerId: OWNER, agentId: 'a1' })).toMatchObject({
+      agents: [{ restorable: [{ date: archive, hasDb: false }] }],
+    });
+  });
+
   it('lists the sets with each volume matched to a live agent of any owner, and who the newest leaves out', () => {
     const w = world();
     w.agent('a1');
@@ -288,6 +333,26 @@ describe('restore drills', () => {
     expect(w.traced).toContain('backup.drill_schedule_set');
     const noon = new Date(five); noon.setHours(12);
     expect(w.backups.drills.drillSweep(noon)).toBe(false); // not in the quiet hours
+  });
+
+  it("schedules after today's finished database-copy failure with yesterday's complete set available", () => {
+    const w = world();
+    process.env.HATCHABOT_DRILL_EVERY = 'daily';
+    const now = new Date(2026, 10, 21, 5, 30);
+    set('2026-11-20', ['hatchabot-a1-vol']);
+    set('2026-11-21', [], { state: 'incomplete' });
+    const dir = join(base, '2026-11-21');
+    rmSync(join(dir, 'hatchabot.sqlite'));
+    const status = join(dir, 'backup-status.json');
+    const finished = readFileSync(status);
+    rmSync(status);
+    writeFileSync(join(dir, 'hatchabot-a1-vol.tgz'), 'archive');
+    expect(w.backups.drills.drillSweep(now)).toBe(false);
+    writeFileSync(status, finished);
+    // A future date from an earlier clock setting cannot hide today's run.
+    set('2026-11-22', []);
+    expect(w.backups.drills.drillSweep(now)).toBe(true);
+    expect(w.store.listMachineOperations(['h1'])).toContainEqual(expect.objectContaining({ params: { trigger: 'scheduled' } }));
   });
 
   it('a drill started from the app is a machine operation, failed when it could not start', () => {

@@ -101,6 +101,33 @@ describe('rehost over real HTTP', () => {
     expect(a.migratedTo).toBeUndefined();
   });
 
+  it('refuses a full destination at preflight before the source stops, and exempts the machine owner', async () => {
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '1');
+    try {
+      const dest = await destination(false);
+      const { token } = dest.store.createCliToken('guest', 'peer');
+      for (const ownerId of ['guest', 'owner-b']) {
+        dest.store.insertAgent({ id: `garden-${ownerId}`, ownerId, name: 'Garden', slug: 'garden', state: 'RUNNING',
+          aiProfileId: 'pB', hostId: 'hB', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+      }
+      const src = await source({ url: dest.url, token });
+      const stop = vi.spyOn(src.provider, 'stop');
+      const peerFetch = async (url: string, init: RequestInit) => {
+        const r = await dest.f.inject({ method: 'POST', url: new URL(url).pathname,
+          headers: Object.fromEntries(new Headers(init.headers)), payload: init.body as string });
+        return new Response(r.body, { status: r.statusCode });
+      };
+      await expect(migrateAgent({ ...src.deps, peerFetch } as never, 'a1', src.peer))
+        .rejects.toThrow(/limit of 1 agents/);
+      expect(stop).not.toHaveBeenCalled();
+      expect(dest.requests).toEqual(['/v1/agents/preflight']);
+      expect(src.store.getAgent('a1')?.state).toBe('RUNNING');
+      const owner = await dest.f.inject({ method: 'POST', url: '/v1/agents/preflight',
+        headers: { authorization: `Bearer ${dest.token}` }, payload: { slug: 'kitchen', accountId: 'kitchenbot', offerMove: true } });
+      expect(owner.json()).toMatchObject({ ok: true, moveId: expect.any(String) });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   // A pinned derived image travels as its recipe, and is rebuilt there only
   // because the token belongs to that server's owner.
   const pinDerived = (src: Awaited<ReturnType<typeof source>>) => {

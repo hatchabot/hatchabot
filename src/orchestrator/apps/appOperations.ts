@@ -10,9 +10,12 @@
  * cleared whenever the operation settles (a held one keeps it: the config it
  * replaced is kept there until the owner chooses).
  */
-import type { AgentApp, Store } from '../../store/store.js';
+import type { SecretStore } from '../../secrets/secretStore.js';
+import { dropAppPendingInTurn } from './appPending.js';
+import type { AppPending } from '../../store/appPendingStore.js';
+import type { AgentApp, OperationRow, Store } from '../../store/store.js';
 import {
-  appJobs, appPaths, appTaskNames, clearStaging, currentSha, MANIFEST_FILE, pointBack, releaseManifest, releaseManifestState, removeTasks, settledAppJobs, sq, stagingDir, syncTasks, taskTransitionPending,
+  appChat, appJobs, appPaths, appTaskNames, clearStaging, currentSha, MANIFEST_FILE, parseSource, pointBack, releaseManifest, releaseManifestState, removeTasks, settledAppJobs, sq, stagingDir, syncTasks, taskTransitionPending,
   type AppManifest, type InstallDeps,
 } from './apps.js';
 import { handleFor, stepReached, type OperationRecorder, type OpHandle, type Recovery } from '../coordination/operations.js';
@@ -28,14 +31,47 @@ export interface AppOpParams {
   fromApp?: string | null;
   /** That app's tasks the owner had turned off (its jobs come off for the new app; they go back on turned off). */
   fromAppOff?: string[];
+  /** Creation already seeded the persona with this App's guidance. */
+  fromCreation?: boolean;
+  /** The exact waiting install this operation completes. */
+  pendingGen?: string;
+  /** Whether a same-release Update began with a notice the owner could dismiss. */
+  hadNotice?: boolean;
   /** Where the app's `current` pointed as the switch began (a release's short sha, null: none); recorded with the step 'switching'. */
   toWas?: string | null;
   source?: string;
   ref?: string;
 }
 
+/**
+ * Before queued installs recorded their generation in the operation, the first
+ * creation request was already waiting at its start. Never retire a replacement
+ * or a submission made after the install began just because the sources match.
+ */
+export function legacyCreationRequest(waiting: AppPending | undefined, op: OperationRow): string | undefined {
+  const p = op.params;
+  if (!waiting?.gen || waiting.fromCreation !== undefined || waiting.gen.includes(':') ||
+      op.kind !== 'app-install' || p.fromApp || p.fromCreation === false || p.pendingGen ||
+      waiting.ref !== p.ref || waiting.createdAt >= op.requestedAt) return;
+  const source = parseSource(waiting.source);
+  if ((source.kind === 'dir' ? source.path : source.url) === p.source) return waiting.gen;
+}
+
+/**
+ * Read the notice from the current row at commit time. A dismissal during
+ * the release's tests must survive a switch with the same instructions.
+ */
+export function guidanceAfterChange(previous: AgentApp | undefined, next: AgentApp, slug: string, kind: string, params: Pick<AppOpParams, 'fromCreation' | 'hadNotice'> = {}): AgentApp['guidanceNotice'] {
+  if (!previous && params.fromCreation) return;
+  const text = appChat(next.manifest as AppManifest, slug) ?? '';
+  if (previous && (appChat(previous.manifest as AppManifest, slug) ?? '') !== text) return 'changed';
+  if (previous?.guidanceNotice) return previous.guidanceNotice;
+  if ((kind === 'app-install' && text) || (kind === 'app-update' && !params.hadNotice && previous?.sha === next.sha)) return 'current';
+}
+
 export interface AppOpDeps {
   store: Store;
+  secrets: SecretStore;
   /** Who records the operation being settled (its row, and the journal its lines go to). */
   operations: OperationRecorder;
   install: InstallDeps;
@@ -303,7 +339,19 @@ async function useNew(deps: AppOpDeps, op: OpHandle, kind: string, p: AppOpParam
         previousManifest: same ? rec!.previousManifest : rec?.app === p.app ? rec.manifest : undefined,
         installedAt: now, testOk: true,
       };
-  deps.store.setAgentApp(next);
+  deps.store.transact(() => {
+    // An older first install has no origin. Creation seeded exactly these notes.
+    const seeded = kind === 'app-install' && !p.fromApp &&
+      deps.store.getAgent(next.agentId)?.persona.trim() === appChat(m, d.facts.slug);
+    const fromCreation = p.fromCreation ?? seeded;
+    const current = deps.store.getAgentApp(next.agentId);
+    next.guidanceNotice = fromCreation && !p.fromApp
+      ? current?.guidanceNotice
+      : guidanceAfterChange(current, next, d.facts.slug, kind, p);
+    deps.store.setAgentApp(next);
+    const gen = p.pendingGen ?? (seeded ? legacyCreationRequest(deps.store.appPending.getAppPending(next.agentId), op.get()) : undefined);
+    if (gen) dropAppPendingInTurn(deps.store, deps.secrets, next.agentId, gen);
+  }, 'immediate');
   await clearStaging(d, p.app, to);
   op.done(`${p.app} is on ${to}${replaced ? `, and ${replaced.app}'s scheduled tasks are off` : ''}.`);
 }

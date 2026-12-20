@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { AppError } from '../../orchestrator/apps/apps.js';
 import type { SourceRefusal } from '../../orchestrator/apps/dataSources.js';
 import { isPublicGitUrl, PUBLIC_REPO_READ_ONLY } from '../../orchestrator/apps/gitSource.js';
+import type { PublicAccessApi } from '../publicAccess.js';
+import { isPublic } from '../trust.js';
 import { ownerIdOf } from '../principal.js';
 import { AGENT_GONE, HOST_PATH_DENIED, MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
 
@@ -20,7 +22,7 @@ const VALUES_REFUSAL = 'values must be an object of setting names and their valu
 const InspectApp = z.object({ source: z.string().nullish(), ref: z.string().nullish(), name: z.unknown().optional() });
 
 /** POST /v1/agents/:id/app and …/app/pending (HB-0814): the repo, its ref, its settings, and the owner's yes to a second copy on one account. */
-const InstallApp = z.object({ source: z.string().nullish(), ref: z.string().nullish(), values: AppValues, allowShared: z.boolean().nullish() });
+const InstallApp = z.object({ fromCreation: z.boolean().optional(), requestId: z.string().optional(), source: z.string().nullish(), ref: z.string().nullish(), values: AppValues, allowShared: z.boolean().nullish() });
 
 /** POST /v1/agents/:id/app/update (HB-0814): a ref, new settings, and the same yes. */
 const UpdateApp = z.object({ ref: z.string().nullish(), values: AppValues, allowShared: z.boolean().nullish() });
@@ -56,10 +58,10 @@ const SetAccess = z.object({ access: z.enum(['ro', 'rw']) });
  * data sources service's (`ctx.apps`, src/orchestrator/apps/): `installed`
  * and `dataSources`.
  */
-export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void {
+export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext, gate?: Pick<PublicAccessApi, 'stepUpRefusal'>): void {
   const { store, ownsLocalHost, refuseAgentWork, agentGone, publicAgent } = ctx;
   const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
-  const { appView, pendingView, inspect, installNow, retryPending, savePending, update, rollback, remove } = ctx.apps.installed;
+  const { appView, dismissGuidance, settingsStatus, pendingView, inspect, installNow, retryPending, savePending, update, rollback, remove, cancelPending } = ctx.apps.installed;
   const { dataSources } = ctx.apps;
 
   // ---- apps in agents (docs/apps-in-agents.md) --------------------------------------
@@ -79,13 +81,20 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
     if (e instanceof AppError) return reply.code(400).send({ error, test: (e as AppError & { test?: unknown }).test, ...(needs ? { needs } : {}), ...state });
     return reply.code(502).send({ error: `${did} did not finish: ${error}`, ...state });
   };
-  const appTarget = (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+  const appOwner = (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     if (!ownsLocalHost(req)) { reply.code(403).send({ error: "Only this machine's owner can install or change an app (it reads this machine's folders and git login)." }); return undefined; }
     const a = ownedAgent(req, req.params.id);
     if (!a) { reply.code(404).send({ error: 'Not found' }); return undefined; }
+    return a;
+  };
+  const runningTarget = (a: NonNullable<ReturnType<typeof appOwner>>, reply: FastifyReply) => {
     if (a.state !== 'RUNNING' || !a.runtimeRef) { reply.code(409).send({ error: `${a.name} is ${a.state.toLowerCase()}; start it first.` }); return undefined; }
     if (refuseAgentWork(a, reply)) return undefined;
     return a;
+  };
+  const appTarget = (req: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+    const a = appOwner(req, reply);
+    return a && runningTarget(a, reply);
   };
   /**
    * The body against its schema, read where the route first read it. A
@@ -110,19 +119,35 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
     } catch (e) { return appFail(reply, e, 'Reading the app'); }
   });
 
-  app.get<{ Params: { id: string } }>('/v1/agents/:id/app', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { checkSettings?: string; showGuidance?: string } }>('/v1/agents/:id/app', async (req, reply) => {
+    let status;
+    if (req.query.checkSettings === 'true' && ownsLocalHost(req)) {
+      const target = ownedAgent(req, req.params.id);
+      if (target) status = await settingsStatus(target);
+    }
+    // The runtime read can wait. Check current ownership and step-up together
+    // with the App row that is about to be returned.
     const a = ownedAgent(req, req.params.id);
     if (!a) return reply.code(404).send({ error: 'Not found' });
-    return { app: appView(a), pending: pendingView(a), canChange: ownsLocalHost(req) };
+    const canChange = ownsLocalHost(req);
+    const refusal = gate ? gate.stepUpRefusal(req)
+      : isPublic(req) ? { code: 403, body: { error: 'Not at the public address.' } } : undefined;
+    if (req.query.showGuidance === 'true' && refusal) return reply.code(refusal.code).send(refusal.body);
+    return { app: appView(a, canChange && !refusal), pending: pendingView(a), canChange, settingsStatus: canChange ? status : undefined };
   });
 
   /** Install an app into this agent (or replace the one it has, from a new source). */
-  app.post<{ Params: { id: string } }>('/v1/agents/:id/app', async (req, reply) => {
-    const a = appTarget(req, reply); if (!a) return reply;
+  app.post<{ Params: { id: string }; Querystring: { dismissGuidance?: string } }>('/v1/agents/:id/app', async (req, reply) => {
+    const a = appOwner(req, reply); if (!a) return reply;
+    if (req.query.dismissGuidance !== undefined) {
+      if (!dismissGuidance(a, req.query.dismissGuidance)) return reply.code(409).send({ error: 'The installed App changed. Review its current instructions.' });
+      return { app: appView(a) };
+    }
+    if (!runningTarget(a, reply)) return reply;
     const body = appBody(InstallApp, req, reply); if (!body) return reply;
     // A waiting install it supersedes goes once it is in; one saved while it runs goes in after it (installNow).
     try {
-      const done = await installNow(a, body.source ?? '', body.ref || 'HEAD', body.values ?? {}, body.allowShared === true, ownerIdOf(req));
+      const done = await installNow(a, body.source ?? '', body.ref || 'HEAD', body.values ?? {}, body.allowShared === true, ownerIdOf(req), body.fromCreation);
       return { app: appView(a), test: done.test ?? null };
     } catch (e) { return appFail(reply, e, 'The install'); }
   });
@@ -137,12 +162,13 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
     // waits (it went in, or was stopped or replaced since the page was read):
     // said so, not taken for an install with no repo given.
     if (!body.source) {
-      if (retryPending(a)) return { pending: true, retried: true };
+      if (!body.requestId) return reply.code(409).send({ error: 'Reload the App row and choose the waiting request to retry.' });
+      if (retryPending(a, body.requestId)) return { pending: true, retried: true };
       return reply.code(409).send({ error: 'Nothing is waiting to install in it any more: it went in, or was stopped or replaced.' });
     }
     try {
       const ref = body.ref || 'HEAD';
-      const r = await savePending(a, { source: body.source ?? '', ref, values: body.values ?? {}, allowShared: body.allowShared === true });
+      const r = await savePending(a, { source: body.source ?? '', ref, values: body.values ?? {}, allowShared: body.allowShared === true, fromCreation: body.fromCreation });
       if ('missing' in r) return reply.code(400).send({ error: `Needs a value for: ${r.missing.join(', ')}.` });
       if (!r.saved) return reply.code(409).send({ error: 'It was deleted or archived meanwhile, so nothing was saved.' });
       return { pending: true, app: r.app, name: r.name };
@@ -154,7 +180,7 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
     const a = appTarget(req, reply); if (!a) return reply;
     const body = appBody(UpdateApp, req, reply); if (!body) return reply;
     const had = store.getAgentApp(a.id);
-    if (!had) return reply.code(404).send({ error: `${a.name} has no app installed.` });
+    if (!had) return reply.code(404).send({ error: `${a.name} has no app installed. Run hatchabot app install ${a.slug} <dir|url> with the original source and settings and --ref pointing to the commit that contains the fix.` });
     try {
       const u = await update(a, had, { ref: body.ref, values: body.values, allowShared: body.allowShared === true, requestedBy: ownerIdOf(req) });
       if ('unchanged' in u) return { app: appView(a), unchanged: true };
@@ -180,12 +206,30 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext): void
     } catch (e) { return appFail(reply, e, 'The roll back'); }
   });
 
-  /** Stop running it: its scheduled commands go; the code and its data stay in the agent. */
-  app.delete<{ Params: { id: string } }>('/v1/agents/:id/app', async (req, reply) => {
-    const a = appTarget(req, reply); if (!a) return reply;
-    const had = store.getAgentApp(a.id);
-    if (!had) return reply.code(404).send({ error: `${a.name} has no app installed.` });
+  type CancelInstall = { Params: { id: string }; Querystring: { requestId?: string } };
+  const cancelWaiting = async (req: FastifyRequest<CancelInstall>, reply: FastifyReply) => {
+    const a = appOwner(req, reply); if (!a) return reply;
     try {
+      if (agentGone(a.id) || a.state === 'ARCHIVED') return reply.code(409).send({ error: 'This agent is no longer available.' });
+      if (!req.query.requestId) return reply.code(409).send({ error: 'Reload the App row to cancel the waiting request.' });
+      if (await cancelPending(a, req.query.requestId)) return { removed: true, tasks: 0 };
+      return reply.code(409).send({ error: 'That install is no longer waiting. Reload the App row.' });
+    } catch (e) { return appFail(reply, e, 'Cancelling the waiting install'); }
+  };
+  app.delete<CancelInstall>('/v1/agents/:id/app/pending', cancelWaiting);
+
+  /** Stop running it: its scheduled commands go; the code and its data stay in the agent. */
+  app.delete<{ Params: { id: string }; Querystring: { pendingOnly?: string; requestId?: string } }>('/v1/agents/:id/app', async (req, reply) => {
+    if (req.query.pendingOnly === 'true') return cancelWaiting(req, reply);
+    const a = appOwner(req, reply); if (!a) return reply;
+    const had = store.getAgentApp(a.id);
+    try {
+      if (!had) {
+        if (agentGone(a.id) || a.state === 'ARCHIVED') return reply.code(409).send({ error: 'This agent is no longer available.' });
+        if (await cancelPending(a)) return { removed: true, tasks: 0 };
+        return reply.code(404).send({ error: `${a.name} has no app installed or waiting.` });
+      }
+      if (!runningTarget(a, reply)) return reply;
       const n = await remove(a, had);
       return { removed: true, tasks: n };
     } catch (e) { return appFail(reply, e, 'Stopping the app'); }

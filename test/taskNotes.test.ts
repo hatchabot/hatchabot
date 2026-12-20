@@ -1,6 +1,8 @@
 import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
+import { Store } from '../src/store/store.js';
+import { SCHEMA_STEPS } from '../src/store/schemaVersion.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -149,8 +151,11 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     ...(state ? { state } : {}), ...over,
   });
 
-  async function world(opts: { bot?: boolean; afterPush?: () => void } = {}) {
-    const { store, secrets, provider, f, register } = testWorld();
+  const taskRuns = (provider: MockProvider, jobs: Array<Record<string, unknown>>) =>
+    provider.shellAnswers.set('readCronStore', storeRead(jobs));
+
+  async function world(opts: { db?: Database.Database; bot?: boolean; discord?: (secret: string, user: string, text: string, beforeSend?: () => boolean) => Promise<boolean>; slack?: (secret: string, user: string, text: string, beforeSend?: () => boolean) => Promise<boolean>; afterPush?: () => void } = {}) {
+    const { store, secrets, provider, f, register } = testWorld({ db: opts.db });
     store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'kitchen', workspace: { files: {}, configPatch: {} }, env: {} } as any);
@@ -170,6 +175,7 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as unknown as typeof fetch;
     const routes = await register({
+      connectors: { ...(opts.slack && { slack: { dm: opts.slack } as never }), ...(opts.discord && { discord: { dm: opts.discord } as never }) },
       pushFetch, publicUrl: 'https://box.example.org',
       channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
     });
@@ -177,11 +183,55 @@ describe('Tell me on Telegram when it runs (HB-0537)', () => {
     return { store, provider, secrets, f, sent, quick, routes };
   }
 
+  it.each([false, true])('an upgraded subscription reaches Discord unless Telegram is linked (Telegram = %s)', async telegram => {
+    const db = new Database(':memory:');
+    new Store(db, SCHEMA_STEPS.slice(0, 144)); // v2.207.0
+    db.exec("INSERT INTO cron_notes (agent_id, job_id, since_ms) VALUES ('a1', 'j1', 0)");
+    const messages: string[] = [];
+    const w = await world({ db, bot: telegram, discord: async (_secret, user, text, beforeSend) => {
+      if (!beforeSend?.()) return false;
+      expect(user).toBe('fixture-owner');
+      messages.push(text);
+      return true;
+    } });
+    try {
+      if (!telegram) w.store.insertMembership({ id: 'm1', agentId: 'ops1', userId: OWNER, role: 'owner', status: 'active' });
+      w.store.insertChannel({ id: 'discord', agentId: 'ops1', kind: 'discord', accountId: 'app', secretRef: 'discord', createdAt: 'now', deepLink: 'x' });
+      await w.secrets.put('discord', 'fixture');
+      w.store.bindMemberIdentity('ops1', OWNER, 'discord', 'fixture-owner');
+      taskRuns(w.provider, [stored({ lastRunAtMs: 5000, lastRunStatus: 'ok' })]);
+      await w.quick();
+      expect(messages).toEqual(telegram ? [] : [expect.stringContaining('Market report')]);
+      expect(w.sent.map(s => s.body.text)).toEqual(telegram ? [expect.stringContaining('Market report')] : []);
+    } finally { await w.f.close(); db.close(); }
+  });
+
+  it('only an explicit Slack subscription sends the task there, even with both manager routes attached', async () => {
+    const messages: string[] = [];
+    const w = await world({ slack: async (_secret, user, text, beforeSend) => {
+      if (!beforeSend?.()) return false;
+      expect(user).toBe('U0OWNER'); messages.push(text); return true;
+    } });
+    try {
+      w.store.insertChannel({ id: 'slack', agentId: 'ops1', kind: 'slack', accountId: 'app', secretRef: 'slack', createdAt: 'now', deepLink: 'x' });
+      await w.secrets.put('slack', 'fixture');
+      w.store.bindMemberIdentity('ops1', OWNER, 'slack', 'U0OWNER');
+      w.store.setCronNote('a1', 'old', true, 0);
+      const response = await w.f.inject({ method: 'PATCH', url: '/v1/agents/a1/crons/j1', headers: as, payload: { notify: true, destination: 'slack' } });
+      expect(response.statusCode).toBe(200);
+      const run = { lastRunAtMs: Date.now() + 1000, lastRunStatus: 'ok' };
+      taskRuns(w.provider, [stored(run), stored(run, { id: 'old', name: 'Old task' })]);
+      await w.quick();
+      expect(messages).toEqual([expect.stringContaining('Market report')]);
+      expect(w.sent.map(s => s.body.text)).toEqual([expect.stringContaining('Old task')]);
+    } finally { await w.f.close(); }
+  });
+
   it.each(['owner', 'runtime', 'host settings', 'stopped', 'rename'])('rechecks %s after a delayed task-store read before sending or consuming notes', async (changed) => {
     const { store, provider, f, sent, quick } = await world();
     try {
       store.setCronNote('a1', 'j1', true, 0);
-      provider.shellAnswers.set('readCronStore', storeRead([stored({ lastRunAtMs: 5000, lastRunStatus: 'ok' })]));
+      taskRuns(provider, [stored({ lastRunAtMs: 5000, lastRunStatus: 'ok' })]);
       const exec = provider.execShell.bind(provider);
       provider.execShell = async (...args) => {
         const result = await exec(...args);

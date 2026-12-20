@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { hangingStep, scriptEnv, systemTool } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, hangingStep, scriptEnv, systemTool } from './helpers/scriptEnv.js';
 import { bounded } from './helpers/scriptRun.js';
 import { until } from './helpers/until.js';
 import { LIVE_PID, OTHER_LIVE_PID, busyCurl, clockReached, clockedSleep, gonePid, writeMarker, type MarkerChange } from './helpers/busyStart.js';
@@ -685,17 +685,19 @@ describe('scripts/follow-channel.sh, a pin left by a kill on a clone, with the r
 });
 
 /** A throwaway origin with v1.0.0 and v1.1.0, and production cloned from it at v1.0.0. */
-function prodWorld(v11: Record<string, string> = {}, [oldTag, newTag] = ['v1.0.0', 'v1.1.0']) {
+function prodWorld(v11: Record<string, string> = {}, [oldTag, newTag] = ['v1.0.0', 'v1.1.0'], oldStep?: string) {
   const root = mkdtempSync(join(tmpdir(), 'hb-deploy-')); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(home);
-  const bin = join(root, 'bin'); mkdirSync(bin);
+  const bin = fixtureBin(root, dirs);
   const log = join(root, 'calls.log');
   writeFileSync(join(bin, 'systemctl'), `#!/usr/bin/env bash\necho "systemctl $*" >> ${JSON.stringify(log)}\nexit "\${FAKE_SYSTEMCTL_RC:-0}"\n`, { mode: 0o755 });
   writeFileSync(join(bin, 'npm'), `#!/usr/bin/env bash\necho "npm $*" >> ${JSON.stringify(log)}\nexit 0\n`, { mode: 0o755 });
   // The service serves the release checked out: the new one once deployed, the old one once put back.
   writeFileSync(join(bin, 'curl'), '#!/usr/bin/env bash\nv="$(sed -n \'s/.*"version":"\\([^"]*\\)".*/\\1/p\' package.json)"\necho "<script>window.HATCHABOT_VERSION=\\"$v\\"</script>"\n', { mode: 0o755 });
   symlinkSync(process.execPath, join(bin, 'node'));
-  const env = scriptEnv(home, `${bin}:/usr/bin:/bin`);
+  const env = scriptEnv(home, fixtureToolPath(bin, ['awk', 'basename', 'bash', 'cat', 'chmod', 'cksum', 'cmp', 'cp',
+    'cut', 'date', 'df', 'dirname', 'env', 'find', 'git', 'grep', 'head', 'id', 'ln', 'ls', 'mkdir', 'mktemp', 'mv',
+    'ps', 'python3', 'readlink', 'rm', 'rmdir', 'sed', 'sh', 'sleep', 'sort', 'stat', 'tail', 'tee', 'touch', 'tr', 'uname', 'wc']));
   const git = (cwd: string, ...args: string[]) => execFileSync(REAL_GIT, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env }).trim();
   const src = join(root, 'src'); mkdirSync(join(src, 'scripts'), { recursive: true });
   git(src, 'init', '-q', '-b', 'main');
@@ -704,6 +706,7 @@ function prodWorld(v11: Record<string, string> = {}, [oldTag, newTag] = ['v1.0.0
   writeFileSync(join(src, 'scripts', 'deploy-release.sh'), readFileSync('scripts/deploy-release.sh'), { mode: 0o755 });
   writeFileSync(join(src, 'scripts', 'upgrade-helpers.sh'), readFileSync('scripts/upgrade-helpers.sh'), { mode: 0o644 });
   writeFileSync(join(src, 'scripts', 'service-env.sh'), readFileSync('scripts/service-env.sh'), { mode: 0o644 });
+  if (oldStep) writeFileSync(join(src, 'scripts/upgrade-step.sh'), oldStep, { mode: 0o755 });
   git(src, 'add', '-A'); git(src, 'commit', '-q', '-m', 'v1'); git(src, 'tag', oldTag);
   writeFileSync(join(src, 'package.json'), '{"name":"x","version":"1.1.0"}\n');
   // The new release's ensure-deps: recorded, and it fails when FAKE_DEPS_RC says so.
@@ -725,6 +728,37 @@ function prodWorld(v11: Record<string, string> = {}, [oldTag, newTag] = ['v1.0.0
 }
 
 describe('scripts/deploy-release.sh (review, 2026-10-09)', () => {
+  function deployWithStep() {
+    const step = (version: string) => readFileSync('scripts/upgrade-step.sh', 'utf8')
+      .replace('set -euo pipefail', `echo "step ${version} argc=$#" >> "$HOME/../calls.log"\nset -euo pipefail`);
+    return prodWorld({ 'scripts/upgrade-step.sh': step('new') }, undefined, step('old'));
+  }
+
+  it('runs each checked-out release’s step before restarting, including the rollback after a failed restart', () => {
+    const w = deployWithStep();
+    const manager = 'systemctl --user restart hatchabot';
+    writeFileSync(join(w.bin, 'systemctl'), '#!/bin/sh\necho "systemctl $*" >> "$HOME/../calls.log"\ngrep -q 1.0.0 package.json\n', { mode: 0o755 });
+    const r = w.deploy();
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stderr).toContain('is missing');
+    expect(w.at()).toBe('v1.0.0');
+    expect(lines(w.log)).toEqual(['ensure-deps --quiet', 'step new argc=0', manager, 'step old argc=0', manager]);
+  });
+
+  it('runs the restored step before the interrupted repair restart, then the target step before the forward restart', () => {
+    const w = deployWithStep();
+    const manager = 'systemctl --user restart hatchabot';
+    const state = join(w.home, '.local/state/hatchabot');
+    mkdirSync(state, { recursive: true });
+    const sum = execFileSync('bash', ['-c', 'printf %s "$1" | cksum | cut -d" " -f1', '_', w.prod], { env: w.env, encoding: 'utf8', timeout: RUN_LIMIT_MS }).trim();
+    writeFileSync(join(state, `upgrade-${sum}.from`), 'from v1.0.0\nto v1.1.0\nsays-started\nrestarted\n');
+    const repaired = w.deploy();
+    expect(repaired.status, repaired.stdout + repaired.stderr).toBe(0);
+    expect(repaired.stdout).toContain('was cut off part-way');
+    expect(repaired.stdout).toContain('Serving 1.1.0.');
+    expect(lines(w.log)).toEqual(['step old argc=0', manager, 'ensure-deps --quiet', 'step new argc=0', manager]);
+  });
+
   it('serves the new release, installed through ensure-deps (it compiles the driver and writes the stamp; bare npm ci did neither)', () => {
     const w = prodWorld();
     const r = w.deploy();

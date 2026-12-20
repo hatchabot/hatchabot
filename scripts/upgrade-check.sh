@@ -29,7 +29,7 @@ if [ ${#TAGS[@]} -eq 0 ]; then
   # names this very commit (a checkout of a release): a pull request or a
   # version commit is past the newest tag, and taking the one before it
   # skipped the release users run (audit, 2026-10-20).
-  mapfile -t ALL < <(git tag --sort=-creatordate | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+  mapfile -t ALL < <(git tag --merged HEAD --sort=-creatordate | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
   HERE="$(git tag --points-at HEAD)"
   PREV=""
   for t in ${ALL[@]+"${ALL[@]}"}; do
@@ -38,14 +38,19 @@ if [ ${#TAGS[@]} -eq 0 ]; then
   TAGS=()
   for t in "v1.0.0" "v2.0.0" "$PREV"; do
     [ -n "$t" ] && git rev-parse -q --verify "refs/tags/$t" >/dev/null || continue
+    git merge-base --is-ancestor "$t" HEAD && ! printf '%s\n' "$HERE" | grep -qxF "$t" || continue
     printf '%s\n' ${TAGS[@]+"${TAGS[@]}"} | grep -qxF "$t" || TAGS+=("$t")
   done
 fi
 if [ "$LIST" = 1 ]; then printf '%s\n' ${TAGS[@]+"${TAGS[@]}"}; exit 0; fi
-[ ${#TAGS[@]} -gt 0 ] || { echo "No tags to check against — nothing to do."; exit 0; }
+[ ${#TAGS[@]} -gt 0 ] || { echo "SKIP: no historical release to upgrade from."; exit 0; }
 
 fail=0
 for tag in ${TAGS[@]+"${TAGS[@]}"}; do
+  if ! git merge-base --is-ancestor "$tag" HEAD || [ "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse HEAD)" ]; then
+    echo "$tag is not an earlier release of this checkout" >&2
+    exit 1
+  fi
   echo "== upgrading from $tag"
   rm -rf "$TMP/old"
   git worktree prune            # a removed directory stays registered otherwise

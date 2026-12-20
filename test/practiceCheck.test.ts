@@ -66,7 +66,7 @@ function sandbox({ keeps = 'state', runs = '2026.10.1', label = runs, engine = '
   symlinkSync(process.execPath, join(bin, 'node'));
   for (const tool of TOOLS) symlinkSync(systemTool(tool), join(bin, tool));
   // The agent's config, the files the gate looks for, and its own transcripts, with one call from before.
-  writeFileSync(join(state, 'openclaw.json'), JSON.stringify({ agents: { defaults: { model: { primary: 'anthropic/fixture' }, models: harness ? { 'anthropic/fixture': { agentRuntime: { id: 'claude-cli' } } } : {} }, entries: { [SLUG]: {} } } }));
+  writeFileSync(join(state, 'openclaw.json'), JSON.stringify({ tools: { web: { search: { provider: 'duckduckgo' } } }, agents: { defaults: { model: { primary: 'anthropic/fixture' }, models: harness ? { 'anthropic/fixture': { agentRuntime: { id: 'claude-cli' } } } : {} }, entries: { [SLUG]: {} } } }));
   writeFileSync(join(state, 'agents', SLUG, 'sessions', 'sessions.json'), JSON.stringify({ [`agent:${SLUG}:main`]: { updatedAt: 1 } }));
   writeFileSync(join(state, 'devices', 'pending.json'), '{}');
   writeFileSync(join(state, 'credentials', 'telegram-pairing.json'), '{}');
@@ -136,6 +136,14 @@ if(argv[0]==='--version')say('OpenClaw '+${JSON.stringify(runs)}+'\\n');
 if(argv[0]==='config'&&argv[1]==='get')say({'memory.search.provider':'"openai-compatible"','agents.defaults.heartbeat.every':${JSON.stringify(heartbeat)}}[argv[2]]||'');
 if(argv[0]==='memory'&&argv[1]==='status')say('Embeddings: ready\\nSemantic vectors: ready\\n');
 if(argv[0]==='memory'&&argv[1]==='search')say({results:[{snippet:fs.readFileSync(path.join(own,'MEMORY.md'),'utf8')}]});
+if(argv[0]==='doctor'){
+  const args=argv[1]==='--lint'?['doctor','--lint','--severity-min','error','--json']:['doctor','--post-upgrade','--json'];
+  require('node:assert/strict').deepEqual(argv,args);
+  const file=path.join(own,argv[1]);
+  if(!fs.existsSync(file))say({findings:[]});
+  const {body,status}=JSON.parse(fs.readFileSync(file,'utf8'));
+  fs.writeSync(1,body);process.exit(status);
+}
 if(argv[0]==='sessions')say({sessions:[{key:'agent:${SLUG}:main',updatedAt:1}]});
 if(argv[0]==='cron')say({jobs:[]});
 if(argv[0]==='models')say([{key:'anthropic/fixture-model'}]);
@@ -193,12 +201,13 @@ esac
   // #1). With tsx, the checkout's src, node_modules and package settings are linked in, for its
   // practice check. noTsx: a copy with no node_modules, its release rules beside it; crashes: that
   // copy's tsx stops at once, as a check that throws does.
-  const gate = (o: { noTsx?: boolean; crashes?: boolean } = {}) => {
+  const gate = (o: { noTsx?: boolean; crashes?: boolean; braveFleet?: boolean } = {}) => {
     const from = join(root, 'repo');
     mkdirSync(join(from, 'scripts'), { recursive: true });
     for (const f of ['candidate-gate.sh', 'gateway-tool.cjs']) copyFileSync(join(ROOT, 'scripts', f), join(from, 'scripts', f));
     copyRuntimePins(from, !o.noTsx && !o.crashes);
     copyCoreLiveHelpers(from, !o.noTsx && !o.crashes);
+    if (o.braveFleet) writeFileSync(join(from, 'scripts/fleet.json'), JSON.stringify({ active: 'brave', keySet: true }));
     if (!o.noTsx && !o.crashes) {
       for (const f of ['practice-check.ts', 'relied-plugins.ts']) copyFileSync(join(ROOT, 'scripts', f), join(from, 'scripts', f));
       for (const f of ['src', 'node_modules', 'package.json', 'tsconfig.json']) symlinkSync(join(ROOT, f), join(from, f));
@@ -214,7 +223,7 @@ esac
   };
   const calls = () => readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
   const timings = () => readFileSync(timing, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { readEnded?: number; practiceExpiresAt?: number });
-  return { check, gate, calls, timings, root, inside };
+  return { check, gate, calls, timings, root, inside, agentDir };
 }
 
 const STEP = 'one practice turn: its transcript is where Practice reads it, and it is counted once';
@@ -393,6 +402,37 @@ describe('the candidate gate checks that Practice may run on its OpenClaw (HB-14
     expect(out).toContain('✅ hatchabot-runtime:2026.10.1 passes the gate.');
     expect(code).toBe(0);
     expect(readFileSync(join(s.root, 'hatchabot.log'), 'utf8')).toMatch(/^delete fixture-id --yes$/m);
+  }, 150_000);
+
+  it.each([
+    ['--lint', '', 0],
+    ['--post-upgrade', 'not JSON', 0],
+    ['--lint', '{}', 0],
+    ['--lint', '\0{"findings":[]}\0', 0],
+    ['--post-upgrade', '{"findings":[{"message":"upgrade incomplete"}]}', 0],
+    ['--post-upgrade', '{"findings":{}}', 0],
+    ['--lint', '{"findings":[]}', 1],
+    ['--post-upgrade', '{"findings":[]}', 1],
+    ['--lint', '{"findings":[{"message":"broken setting"}]}', 0],
+  ] as const)('fails the gate for doctor %s returning %j with exit %i', (mode, body, status) => {
+    const s = sandbox();
+    writeFileSync(join(s.agentDir, mode), JSON.stringify({ body, status }));
+    const { code, out } = s.gate({ noTsx: true });
+    expect(out).toMatch(/^  ✗ openclaw doctor accepts the config .*$/m);
+    expect(s.calls().filter(call => call.includes('doctor'))).toEqual([
+      ['exec', CONTAINER, 'openclaw', 'doctor', '--lint', '--severity-min', 'error', '--json'],
+      ['exec', CONTAINER, 'openclaw', 'doctor', '--post-upgrade', '--json'],
+    ]);
+    expect(out).toContain(mode);
+    expect(out).not.toContain('passes the gate.');
+    expect(code).toBe(1);
+  }, 150_000);
+
+  it('fails candidate search when the agent and gateway use DuckDuckGo on a healthy Brave fleet', () => {
+    const { code, out } = sandbox().gate({ noTsx: true, braveFleet: true });
+    expect(code).toBe(1);
+    expect(out).toContain('it searched with duckduckgo, not brave');
+    expect(out).not.toContain('passes the gate.');
   }, 150_000);
 
   it('fails an otherwise passing gate when the final delete leaves the practice agent behind', () => {

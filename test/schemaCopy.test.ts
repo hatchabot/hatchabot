@@ -4,9 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { Store } from '../src/store/store.js';
+import { applySchemaSteps, Store } from '../src/store/store.js';
 import { APP_VERSION } from '../src/domain/appVersion.js';
-import { SCHEMA_STEPS, SCHEMA_VERSION, applySchemaSteps, type SchemaStep } from '../src/store/schemaVersion.js';
+import { SCHEMA_STEPS, SCHEMA_VERSION, type SchemaStep } from '../src/store/schemaVersion.js';
 import { SCHEMA_WORK_SUFFIX, SchemaCopyError, beginSchemaWork, copyBeforeSchemaSteps, pruneSchemaCopies, schemaCopyName, writerRunning } from '../src/store/schemaCopy.js';
 
 /**
@@ -451,6 +451,41 @@ describe('the marker a start keeps while it copies and runs its steps (<database
     expect(at).toEqual([]);
     expect(existsSync(marker)).toBe(false);
     expect(readFileSync(service, 'utf8')).toBe(serviceText);
+  });
+});
+
+describe('safety copy planning for a restored SQL ledger (HB-1871)', () => {
+  const noRoom = () => ({ bavail: 0, blocks: 1000, bsize: 4096 });
+  it('a current disk-backed ledger repairs its header even with no room for a copy', () => {
+    const dir = folder(), db = new Database(join(dir, 'hatchabot.sqlite'));
+    try {
+      new Store(db);
+      db.pragma('user_version = 0');
+      const statfs = vi.fn(noRoom);
+      new Store(db, SCHEMA_STEPS, { statfs });
+      expect(version(db)).toBe(SCHEMA_VERSION);
+      expect(statfs).not.toHaveBeenCalled();
+      expect(copiesIn(dir)).toEqual([]);
+    } finally { db.close(); }
+  });
+  it('a refused copy before step 124 leaves the disk-backed header and ledger intact', () => {
+    const dir = folder(), db = new Database(join(dir, 'hatchabot.sqlite'));
+    try {
+      new Store(db, SCHEMA_STEPS.slice(0, 123));
+      db.pragma('user_version = 0');
+      const before = db.serialize();
+      expect(() => new Store(db, SCHEMA_STEPS, { statfs: noRoom })).toThrow(SchemaCopyError);
+      expect(db.serialize().equals(before)).toBe(true);
+      expect(version(db)).toBe(0);
+      expect(copiesIn(dir)).toEqual([]);
+      new Store(db, SCHEMA_STEPS, { statfs: ROOMY });
+      expect(version(db)).toBe(SCHEMA_VERSION);
+      const copy = new Database(join(dir, copiesIn(dir)[0]!), { readonly: true });
+      try {
+        expect(version(copy)).toBe(0);
+        expect(copy.prepare('SELECT MAX(step) FROM schema_steps').pluck().get()).toBe(123);
+      } finally { copy.close(); }
+    } finally { db.close(); }
   });
 });
 

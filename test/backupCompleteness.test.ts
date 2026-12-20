@@ -14,7 +14,7 @@ import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { withServiceSettings } from '../src/config/liveSettings.js';
 import { contextRecordPath, pinDockerContext } from '../src/providers/dockerContext.js';
 import { heldStep, loopTurns } from './helpers/heldStep.js';
-import { fixtureBin, fixtureToolPath, pinDay, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, pinDay, putPath, readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 
 // Most of this file runs real scripts in a sandbox (shell, git, SQLite,
@@ -60,6 +60,7 @@ describe('a set is judged by its run\'s record', () => {
     const base = tmp('hb-bk501-');
     const date = '2026-09-25';
     mkdirSync(join(base, date));
+    writeFileSync(join(base, date, 'hatchabot.sqlite'), 'db');
     const vols = Array.from({ length: 501 }, (_, i) => `hatchabot-agent-${i}-vol`);
     for (const v of vols) writeFileSync(join(base, date, `${v}.tgz`), 'x');
     writeFileSync(join(base, date, 'backup-status.json'), JSON.stringify({
@@ -748,6 +749,26 @@ describe('scripts/backup-volumes.sh: every agent on this machine is in the set, 
     }
     expect(existsSync(join(last, volume + '.tgz'))).toBe(true);
     expect(existsSync(expired)).toBe(false);
+  });
+
+  it.each(['before sweep', 'before sweep with pruned history', 'alone hold', 'whole Docker hold'])('retains a missing failed runtime (%s, HB-1743)', phase => {
+    const volume = 'hatchabot-garden-vol';
+    const w = scriptWorld(['hatchabot-kitchen-vol'], ['docker://hatchabot-kitchen', 'docker://hatchabot-garden']);
+    w.setState('docker://hatchabot-garden', 'FAILED');
+    const db = new Database(join(w.repo, 'data', 'hatchabot.sqlite'));
+    db.exec("CREATE TABLE agent_events (agent_id TEXT, event TEXT, detail TEXT)");
+    if (phase !== 'before sweep') db.exec("CREATE TABLE agent_holds (agent_id TEXT, kind TEXT, value TEXT)");
+    const id = db.prepare('SELECT id FROM agents WHERE runtime_ref = ?').pluck().get('docker://hatchabot-garden');
+    if (phase !== 'before sweep with pruned history') db.prepare('INSERT INTO agent_events VALUES (?, ?, ?)').run(id, 'reconcile.interrupted', '{"was":"REBUILDING"}');
+    if (phase.endsWith('hold')) db.prepare('INSERT INTO agent_holds VALUES (?, ?, ?)').run(id, 'docker-elsewhere', JSON.stringify({ was: 'FAILED', alone: phase === 'alone hold' }));
+    db.close();
+    const older = w.oldSet([volume + '.tgz'], '2026-01-02');
+    const newest = w.oldSet([volume + '.tgz'], '2026-01-03');
+    const result = w.run();
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(w.record()).toMatchObject({ state: 'incomplete', missing: [volume], captured: ['hatchabot-kitchen-vol'] });
+    expect(existsSync(join(newest, volume + '.tgz'))).toBe(true);
+    expect(existsSync(older)).toBe(phase === 'whole Docker hold');
   });
 
   it('an agent held because its Docker had none of this machine\'s agents (HB-1733) is expected, FAILED or not: its volume missing holds the set incomplete, and the older sets that have its data are kept', () => {
@@ -1898,4 +1919,78 @@ describe("README's restore of the database (HB-0407)", () => {
     sh(root, 'cp set/hatchabot.sqlite data/hatchabot.sqlite');
     expect(read(root)).toEqual({ n: 550, first: 'changed-after-backup' });
   });
+});
+
+it('the documented Docker restore stages the whole tree and retains a verified rollback through replacement (HB-1898)', () => {
+  const doc = readFileSync('README.md', 'utf8').split('3. Restore each agent volume')[1]!;
+  const [restore, rollback] = [...doc.matchAll(/```sh\n([\s\S]*?)```/g)].map(m => m[1]!);
+  const header = readFileSync('scripts/backup-volumes.sh', 'utf8').split('set -euo pipefail')[0]!;
+  expect(header).toContain('README.md, “Restoring from backup”, step 3');
+  expect(header).not.toContain('tar xzf');
+  const root = tmp('hb-volume-$$-');
+  const bin = fixtureBin(root, dirs);
+  const target = join(root, 'data'), input = join(root, 'in');
+  for (const d of [target, input, join(root, 'stage'), join(root, 'rollback')]) mkdirSync(d);
+  const archive = join(input, 'agent-vol.tgz');
+  const env = scriptEnv(root, fixtureToolPath(bin, ['bash', 'cp', 'find', 'gzip', 'tar']));
+  writeFileSync(join(target, 'saved'), 'before');
+  execFileSync('tar', ['czf', archive, '-C', target, '.'], { cwd: root, env });
+  const bytes = readFileSync(archive);
+  writeFileSync(join(target, 'saved'), 'after');
+  mkdirSync(join(target, '.later'));
+  writeFileSync(join(target, '.later', 'extra'), 'keep');
+  const original = () => {
+    expect(readFileSync(join(target, 'saved'), 'utf8')).toBe('after');
+    expect(readFileSync(join(target, '.later', 'extra'), 'utf8')).toBe('keep');
+  };
+  // Only expose the temporary trees when mounted in their documented modes.
+  writeFileSync(join(bin, 'docker'), `#!/bin/bash
+if [[ "$*" = "volume create" ]]; then echo saved-volume; exit 0; fi
+[[ "$1 $2 $3 $4 $5 $6" = "run --rm --user root --entrypoint bash" ]] || exit 71
+shift 6
+mounts=()
+while [[ "$1" = -v ]]; do mounts+=("$2"); shift 2; done
+if [[ "$*" = *'cp -a'* ]]; then
+  [[ "\${mounts[*]}" = "agent-vol:/data $HOME/in:/in:ro /stage saved-volume:/rollback" ]] || exit 72
+else
+  [[ "\${mounts[*]}" = "agent-vol:/data saved-volume:/rollback:ro" ]] || exit 73
+fi
+[[ "$1 $2" = 'hatchabot-runtime:latest -ec' ]] || exit 74
+body="$3"; shift 3
+for path in /in /stage /rollback /data; do body="\${body//"$path"/.$path}"; done
+exec bash -ec "$body" "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(bin, 'chown'), '#!/bin/bash\n[[ "$1 $2 $3" = "-R 1000:1000 ./stage" && "$FAIL_AT" != own ]] || exit 81\n', { mode: 0o700 });
+  writeFileSync(join(bin, 'tar'), `#!/bin/bash
+echo "$1" >> "$HOME/tar.log"
+if [[ "$1" = xzf && "$FAIL_AT" = extract ]]; then echo partial > "\${@: -1}/one"; exit 82; fi
+if [[ "$1" = df && "$FAIL_AT" = compare ]]; then exit 83; fi
+exec /usr/bin/tar "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(bin, 'cp'), '#!/bin/bash\n[[ "$FAIL_AT" != replace ]] || exit 84\nexec /bin/cp "$@"\n', { mode: 0o700 });
+  const run = (cmd: string, fail = '') => spawnSync('bash', ['-c', cmd], { cwd: root, env: { ...env, FAIL_AT: fail }, encoding: 'utf8' });
+  const cmd = putPath(putPath(restore!, "'<backup-dir>'", shellWord(input)), '<volume>', 'agent-vol');
+  // GNU tar reads less than one 512-byte block of anything as an empty archive.
+  writeFileSync(archive, gzipSync('valid gzip, invalid tar '.repeat(64)));
+  const refused = run(cmd);
+  expect(refused.status, refused.stdout + refused.stderr).not.toBe(0);
+  expect(readFileSync(join(root, 'tar.log'), 'utf8')).toBe('tzf\n');
+  original();
+  writeFileSync(archive, bytes);
+  expect(run(cmd, 'extract').status).toBe(82);
+  expect(readFileSync(join(root, 'stage', 'one'), 'utf8')).toBe('partial\n');
+  original();
+  rmSync(join(root, 'stage', 'one'));
+  expect(run(cmd, 'own').status).toBe(81);
+  original();
+  expect(run(cmd, 'compare').status).toBe(83);
+  original();
+  expect(run(cmd, 'replace').status).toBe(84);
+  const undo = run('volume=agent-vol\nrollback=saved-volume\n' + rollback);
+  expect(undo.status, undo.stderr).toBe(0);
+  original();
+  const r = run(cmd);
+  expect(r.status, r.stderr).toBe(0);
+  expect(readdirSync(target)).toEqual(['saved']);
+  expect(readFileSync(join(target, 'saved'), 'utf8')).toBe('before');
 });

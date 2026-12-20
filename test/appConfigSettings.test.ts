@@ -56,7 +56,7 @@ describe('the app config', () => {
     expect(pub).not.toHaveProperty('notice');
   });
 
-  it('gives the page the agent cap the create path enforces, read at each request: a positive number, else 0, no cap (HB-1730)', () => {
+  it('gives the page the agent cap the create path enforces, read at each request: 10 by default, 0 for no cap (HB-1730)', () => {
     unsetAll();
     vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_MEMBER', undefined);
     vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', undefined);
@@ -66,16 +66,16 @@ describe('the app config', () => {
     const refused = (live: number) => {
       const agents = Array.from({ length: live }, (_, i) => ({ id: `a${i}`, state: 'RUNNING' }));
       const capacity = createCapacity({ store: { listAgents: () => agents, countLiveAgents: () => live } as never });
-      const problem = capacity.claim('request', 'owner', () => true);
+      const problem = capacity.claim('request', 'member', () => false);
       capacity.release('request');
       return problem !== undefined;
     };
-    expect(cap()).toBe(0);
-    for (const [raw, page] of [['3', 3], [' 3 ', 3], ['2.5', 2.5], ['0', 0], ['', 0], ['-1', 0], ['abc', 0], ['Infinity', 0]] as const) {
+    expect(cap()).toBe(10);
+    for (const [raw, page] of [['3', 3], [' 3 ', 3], ['2.5', 2.5], ['0', 0], ['0.0e-400', 0], ['-1e-400', 10], ['1e-400', 10], ['', 10], ['-1', 10], ['abc', 10], ['Infinity', 10]] as const) {
       vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', raw);
       expect(cap(), JSON.stringify(raw)).toBe(page);
       // The page says "at the limit" (create.js: a cap, and live >= cap) exactly where a create is refused.
-      for (const live of [0, 1, 2, 3, 4]) expect(refused(live), `${JSON.stringify(raw)} with ${live}`).toBe(page > 0 && live >= page);
+      for (const live of [0, 1, 2, 3, 4, 9, 10, 11]) expect(refused(live), `${JSON.stringify(raw)} with ${live}`).toBe(page > 0 && live >= page);
     }
     // Strangers at the public address are not told the cap.
     vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '3');
@@ -122,6 +122,6 @@ describe('the app config', () => {
     // A live clear masks the inherited value: as if unset.
     setLiveSetting('HATCHABOT_MANAGED_BY', undefined);
     setLiveSetting('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', undefined);
-    expect(config.view(false)).toMatchObject({ managed: undefined, maxAgentsPerAccount: 0 });
+    expect(config.view(false)).toMatchObject({ managed: undefined, maxAgentsPerAccount: 10 });
   });
 });

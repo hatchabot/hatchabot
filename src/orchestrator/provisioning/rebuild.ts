@@ -217,6 +217,7 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
   if (source?.kind === 'subscription' && SUBSCRIPTION_MIN_OPENCLAW[effectiveModel(agent, source)] && !(await readForRender())) return store.getAgent(agentId)!;
   const superseded = owesGatewayRenewal(agent) ? pendingGatewayReplacement(store, agentId) : null;
   await classifyAdoptedGateway(store, provider, agent, dockerHoldOf(store, agentId)?.here ? 'unavailable' : 'original');
+  const cpuLimit = await provider.resources?.agentCpuLimit(agentId, agent.runtimeRef);
   const snapshot = await readForRender();
   if (!snapshot) return store.getAgent(agentId)!;
   let checkpointResult: { ok: boolean; detail?: string } | undefined;
@@ -316,6 +317,7 @@ async function rebuildAgentInner(deps: ProvisionDeps, agentId: string, op?: OpHa
     if (replacement && (!op || removalRef)) await stopAndConfirm(provider, removalRef ?? agent.runtimeRef);
     else if (!retryOwed && (!op || predecessor)) await provider.stop(predecessor ?? agent.runtimeRef).catch(() => {}); // may already be stopped
     const spec = early ?? (await render());
+    spec.cpuLimit = cpuLimit;
     // Deletion may have started while we were stopping. Re-creating the
     // container now would resurrect a purged agent as an orphan.
     const current = store.getAgent(agentId);

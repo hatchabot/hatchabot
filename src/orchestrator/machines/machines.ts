@@ -1,7 +1,7 @@
 import { createHosts, type Hosts, type HostsDeps } from './hosts.js';
 import { createImageInstalls, type ImageInstalls, type ImageInstallsDeps } from './imageInstalls.js';
 import { createResources, type Resources, type ResourcesDeps } from './resources.js';
-import { createRuntimeImages, type RuntimeImages, type RuntimeImagesDeps } from './runtimeImages.js';
+import { createImagePromotion, createRuntimeImages, type RuntimeImages, type RuntimeImagesDeps } from './runtimeImages.js';
 
 /**
  * The machines, runners and images service (HB-0808): the
@@ -36,12 +36,13 @@ export interface Machines {
   installs: ImageInstalls;
   resources: Resources;
   images: RuntimeImages;
+  promotion: ReturnType<typeof createImagePromotion>;
   /** End the timer (the base build's ceiling): at shutdown. */
   stop(): void;
 }
 
 /** What the service needs from the process it runs in. Functions only, so a test hands it fakes. */
-export type MachinesDeps = HostsDeps & ImageInstallsDeps & ResourcesDeps & RuntimeImagesDeps;
+export type MachinesDeps = HostsDeps & ImageInstallsDeps & ResourcesDeps & RuntimeImagesDeps & { removing?: (id: string) => boolean };
 
 export function createMachines(deps: MachinesDeps): Machines {
   const images = createRuntimeImages(deps);
@@ -51,6 +52,7 @@ export function createMachines(deps: MachinesDeps): Machines {
     installs,
     resources: createResources(deps),
     images,
+    promotion: createImagePromotion(deps.store, deps.providerFor, deps.defaultBase, installs, deps.removing),
     stop: () => { images.stop(); },
   };
 }

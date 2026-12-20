@@ -255,8 +255,10 @@ describe('an everyday write looks only where a writer may be left (HB-0509 revie
         workspace: { files: {}, configPatch: { agentId: slug, authMode: 'api-key' } } });
       expect(store.getAgent(id)?.runtimeRef).toBeFalsy();
       const detail = { agentId: id, runtimeRef, error };
-      expect(store.listEvents([id])).toMatchObject([{ agentId: id, event: 'volume.writers_unlisted', detail }]);
-      expect(warn).toHaveBeenCalledExactlyOnceWith('volume.writers_unlisted', expect.objectContaining(detail));
+      // The stand-in Docker reports no CPU count, so provision also records that it set no CPU limit.
+      const volumeEvents = store.listEvents([id]).filter((e) => e.event.startsWith('volume.'));
+      expect(volumeEvents).toMatchObject([{ agentId: id, event: 'volume.writers_unlisted', detail }]);
+      expect(warn.mock.calls.filter(([event]) => String(event).startsWith('volume.'))).toEqual([['volume.writers_unlisted', expect.objectContaining(detail)]]);
     } finally { db.close(); }
   });
 

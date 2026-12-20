@@ -1,14 +1,16 @@
+import { UploadedCopy } from '../../orchestrator/transfer/downloadFile.js';
+import type { Readable } from 'node:stream';
 import { redactConsoleRecord } from '../../domain/consoleIdentityShape.js';
 import { ownerReplyFor } from '../ownerReplies.js';
 import { ShareNoLongerPending } from '../../orchestrator/transfer/inbox.js';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { ClosedMoveError, MigrateError, MOVE_HEADER, MOVE_OWNER_HEADER, isMoveSourceId, moveIdFrom } from '../../orchestrator/transfer/migrate.js';
-import { ImageDecisionNeeded, ImportCleanupPending, TransferImageSchema, TransferError } from '../../orchestrator/transfer/transfer.js';
+import { type DeliverCopy, ImageDecisionNeeded, ImportCleanupPending, TransferImageSchema, TransferError } from '../../orchestrator/transfer/transfer.js';
 import { SourceGoneError } from '../../store/store.js';
 import { ownerIdOf, principalOf } from '../principal.js';
-import { HOST_GOING, IMPORT_HEAD_MAX_BYTES, IMPORT_WITH_VALUES, NO_COMPRESS, takesAFile, zodMessage, type RouteContext } from '../routeContext.js';
+import { HOST_GOING, IMPORT_HEAD_MAX_BYTES, IMPORT_WITH_VALUES, LEGACY_COPY_BODY_LIMIT, NO_COMPRESS, zodMessage, type RouteContext } from '../routeContext.js';
 
 /** The manager lives with its machine: its door, network and tools are this machine's (night review, 2026-09-27). */
 const OPS_STAYS_HERE = 'The Hatchabot agent stays on this machine: its locked-down network and its tools belong here. Set one up on the other machine instead.';
@@ -92,7 +94,7 @@ class BodyRefused extends Error {}
  * the moves, import and export service's (`ctx.transfers`,
  * src/orchestrator/transfer/transfers.ts). No hook. The body parsers an
  * import reads (`application/octet-stream`, IMPORT_WITH_VALUES) are the
- * instance's, in routes.ts.
+ * copy routes' own, so a framed body can go directly to disk.
  */
 export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { deps, store, runInBackground, trace, ownedAgent, movedAway, refuseAgentWork, capProblem, capRowMade, publicAgent, kickProvision, waitAsked, accepted, backgroundError, hostBeingRemoved } = ctx;
@@ -148,7 +150,10 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const parsed = MovePreflight
         .safeParse(req.body ?? {});
       if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
-      return redactConsoleRecord(await moves.answerPreflight(ownerIdOf(req), parsed.data));
+      const ownerId = ownerIdOf(req);
+      const problem = ctx.lifecycle.capacity.problem(ownerId, () => ctx.ownsLocalHost(req));
+      const answer = problem ? { ok: false, ownerId, reasons: [problem] } : await moves.answerPreflight(ownerId, parsed.data);
+      return redactConsoleRecord(answer);
     },
   );
 
@@ -350,23 +355,96 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
     if (purpose !== 'keep' && purpose !== 'run-elsewhere') {
       return reply.code(400).send({ error: 'Download purpose must be keep or run-elsewhere.' });
     }
+    const controller = new AbortController();
+    let stream: Readable | undefined;
+    let sending = false;
+    const closed = () => { controller.abort(); stream?.destroy(); };
+    reply.raw.once('close', closed);
     try {
       // Under the busy flag for the whole export (copies.ts download).
       ownerReplyFor(req, agent.id);
-      const { filename, data, dropped } = await copies.download(agent, ctx.ownsLocalHost(req), purpose);
-      if (!ownedAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
-      // Tell the client which channels stayed on the source.
-      reply.header('x-hatchabot-copy-purpose', purpose);
-      if (dropped.length) reply.header('x-hatchabot-dropped', dropped.join(','));
-      return reply
-        .type('application/octet-stream')
-        .header('content-disposition', `attachment; filename="${filename}"`)
-        .send(data);
+      const deliver: DeliverCopy = async ({ filename, data, length, dropped }, onFinish) => {
+        stream = data;
+        if (reply.raw.destroyed) throw new TransferError('The download was interrupted.');
+        if (!ownedAgent(req, agent.id)) throw new TransferError('Not found');
+        reply.header('x-hatchabot-copy-purpose', purpose);
+        if (dropped.length) reply.header('x-hatchabot-dropped', dropped.join(','));
+        // Fastify resolves an awaited reply on premature close too. Only finish
+        // settles the durable stop, synchronously before shutdown can begin.
+        let finish!: () => void, interrupted!: () => void;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            interrupted = () => reject(new TransferError('The download was interrupted.'));
+            finish = () => {
+              if (reply.statusCode !== 200) return interrupted();
+              try { onFinish?.(); resolve(); } catch (err) { reject(err); }
+            };
+            reply.raw.once('finish', finish);
+            reply.raw.once('close', interrupted);
+            sending = true;
+            reply
+              .header('content-length', length)
+              .type('application/octet-stream')
+              .header('content-disposition', `attachment; filename="${filename}"`)
+              .send(data);
+          });
+        } finally {
+          reply.raw.off('finish', finish);
+          reply.raw.off('close', interrupted);
+        }
+      };
+      // A run-elsewhere file can carry a live bot. Commit that handoff before sending.
+      const file = await copies.download(agent, ctx.ownsLocalHost(req), purpose, controller.signal, purpose === 'keep' ? deliver : undefined);
+      if (purpose === 'run-elsewhere') await deliver(file);
+      return reply;
     } catch (err) {
+      // Once the file is being sent, Fastify finishes that reply. Otherwise answer
+      // even a closed socket: a reply returned unsent stays in flight, and
+      // closing the app waits on it.
+      if (sending || reply.sent) return reply;
+      if (!ownedAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
       if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
       if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage });
       throw err;
+    } finally {
+      reply.raw.off('close', closed);
+      stream?.destroy();
     }
+  });
+
+  // Only these two endpoints accept a disk-backed full copy. Every other
+  // octet-stream parser keeps Fastify's usual size and content-length checks.
+  const setupValues = Symbol('import setup values');
+  type ImportRequest = FastifyRequest & { [setupValues]?: Record<string, string> };
+  const uploadRoute = (register: (scope: FastifyInstance) => void, withValues = false) => app.register(async (app) => {
+    const types = withValues ? ['application/octet-stream', IMPORT_WITH_VALUES] : ['application/octet-stream'];
+    app.removeContentTypeParser(types);
+    app.addContentTypeParser(types, async (req: ImportRequest, payload: Readable) => {
+      const wrapped = String(req.headers['content-type']).split(';')[0]!.trim().toLowerCase() === IMPORT_WITH_VALUES;
+      const upload = await copies.readUpload(payload, {
+        legacyLimit: req.routeOptions.bodyLimit,
+        framedLimit: ctx.files.fileMaxBytes,
+        contentLength: req.headers['content-length'],
+        setup: wrapped ? { maxBytes: IMPORT_HEAD_MAX_BYTES, read(line) {
+          try { req[setupValues] = SetupValues.optional().parse(JSON.parse(line)?.values); }
+          catch { throw Object.assign(new Error('Malformed setup values.'), { statusCode: 400 }); }
+        } } : undefined,
+      });
+      if (upload instanceof UploadedCopy && req.raw.socket.destroyed) {
+        await upload.dispose();
+        throw new Error('The upload was interrupted.');
+      }
+      return upload;
+    });
+    app.addHook('onRequest', async (req, reply) => {
+      reply.raw.once('close', () => {
+        const body = req.body;
+        if (body instanceof UploadedCopy && !body.claimed) {
+          void body.dispose().catch(err => req.log.error(err));
+        }
+      });
+    });
+    register(app);
   });
 
   // Synchronous unless the caller asks `?async=1` (the CLI's `restore`): the
@@ -374,10 +452,10 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
   // the agent from the answer — a 202 would read as "no answer" and hold the
   // move. Its requests carry no marker of their own, and older servers post
   // too, so the background is the opt-in, never the default.
-  app.post<{ Querystring: { aiProfileId?: string; hostId?: string; image?: string; async?: string } }>(
+  uploadRoute(app => app.post<{ Querystring: { aiProfileId?: string; hostId?: string; image?: string; async?: string } }>(
     '/v1/agents/restore',
     {
-      ...takesAFile(ctx.files.fileMaxBytes),
+      bodyLimit: LEGACY_COPY_BODY_LIMIT,
       errorHandler(err, _req, reply) {
         if (err instanceof ClosedMoveError) return reply.code(409).send({ error: err.message });
         throw err;
@@ -398,7 +476,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       const capErr = capProblem(req);
       if (capErr) return refuse(429, capErr);
       const body = req.body;
-      if (!Buffer.isBuffer(body) || body.length === 0) {
+      if (!(body instanceof UploadedCopy) && (!Buffer.isBuffer(body) || body.length === 0)) {
         return refuse(400, 'Send the .hatchabot file as the request body.');
       }
       // Resolve the host up front so the right provider handles the restore.
@@ -468,7 +546,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         throw err;
       }
     },
-  );
+  ));
 
   // The other Hatchabot's question after a move's restore gave no answer:
   // what became of THAT import (moveState). A definitive failure closes it. Every id gets an
@@ -734,9 +812,15 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
   // format and does the right thing — a template becomes a fresh agent, a full
   // copy (a Download) is restored as the same agent. The /restore route above
   // stays for the CLI's explicit `restore` verb.
-  app.post<{ Querystring: { aiProfileId?: string; hostId?: string; name?: string; values?: string; image?: string; telegram?: string } }>(
+  uploadRoute(app => app.post<{ Querystring: { aiProfileId?: string; hostId?: string; name?: string; values?: string; image?: string; telegram?: string } }>(
     '/v1/agents/import',
-    takesAFile(ctx.files.fileMaxBytes),
+    {
+      bodyLimit: LEGACY_COPY_BODY_LIMIT,
+      errorHandler(err, _req, reply) {
+        if (err instanceof Error && err.message === 'Malformed setup values.') return reply.code(400).send({ error: err.message });
+        throw err;
+      },
+    },
     async (req, reply) => {
       { const capErr = capProblem(req); if (capErr) return reply.code(429).send({ error: capErr }); }
       if (req.headers[MOVE_HEADER] !== undefined || req.headers[MOVE_OWNER_HEADER] !== undefined) {
@@ -744,37 +828,17 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       }
       /** A full copy's import operation (operations.ts), returned either way. */
       let operation: string | undefined;
-      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      if (!(req.body instanceof UploadedCopy) && (!Buffer.isBuffer(req.body) || req.body.length === 0)) {
         return reply.code(400).send({ error: 'Send the .hatchabot file as the request body.' });
       }
-      let body: Buffer = req.body;
-      // Setup-field answers ride ahead of the file in the body (IMPORT_WITH_VALUES,
-      // HB-0093), or, from older pages and scripts, in `?values=`.
-      // Phase 2a values are plain text — never secrets (those are 2b, env-typed).
-      let values: Record<string, string> | undefined;
-      let raw: unknown;
-      if (String(req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase() === IMPORT_WITH_VALUES) {
-        const nl = body.subarray(0, IMPORT_HEAD_MAX_BYTES).indexOf(0x0a);
-        if (nl < 0) return reply.code(400).send({ error: 'Malformed setup values.' });
+      const body = req.body;
+      let values = (req as ImportRequest)[setupValues];
+      if (!(setupValues in req) && req.query.values) {
         try {
-          raw = (JSON.parse(body.subarray(0, nl).toString('utf8')) as { values?: unknown } | null)?.values;
+          values = SetupValues.parse(JSON.parse(req.query.values.slice(0, 16_000)));
         } catch {
           return reply.code(400).send({ error: 'Malformed setup values.' });
         }
-        body = body.subarray(nl + 1);
-        if (body.length === 0) return reply.code(400).send({ error: 'Send the .hatchabot file as the request body.' });
-      } else if (req.query.values) {
-        try {
-          raw = JSON.parse(req.query.values.slice(0, 16_000));
-        } catch {
-          return reply.code(400).send({ error: 'Malformed setup values.' });
-        }
-      }
-      if (raw !== undefined) {
-        const v = SetupValues
-          .safeParse(raw);
-        if (!v.success) return reply.code(400).send({ error: 'Malformed setup values.' });
-        values = v.data;
       }
       const ownerId = ownerIdOf(req);
       const hosts = store.listHosts(ownerId);
@@ -793,7 +857,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         // One button, two file kinds. A template stands up a FRESH agent (own
         // bot, importer as sole owner); anything else is a full copy (a Download)
         // that restores the SAME agent with its members and any bot in the file.
-        if (await copies.isTemplate(body)) {
+        if (Buffer.isBuffer(body) && await copies.isTemplate(body)) {
           // ?telegram=0: web-only, as create's telegram: false — no pool bot taken.
           const { agent, needs } = await copies.importTemplateFile(host, body, { ownerId, aiProfileId: req.query.aiProfileId, name: req.query.name, values, onRow: () => capRowMade(req), webOnly: req.query.telegram === '0' });
           ownerReplyFor(req, agent.id);
@@ -839,5 +903,5 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         throw err;
       }
     },
-  );
+  ), true);
 }

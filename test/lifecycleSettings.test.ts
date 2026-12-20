@@ -36,7 +36,7 @@ const tempDir = () => { const d = mkdtempSync(join(tmpdir(), 'hb-lifecycle-setti
 const CAPS = ['HATCHABOT_MAX_AGENTS_PER_ACCOUNT', 'HATCHABOT_MAX_AGENTS_PER_MEMBER', 'HATCHABOT_MAX_AGENTS_TOTAL'] as const;
 /** Each cap: its setting, whether a member asks (the member cap binds only them), and what a claim past it is told. */
 const CAP_TOLD = [
-  ['HATCHABOT_MAX_AGENTS_PER_ACCOUNT', false, (n: string) => `You've reached the limit of ${n} agents on this server. Delete one first.`],
+  ['HATCHABOT_MAX_AGENTS_PER_ACCOUNT', true, (n: string) => `You've reached the limit of ${n} agents on this server. Delete one first.`],
   ['HATCHABOT_MAX_AGENTS_PER_MEMBER', true, (n: string) => `Members may run up to ${n} agents on this server. Delete one first, or ask the host owner.`],
   ['HATCHABOT_MAX_AGENTS_TOTAL', false, (n: string) => `This server is at its capacity of ${n} agents. Ask the host owner to free one up.`],
 ] as const;
@@ -55,7 +55,7 @@ function ask(capacity: Capacity, member = false): string | undefined {
 }
 
 describe('the agent caps', () => {
-  it('are read at each claim: a positive number is the cap, and unset, empty, 0, negative, not a number or infinite is no cap', () => {
+  it('let two agents through at their defaults, and exempt the machine owner from the member cap', () => {
     for (const name of CAPS) vi.stubEnv(name, undefined);
     const two = capacityOver(2);
     expect(ask(two, true)).toBeUndefined();
@@ -262,7 +262,8 @@ describe('through the catalogue and the live settings', () => {
         for (const cap of CAPS) vi.stubEnv(cap, '9');
         for (const raw of [undefined, '', '0', 'abc', '-1', 'Infinity']) {
           vi.stubEnv(name, raw);
-          expect(ask(two, member), `${name}=${JSON.stringify(raw)}`).toBe(told('2'));
+          const expected = name === 'HATCHABOT_MAX_AGENTS_PER_ACCOUNT' && raw === '0' ? undefined : told('2');
+          expect(ask(two, member), `${name}=${JSON.stringify(raw)}`).toBe(expected);
         }
       }
     });

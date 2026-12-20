@@ -5,7 +5,7 @@
  * provisioning writes into its config (#007).
  */
 import { describe, expect, it, afterEach, onTestFinished, vi } from 'vitest';
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
@@ -18,7 +18,8 @@ import Database from 'better-sqlite3';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { parsePairingList } from '../src/orchestrator/members/pairingRequests.js';
 import { migrateAgent } from '../src/orchestrator/transfer/migrate.js';
-import { exportAgent, importAgent, MAX_STATE_BYTES } from '../src/orchestrator/transfer/transfer.js';
+import * as files from '../src/orchestrator/transfer/downloadFile.js';
+import { exportAgent, importAgent } from '../src/orchestrator/transfer/transfer.js';
 import { parseManifest } from '../src/orchestrator/apps/apps.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
@@ -31,8 +32,16 @@ import { ranOnAnEarlierSource } from '../src/orchestrator/usage/usageReadings.js
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
 import { archiveAgent } from '../src/orchestrator/lifecycle/archive.js';
 import { worlds, world } from './helpers/trackedWorlds.js';
+import { until } from './helpers/until.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
+
+// Select the real writer's framed branch with a small fixture.
+function smallLegacyAllowance() {
+  const write = files.downloadFile;
+  return vi.spyOn(files, 'downloadFile').mockImplementation((provider, ref, config, manifest, _allowance, signal, db) =>
+    write(provider, ref, config, manifest, 1_100_000, signal, db));
+}
 
 function portableVolume(layout: 'modern' | 'legacy', stateOverride?: string) {
   const dir = mkdtempSync(join(tmpdir(), 'garden-volume-'));
@@ -45,6 +54,7 @@ function portableVolume(layout: 'modern' | 'legacy', stateOverride?: string) {
   writeFileSync(docker, `#!/bin/bash
 set -eu
 [[ "$1" = volume && "$2" = inspect ]] && exit 0
+if [[ "$1" = container && "$2" = inspect && "$4" = *'.State.StartedAt'* ]]; then echo 'No such container' >&2; exit 1; fi
 if [[ "$1" = container && "$2" = inspect && "$3" = --format ]]; then
   echo '${JSON.stringify([{ Destination: layout === 'modern' ? '/home/node' : '/home/node/.openclaw', Type: 'volume', Name: 'hatchabot-kitchen-helper-df918a55-vol' }])}'
   echo '"HOME=/home/node"'
@@ -64,12 +74,12 @@ while [[ "$1" != --entrypoint ]]; do shift; done
 script=$5; shift 5
 [[ "$1" = /vol ]]; shift
 export TMPDIR=${shellWord(dir)} HOME=${shellWord(dir)} PATH=${shellWord(path)}
-if [[ "$1" = measure && -f ${shellWord(join(dir, 'writer.cjs'))} ]]; then export NODE_OPTIONS=${shellWord('--require=' + join(dir, 'writer.cjs'))}; fi
+if [[ "$1" != write && -f ${shellWord(join(dir, 'writer.cjs'))} ]]; then export NODE_OPTIONS=${shellWord('--require=' + join(dir, 'writer.cjs'))}; fi
 exec ${shellWord(process.execPath)} -e "$script" ${shellWord(volume)} "$@"
 `, { mode: 0o700 });
   const local = new LocalDockerProvider({ docker, image: 'missing-fleet-default', volumeEvent: () => {} });
   const ref = 'docker://hatchabot-kitchen-helper-df918a55';
-  const tar = (args: string[]) => promisify(execFile)(join(bin, 'tools', 'tar'), args, { env: scriptEnv(dir, path), encoding: 'buffer' });
+  const tar = (args: string[]) => promisify(execFile)(join(bin, 'tools', 'tar'), args, { env: scriptEnv(dir, path), encoding: 'buffer', maxBuffer: 4 * 1024 * 1024 });
   const stateDir = layout === 'modern' ? '.openclaw' : '.';
   const entryBytes = async (data: Buffer, name: string) => {
     const archive = join(dir, 'copy.tar.gz');
@@ -154,7 +164,8 @@ exec ${shellWord(process.execPath)} -e "$script" ${shellWord(volume)} "$@"
     },
     useDocker(w: World) {
       w.provider.exportState = (_ref: string, options?: PortableCopyConfig) => local.exportState(ref, options);
-      w.provider.inspectPortableState = (_ref, options) => local.inspectPortableState(ref, options);
+      w.provider.exportStateToFile = (_ref, file, options, signal) => local.exportStateToFile(ref, file, options, signal);
+      w.provider.inspectPortableState = (_ref, config, options) => local.inspectPortableState(ref, config, options);
     },
   };
 }
@@ -190,7 +201,7 @@ async function source() {
   src.store.setAgentRichMessages('a1', false);
   src.store.setAgentFilesMaxMb('a1', 40);
   src.store.setAgentApp({ agentId: 'a1', app: 'garden-log', source: 'https://example.invalid/household/garden-log.git', ref: 'main',
-    sha: 'b'.repeat(40), manifest: APP, previousSha: 'a'.repeat(40), previousManifest: OLDER_APP, installedAt: '2026-10-19T00:00:00Z', testOk: true });
+    guidanceNotice: 'changed', sha: 'b'.repeat(40), manifest: APP, previousSha: 'a'.repeat(40), previousManifest: OLDER_APP, installedAt: '2026-10-19T00:00:00Z', testOk: true });
   return src;
 }
 
@@ -205,12 +216,25 @@ describe('a full copy keeps what manages the agent, not only its volume', () => 
     expect(a.paramValues).toEqual({ plant: 'roses' });
     expect(a.paramFiles).toEqual({ soul: 'Help with {{plant}}.', agents: 'Water the {{plant}}.', persona: 'Helps with {{plant}}.' });
     // #006: Update, Roll back and Stop app have their record.
-    expect(dst.store.getAgentApp(a.id)).toMatchObject({ app: 'garden-log', ref: 'main', sha: 'b'.repeat(40), previousSha: 'a'.repeat(40), testOk: true,
+    expect(dst.store.getAgentApp(a.id)).toMatchObject({ guidanceNotice: 'changed', app: 'garden-log', ref: 'main', sha: 'b'.repeat(40), previousSha: 'a'.repeat(40), testOk: true,
       manifest: { app: 'garden-log', tasks: [{ name: 'daily' }] }, previousManifest: { tasks: [{ name: 'weekly' }] } });
     expect(dst.provider.stateStore.get(a.runtimeRef!)?.toString()).toBe('app files and scheduled jobs');
     // #007: the runtime config the import writes over the restored one.
     expect(a).toMatchObject({ browser: true, cronTriggers: true, richMessages: false, filesMaxMb: 40 });
     expect(dst.provider.lastSpec?.workspace.configPatch).toMatchObject({ browser: true, cronTriggers: true, filesMaxMb: 40 });
+  });
+
+  it.each([
+    [undefined, undefined], ['future-notice', undefined], [42, undefined],
+    ['current', 'current'], ['changed', 'changed'],
+  ])('imports the App record with guidance notice %s', async (notice, expected) => {
+    const src = await source();
+    const { data } = await exportAgent(src.deps, 'a1');
+    const copy = JSON.parse(gunzipSync(data).toString());
+    copy.agent.app.guidanceNotice = notice;
+    const dst = await installation('owner-dst');
+    const a = await importAgent(dst.deps, gzipSync(JSON.stringify(copy)), { afterStart: () => {}, ownerId: 'owner-dst' });
+    expect(dst.store.getAgentApp(a.id)).toEqual({ ...src.store.getAgentApp('a1'), agentId: a.id, guidanceNotice: expected });
   });
 
   it('a part that fails its own rules is left out, and the agent still comes back', async () => {
@@ -609,6 +633,14 @@ describe('download purpose decides which bots archive and delete can reuse', () 
 
   it('measures a checkpointed WAL database on a read-only volume', async () => {
     const f = portableVolume('modern');
+    // Only the stopped snapshot gets to run tar. This preload is present
+    // just during inspection of the live volume.
+    writeFileSync(join(f.dir, 'writer.cjs'), `
+      const cp = require('node:child_process'), spawn = cp.spawn;
+      cp.spawn = (cmd, ...args) => {
+        if (cmd === 'tar') throw Error('unexpected size-only compression');
+        return spawn(cmd, ...args);
+      };`);
     f.write(f.primary, '{}');
     const state = '.openclaw/state', dbName = state + '/openclaw.sqlite';
     f.mkdir(state);
@@ -670,7 +702,46 @@ describe('download purpose decides which bots archive and delete can reuse', () 
     finally { restored.close(); }
   });
 
-  it('counts committed data still in the WAL against the live download allowance', async () => {
+  it('disconnects during the Docker helper’s live SQLite inspection before stopping the source', async () => {
+    const f = portableVolume('modern');
+    f.write(f.primary, '{}');
+    f.seedPairing('kitchenbot');
+    const inspecting = join(f.dir, 'inspecting');
+    const release = join(f.dir, 'release');
+    // Hold the helper inside its online backup. The real execFile must be
+    // cancelled for the request to release the hold while this gate is shut.
+    writeFileSync(join(f.dir, 'writer.cjs'), `
+      const fs = require('node:fs'), sqlite = require('node:sqlite');
+      const backup = sqlite.backup;
+      sqlite.backup = async (...args) => {
+        fs.writeFileSync(${JSON.stringify(inspecting)}, String(process.pid));
+        while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(r => setTimeout(r, 10));
+        return backup(...args);
+      };`);
+    const w = await world(), id = await seedRunningAgent(w);
+    f.useDocker(w);
+    let disconnect!: () => void;
+    w.f.addHook('onRequest', async (_req, reply) => { disconnect = () => reply.raw.destroy(); });
+    // The route still answers a closed socket: a reply returned unsent stays in
+    // flight, and closing the app then waits for Fastify's timeout.
+    const answered: number[] = [];
+    w.f.addHook('onSend', async (req, reply) => { if (req.url.includes('/backup')) answered.push(reply.statusCode); });
+    const stop = vi.spyOn(w.provider, 'stop');
+    const response = expect(download(w, id)).rejects.toThrow('before completion');
+    try {
+      await until('SQLite inspection to begin', () => existsSync(inspecting));
+      disconnect();
+      await response;
+      await until('the aborted inspection to release the source', () => !w.store.agentHold(id, 'download-stop'));
+      const pid = Number(readFileSync(inspecting, 'utf8'));
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(stop).not.toHaveBeenCalled();
+      await until('the route to answer the closed request', () => answered.length > 0);
+      expect(answered).toHaveLength(1);
+    } finally { writeFileSync(release, 'done'); }
+  });
+
+  it('carries committed WAL data when the copy outgrows the legacy format', async () => {
     const f = portableVolume('modern');
     f.write(f.primary, '{}');
     f.mkdir('.openclaw/state');
@@ -681,15 +752,25 @@ describe('download purpose decides which bots archive and delete can reuse', () 
       const w = await world(), id = await seedRunningAgent(w);
       f.useDocker(w);
       expect(db.prepare('SELECT length(note) FROM notes').pluck().get()).toBe(2_000_000);
-      const stop = vi.spyOn(w.provider, 'stop');
-      const length = Buffer.byteLength;
-      const size = vi.spyOn(Buffer, 'byteLength').mockImplementation((body, enc) =>
-        typeof body === 'string' && body.includes('"envVars"') && body.includes('"state":""')
-          ? MAX_STATE_BYTES - 1_500_000 : length(body, enc));
+      const size = smallLegacyAllowance();
       try {
         const response = await download(w, id);
-        expect(response.body).toMatch(/too large to move/);
-        expect(stop).not.toHaveBeenCalled();
+        expect(response.statusCode).toBe(200);
+        expect(response.rawPayload.subarray(0, 12).toString()).toBe('HATCHABOT/2\n');
+        const target = await world();
+        const imported = await target.f.inject({ method: 'POST', url: '/v1/agents/import?wait=1',
+          headers: { ...as(), 'content-type': 'application/octet-stream' }, payload: response.rawPayload });
+        expect(imported.statusCode, imported.body).toBe(201);
+        const ref = target.store.getAgent(imported.json().id)!.runtimeRef!;
+        const restoredVolume = target.provider.stateStore.get(ref)!;
+        const file = join(f.dir, 'checked.sqlite');
+        writeFileSync(file, await f.entryBytes(restoredVolume, '.openclaw/state/openclaw.sqlite'));
+        const saved = new Database(file);
+        try {
+          const note = saved.prepare('SELECT note FROM notes').pluck().get() as Buffer;
+          expect(note.equals(db.prepare('SELECT note FROM notes').pluck().get() as Buffer)).toBe(true);
+        }
+        finally { saved.close(); }
       } finally { size.mockRestore(); }
     } finally { db.close(); }
   });
@@ -735,23 +816,60 @@ describe('download purpose decides which bots archive and delete can reuse', () 
     expect(stop).not.toHaveBeenCalled();
   });
 
-  it('counts the sanitized config that takes a near-limit download over its allowance before stopping', async () => {
+  it('imports a framed download with its sanitized config and memory through both upload routes', async () => {
     const f = portableVolume('modern');
     // Incompressible settings and memory each fit the 1.1 MB allowance, together they exceed it.
     const noise = () => randomBytes(700_000).toString('base64');
-    f.write(f.primary, JSON.stringify({ agents: { defaults: { notes: noise() } } }));
+    const notes = noise();
+    f.write(f.primary, JSON.stringify({ agents: { defaults: { notes } }, channels: { discord: { label: 'old channel value' } } }));
     f.write('MEMORY.md', noise());
+    f.mkdir('.npm');
+    f.write('.npm/cached-package', 'made-up cache content');
     const w = await world(), id = await seedRunningAgent(w);
     f.useDocker(w);
-    const stop = vi.spyOn(w.provider, 'stop');
-    const length = Buffer.byteLength;
-    const size = vi.spyOn(Buffer, 'byteLength').mockImplementation((body, enc) =>
-      typeof body === 'string' && body.includes('"envVars"') && body.includes('"state":""')
-        ? MAX_STATE_BYTES - 1_500_000 : length(body, enc));
+    const size = smallLegacyAllowance();
     try {
       const copy = await download(w, id);
-      expect(copy.body).toMatch(/too large to move/);
-      expect(stop).not.toHaveBeenCalled();
+      expect(copy.statusCode).toBe(200);
+      expect(copy.rawPayload.subarray(0, 12).toString()).toBe('HATCHABOT/2\n');
+      for (const route of ['restore', 'import', 'import?wait=1']) {
+        const target = await world();
+        let staged!: string;
+        let resume!: () => void;
+        const allowRead = new Promise<void>(resolve => { resume = resolve; });
+        let closed!: () => void;
+        const responseClosed = new Promise<void>(resolve => { closed = resolve; });
+        target.f.addHook('onRequest', async (_req, reply) => { reply.raw.once('close', closed); });
+        const importFile = target.provider.importStateFromFile.bind(target.provider);
+        vi.spyOn(target.provider, 'importStateFromFile').mockImplementation(async (ref, path, options) => {
+          staged = path;
+          if (route === 'import') await allowRead;
+          expect(options?.ownCopy).toBeFalsy();
+          await importFile(ref, path, options);
+        });
+        const withValues = route === 'import?wait=1';
+        const response = await target.f.inject({ method: 'POST', url: '/v1/agents/' + route,
+          headers: { ...as(), 'content-type': withValues ? 'application/vnd.hatchabot.import' : 'application/octet-stream' },
+          payload: withValues ? Buffer.concat([Buffer.from('{"values":{}}\n'), copy.rawPayload]) : copy.rawPayload });
+        try {
+          expect(response.statusCode, response.body).toBe(route === 'import' ? 202 : 201);
+          if (route === 'import') {
+            await responseClosed;
+            await until('background provider to receive its stage', () => staged);
+            expect(existsSync(staged)).toBe(true);
+          }
+        } finally { resume(); }
+        await until('the imported volume to be released after the operation', () =>
+          staged && !existsSync(staged) && target.store.listAllActiveAgents().some(a => a.state === 'RUNNING'));
+        const ref = target.store.listAllActiveAgents()[0]!.runtimeRef!;
+        const volume = target.provider.stateStore.get(ref)!;
+        const config = JSON.parse(await f.entry(volume, f.primary));
+        expect(config.agents.defaults.notes).toBe(notes);
+        expect(config.channels?.discord).toBeUndefined();
+        expect(JSON.stringify(config)).not.toContain('old channel value');
+        expect(gunzipSync(volume).includes('made-up cache content')).toBe(false);
+        expect(await f.entry(volume, './MEMORY.md')).toBe(readFileSync(join(f.volume, 'MEMORY.md'), 'utf8'));
+      }
     } finally { size.mockRestore(); }
   });
 

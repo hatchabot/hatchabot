@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Deploy a tagged release into the PRODUCTION checkout and restart the service.
+# Put release-specific upgrade work in scripts/upgrade-step.sh in the target tree.
 #
 #   scripts/deploy-release.sh v1.2.0             # deploy that tag
 #   scripts/deploy-release.sh v1.1.0             # …or roll back to an earlier one
@@ -327,6 +328,16 @@ restarted_back() {
   back_down "$1" "$1 is back in $PROD, but it is not serving $WANT_SAID — check: journalctl --user -u $SVC -n 50."
   return 1
 }
+# The checked-out tag owns this step, including during rollback and repair.
+# Tags predating the hook retain their restart behavior.
+restart_release() {
+  if [ -e ./scripts/upgrade-step.sh ]; then
+    case "$SVC" in
+      hatchabot|hatchabot.service) ./scripts/upgrade-step.sh || echo "Upgrade step failed. Trying the ordinary restart." >&2 ;;
+    esac
+  fi
+  systemctl --user restart "$SVC"
+}
 # repair_failed (scripts/upgrade-helpers.sh): a repair below stopped before
 # the release was touched, 7, no try of it (HB-1431).
 if [ -f "$FROM_FILE" ]; then
@@ -347,7 +358,7 @@ if [ -f "$FROM_FILE" ]; then
     KC=0; kept_check "${FROM:-The previous release}" || KC=$?
     if [ "$KC" = 1 ]; then
       # One the service manager could not restart may still be serving: the wait says.
-      if systemctl --user restart "$SVC"; then restarted_back "${FROM:-The previous release}" || { stop_or_go "$FROM"; GOING=1; }
+      if restart_release; then restarted_back "${FROM:-The previous release}" || { stop_or_go "$FROM"; GOING=1; }
       elif ! serving_wait; then
         back_down "${FROM:-The previous release}" "Could not restart $SVC onto ${FROM:-the previous release} (above), and it is not serving $WANT_SAID."
         stop_or_go "$FROM"; GOING=1
@@ -410,7 +421,7 @@ rollback() {
   if [ "$RESTARTED" = 1 ]; then
     if left_ran "$FROM_FILE"; then mark_rolled_back "$DIR"; elif [ "$NOTED" = 1 ]; then unmark_rolled_back "$DIR"; fi
     NOTED=0
-    systemctl --user restart "$SVC" || { echo "systemctl could not restart $SVC onto $CUR (above)."; return 1; }
+    restart_release || { echo "systemctl could not restart $SVC onto $CUR (above)."; return 1; }
     restarted_back "$CUR" || { BACK_DOWN=1; return 1; }
   fi
   if [ "$RESTARTED" = 0 ] && [ "$KEPT_REC" = 1 ]; then kept_again; else rm -f "$FROM_FILE"; fi
@@ -472,7 +483,7 @@ LC_ALL=C run_step put_rec "$FROM_FILE" '>>' restarted || change_failed rollback 
 RESTARTED=1
 # Going back by naming an older tag is a rollback too (mark_rolled_back).
 if older_release "$TAG" "$CUR"; then mark_rolled_back "$DIR" "$FROM_FILE"; NOTED=1; fi
-systemctl --user restart "$SVC" || { CHANGING=0; ROLLED_BACK=1; rollback_or_redo || true; exit 1; }
+restart_release || { CHANGING=0; ROLLED_BACK=1; rollback_or_redo || true; exit 1; }
 # The service manager has restarted it onto the new tag (left_ran).
 LC_ALL=C put_rec "$FROM_FILE" '>>' started 2>/dev/null || echo "Could not write \"started\" in $FROM_FILE (a full disk?), so a rollback from here may not be written down for the next start."
 # The record goes first: left behind beside a half-removed node_modules.prev,

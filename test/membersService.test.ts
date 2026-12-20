@@ -170,6 +170,28 @@ describe('who joins', () => {
     expect(checkInvite(w.store, code).valid).toBe(true);
   });
 
+  it.each(['discord', 'slack'] as const)('a Telegram handle cannot redeem a seat on %s', async kind => {
+    const w = world();
+    const a = w.agent('a1', { state: 'RUNNING' });
+    w.channel(a.id, 'telegram', 'kitchen_bot');
+    w.channel(a.id, kind, 'app');
+    const invite = w.members.invites.invite(a, OWNER, { forHandle: '@sam_k' });
+    if ('refused' in invite) throw new Error('fixture invitation refused');
+    const { code } = invite;
+    expect(w.store.getInviteByCode(code)).toMatchObject({ expectApp: 'telegram', expectHandle: 'sam_k' });
+    expect(await w.members.invites.joinOnApp({ code, name: 'Sam', accountId: SAM, joinKind: kind, pre: checkInvite(w.store, code) }))
+      .toMatchObject({ refused: 'conflict' });
+    expect(w.store.getMembership(a.id, SAM)).toBeUndefined();
+    expect(w.store.pairingWindows(a.id)).toEqual([]);
+    expect(checkInvite(w.store, code).valid).toBe(true);
+    // A redemption made by an older version: Reopen requires the owner to name the handle on this app.
+    w.store.markInviteRedeemed(code, SAM);
+    w.store.setInviteRedeemedVia(code, kind);
+    w.store.insertMembership({ id: 'seat', agentId: a.id, userId: SAM, role: 'user', status: 'active' });
+    expect(w.members.roster.reopen(a as Agent & { runtimeRef: string }, SAM, undefined)).toMatchObject({ refused: 'conflict', code: 'needs-handle' });
+    expect(w.store.pairingWindows(a.id)).toEqual([]);
+  });
+
   it('a chat-app join makes a member, records the app, and offers every way in; a stopped agent\'s join waits for its next start, if the invite names its person (HB-0992)', async () => {
     const w = world();
     const a = w.agent('a1');
@@ -204,6 +226,7 @@ describe('a named invite for someone known from other agents (HB-1146)', () => {
   const setup = (answer: (n: number) => Promise<Response>, handleLookMs?: number) => {
     const asked: string[] = [];
     const w = world({ handleLookMs, telegramFetch: async (url, init) => { expect(init.signal).toBeInstanceOf(AbortSignal); asked.push(url); return answer(asked.length); } });
+    w.store.setAccountTelegram(SAM, '41001');
     // Sam is on thirteen of the owner's agents, each with a bot that knows their id.
     for (let i = 1; i <= 13; i++) {
       const id = `b${String(i).padStart(2, '0')}`;
@@ -245,6 +268,7 @@ describe('a named invite for someone known from other agents (HB-1146)', () => {
     const asked: string[] = [];
     const w = world({ handleLookMs: 50, telegramFetch: async (url) => { asked.push(url); return Response.json({ ok: true, result: { username: 'sam_k' } }); } });
     // The agent joined listed first, and the one bot that knows Sam's id last.
+    w.store.setAccountTelegram(SAM, '41001');
     const t = w.agent('a0');
     w.channel(t.id, 'telegram', 'target_bot');
     w.agent('b01');

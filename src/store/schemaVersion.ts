@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { APP_VERSION } from '../domain/appVersion.js';
 
 /**
@@ -13,8 +13,8 @@ import { APP_VERSION } from '../domain/appVersion.js';
  * one has changed (an upgrade that rolls back leaves the database as the
  * newer release made it; HB-0813):
  *
- *   - newer by additive steps only: it logs one warning and runs;
- *   - newer by a step that is not additive: it refuses to start, and names
+ *   - older releases can use the additive flags to allow compatible downgrades;
+ *   - this release refuses a step beyond its own ledger, and names
  *     the release to install (`SchemaTooNewError`).
  *
  * Tables are still made by the `CREATE TABLE IF NOT EXISTS` block in
@@ -450,6 +450,12 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
   { n: 144, additive: true, sql: `UPDATE operations SET outcome_masked = 0 WHERE outcome_masked = 1
     AND ((kind = 'import' AND outcome LIKE 'Import failed and was rolled back%')
       OR (kind LIKE 'app-%' AND status IN ('failed', 'held', 'rolled_back')))` },
+  { n: 145, additive: true, sql: `ALTER TABLE snapshots ADD COLUMN file_fields TEXT` },
+  { n: 146, additive: true, sql: `ALTER TABLE spend_alert_state ADD COLUMN k_failed INTEGER` },
+  { n: 147, additive: true, sql: `ALTER TABLE invites ADD COLUMN expect_app TEXT`,
+    backfill: `UPDATE invites SET expect_app = 'telegram' WHERE expect_handle IS NOT NULL` },
+  { n: 148, additive: true, sql: `ALTER TABLE cron_notes ADD COLUMN destination TEXT NOT NULL DEFAULT 'telegram'` },
+  { n: 149, additive: true, sql: `ALTER TABLE agent_apps ADD COLUMN guidance_notice TEXT` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];
@@ -495,21 +501,81 @@ function userVersion(db: Database.Database): number {
 /** The recorded steps past `after`, in order. None when the table is not there. */
 function recordedAfter(db: Database.Database, after: number): Array<{ step: number; additive: number; release: string | null }> {
   if (!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_steps'`).get()) return [];
-  return db.prepare(`SELECT step, additive, release FROM schema_steps WHERE step > ? ORDER BY step`).all(after) as Array<{ step: number; additive: number; release: string | null }>;
+  try {
+    return db.prepare(`SELECT step, additive, release FROM schema_steps WHERE step > ? ORDER BY step`).all(after) as Array<{ step: number; additive: number; release: string | null }>;
+  } catch (err) {
+    throw new Error('Cannot read the migration ledger. Restore a complete database backup or repeat the SQL restore from a complete dump.', { cause: err });
+  }
+}
+
+/** Populate a fresh, disposable database exactly as a start at these steps would. */
+export type ReferenceSchema = (db: Database.Database, steps: readonly SchemaStep[]) => void;
+
+function structure(db: Database.Database): string[] {
+  // The vault and Telegram pool maintain their own tables outside Store.
+  return db.prepare(`SELECT type || ':' || tbl_name || ':' || name AS item FROM sqlite_schema
+    WHERE type IN ('table','trigger','index') AND tbl_name NOT IN ('secrets','telegram_pool') AND tbl_name NOT GLOB 'sqlite_*'
+    UNION ALL SELECT 'column:' || m.name || ':' || c.name FROM sqlite_schema m, pragma_table_xinfo(m.name) c
+      WHERE m.type = 'table' AND m.name NOT IN ('secrets','telegram_pool') AND m.name NOT GLOB 'sqlite_*'
+    ORDER BY item`).pluck().all() as string[];
+}
+
+/** Plan from the ledger without changing the header, including on a refused safety copy. */
+export function effectiveSchemaVersion(db: Database.Database, steps: readonly SchemaStep[], reference: ReferenceSchema): number {
+  const header = userVersion(db);
+  if (!recordedAfter(db, header).length) {
+    if (header === 0 && db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_steps'").get()) {
+      // Steps through 112 predate the ledger. A column from a later step
+      // proves this is a migrated schema, even when the dump lost every row.
+      const columns = new Set(structure(db));
+      for (const step of steps.slice(112)) {
+        const added = ADD_COLUMN.exec(step.sql);
+        if (added && columns.has(`column:${added[1]}:${added[2]}`)) {
+          throw new Error('Cannot recover schema version: the migration ledger is empty. Restore a complete database backup or repeat the SQL restore from a complete dump before starting Hatchabot.');
+        }
+      }
+    }
+    return header;
+  }
+  const ledger = db.prepare(`SELECT step FROM schema_steps ORDER BY step`).all() as Array<{ step: number }>;
+  const at = ledger.at(-1)!.step;
+  const refuse = (why: string): never => {
+    throw new Error(`Cannot recover schema version ${at}: ${why}. Restore a complete database backup or repeat the SQL restore from a complete dump before starting Hatchabot.`);
+  };
+  if (!ledger.every((row, i) => row.step === i + 1)) refuse('the migration ledger has a gap');
+  if (at > steps.length) refuse('the dump was written by a newer release; install that release or newer');
+  const fresh = new Database(':memory:');
+  try {
+    try {
+      reference(fresh, steps.slice(0, at));
+    } catch {
+      refuse('this release could not reproduce the schema at that step');
+    }
+    const actual = new Set(structure(db)), expected = new Set(structure(fresh));
+    for (const name of expected) {
+      if (actual.has(name)) continue;
+      // Store skips this unique index when older channel rows collide under NOCASE.
+      if (name === 'index:channels:channels_kind_account_ci' &&
+          db.prepare('SELECT 1 FROM channels GROUP BY kind, account_id COLLATE NOCASE HAVING count(*) > 1 LIMIT 1').get()) continue;
+      refuse(`missing ${name}`);
+    }
+    for (const name of actual) if (!expected.has(name)) refuse(`unexpected ${name}`);
+  } finally { fresh.close(); }
+  return at;
 }
 
 /**
  * Where this database stands. Reads only, so `hatchabot doctor` asks it of
- * a read-only connection. The usual start costs one `PRAGMA user_version`.
+ * a read-only connection. The ledger can be newer than the header left by a SQL restore.
  */
 export function schemaStanding(db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS): SchemaStanding {
   const code = steps.length;
   const numbered = userVersion(db);
-  if (numbered === code) return { kind: 'current', db: numbered, code };
   // The record counts too when the number is behind: a copy made by dumping
   // and reloading the database keeps the table and loses user_version.
   const past = recordedAfter(db, code);
   const at = Math.max(numbered, past.at(-1)?.step ?? 0);
+  if (numbered === code && at === code) return { kind: 'current', db: numbered, code };
   if (at <= code) return { kind: 'behind', db: numbered, code };
   const notAdditive: number[] = [];
   const unrecorded: number[] = [];
@@ -565,8 +631,7 @@ export function schemaNewerMessage(s: SchemaStanding, release: string = APP_VERS
 
 /**
  * The check a start makes before it touches the database: throws
- * `SchemaTooNewError` on a database this release must not run on, and logs
- * one warning on one that is newer by additive steps only.
+ * `SchemaTooNewError` on a database this release must not run on, before any write.
  */
 export function checkSchemaVersion(db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS,
   opts: { release?: string; warn?: (message: string) => void } = {}): SchemaStanding {
@@ -579,12 +644,12 @@ export function checkSchemaVersion(db: Database.Database, steps: readonly Schema
 }
 
 /** One `ALTER TABLE … ADD COLUMN …`, and nothing after it. */
-const ADD_COLUMN = /^\s*ALTER\s+TABLE\s+\w+\s+ADD\s+COLUMN\s+\w+[^;]*;?\s*$/i;
+const ADD_COLUMN = /^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)[^;]*;?\s*$/i;
 
 /**
  * Run the steps a database has not had, in order, and record each: one
  * transaction, so it is brought up whole or left as it was. Returns how
- * many it ran. Does nothing on a database at this number or past it.
+ * many it ran. Current and compatible newer databases need no steps.
  *
  * A database from before the schema had a number (0) starts at step 1,
  * like a new one: each step that finds its column already there is
@@ -593,14 +658,16 @@ const ADD_COLUMN = /^\s*ALTER\s+TABLE\s+\w+\s+ADD\s+COLUMN\s+\w+[^;]*;?\s*$/i;
  * already there stays an accepted outcome: a new database has it from its
  * `CREATE TABLE`. Any other failure stops the start.
  */
-export function applySchemaSteps(db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS, release: string = APP_VERSION): number {
+export function migrateRecordedSteps(db: Database.Database, steps: readonly SchemaStep[], reference: ReferenceSchema, release: string = APP_VERSION): number {
   steps.forEach((s, i) => {
     if (s.n !== i + 1) throw new Error(`Schema step ${i + 1} is numbered ${s.n}: steps are numbered by their place and only ever appended (src/store/schemaVersion.ts).`);
   });
-  if (userVersion(db) >= steps.length) return 0;
   return db.transaction((): number => {
     // Read again under the write lock: another process may have just done this.
-    const from = userVersion(db);
+    const standing = checkSchemaVersion(db, steps, { release, warn: () => {} });
+    if (standing.kind === 'newer') return 0;
+    const from = effectiveSchemaVersion(db, steps, reference);
+    if (from > userVersion(db)) db.pragma(`user_version = ${from}`);
     if (from >= steps.length) return 0;
     db.exec(`CREATE TABLE IF NOT EXISTS schema_steps (step INTEGER PRIMARY KEY, additive INTEGER NOT NULL, release TEXT NOT NULL, at TEXT NOT NULL)`);
     // OR IGNORE: a step recorded before (the number was lost, not the record) keeps the release that first ran it.

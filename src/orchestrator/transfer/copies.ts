@@ -1,3 +1,4 @@
+import type { UploadOptions, UploadedCopy } from './downloadFile.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { randomUUID } from 'node:crypto';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
@@ -13,7 +14,7 @@ import { receiveMove } from './migrate.js';
 import { beginOperation, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { exportTemplate, importTemplate, LEGACY_TEMPLATE_FORMAT, readCloneMemory, readTemplate, TEMPLATE_FORMAT } from './template.js';
-import { type CopyPurpose, exportAgent, importAgent, ownersModel, peekFormat, undoShareImport, TemplateTaskRefused, TransferError } from './transfer.js';
+import { type CopyPurpose, type DownloadedCopy, type DeliverCopy, exportAgent, importAgent, readAgentUpload, ownersModel, peekFormat, undoShareImport, TemplateTaskRefused, TransferError } from './transfer.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
 /**
@@ -46,8 +47,9 @@ export const imageChoice = (q: string | undefined, mayBuild: boolean) => ({
  * template.ts throw them; a busy agent's is AgentBusyError (coordination/busy.ts).
  */
 export interface Copies {
+  readUpload(stream: AsyncIterable<Buffer>, options: UploadOptions): Promise<UploadedCopy | Buffer>;
   /** The whole agent as a file, under its busy flag for the whole read (exportAgent). */
-  download(agent: Agent, machineOwner?: boolean, purpose?: CopyPurpose): Promise<{ filename: string; data: Buffer; dropped: string[] }>;
+  download(agent: Agent, machineOwner?: boolean, purpose?: CopyPurpose, signal?: AbortSignal, deliverBackup?: DeliverCopy): Promise<DownloadedCopy>;
   /** Its template, with what it mentions (`personal`) and the files changed outside the editor (`edited`). */
   template(agent: Agent, includeMemory: boolean): ReturnType<typeof exportTemplate>;
   /** What a template would mention, without making it. */
@@ -57,7 +59,7 @@ export interface Copies {
   /** Is this file a template (else a full copy)? Read off the event loop where it must be read whole (peekFormat). */
   isTemplate(data: Buffer): Promise<boolean>;
   /** Restore a full copy as the same agent, on `host` (importAgent): its bot, members and memory. */
-  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer, o: { ownerId: string; aiProfileId?: string; image?: string; recordMoveOperation?: (id: string) => void; onOperation: (id: string, agentId: string) => void; onEnvLeftOut?: (names: string[]) => void }): Promise<Agent>;
+  importCopy(host: Pick<Host, 'id' | 'kind' | 'ownerId'>, data: Buffer | UploadedCopy, o: { ownerId: string; aiProfileId?: string; image?: string; recordMoveOperation?: (id: string) => void; onOperation: (id: string, agentId: string) => void; onEnvLeftOut?: (names: string[]) => void }): Promise<Agent>;
   /** A template stood up as a fresh agent the importer owns, with its setup answers' credentials and repo bindings. */
   importTemplateFile(host: { id: string }, data: Buffer, o: { ownerId: string; aiProfileId?: string; name?: string; values?: Record<string, string>; onRow?: () => void; webOnly?: boolean }): Promise<{ agent: Agent; needs: unknown }>;
   /**
@@ -89,6 +91,7 @@ export interface Copies {
 
 /** What the copies need from the process they run in. Functions only, so a test hands them fakes. */
 export interface CopiesDeps {
+  dbPath?: string;
   store: Store;
   /** Who records an import's and a setup's operation (its row, and the journal its lines go to). */
   operations: OperationRecorder;
@@ -258,6 +261,8 @@ export function createCopies(deps: CopiesDeps): Copies {
   });
 
   return {
+    readUpload: (stream, options) => readAgentUpload(stream, { ...options, dbPath: deps.dbPath }),
+
     // HOLD the busy flag for the whole export, not just check it: exportAgent
     // quiesces then tars the volume (minutes on a large agent), and without
     // the flag a concurrent Start passed its guards and booted the container
@@ -266,18 +271,25 @@ export function createCopies(deps: CopiesDeps): Copies {
     // It stops a running agent for the copy and starts it again when the
     // copy fails. A restart in the copy left it stopped with no file: kept
     // from before the stop, the next start starts it again (HB-1479).
-    download: (agent, machineOwner, purpose) => whileBusy(agent.id, 'download', async () => {
+    download: (agent, machineOwner, purpose, signal, deliverBackup) => whileBusy(agent.id, 'download', async held => {
       const current = store.getAgent(agent.id);
       if (current) requireSettledClass(store, current);
       const newHold = current?.state === 'RUNNING' ? randomUUID() : undefined;
       // A stopped source can still owe a start to a download interrupted before boot recovery.
       const downloadHold = newHold ?? store.agentHold(agent.id, 'download-stop');
       if (newHold) store.setAgentHold(agent.id, 'download-stop', newHold);
+      // Release both records at HTTP finish, so the owner's next action can
+      // start immediately. On a disconnect keep the reservation through recovery.
+      const finished = () => {
+        if (downloadHold) store.clearAgentHold(agent.id, 'download-stop', downloadHold);
+        held.release();
+      };
       try {
         return await exportAgent(
           { store, secrets, provider: providerFor(agent.hostId), channel: deps.channel, opsDoor: NO_OPS_DOOR,
-            log: trace(agent.id), afterStart: deps.afterStart },
-          agent.id, { machineOwner, purpose, downloadHold },
+            log: trace(agent.id), afterStart: deps.afterStart, dbPath: deps.dbPath },
+          agent.id, { machineOwner, purpose, download: true, signal, downloadHold: deliverBackup ? undefined : downloadHold,
+            deliverBackup: deliverBackup && (file => deliverBackup(file, finished)) },
         );
       } catch (err) {
         rethrowIfCrash(err);
@@ -300,7 +312,7 @@ export function createCopies(deps: CopiesDeps): Copies {
     importCopy: (host, body, o) => importAgent(
       // No id yet — trace() picks it up from the orchestrator's log detail.
       // An import never makes a management agent (its export is refused): no door.
-      { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(host.id), channel: deps.channel, log: trace(), embedder: deps.embedder() },
+      { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(host.id), dbPath: deps.dbPath, channel: deps.channel, log: trace(), embedder: deps.embedder() },
       body,
       { ownerId: o.ownerId, aiProfileId: o.aiProfileId, hostId: host.id, ...imageChoice(o.image, store.ownsHost(host, o.ownerId)), verifyToken: deps.verifyImportedToken,
         recordMoveOperation: o.recordMoveOperation, onOperation: o.onOperation, onEnvLeftOut: o.onEnvLeftOut, watchOwner: watchImportedOwner, afterStart: deps.afterStart },

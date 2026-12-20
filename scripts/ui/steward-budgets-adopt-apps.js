@@ -918,6 +918,46 @@
       }
     },
     // Apps in agents (docs/apps-in-agents.md): the agent page's App row, and New agent from a repo.
+    appGuidance: async () => {
+      const path = '/v1/agents/a1/app';
+      const first = { app: 'demoapp', name: 'Demo App', source: '/apps/demo', ref: 'HEAD', sha: 'a'.repeat(40),
+        previousSha: null, installedAt: new Date().toISOString(), testOk: null, tasks: [] };
+      const text = 'Use the new command:\nrun report <summary>';
+      const updated = { ...first, sha: 'b'.repeat(40), previousSha: first.sha, guidance: { reason: 'changed', text } };
+      const rolledBack = { ...first, previousSha: updated.sha, guidance: { reason: 'changed', text: '' } };
+      const row = { app: first, pending: null, canChange: true };
+      const show = app => { row.app = app; return { app }; };
+      const update = 'POST ' + path + '/update', back = 'POST ' + path + '/rollback', dismiss = 'POST ' + path + '?dismissGuidance=' + first.sha;
+      const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+      try {
+        window.__override[path] = row;
+        scenarioReply(update, () => show(updated));
+        scenarioReply(back, () => show(rolledBack));
+        scenarioReply(dismiss, () => show(first));
+        v2AppCache = null;
+        openV2Agent('a1', 'overview');
+        await until(() => $('v2AppUpdateBtn'));
+        $('v2AppUpdateBtn').click();
+        await until(() => $('v2AppGuidance')?.innerText === text);
+        ok('Update explains the older instructions', $('v2AppRow').innerText.includes('previous release'));
+        let copied;
+        ok('manifest markup is plain text', [...$('v2AppGuidance').childNodes].every(node => node.nodeType === Node.TEXT_NODE));
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async value => { copied = value; } } });
+        byText('#v2AppRow button', 'Copy').click();
+        eq('Copy uses the displayed instructions', copied, text);
+        byText('#v2AppRow button', 'Roll back').click();
+        await until(() => $('v2AppRow').innerText.includes('Remove the old App notes from SOUL.md.'));
+        ok('empty guidance offers no Copy', !byText('#v2AppRow button', 'Copy'));
+        byText('#v2AppRow button', 'Dismiss').click();
+        await until(() => !byText('#v2AppRow button', 'Dismiss'));
+        ok('dismissal keeps the App installed', !!byText('#v2AppRow', 'Demo App'));
+      } finally {
+        if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard); else delete navigator.clipboard;
+        delete window.__override[path];
+        for (const key of [update, back, dismiss]) delete window.__routes[key];
+        v2Close(); v2AppCache = null;
+      }
+    },
     appRow: async () => {
       const SHA = 'a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0', NEW = 'f00dfeed1234f00dfeed1234f00dfeed1234f00d';
       const APP = { app: 'demoapp', name: 'Demo App', source: '/home/tester/demoapp', ref: 'HEAD', sha: SHA, previousSha: null,
@@ -958,10 +998,24 @@
         await until(() => byText('#v2AppRow button', 'Roll back'));
         ok('now Roll back is offered', !!byText('#v2AppRow button', 'Roll back'));
         // A new agent whose install failed: said, with Try again.
-        window.__override['/v1/agents/a1/app'] = { app: null, pending: { source: '/home/tester/demoapp', since: new Date().toISOString(), error: 'Needs a value for: mailbox' }, canChange: true };
+        window.__override['/v1/agents/a1/app'] = { app: null, pending: { requestId: 'waiting-one', source: '/home/tester/demoapp', since: new Date().toISOString(), error: 'Needs a value for: mailbox' }, canChange: true };
+        const agent = v2Find('a1');
+        const runtime = agent.runtimeRef;
+        try {
+          agent.runtimeRef = null;
+          v2Close(); v2AppCache = null; openV2Agent('a1', 'overview');
+          await until(() => byText('#v2AppRow button', 'Cancel install'));
+          ok('Try again is available before setup creates the runtime', !!byText('#v2AppRow button', 'Try again'));
+        } finally { agent.runtimeRef = runtime; }
+        window.__override['/v1/agents/a1/app'].app = APP;
         v2Close(); v2AppCache = null; openV2Agent('a1', 'overview');
         await until(() => byText('#v2AppRow button', 'Try again'));
         ok('a failed install says why', document.getElementById('v2AppRow').textContent.includes('Needs a value for: mailbox'));
+        ok('the waiting replacement and the installed App share the row', !!byText('#v2AppRow', 'Demo App'));
+        const cancel = byText('#v2AppRow button', 'Cancel install');
+        scenarioReply('DELETE /v1/agents/a1/app/pending', { removed: true, tasks: 0 });
+        cancel.click();
+        await until(() => window.__calls.some(c => c.method === 'DELETE' && c.url === '/v1/agents/a1/app/pending?requestId=waiting-one'));
         // No app: the way to add one.
         window.__override['/v1/agents/a1/app'] = { app: null, pending: null, canChange: true };
         v2Close(); v2AppCache = null; openV2Agent('a1', 'overview');
@@ -975,6 +1029,7 @@
       } finally {
         delete window.__override['/v1/agents/a1/app'];
         if (window.__answer) delete window.__answer['POST /v1/agents/a1/app/update'];
+        delete window.__routes['DELETE /v1/agents/a1/app/pending'];
         if (typeof v2AgentId !== 'undefined' && v2AgentId) v2Close();
       }
     },
@@ -1242,7 +1297,7 @@
         eq('create, its model, its account, then the install when ready', posts, ['/v1/agents', '/v1/agents/newapp1/model', '/v1/agents/newapp1/connections/attach', '/v1/agents/newapp1/app/pending']);
         eq('the account attached', window.__calls.slice(mark).find((c) => c.path === '/v1/agents/newapp1/connections/attach').body, { connectionId: 'c1' });
         const pend = window.__calls.slice(mark).find((c) => c.path === '/v1/agents/newapp1/app/pending');
-        eq('with the source, the values and the confirmation', pend.body, { source: '~/demoapp', values: { mailbox: 'demo@example.org', mode: 'shadow' }, allowShared: true });
+        eq('with the source, the values and the confirmation', pend.body, { fromCreation: true, source: '~/demoapp', values: { mailbox: 'demo@example.org', mode: 'shadow' }, allowShared: true });
         ok('and the dialog closed', !appDlg.open);
         // A later step fails: the half-made agent is removed, so Create again
         // does not meet "name taken"; the tests' output shows (review, 2026-10-09).
@@ -1555,6 +1610,40 @@
       try {
         window.__answer = window.__answer || {};
         window.__override['/v1/agents/a1/app'] = { app: APP, pending: null, canChange: true };
+        const details = window.__override['/v1/agents/a1/app'];
+        details.app = { ...APP, hasFilledSettings: true };
+        const check = 'GET /v1/agents/a1/app?checkSettings=true';
+        const agent = v2Find('a1');
+        const { botUsername, state, runtimeRef } = agent;
+        let status = 'current';
+        const checks = () => window.__calls.filter(c => c.method + ' ' + c.url === check).length;
+        scenarioReply(check, () => ({ ...details, settingsStatus: status }));
+        try {
+          v2AppCache = null; v2Close(); openV2Agent('a1', 'overview');
+          await until(() => v2AppCache?.settingsStatus === 'current');
+          ok('current settings have no Update needed prompt', !$('v2AppRow').textContent.includes('Update needed'));
+
+          status = 'update-needed';
+          agent.botUsername = 'gardenbot';
+          v2RefreshSheet();
+          await until(() => $('v2AppRow')?.textContent.includes('Update needed'));
+          ok('the owner can refresh the stale settings', !$('v2AppUpdateBtn').disabled);
+
+          status = 'unknown';
+          agent.runtimeRef = 'mock://replacement';
+          v2RefreshSheet();
+          await until(() => $('v2AppRow')?.textContent.includes('Press Update for details'));
+          const before = checks();
+          agent.state = 'STOPPED';
+          v2RefreshSheet();
+          await until(() => byText('#v2AppRow', 'Demo App') && !$('v2AppUpdateBtn'));
+          ok('a stopped agent has no Update prompt', !$('v2AppRow').textContent.includes('Press Update') && !$('v2AppRow').textContent.includes('Update needed'));
+          eq('stopping skips the live check', checks(), before);
+        } finally {
+          Object.assign(agent, { botUsername, state, runtimeRef });
+          details.app = APP;
+          delete window.__routes[check];
+        }
         // A release with no tests: it says so, never that they passed.
         let said = await press({ status: 200, body: { app: { ...APP, sha: NEW }, test: null } }, () => toastSays().includes('Updated to f00dfeed1234'));
         ok('no tests: not "its tests passed": ' + said, !said.includes('tests passed') && said.includes('no tests'));

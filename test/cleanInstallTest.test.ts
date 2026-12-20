@@ -333,7 +333,8 @@ describe('the whole run with no VM (HB-0378)', () => {
     expect(r.out).toMatch(/✓ hbt upgrade latest: v9\.0\.0 → v9\.1\.0/);
     expect(endedOn(r.out)).toBe('v9.1.0');
     expect(resultOf(r.code, withStep4(r.out), 'v9.1.0')).toBe('pass');
-    expect(resultOf(r.code, withStep4(r.out), 'v9.2.0')).toBe('skip');
+    // Ended on another release: a failure of the one asked for, so it stays due (HB-1896).
+    expect(resultOf(r.code, withStep4(r.out), 'v9.2.0')).toBe('fail');
     expect(r.out).toMatch(/deleted hb-clean-/);
     expect(r.read('sg.log')).toBe(''); // the shim for lxc was the only way in
   });
@@ -342,7 +343,7 @@ describe('the whole run with no VM (HB-0378)', () => {
       const r = run({ before: tag }, ['--no-upgrade']);
       expect(endedOn(r.out), r.out).toBe(tag);
       expect(resultOf(r.code, withStep4(r.out), tag)).toBe('pass');
-      expect(resultOf(r.code, withStep4(r.out), plain)).toBe('skip'); // the false pass: a branch's bundle clearing the plain release
+      expect(resultOf(r.code, withStep4(r.out), plain)).toBe('fail'); // never the false pass of a branch's bundle clearing the plain release
     }
   });
 
@@ -384,13 +385,13 @@ describe('the version it reads from doctor (HB-0404)', () => {
     const text = doctorSays({ tag: 'v9.0.0', pinned: 'v9.1.0', dirty: [] });
     expect(text).toContain('Pinned to v9.1.0 (running v9.0.0):');
     expect(ver(text)).toBe('v9.0.0');
-    expect(verdict(ver(text), 'v9.1.0')).toBe('skip');
+    expect(verdict(ver(text), 'v9.1.0')).toBe('fail');
     expect(verdict(ver(text), 'v9.0.0')).toBe('pass');
   });
   it('pinned, on a commit that is no release: nothing to read, and no pass', () => {
     const text = doctorSays({ pinned: 'v9.1.0', dirty: [] });
     expect(ver(text)).toBe('');
-    expect(verdict(ver(text), 'v9.1.0')).toBe('skip');
+    expect(verdict(ver(text), 'v9.1.0')).toBe('fail');
   });
   it('on a channel: the release, or the one running when the channel names another; a prerelease tag whole', () => {
     expect(ver(doctorSays({ tag: 'v9.0.0', channel: 'stable', dirty: [] }))).toBe('v9.0.0');

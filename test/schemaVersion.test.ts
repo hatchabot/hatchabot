@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../src/store/store.js';
+import { applySchemaSteps, Store } from '../src/store/store.js';
 import { APP_VERSION } from '../src/domain/appVersion.js';
 import {
-  SCHEMA_STEPS, SCHEMA_VERSION, SchemaTooNewError, applySchemaSteps, checkSchemaVersion, schemaStanding, stepFingerprints,
+  SCHEMA_STEPS, SCHEMA_VERSION, SchemaTooNewError, migrateRecordedSteps, checkSchemaVersion, schemaStanding, stepFingerprints,
   type SchemaStanding, type SchemaStep,
 } from '../src/store/schemaVersion.js';
 import { doctorReport, schemaFacts, schemaLine, type DoctorFacts } from '../src/doctor.js';
@@ -176,6 +177,11 @@ const RECORDED = `
 142 ba0fd136c94f
 143 6df17ab46001
 144 3aedc94cea46
+145 6741ccbca7cd
+146 d6441c669d16
+147 9c54b9c755ac
+148 364f7d6c3581
+149 df54f6af0812
 `;
 
 type Db = Database.Database;
@@ -329,6 +335,38 @@ describe('a database from before the schema had a number', () => {
     } finally { db.close(); }
   });
 
+  it.each([false, true])('recovers a SQL dump without replaying backfills (v2.207.0 with case-conflicting bots = %s, HB-1871)', conflicting => {
+    const dir = mkdtempSync(join(tmpdir(), 'schema-dump-'));
+    const source = join(dir, 'source.sqlite');
+    const restored = new Database(':memory:');
+    try {
+      const db = new Database(source);
+      try {
+        new Store(db, conflicting ? SCHEMA_STEPS.slice(0, 144) : SCHEMA_STEPS);
+        db.exec(`INSERT INTO agents (id, name, slug, owner_id, state, persona, ai_profile_id, host_id, created_at, updated_at)
+          VALUES ('garden','Garden','garden','dev-owner','STOPPED','','profile','machine','today','today')`);
+        if (conflicting) {
+          db.exec(`INSERT INTO agents (id, name, slug, owner_id, state, persona, ai_profile_id, host_id, created_at, updated_at)
+            VALUES ('herbs','Herbs','herbs','dev-owner','STOPPED','','profile','machine','today','today');
+            DROP INDEX channels_kind_account_ci;
+            INSERT INTO channels (id, agent_id, kind, account_id, secret_ref, deep_link, created_at) VALUES
+              ('c1','garden','telegram','GardenBot','first','','today'), ('c2','herbs','telegram','gardenbot','second','','today')`);
+        }
+      } finally { db.close(); }
+      const dump = execFileSync('python3', ['-I', '-c',
+        'import sqlite3, sys; print("\\n".join(sqlite3.connect(sys.argv[1]).iterdump()))', source],
+        { env: { HOME: dir, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+      restored.exec(dump);
+      expect(version(restored)).toBe(0);
+      const ledger = recordsOf(restored);
+      new Store(restored);
+      expect(version(restored)).toBe(N);
+      expect(recordsOf(restored).slice(0, ledger.length)).toEqual(ledger);
+      if (conflicting) expect(restored.prepare('SELECT account_id FROM channels ORDER BY id').pluck().all()).toEqual(['GardenBot', 'gardenbot']);
+      expect(restored.prepare("SELECT pool_export_uncertain FROM agents WHERE id = 'garden'").pluck().get()).toBe(0);
+    } finally { restored.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('a new database gets the number at its first start, and the schema the release before made', () => {
     const db = new Database(':memory:');
     const legacy = sinceV2190(legacyDb('v2.190.0'));
@@ -419,6 +457,21 @@ describe('running the steps', () => {
     db.close();
   });
 
+  it('a lost header with an older ledger runs only the outstanding steps (HB-1871)', () => {
+    const db = notesDb();
+    try {
+      const withBackfill = [{ ...steps[0]!, backfill: "UPDATE notes SET colour = 'blue'" }, ...steps.slice(1)];
+      applySchemaSteps(db, withBackfill.slice(0, 2));
+      db.exec("UPDATE notes SET colour = 'yellow'; PRAGMA user_version = 0");
+      expect(migrateRecordedSteps(db, withBackfill, (ref, recorded) => {
+        ref.exec('CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT, colour TEXT)');
+        applySchemaSteps(ref, recorded);
+      })).toBe(1);
+      expect(version(db)).toBe(3);
+      expect(rowsOf(db, 'notes', 'colour, folder')).toEqual([{ colour: 'yellow', folder: null }]);
+    } finally { db.close(); }
+  });
+
   it('a step that fails leaves the database as it was: no step applied, no number, no record', () => {
     const db = notesDb();
     const broken: SchemaStep[] = [steps[1]!, { n: 2, additive: true, sql: `ALTER TABLE no_such_table ADD COLUMN x TEXT` }].map((s, i) => ({ ...s, n: i + 1 }));
@@ -462,28 +515,30 @@ describe('a database a newer release has changed', () => {
   const openWindow = (db: Db) => db.prepare(`INSERT INTO pairing_window (agent_id, until, opened_for, expect) VALUES ('agent-1', '2099-01-01T00:00:00.000Z', NULL, NULL)`).run();
   const everything = (db: Db) => ({ version: version(db), schema: schemaOf(db), rows: tablesOf(db).map((t) => [t, rowsOf(db, t)]) });
 
-  it('newer by additive steps only: one warning, and it runs', () => {
+  it.each([0, N, N + 1, N + 2])('opens an additive-only newer database with header %i and preserves its contents', header => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const db = writtenByNewer([NOTE, RANK]);
-    const records = recordsOf(db);
+    db.pragma(`user_version = ${header}`);
+    db.exec(`INSERT INTO hosts (id, owner_id, kind, provider, name, settings, created_at, made_up_rank)
+      VALUES ('garden','owner-1','local','docker','Garden','{}','today',7)`);
+    const before = everything(db);
 
     const store = new Store(db);
 
+    expect(schemaLine(schemaStanding(db)).level).toBe('warn');
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith(
       `[store] This database was written by a newer Hatchabot (v99.1.0, schema ${N + 2}) than this one (v${APP_VERSION}, schema ${N}). `
       + `Schema steps ${N + 1} and ${N + 2} only add to it, so this release runs; what they added goes unused until the newer release is back. `
       + `Install v99.1.0 or newer (hatchabot upgrade v99.1.0) to use it.`,
     );
+    expect(everything(db)).toEqual(before);
+    expect(applySchemaSteps(db)).toBe(0);
+    expect(everything(db)).toEqual(before);
     // It reads and writes.
     store.setOperatorProfile('owner-1', 'Keeps the greenhouse.');
     expect(store.getOperatorProfile('owner-1')).toBe('Keeps the greenhouse.');
     expect(store.listAgents('owner-1')).toEqual([]);
-    // The number and the record stay the newer release's, and so does what it added.
-    expect(version(db)).toBe(N + 2);
-    expect(recordsOf(db)).toEqual(records);
-    expect(colsOf(db, 'agents').map((c) => c.name)).toContain('made_up_note');
-    expect(colsOf(db, 'hosts').map((c) => c.name)).toContain('made_up_rank');
     db.close();
   });
 
@@ -539,20 +594,61 @@ describe('a database a newer release has changed', () => {
     store.insertOperation({ id: 'replacement', agentId: 'garden', kind: 'rebuild', status: 'running', bootId: 'old',
       params: { buildRevision: 'replacement' }, step: 'hook-attempted', requestedAt: 'then', updatedAt: 'then' });
     for (const previous of [125, 130]) {
-      expect(() => new Store(db, SCHEMA_STEPS.slice(0, previous))).not.toThrow();
-      expect(schemaStanding(db, SCHEMA_STEPS.slice(0, previous))).toMatchObject({ refused: false });
+      new Store(db, SCHEMA_STEPS.slice(0, previous));
+      expect(schemaStanding(db, SCHEMA_STEPS.slice(0, previous))).toMatchObject({ kind: 'newer', refused: false });
     }
     expect(store.getOperation('replacement')?.status).toBe('running');
     db.close();
   });
 
-  it('a copy that lost its number (dumped and reloaded) is still judged by its record', () => {
+  it.each([0, N])('a non-additive future step refuses both entry points with header %i, leaving the dump unchanged', header => {
     const db = writtenByNewer([NOTE, RANK, RENAME], '99.2.0');
-    db.pragma('user_version = 0');
-    expect(schemaStanding(db)).toMatchObject({ kind: 'newer', db: N + 3, refused: true, notAdditive: [N + 3] });
-    expect(() => new Store(db)).toThrow(SchemaTooNewError);
-    expect(version(db)).toBe(0);
-    db.close();
+    try {
+      db.pragma(`user_version = ${header}`);
+      openWindow(db);
+      const before = everything(db);
+      expect(schemaStanding(db)).toMatchObject({ kind: 'newer', db: N + 3, refused: true });
+      expect(() => new Store(db)).toThrow(/Install v99.2.0 or newer/);
+      expect(everything(db)).toEqual(before);
+      const locks: boolean[] = [];
+      const prepare = db.prepare.bind(db);
+      const spy = vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+        if (sql.includes('FROM schema_steps WHERE step >')) locks.push(db.inTransaction);
+        return prepare(sql);
+      });
+      expect(() => applySchemaSteps(db)).toThrow(SchemaTooNewError);
+      spy.mockRestore();
+      expect(locks.length).toBeGreaterThan(0);
+      expect(locks.every(Boolean)).toBe(true);
+      expect(everything(db)).toEqual(before);
+    } finally { db.close(); }
+  });
+
+  it.each([
+    ['ledger columns', 'ALTER TABLE schema_steps DROP COLUMN release', /Cannot read the migration ledger/],
+    ['empty ledger', 'DELETE FROM schema_steps', /ledger is empty/],
+    ['ledger gap', 'DELETE FROM schema_steps WHERE step = 128', /ledger has a gap/],
+    ['trigger', 'DROP TRIGGER pool_remember_export', /missing trigger:agents:pool_remember_export/],
+    ['bot index without conflicting rows', 'DROP INDEX channels_kind_account_ci', /missing index:channels:channels_kind_account_ci/],
+    ['index', 'DROP INDEX agent_classes_owner_id', /missing index:agent_classes:agent_classes_owner_id/],
+    ['column', 'ALTER TABLE snapshots DROP COLUMN file_fields', /missing column:snapshots:file_fields/],
+    ['table', 'DROP TABLE practice_usage', /missing (?:column|table|index):practice_usage/],
+  ] as const)('refuses a headerless partial dump (%s) without changing its rows, ledger or structure', (_kind, damage, why) => {
+    const db = new Database(':memory:');
+    try {
+      new Store(db);
+      db.exec(`INSERT INTO agents (id, name, slug, owner_id, state, persona, ai_profile_id, host_id, created_at, updated_at)
+        VALUES ('garden','Garden','garden','dev-owner','STOPPED','','profile','machine','today','today')`);
+      db.exec(damage);
+      db.pragma('user_version = 0');
+      const before = everything(db);
+      for (const start of [() => new Store(db), () => applySchemaSteps(db)]) {
+        expect(start).toThrow(why);
+        expect(start).toThrow(/Restore a complete database backup/);
+        expect(everything(db)).toEqual(before);
+        expect(db.prepare('SELECT pool_export_uncertain FROM agents').pluck().get()).toBe(0);
+      }
+    } finally { db.close(); }
   });
 
   it('the check alone: this release\'s database against the last release without inbox claims', () => {
@@ -562,7 +658,7 @@ describe('a database a newer release has changed', () => {
     expect(() => checkSchemaVersion(db, older)).toThrow(SchemaTooNewError);
     expect(schemaStanding(db, older)).toMatchObject({ db: N, code: 123, refused: true, notAdditive: expect.arrayContaining([124]) });
     // And the older release's steps do not run against it.
-    expect(applySchemaSteps(db, older, '2.190.0')).toBe(0);
+    expect(() => applySchemaSteps(db, older, '2.190.0')).toThrow(SchemaTooNewError);
     expect(version(db)).toBe(N);
     db.close();
   });

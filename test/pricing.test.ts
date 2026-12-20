@@ -50,6 +50,10 @@ describe('estimateCost', () => {
       expect(estimateCost([{ model, tokens: 1_000_000 }]).partial).toBe(false);
     }
   });
+  it('estimates a long Haiku 5.5 prompt at its documented base rate', () => {
+    const call = { model: 'claude-haiku-5-5', calls: 1, tokens: 200000, input: 200000, output: 0 };
+    expect(estimateCost([call])).toMatchObject({ low: 0.02, high: 0.02 });
+  });
   it('prices a cache read at the model\'s own share of input', () => {
     const call = { tokens: 1_000_000, input: 0, output: 0, cacheRead: 1_000_000 };
     expect(estimateCost([{ model: 'claude-opus-4-8', ...call }]).low).toBeCloseTo(0.5, 6);   // a tenth of $5
@@ -90,6 +94,9 @@ describe('the price list (Settings → AI sources → Model prices)', () => {
     expect(list.find((m) => m.id === 'claude-opus-4-8')).toMatchObject({ label: 'Opus 4.8', input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25, cacheReadShare: 0.1 });
     expect(list.find((m) => m.id === 'claude-opus-5-5')).toMatchObject({ cacheRead: 0.2, cacheWrite: 5, cacheReadShare: 0.05 });
     expect(list.find((m) => m.id === 'claude-fable-5-1')).toMatchObject({ cacheRead: 0.25, cacheWrite: 12.5, cacheReadShare: 0.025 });
+    expect(list.find((m) => m.id === 'claude-mythos-5-2')).toMatchObject({ input: 8, output: 40, cacheRead: 0.2, limited: true });
+    expect(list.find((m) => m.id === 'claude-mythos-5-1')).toMatchObject({ input: 10, output: 50, cacheRead: 0.25, limited: true });
+    expect(list.find((m) => m.id === 'claude-haiku-5-5')).toMatchObject({ input: 0.1, output: 0.5, cacheRead: 0.01 });
     const firstOld = list.findIndex((m) => m.legacy);
     expect(firstOld).toBeGreaterThan(0);
     expect(list.slice(firstOld).every((m) => m.legacy)).toBe(true);

@@ -75,6 +75,7 @@ const isPowerful = (c: string): boolean =>
 export function computePosture(store: Store, input: PostureInput): PostureReport {
   const { ownerId, isHostOwner, authMode } = input;
   const install: InstallCheck[] = [];
+  const cap = envSettings.maxAgentsPerAccount.read();
 
   if (isHostOwner) {
     install.push(
@@ -135,15 +136,14 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
         : { key: 'shared-machine-login', level: 'ok', title: 'No machine-login source is shared', detail: 'Shared Claude access is setup-token/API-key only.' },
     );
 
-    const cap = envSettings.maxAgentsPerAccount.read();
     install.push(
       cap > 0
-        ? { key: 'agent-cap', level: 'ok', title: `Per-account agent cap: ${cap}`, detail: 'Bounds how many live agents one account can run.' }
+        ? { key: 'agent-cap', level: 'ok', title: `Per-account agent cap: ${cap}`, detail: 'Applies to each member’s live agents. The machine owner is exempt.' }
         : {
             key: 'agent-cap',
             level: 'warn',
             title: 'No per-account agent cap',
-            detail: 'HATCHABOT_MAX_AGENTS_PER_ACCOUNT is unset — one account can spawn unlimited agents. Set it before adding members.',
+            detail: 'HATCHABOT_MAX_AGENTS_PER_ACCOUNT is set to 0. Set a positive number to limit each member’s live agents.',
           },
     );
 
@@ -266,7 +266,7 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
     install,
     agents,
     limits: {
-      agentCap: envSettings.maxAgentsPerAccount.read(),
+      agentCap: isHostOwner ? 0 : cap,
       liveAgents,
       diskWarnGB: envSettings.agentDiskWarnGB.read(),
       overDisk: overDisk.sort((x, y) => y.bytes - x.bytes),

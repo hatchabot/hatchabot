@@ -215,5 +215,5 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** leave Resources open and watch the **measured** time. If it moves backwards along with the CPU and memory figures, an earlier read may have finished after a later one. If the time stops changing, reopen the panel and check whether it can get fresh readings.
 - **Cause:** overlapping polls each replaced the displayed and cached measurement on arrival. Sorting could bring the same outdated figures back from the cache. A poll waiting indefinitely for a reply could also prevent the next poll.
 - **Fix:** reopen Resources for a fresh measurement. With the fix, a stalled read is cancelled after 30 seconds and the open panel tries again. A read started by reopening Resources or clearing peaks supersedes the previous one.
-- **Fixed in:** — pending release (HB-1886).
+- **Fixed in:** `v2.207.0` (HB-1886).
 - **Code:** `web/app/panels.js` — `openFleetResources`, `readFleetResources`, `fleetResDraw`.

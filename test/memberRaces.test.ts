@@ -379,14 +379,14 @@ describe('letting someone in: a write of who they are that fails takes the appro
     const runtimeRef = await ownersAgent(store, provider);
     knocking(provider, [{ id: GUEST, code: 'LETMEIN1' }]);
     store.insertMembership({ id: 'invitee', agentId: 'a1', userId: 'invited', role: 'user', status: 'active' });
-    store.openPairingWindow('a1', new Date(Date.now() + 60_000).toISOString(), 'invited', { kind: 'telegram', expect: 'invited_person' });
+    const generation = store.openPairingWindow('a1', new Date(Date.now() + 60_000).toISOString(), 'invited', { kind: 'telegram', expect: 'invited_person' });
     store.insertMembership({ id: 'returning', agentId: 'a1', userId: 'returning', role: 'user', status: 'active' });
     const race = justBeforeNextWrite(store, () => {
       if (who === 'owner') other.prepare('INSERT INTO accounts (owner_id, telegram_user_id, last_seen) VALUES (?, ?, ?)').run('owner-one', GUEST, 'now');
       else other.prepare('UPDATE memberships SET channel_user_id = ? WHERE id = ?').run(GUEST, 'returning');
     });
     await expect(admitMember({ store, provider }, { agentId: 'a1', runtimeRef, accountId: 'family_bot',
-      code: 'LETMEIN1', agentName: 'Fam', sharedMemory: true, asMember: 'invited' })).rejects.toThrow(/no longer waiting/);
+      code: 'LETMEIN1', agentName: 'Fam', sharedMemory: true, asMember: 'invited', generation })).rejects.toThrow(/no longer waiting/);
     expect(race.acted()).toBe(true);
     expect(store.getMembership('a1', 'invited')?.channelUserId).toBeUndefined();
     expect(store.pairingWindows('a1').map(w => w.openedFor)).toEqual(['invited']);
@@ -407,7 +407,7 @@ describe('letting someone in: a write of who they are that fails takes the appro
     store.rawDb().exec(`CREATE TEMP TRIGGER fail_member BEFORE ${invitee ? 'UPDATE OF channel_user_id' : 'INSERT'} ON memberships
       BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`);
     const admitting = admitMember({ store, provider }, {
-      agentId: 'a1', runtimeRef, accountId: 'family_bot', code: 'LETMEIN1', agentName: 'Fam', sharedMemory: true, ...(invitee ? { asMember: 'member-guest' } : {}),
+      agentId: 'a1', runtimeRef, accountId: 'family_bot', code: 'LETMEIN1', agentName: 'Fam', sharedMemory: true, ...(invitee ? { asMember: 'member-guest', generation: store.pairingWindows('a1')[0]!.generation } : {}),
     });
     await expect(admitting).rejects.toThrow('database or disk is full');
     await expect(admitting).rejects.not.toBeInstanceOf(AdmitError);

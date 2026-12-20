@@ -588,8 +588,10 @@ describe('readOpenclawCrons + workspace resolution', () => {
     store.insertHost({ id: 'h1', ownerId: 'o', kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' });
     store.insertAIProfile({ id: 'p1', ownerId: 'o', name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
     store.insertAgent({ id: 'a1', ownerId: 'o', name: 'Tech', slug: 'tech', state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: 'x', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
-    // A database from before the table (v2.190.0, whose schema was step 112): the next start makes it, and runs the steps since.
-    if (opts.before) { db.exec('DROP TABLE adopt_carried_tasks'); db.pragma('user_version = 112'); store = new Store(db); }
+    // A database from before the table (v2.190.0, whose schema was step 112): the upgrade's start made the table with
+    // no row for an agent already there. Dropping the table under a later ledger is a damaged database, which the
+    // start refuses (HB-1871), so the agent loses its row here and the next start marks it.
+    if (opts.before) { db.prepare('DELETE FROM adopt_carried_tasks WHERE agent_id = ?').run('a1'); store = new Store(db); }
     // The older release writes the agent and nothing of this table.
     if (opts.rolledBack) { db.prepare('DELETE FROM adopt_carried_tasks WHERE agent_id = ?').run('a1'); store = new Store(db); }
     let made = 0;

@@ -249,7 +249,7 @@ export function createKnocks(deps: KnocksDeps): Knocks {
    * The retired Telegram management bot polled /v1/pending and pushed each
    * request; nothing did afterwards, so a join request waited until someone
    * opened the app (2026-09-19). This sweep does it instead — told only to an
-   * owner whose management agent has a Telegram or Discord bot. Every live
+   * owner whose management agent has a Telegram, Discord or Slack bot. Every live
    * agent with a bot is still read, one at a time: the same read turns
    * strangers away (30th audit), so reading only pushable owners' agents
    * would leave theirs knocking (HB-0058).
@@ -268,13 +268,10 @@ export function createKnocks(deps: KnocksDeps): Knocks {
       .listAllActiveAgents()
       .filter((a) => a.state === 'RUNNING' && a.runtimeRef && store.listChannelsForAgent(a.id).length);
     if (!live.length) return;
-    // An owner can only be pushed to if their manager has a Telegram or a Discord bot.
-    const pushable = new Set(
-      store
-        .listAllActiveAgents()
-        .filter((a) => a.ops && a.state === 'RUNNING' && (store.getChannelForAgent(a.id, 'telegram') || store.getChannelForAgent(a.id, 'discord')))
-        .map((a) => a.ownerId),
-    );
+    // Any live manager chat app can carry a knock, including a Slack-only manager.
+    const pushable = new Set(store.listAllActiveAgents()
+      .filter(a => a.ops && a.state === 'RUNNING' && store.listChannelsForAgent(a.id).length)
+      .map(a => a.ownerId));
     const found = new Map<string, { ownerId: string; headline: string }>();
     // Knocks already told, on an app that could not be read this time: kept
     // as told, or one docker hiccup made the next sweep push them again. A
@@ -340,7 +337,10 @@ export function createKnocks(deps: KnocksDeps): Knocks {
     for (const key of unannounced(announcedPairings, [...found.keys(), ...carried])) {
       const f = found.get(key);
       if (!f) continue;
-      void opsPush.waiting(f.ownerId, f.headline, 'Let them in — or turn them away — under "Alerts".');
+      let limited = false;
+      const delivered = await opsPush.waiting(f.ownerId, f.headline, 'Let them in — or turn them away — under "Alerts".',
+        { onLimited: () => { limited = true; } }).catch(() => false);
+      if (!delivered && !limited) announcedPairings.delete(key);
     }
     // Agents built before the door rested shut are still in `pairing`, where a
     // stranger's DM is answered with a code. Their config is on the volume and

@@ -204,7 +204,8 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
     const base = deps.appUrl();
     for (const d of due) {
       if (!current()) return;
-      const sinceMs = sinceOf(d.jobId);
+      const setting = settings.find(s => s.jobId === d.jobId)!;
+      const sinceMs = setting.sinceMs;
       // The claim is one statement: it marks the run told only while the note
       // is the one read here and no one has marked this run (or a later one).
       // Once claimed, a second look only asks that the note is still that one.
@@ -219,7 +220,7 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
         agent: a.name, task: d.name, status: d.status, runAtMs: d.runAtMs, now: Date.now(),
         ...(base ? { link: `${base}/#console=${encodeURIComponent(a.slug)}` } : {}),
       });
-      const told = await taskNotePush.waiting(a.ownerId, headline, undefined, { note: true, tail, beforeSend }).catch(() => false);
+      const told = await taskNotePush.waiting(a.ownerId, headline, undefined, { note: true, tail, beforeSend, destination: setting.destination ?? 'telegram' }).catch(() => false);
       if (!current()) return;
       // No destination or budget: still consumed as before, but only if the
       // same owner and setting remain after asynchronous delivery preparation.

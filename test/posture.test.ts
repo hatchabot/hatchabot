@@ -27,19 +27,24 @@ it('reads the current posture thresholds, allowed addresses and owner-header swi
   const store = baseStore(db);
   const report = () => computePosture(store, { ownerId: OWNER, isHostOwner: true, authMode: 'identity' });
   try {
-    for (const raw of [undefined, '', '0', '-1', 'bad', 'Infinity']) {
+    for (const raw of [undefined, '', '-1', 'bad', 'Infinity']) {
       vi.stubEnv('HATCHABOT_AGENT_DISK_WARN_GB', raw);
       vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', raw);
       const { limits, install } = report();
       expect(limits).toMatchObject({ diskWarnGB: 10, agentCap: 0 });
-      expect(install).toContainEqual(expect.objectContaining({ key: 'agent-cap', level: 'warn', title: 'No per-account agent cap' }));
+      expect(install).toContainEqual(expect.objectContaining({ key: 'agent-cap', level: 'ok', title: 'Per-account agent cap: 10', detail: expect.stringContaining('machine owner is exempt') }));
     }
+    const memberCap = () => computePosture(store, { ownerId: 'member', isHostOwner: false, authMode: 'identity' }).limits.agentCap;
+    expect(memberCap()).toBe(10);
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '0');
+    expect(memberCap()).toBe(0);
+    expect(report().install).toContainEqual(expect.objectContaining({ key: 'agent-cap', level: 'warn', detail: expect.stringContaining('set to 0') }));
     vi.stubEnv('HATCHABOT_AGENT_DISK_WARN_GB', ' 2.5 ');
     vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '0x10');
     vi.stubEnv('HATCHABOT_ALLOWED_EMAILS', ' ,one@example.org,  two@example.org\nthree@example.org ');
     vi.stubEnv('HATCHABOT_ALLOW_OWNER_HEADER', '1');
     const configured = report();
-    expect(configured.limits).toMatchObject({ diskWarnGB: 2.5, agentCap: 16 });
+    expect(configured.limits).toMatchObject({ diskWarnGB: 2.5, agentCap: 0 });
     expect(configured.install).toContainEqual(expect.objectContaining({ key: 'agent-cap', level: 'ok', title: 'Per-account agent cap: 16' }));
     expect(configured.install).toContainEqual(expect.objectContaining({ key: 'allowed-emails', title: 'Google sign-in limited to 3 addresses' }));
     expect(configured.install).toContainEqual(expect.objectContaining({ key: 'owner-header', level: 'critical' }));
@@ -74,7 +79,7 @@ it('takes posture fallbacks from the catalogue entries that document the install
       vi.stubEnv('HATCHABOT_AGENT_DISK_WARN_GB', raw);
       vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', raw);
       const { limits, install } = computePosture(store, { ownerId: OWNER, isHostOwner: true, authMode: 'identity' });
-      expect(limits).toMatchObject({ diskWarnGB: 20, agentCap: 7 });
+      expect(limits).toMatchObject({ diskWarnGB: 20, agentCap: 0 });
       expect(diskWarnBytes()).toBe(20e9);
       expect(install).toContainEqual(expect.objectContaining({ key: 'agent-cap', level: 'ok', title: 'Per-account agent cap: 7' }));
       expect(install).toContainEqual(expect.objectContaining({ key: 'allowed-emails', title: 'Google sign-in limited to 2 addresses' }));

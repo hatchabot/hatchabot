@@ -178,39 +178,61 @@ export interface AdmitOptions {
   asSelf?: boolean;
   /**
    * "Yes, it's <invitee>": the requester is the person an open, named invite
-   * on this agent and app still waits for (waitingInvitee), writing from
+   * on this agent and app still waits for (waitingInvitees), writing from
    * another account than the one the invite named. They are linked to that
    * person's own seat and its window is closed, where a plain let-in made a
    * second member of them and left the first to be reported as someone who
-   * "never messaged" (HB-1519). Telegram only.
+   * "never messaged" (HB-1519).
    */
   asMember?: string;
+  generation?: string;
 }
 
 /**
- * The one person an open, named invite on this agent and app still waits
- * for, whom this knock may be: their seat active and not linked on the app,
- * their window open, and this id not one the window passed over (people who
- * had written before the join, HB-1221). Nobody when two such invites are
- * open, or when this Telegram already belongs to the owner or an active seat.
+ * The seats the owner may explicitly choose for this knock. Only named,
+ * open windows for an unlinked active member on this agent and app qualify.
  */
-export function waitingInvitee(store: Pick<Store, 'pairingWindows' | 'getMembership' | 'memberIdentities' | 'getAgent' | 'getActiveMembershipByChannelUser' | 'knownChannelUserId'>, agentId: string, kind: ChannelKind, channelUserId: string): { userId: string; displayName: string; seat: string } | undefined {
-  const found: Array<{ userId: string; displayName: string; seat: string }> = [];
+export function waitingInvitees(store: MemberData<'getMemberByIdentity', 'pairingWindows' | 'getMembership' | 'memberIdentities' | 'getAgent' | 'getActiveMembershipByChannelUser' | 'knownChannelUserId'>, agentId: string, kind: ChannelKind, channelUserId: string) {
+  const found: Array<{ userId: string; displayName: string; seat: string; generation: string; handle: string }> = [];
   for (const w of store.pairingWindows(agentId)) {
     const userId = w.openedFor;
-    if (!userId || userId === 'owner' || userId.startsWith('knock:') || !w.expect || !w.seat.startsWith(`${kind}:`)) continue;
+    if (!userId || userId === 'owner' || userId.startsWith('knock:') || !w.expect || !w.generation || !w.seat.startsWith(`${kind}:`)) continue;
     if ((w.excludeIds ?? []).includes(channelUserId)) continue;
     const m = store.getMembership(agentId, userId);
     // Linked on the app already (Telegram's id is on the seat itself; another app's among its identities).
     if (m?.status !== 'active' || m.role === 'owner' || (kind === 'telegram' && m.channelUserId) || store.memberIdentities(agentId, userId)[kind]) continue;
-    found.push({ userId, displayName: m.displayName ?? userId, seat: w.seat });
+    found.push({ userId, displayName: m.displayName || 'Guest', seat: w.seat, generation: w.generation, handle: w.expect });
   }
-  if (found.length !== 1) return;
+  if (!found.length) return found;
   if (kind === 'telegram') {
     const agent = store.getAgent(agentId);
-    if (!agent || store.getActiveMembershipByChannelUser(agentId, channelUserId) || store.knownChannelUserId(agent.ownerId) === channelUserId) return;
-  }
-  return found[0];
+    if (!agent || store.getActiveMembershipByChannelUser(agentId, channelUserId) || store.knownChannelUserId(agent.ownerId) === channelUserId) return [];
+  } else if (store.members.getMemberByIdentity(agentId, kind, channelUserId)) return [];
+  // The invite supplies the handle. The joiner supplies the display name, so a different name cannot resolve a duplicate handle.
+  return found.filter(p => !found.some(q => p !== q && p.handle === q.handle));
+}
+
+const INVITE_GONE = 'That invite is no longer waiting for its person. Refresh, and let them in as someone else if it is still them.';
+
+function requireInvitee(store: AdmissionData, opts: AdmitOptions, channelUserId: string) {
+  const found = !opts.asSelf && waitingInvitees(store, opts.agentId, opts.kind ?? 'telegram', channelUserId)
+    .find(person => person.userId === opts.asMember && person.generation === opts.generation);
+  if (!found) throw new AdmitError(INVITE_GONE);
+  return found;
+}
+
+/** Recheck after the runtime waits, and close only the window we actually linked. */
+function linkInvitee(store: AdmissionData, opts: AdmitOptions, id: string) {
+  return store.transact(() => {
+    const person = requireInvitee(store, opts, id);
+    const kind = opts.kind ?? 'telegram';
+    const bound = kind === 'telegram'
+      ? store.bindMembershipChannelUser(opts.agentId, person.userId, id)
+      : store.bindMemberIdentity(opts.agentId, person.userId, kind, id);
+    if (!bound) throw new AdmitError("Their chat account could not be linked to the invited person's seat. Refresh and try again.");
+    store.closePairingWindow(opts.agentId, person.seat);
+    return person;
+  }, 'immediate');
 }
 
 export interface AdmitResult {
@@ -303,9 +325,10 @@ export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: 
     if (refusal) throw new AdmitError(refusal);
   }
 
-  // "Yes, it's <invitee>": still the one that invite waits for, or nothing is approved (HB-1519).
-  const INVITE_GONE = 'That invite is no longer waiting for its person. Refresh, and let them in as someone else if it is still them.';
-  if (opts.asMember && (bindingOwner || waitingInvitee(store, opts.agentId, 'telegram', req.id)?.userId !== opts.asMember)) throw new AdmitError(INVITE_GONE);
+  if (opts.asMember) {
+    if (bindingOwner) throw new AdmitError(INVITE_GONE);
+    requireInvitee(store, opts, req.id);
+  }
 
   if (!(await approvePairing(provider, opts.runtimeRef, opts.accountId, opts.code))) {
     throw new AdmitError("Couldn't approve the request — try again.");
@@ -385,16 +408,7 @@ export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: 
   let userId: string, displayName: string;
   try {
     if (opts.asMember) {
-      const linked = store.transact(() => {
-        const invitee = waitingInvitee(store, opts.agentId, 'telegram', req.id);
-        if (!invitee || invitee.userId !== opts.asMember) throw new AdmitError(INVITE_GONE);
-        if (!store.bindMembershipChannelUser(opts.agentId, invitee.userId, req.id)) {
-          throw new AdmitError("Their Telegram could not be linked to the invited person's seat. Refresh and try again.");
-        }
-        store.closePairingWindow(opts.agentId, invitee.seat);
-        return invitee;
-      }, 'immediate');
-      ({ userId, displayName } = linked);
+      ({ userId, displayName } = linkInvitee(store, opts, req.id));
       log('member.invitee_linked', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
     } else {
       displayName =
@@ -482,6 +496,7 @@ async function admitOtherChannel(deps: MemberRuntimeDeps<AdmissionData>, opts: A
   if (owner && opts.asSelf && !store.members.canBindMemberIdentity(opts.agentId, owner.ownerId, kind, req.id)) {
     throw new AdmitError('You are already linked to a different account on this channel.');
   }
+  if (opts.asMember) requireInvitee(store, opts, req.id);
   if (!(await approvePairing(provider, opts.runtimeRef, opts.accountId, opts.code, kind))) {
     throw new AdmitError("Couldn't approve the request — try again.");
   }
@@ -514,23 +529,35 @@ async function admitOtherChannel(deps: MemberRuntimeDeps<AdmissionData>, opts: A
     return { userId: agent.ownerId, displayName: 'You', channelUserId: req.id, alreadyMember: true };
   }
 
-  const existing = store.members.getMemberByIdentity(opts.agentId, kind, req.id);
-  if (existing) {
-    const m = store.listMemberships(opts.agentId).find((x) => x.userId === existing.userId);
-    return { userId: existing.userId, displayName: m?.displayName ?? existing.userId, channelUserId: req.id, alreadyMember: true };
-  }
+  let userId: string, displayName: string;
+  if (opts.asMember) {
+    try {
+      ({ userId, displayName } = linkInvitee(store, opts, req.id));
+    } catch (error) {
+      if (error instanceof AdmitError) return refuseApprovedIdentity(deps, opts, req.id, error.userMessage);
+      await removeUnboundChannelAccess(deps, opts, req.id).catch(() => false);
+      throw error;
+    }
+    log('member.invitee_linked', { agentId: opts.agentId, userId, kind, channelUserId: req.id, displayName });
+  } else {
+    const existing = store.members.getMemberByIdentity(opts.agentId, kind, req.id);
+    if (existing) {
+      const m = store.listMemberships(opts.agentId).find((x) => x.userId === existing.userId);
+      return { userId: existing.userId, displayName: m?.displayName ?? existing.userId, channelUserId: req.id, alreadyMember: true };
+    }
 
-  const displayName =
-    ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') ||
-      req.meta?.username ||
-      `Member ${req.id}`).slice(0, 64);
-  const userId = `member-${randomUUID()}`;
-  store.insertMembership({
-    id: randomUUID(), agentId: opts.agentId, userId, role: 'user', displayName,
-    status: 'active', joinedAt: new Date().toISOString(),
-  });
-  store.bindMemberIdentity(opts.agentId, userId, kind, req.id);
-  log('member.admitted', { agentId: opts.agentId, userId, kind, channelUserId: req.id, displayName });
+    displayName =
+      ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') ||
+        req.meta?.username ||
+        `Member ${req.id}`).slice(0, 64);
+    userId = `member-${randomUUID()}`;
+    store.insertMembership({
+      id: randomUUID(), agentId: opts.agentId, userId, role: 'user', displayName,
+      status: 'active', joinedAt: new Date().toISOString(),
+    });
+    store.bindMemberIdentity(opts.agentId, userId, kind, req.id);
+    log('member.admitted', { agentId: opts.agentId, userId, kind, channelUserId: req.id, displayName });
+  }
 
   const disclosure = ' Heads up: this is a shared agent — things you tell it may be remembered and shared with the other people who use it.';
   const sent = await provider
@@ -540,7 +567,7 @@ async function admitOtherChannel(deps: MemberRuntimeDeps<AdmissionData>, opts: A
     ])
     .catch(() => ({ code: 1, stdout: '', stderr: 'exec failed' }));
   if (sent.code !== 0) log('member.welcome_failed', { agentId: opts.agentId, userId, kind, stderr: sent.stderr });
-  return { userId, displayName, channelUserId: req.id, alreadyMember: false };
+  return { userId, displayName, channelUserId: req.id, alreadyMember: false, ...(opts.asMember ? { linkedInvitee: true as const } : {}) };
 }
 
 /**

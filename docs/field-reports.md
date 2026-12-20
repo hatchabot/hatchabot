@@ -34,12 +34,13 @@ Open your account menu (top right), then **Report a problem**:
      and digits or of base64 (`***`), and GitLab, Hugging Face and GitHub tokens by their
      start (`glpat-…`, `hf_…`, `ghp_…`) however short;
    - settings named like a password, token or key, however short the value, quoted, escaped inside a string (`\"password\":\"…\"`) or written as a hash (`'password' => '…'`, `:password => …`), in curly, guillemet, CJK or fullwidth quotes (`“password”: “…”`, `password: «…»`, an apostrophe inside them too) or with a fullwidth colon:
-     `PASSWORD=…`, `TOKEN2=…`, `SECRET_KEY_BASE=…`, `DB_PASS=…`, `PASS: …`, `GARDEN_KEY=…`, `Garden_Key=…`, `dbPass=…`, `DbPass=…`, `adminPASS=…`, `pw=…`, `routerPw=…`, `sshKey=…`, `"apiKey": "…"`, `"credentials": "…"`, Docker's `"auth": "<base64 of user:password>"`, the
-     options `--password …` and `--token …`, curl's `-u` with a password, `mysql -p'…'` (the whole
-     shell word), a value after `Bearer` or `Basic` that reads as a token (8 characters or more of
+     `PASSWORD=…`, `TOKEN2=…`, `SECRET_KEY_BASE=…`, `DB_PASS=…`, `PASS: …`, `GARDEN_KEY=…`, `Garden_Key=…`, `dbPass=…`, `DbPass=…`, `adminPASS=…`, `pw=…`, `routerPw=…`, `sshKey=…`, `"apiKey": "…"`, `"credentials": "…"`, Docker's quoted `"auth"` (including identity tokens), the
+     options `--password …` and `--token …`, curl's `-u` or `--user` with a password (the entire shell word, including an empty user name), `mysql -p'…'` (the whole
+     shell word), a value after `Bearer` or `Basic` that reads as a token (a run of
      a token's characters, counting `=`, with a letter and a digit, digits alone, `=` at its end,
-     a capital inside, or both cases and a `-` or `_`; not `read-only`, `Step-By-Step` or
-     `v2.1.0`), and
+     a capital inside, or mixed case with a dash or underscore). Word-like compounds with
+     underscores after Bearer go from eight characters. Hatchabot also masks quoted Laravel
+     `env` defaults when the setting or the enclosing field is named like a credential, and
      `Cookie:` lines. A quote inside a quoted value (`"a\"b"`) does not end it, nor does a
      backslash at its end; in a setting's single or double quotes a backslash before the
      closing quote is kept in the value when a space or a separator follows (`'C:\'`), the quotes may be mixed (`\"pass":"…"`), and a value cut off
@@ -52,6 +53,18 @@ Open your account menu (top right), then **Report a problem**:
      it has a letter and a digit or is 4 digits or more. `password swordfish`
      can't be told from a sentence, so it stays. After a bare `token` or `api key`,
      only with a letter and a digit (`max token 4096` stays);
+   - review the forms Hatchabot keeps. An unquoted opaque `"credentials": garden` has no
+     user/password separator. Fetch modes such as `include`, setting references such as
+     `pass=${user}`, and code such as `password => abc(123)` and `token => my.secret` stay.
+     Ordinary words after Basic or Bearer, version labels such as `v2.1.0`, word-like hyphenated
+     compounds such as `Bearer read-only access`, and short word-like compounds such as
+     `Bearer a_b` can stay, even if someone used that spelling for a token. Outside a Docker
+     auths object, recognizable auth modes such as `oauth` and `disabled` stay. Docker's
+     numeric user/group pair and an identical user and group stay. Non-credential Laravel
+     defaults such as `env('LOG_CHANNEL', 'stderr')` stay. A PuTTY header alone stays.
+     A cut-off PuTTY block can hide a following word if its line count includes it.
+     A callback such as `onPass: handlePass`, a quoted shell reference or substitution,
+     and quoted branches of a ternary can be masked even when they contain code;
    - the code in an invite or reset link: `/?claim=…`, `/join/…`, `/v1/invites/…`;
    - file paths, in any script and however they are written, including `C:\…`,
      `\\nas\…`, `\\NAS`, `\\?\C:\…`, `\Users\…`, `\Device\…`, `C%3A%5C…`, `//nas/…`,

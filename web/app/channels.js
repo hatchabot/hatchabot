@@ -104,10 +104,12 @@ async function v2LoadChans(id, session = sheetSession) {
       <div class="v2chan-people">
         <b>People on ${label}</b>
         ${people.length ? html`<span>${people.map((p, i) => html`${i ? ' ' : ''}<span class="member linked">${p.you ? 'You' : html`<span class="pii">${p.displayName || p.userId.slice(0, 8)}</span>`}${p.role === 'owner' ? ' ★' : ''}</span>`)}</span>` : html`<span class="sub">Nobody linked yet.</span>`}
-        ${knocks.map(p => html`<div class="pair"><span class="grow">🔑 <b class="pii">${who(p)}</b> wants to talk to it on ${label}</span>
+        ${knocks.map(p => {
+          const admission = knockAdmission(a, p);
+          return html`<div class="pair"><span class="grow">🔑 <b class="pii">${who(p)}</b> wants to talk to it on ${label}${admission.prompt}</span>
           <button ${onAction('click', 'denyPair', [`${id ?? ''}`, `${p.code ?? ''}`, `${who(p) ?? ''}`, `${kind}`])} title="Turn this request away. They can ask again by messaging the bot.">Not now</button>
           <button ${onAction('click', 'approve', [`${id ?? ''}`, `${p.code ?? ''}`, true, `${kind}`, `${who(p) ?? ''}`])} title="This is you on ${label}: link it to your login">That's me</button>
-          ${a.ops ? '' : html`<button class="primary" ${onAction('click', 'approve', [`${id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}>Let them in</button>`}</div>`)}
+          ${admission.buttons}</div>`; })}
         <span class="sub" style="flex-basis:100%">${a.ops ? 'Your Hatchabot agent is yours alone: only you can link to it.' : html`Members, invites and people you already know are under <b>Sharing</b>; removing a member takes them off every app.`}</span>
       </div>
       <div class="v2chan-rooms phone-flow">

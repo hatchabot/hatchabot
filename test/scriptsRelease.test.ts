@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+// @ts-expect-error — a plain .mjs script, no types
+import { jobsOf, stepsOf } from '../scripts/workflow-pins.mjs';
 import { ghProjection } from './helpers/ghProjection.js';
 import { readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
 
@@ -122,17 +124,29 @@ process.exit(Number(process.env.HB_PRIVACY_SYNC ?? 0));
   git(work, 'push', '-q', 'origin', 'main', 'v9.8.6');
   git(work, 'push', '-q', pub, 'main', 'v9.8.6');
   git(work, 'remote', 'add', '--no-tags', 'public', pub);
+  const bash = (args: string[], extra: Record<string, string> = {}) =>
+    spawnSync('bash', args, { cwd: work, env: { ...env, ...extra }, encoding: 'utf8' });
   const run = (script: string, args: string[], extra: Record<string, string> = {}) =>
-    spawnSync('bash', [join(work, 'scripts', script), ...args], { cwd: work, env: { ...env, ...extra }, encoding: 'utf8' });
+    bash([join(work, 'scripts', script), ...args], extra);
   const release = (args: string[], extra: Record<string, string> = {}) => run('release.sh', args, extra);
   const read = (f: string) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '');
   const landed = (v: string, changelog?: string) => { const sha = commitVersion(v, changelog); git(work, 'push', '-q', 'origin', 'main'); return sha; };
   /** The tag on origin, peeled, and its message ('' when origin has none). */
   const originTag = (tag: string) => { const r = spawnSync('git', ['--git-dir', origin, 'for-each-ref', '--format=%(objecttype) %(*objectname) %(contents:subject)', `refs/tags/${tag}`], { env, encoding: 'utf8' }); return r.stdout.trim(); };
-  return { root, work, origin, pub, git, release, run, landed, commitVersion, originTag, ghLog: () => read('gh.log'), privacyLog: () => read('privacy.log'), notes: () => read('notes.log') };
+  return { root, work, origin, pub, git, release, run, bash, landed, commitVersion, originTag, ghLog: () => read('gh.log'), privacyLog: () => read('privacy.log'), notes: () => read('notes.log') };
 }
 
 const out = (r: { stdout: string; stderr: string }) => r.stdout + r.stderr;
+
+/** Children of a workflow key, stopping at the next key at the same or lower indentation. */
+function block(lines: string[], key: string) {
+  const at = lines.indexOf(key);
+  if (at < 0) return [];
+  const children = lines.slice(at + 1);
+  const indent = ' '.repeat(key.length - key.trimStart().length + 2);
+  const end = children.findIndex((line) => line.trim() && !line.startsWith(indent));
+  return children.slice(0, end < 0 ? undefined : end).map((line) => line.slice(indent.length));
+}
 
 describe('scripts/release.sh tags the version commit in the dev repo once everything it needs has landed', () => {
   it('checks, runs the privacy steps, then pushes an annotated tag on the checked commit to origin', () => {
@@ -533,28 +547,88 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     expect(w.ghLog()).toBe('');
   });
 
-  it('the release workflow runs --tagged without --wait-ci for now, so CI on the public repo stops no release (HB-1640)', () => {
-    // The public repo's CI test job does not finish on GitHub's runners: its run ends cancelled on
-    // every release commit. Turning the check on is adding --wait-ci there (docs/releasing.md,
-    // "How CI gates a release"), with a job long enough to wait: this test changes with it.
-    const yml = readFileSync('.github/workflows/release.yml', 'utf8');
-    const line = /bash scripts\/release-check\.sh "\$\{TAG#v\}" (.*)\| tee -a "\$GITHUB_OUTPUT"/.exec(yml)?.[1] ?? '';
-    expect(line).toContain('--tagged --repo "$GITHUB_REPOSITORY"');
-    expect(line).not.toContain('--wait-ci');
-    const check = yml.slice(yml.indexOf('\n  check:\n'), yml.indexOf('\n  bundles:'));
-    expect(check).toContain('timeout-minutes: 10');
-    expect(check).not.toContain('GH_TOKEN');
-    expect(check).not.toContain('HATCHABOT_CI_APPEAR_SECS');
-    // Run as the workflow runs it, with that CI cancelled or still going: it passes, and gh is never called.
-    const w = world();
-    const sha = w.landed('9.8.7');
-    w.git(w.work, 'tag', '-a', 'v9.8.7', '-m', 'hatchabot v9.8.7', sha); w.git(w.work, 'push', '-q', 'origin', 'v9.8.7');
-    for (const ci of ['cancelled', 'running:failure', 'none']) {
-      const r = w.run('release-check.sh', ['9.8.7', '--tagged', '--repo', 'example-owner/example', '--notes', join(w.root, 'notes.md')], { HB_CI: ci });
-      expect(r.status, out(r)).toBe(0);
-      expect(r.stdout).toContain(`commit=${sha}`);
+  it.each([['check', 'check'], ['publish', 'recheck']])('%s asks public CI on every attempt (HB-1640)', (jobName, id) => {
+    // The repo has no YAML dependency. Use its job and step boundaries, and accept
+    // only a literal run block and simple env mappings at their YAML indentation.
+    const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
+    const job: string[] = jobsOf(workflow.split('\n')).get(jobName);
+    const steps: string[][] = stepsOf(job);
+    const matches = steps.filter(([first]) => first === `      - id: ${id}`);
+    expect(matches).toHaveLength(1);
+    const step = matches[0]!;
+    const run = block(step, '        run: |').join('\n');
+    expect(run).not.toBe('');
+    expect(step.join('\n')).not.toMatch(/^        (if|continue-on-error):/m);
+    expect(block(job, '    permissions:')).toContain('actions: read');
+    const script = readFileSync('scripts/release-check.sh', 'utf8');
+    const appear = Number(/HATCHABOT_CI_APPEAR_SECS:-(\d+)/.exec(script)?.[1]);
+    const wait = Number(/HATCHABOT_CI_WAIT_SECS:-(\d+)/.exec(script)?.[1]);
+    const minutes = Number(/^    timeout-minutes: (\d+)$/m.exec(job.join('\n'))?.[1]);
+    // check waits for CI; publish only asks, so its own budget is unchanged.
+    if (jobName === 'check') expect(minutes * 60).toBeGreaterThan(appear + wait + 300);
+    else expect(minutes).toBe(40);
+    if (jobName === 'publish') {
+      // The retry's CI check comes first, before any write, and the job checks out nothing.
+      expect(steps.indexOf(step)).toBe(0);
+      expect(job.join('\n')).not.toContain('actions/checkout');
     }
-    expect(w.ghLog()).toBe('');
+
+    const w = world();
+    const tag = 'v9.8.7';
+    const sha = w.landed('9.8.7');
+    w.git(w.work, 'tag', '-a', tag, '-m', tag, sha);
+    w.git(w.work, 'push', '-q', 'origin', tag);
+    w.landed('9.8.8');
+    const values: Record<string, string> = {
+      '${{ github.ref_name }}': tag, '${{ github.token }}': 'fixture',
+      '${{ needs.check.outputs.version }}': '9.8.7', '${{ needs.check.outputs.tag }}': tag,
+      '${{ needs.check.outputs.commit }}': sha, '${{ needs.check.outputs.prerelease }}': 'false',
+      '${{ needs.check.outputs.newest }}': 'true',
+    };
+    const env: Record<string, string> = {};
+    const jobEnv = block(job, '    env:');
+    for (const line of [...jobEnv, ...block(step, '        env:')]) {
+      if (!line.trim() || line.trimStart().startsWith('#')) continue;
+      const entry = /^([A-Z_]+): (.+)$/.exec(line);
+      if (!entry || !Object.hasOwn(values, entry[2]!)) throw new Error(`Unsupported workflow env: ${line}`);
+      env[entry[1]!] = values[entry[2]!]!;
+    }
+    expect(env).toMatchObject({ TAG: tag, GH_TOKEN: 'fixture' });
+    const runnerTemp = join(w.root, 'runner temp');
+    mkdirSync(runnerTemp);
+    const output = join(runnerTemp, 'step output');
+    const attempt = (ci: string) => {
+      writeFileSync(output, '');
+      return w.bash(['-e', '-c', run], {
+        ...env, GITHUB_REF: `refs/tags/${tag}`, GITHUB_REPOSITORY: 'example-owner/example',
+        RUNNER_TEMP: runnerTemp, GITHUB_OUTPUT: output, HB_CI: ci,
+      });
+    };
+    const ok = attempt('success');
+    expect(ok.status, out(ok)).toBe(0);
+    expect(readFileSync(output, 'utf8')).toBe(jobName === 'check'
+      ? `version=9.8.7\ntag=${tag}\ncommit=${sha}\nnewest=true\nprerelease=false\n` : `commit=${sha}\n`);
+    if (jobName === 'check') expect(readFileSync(join(runnerTemp, 'notes.md'), 'utf8')).toBe('### Fixed\n- An agent no longer stalls.\n');
+    expect(w.ghLog()).toContain(`gh run list --repo example-owner/example --workflow ci.yml --commit ${sha} --event push --branch main --limit 1 `);
+    const short = sha.slice(0, 9);
+    // check waits for a run still going; publish, whose check already waited, refuses one at once.
+    const refusals = jobName === 'check' ? [
+      ['cancelled', `CI failed on ${short} (cancelled)`],
+      ['running:failure', `CI failed on ${short} (failure)`],
+      ['none', `No CI run for the push to main of ${short} was confirmed`],
+    ] as const : [
+      ['cancelled', `CI for ${sha} does not read as passed now (4242 ${sha} completed cancelled)`],
+      ['running:success', `CI for ${sha} does not read as passed now (4242 ${sha} in_progress )`],
+      ['wrong-commit', `CI for ${sha} does not read as passed now`],
+      ['none', `CI for ${sha} does not read as passed now (missing)`],
+    ] as const;
+    for (const [ci, why] of refusals) {
+      const r = attempt(ci);
+      expect(r.status, `${ci}: ${out(r)}`).toBe(1);
+      expect(r.stderr).toContain(why);
+      if (jobName === 'check' && ci === 'running:failure') expect(r.stderr).toContain('still running — waiting for it');
+      expect(readFileSync(output, 'utf8')).toBe('');
+    }
   });
 
   it('--tagged --wait-ci asks CI on --repo and fails closed: CI that failed, no run, no answer, no gh, or still going past the wait (HB-1630)', () => {

@@ -468,12 +468,13 @@ describe('switching to family accounts separates personal links from fleet crede
       }
       expect(store.bindMemberIdentity('garden', LOCAL_OWNER, 'slack', 'old-chat')).toBe(true);
       store.adoptLocalOwnerData('acct-new');
-      expect(store.identityOfUserAnywhere(LOCAL_OWNER, 'slack')).toBe('old-chat');
+      expect(store.memberIdentities('garden', LOCAL_OWNER).slack).toBe('old-chat');
+      expect(store.identityOfUserAnywhere(LOCAL_OWNER, 'slack')).toBeUndefined();
       expect(store.identityOfUserAnywhere('acct-new', 'slack')).toBeUndefined();
       expect(store.listAllowedChannelUserIds('garden').sort()).toEqual(['111', '222']);
       expect(store.listAllowedChannelUserIds('garden', 'discord').sort()).toEqual(['111', '222']);
-      expect(store.knownChannelUserId('acct-new')).toBe('222');
-      expect(store.identityOfUserAnywhere('acct-new', 'discord')).toBe('222');
+      expect(store.knownChannelUserId('acct-new')).toBeUndefined();
+      expect(store.identityOfUserAnywhere('acct-new', 'discord')).toBeUndefined();
       expect(store.adoptionRecovery.pending('acct-new', 'telegram', '222')).toBe(false);
       expect(store.adoptionRecovery.pending('acct-new', 'discord', '222')).toBe(false);
     } finally { db.close(); }

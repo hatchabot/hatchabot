@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 
 /** A task told on the owner's phone when it runs: since when, and the run last told (taskNotes.ts TaskNoteSetting). */
-export interface CronNoteRow { jobId: string; sinceMs: number; seenRunMs?: number }
+export interface CronNoteRow { jobId: string; sinceMs: number; seenRunMs?: number; destination?: 'slack' }
 
 /**
  * What Hatchabot keeps of an agent's scheduled tasks beside the tasks
@@ -46,8 +46,8 @@ export class CronMarkStore {
 
   /** The agent's tasks whose runs are told on the owner's phone (HB-0537, taskNotes.ts). */
   cronNotes(agentId: string): CronNoteRow[] {
-    return (this.db.prepare(`SELECT job_id, since_ms, seen_run_ms FROM cron_notes WHERE agent_id = ? ORDER BY job_id`).all(agentId) as Array<{ job_id: string; since_ms: number; seen_run_ms: number | null }>)
-      .map((r) => ({ jobId: r.job_id, sinceMs: r.since_ms, ...(r.seen_run_ms !== null ? { seenRunMs: r.seen_run_ms } : {}) }));
+    return (this.db.prepare(`SELECT job_id, since_ms, seen_run_ms, destination FROM cron_notes WHERE agent_id = ? ORDER BY job_id`).all(agentId) as Array<{ job_id: string; since_ms: number; seen_run_ms: number | null; destination: string }>)
+      .map((r) => ({ jobId: r.job_id, sinceMs: r.since_ms, ...(r.destination === 'slack' ? { destination: 'slack' as const } : {}), ...(r.seen_run_ms !== null ? { seenRunMs: r.seen_run_ms } : {}) }));
   }
 
   /** Agents with any such task: the quick pass looks only at those. */
@@ -56,8 +56,11 @@ export class CronMarkStore {
   }
 
   /** On: told from runs after `sinceMs` (already on, it keeps what it had). Off: forgotten. */
-  setCronNote(agentId: string, jobId: string, on: boolean, sinceMs: number): void {
-    if (on) this.db.prepare(`INSERT OR IGNORE INTO cron_notes (agent_id, job_id, since_ms) VALUES (?, ?, ?)`).run(agentId, jobId, sinceMs);
+  setCronNote(agentId: string, jobId: string, on: boolean | 'slack', sinceMs: number): void {
+    if (on) this.db.prepare(`INSERT INTO cron_notes (agent_id, job_id, since_ms, destination) VALUES (?, ?, ?, ?)
+      ON CONFLICT(agent_id, job_id) DO UPDATE SET destination = excluded.destination,
+        since_ms = MAX(excluded.since_ms, cron_notes.since_ms + 1)
+      WHERE cron_notes.destination != excluded.destination`).run(agentId, jobId, sinceMs, on === 'slack' ? 'slack' : 'telegram');
     else this.db.prepare(`DELETE FROM cron_notes WHERE agent_id = ? AND job_id = ?`).run(agentId, jobId);
   }
 

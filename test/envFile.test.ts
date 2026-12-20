@@ -58,6 +58,16 @@ describe('the settings catalog', () => {
     expect(new Set(names).size).toBe(names.length);
     expect(names.filter((n) => ENV_INTERNAL.includes(n))).toEqual([]);
   });
+  it('describes the scheduled drill as checking the volumes in one selected backup set (HB-1899)', () => {
+    const setting = ENV_SETTINGS.find((s) => s.name === 'HATCHABOT_DRILL_EVERY')?.help;
+    expect(setting).toContain("this install's newest set marked complete or without a status record");
+    expect(setting).toContain("that set's database, saved key and volume archives");
+    const page = readFileSync('web/index.html', 'utf8').split('id="bkDrillEvery"')[0]!.split('id="bkOwnerOnly"').pop()!;
+    expect(page).toContain('An agent found only in an older set is skipped');
+    expect(page).toContain('time limit can leave an archive unextracted');
+    for (const text of [page, setting]) expect(text).not.toMatch(/(?:restores? each agent|each agent.s (?:copy|newest backup))/i);
+  });
+
   it('.env.example is the catalog rendered for an empty install (npm run env:sync -- --example)', () => {
     expect(readFileSync('.env.example', 'utf8')).toBe(renderEnv('', { example: true }));
   });

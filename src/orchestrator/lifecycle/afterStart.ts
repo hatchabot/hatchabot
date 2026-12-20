@@ -194,7 +194,7 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
    */
   const runWaitingAppWhenUp = (a: Agent): Promise<void> => {
     const waitingApp = store.getAppPending(a.id);
-    if (!waitingApp) return Promise.resolve();
+    if (!waitingApp?.gen) return Promise.resolve();
     return gatewayAnswers(a).then((up) => {
       if (up === 'up') return deps.runWaitingApp(a.id);
       if (up === 'unanswered') failUnanswered(a.id, waitingApp.gen);

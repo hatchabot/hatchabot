@@ -66,7 +66,7 @@ export interface AgentReadiness {
    */
   ownLatest?: { date: string; ageDays: number; sizeBytes: number; complete: boolean | null };
   /** The sets a restore can use for it, newest first: the guided restore's choices (this install's own kept first, up to 14). */
-  restorable: Array<{ date: string; sizeBytes: number; complete: boolean | null; drill?: 'passed' | 'failed'; otherKey?: true }>;
+  restorable: Array<{ date: string; hasDb: boolean; sizeBytes: number; complete: boolean | null; drill?: 'passed' | 'failed'; otherKey?: true }>;
   leftOut: LeftOut;
   drill?: { at: string; set: string; passed: boolean; restored: boolean | null; checks: string[] };
   status: ReadinessStatus;
@@ -178,7 +178,7 @@ export function computeReadiness(input: {
     const restorable = usable.filter((s) => kept.has(s)).map((s) => {
       const d = drillOf(s.date);
       return {
-        date: s.date, sizeBytes: s.volumes.find((v) => v.file === `${vol}.tgz`)?.sizeBytes ?? 0, complete: s.complete ?? null,
+        date: s.date, hasDb: s.hasDb, sizeBytes: s.volumes.find((v) => v.file === `${vol}.tgz`)?.sizeBytes ?? 0, complete: s.complete ?? null,
         ...(d ? { drill: d } : {}), ...(s.foreign ? { otherKey: true as const } : {}),
       };
     });

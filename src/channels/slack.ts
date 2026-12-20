@@ -192,7 +192,7 @@ export function slackConnector(f: FetchLike = fetch): ChannelConnector {
     // A DM is a conversation opened with the person (idempotent), then a
     // message in it. Needs im:write and chat:write, which the manifest asks
     // for. The farewells and moving notes Telegram members get.
-    async dm(secret, userId, text) {
+    async dm(secret, userId, text, beforeSend) {
       if (!/^[UW][A-Z0-9]{2,31}$/.test(userId)) return false;
       const creds = this.credsFromSecret(secret);
       const botToken = creds.botToken ?? '';
@@ -200,13 +200,20 @@ export function slackConnector(f: FetchLike = fetch): ChannelConnector {
       const json = (method: string, body: unknown) => callJson(f, 'Slack', `https://slack.com/api/${method}`, {
         method: 'POST', headers: { Authorization: `Bearer ${botToken}`, 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify(body),
       });
+      let posting = false;
       try {
         const open = await json('conversations.open', { users: userId });
         const channel = open.body?.ok ? open.body?.channel?.id : undefined;
         if (!channel) return false;
+        if (beforeSend && !beforeSend()) return false;
+        posting = true;
         const msg = await json('chat.postMessage', { channel, text: text.slice(0, 4000) });
+        if (beforeSend && typeof msg.body?.ok !== 'boolean') throw new Error('Slack did not confirm delivery.');
         return msg.body?.ok === true;
-      } catch { return false; }
+      } catch (err) {
+        if (posting && beforeSend) throw err; // Receipt is unknown. Do not retry the note on another app.
+        return false;
+      }
     },
   };
 }

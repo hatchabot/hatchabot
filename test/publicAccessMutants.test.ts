@@ -130,7 +130,7 @@ type Event = { event: 'start' | 'end'; cwd: string; argv: string[]; changed: str
 function execute(args: string[], { survivor = '', baselineFails = false, missingCommand = false, checkoutChanges = false, startupWorkers = 0 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'hb-mutant-workers-'));
   dirs.push(root);
-  for (const dir of ['src', 'test', 'web', 'docs', 'scripts', 'node_modules', 'bin', 'home', 'tmp', 'barrier']) mkdirSync(join(root, dir));
+  for (const dir of ['src', 'test', 'web', 'docs', 'scripts', 'deploy', 'node_modules', 'bin', 'home', 'tmp', 'barrier']) mkdirSync(join(root, dir));
   const guards = ['A', 'B', 'C', 'D', 'E'];
   const original = guards.map((id) => `guard${id}=on`).join('\n');
   writeFileSync(join(root, 'src', 'guards.ts'), original);

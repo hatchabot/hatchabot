@@ -136,6 +136,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
         `runs there. Remove the duplicate host entry instead of moving.`,
     );
   }
+  const cpuLimit = await target.resources?.agentCpuLimit(agentId, target.runtimeRefFor({ agentId, slug: agent.slug }));
   // Removed while the daemons were asked: moved onto it, the agent pointed at
   // a machine Hatchabot no longer knew. A removal still under way sees the
   // operation begun below, in this same tick, and stops (HB-0275).
@@ -247,6 +248,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   try {
     const tdeps: ProvisionDeps & Pick<MoveDeps, 'afterStart'> = { ...deps, provider: target };
     const spec = await buildRuntimeSpec(tdeps, agentId, targetHost);
+    spec.cpuLimit = cpuLimit;
     ({ runtimeRef: progress.newRef } = await target.provision(spec));
     op.step('target-created', { newRef: progress.newRef });
     await target.importStateFromFile(progress.newRef!, stateFile);
@@ -254,7 +256,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
     // Data is on the target now — safe to point the record there.
     store.setAgentHost(agentId, targetHostId);
     op.step('host-flipped');
-    await completeOnTarget(tdeps, op, agentId, { ...p, newRef: progress.newRef }, progress);
+    await completeOnTarget(tdeps, op, agentId, { ...p, newRef: progress.newRef }, progress, cpuLimit);
   } catch (err) {
     rethrowIfCrash(err);
     const r = await putBack(deps, source, target, agentId, { ...p, newRef: progress.newRef }, { targetMayRun: progress.targetMayRun });
@@ -331,6 +333,7 @@ async function completeOnTarget(
   agentId: string,
   p: MoveParams,
   progress: { targetMayRun: boolean },
+  cpuLimit?: number | null,
 ): Promise<void> {
   const { store } = tdeps;
   const target = tdeps.provider;
@@ -343,6 +346,7 @@ async function completeOnTarget(
   const startedRef = typeof savedRef === 'string' ? savedRef : undefined;
   if (!startedRef) {
     const respec = await buildRuntimeSpec(tdeps, agentId);
+    respec.cpuLimit = cpuLimit;
     await target.provision(respec);
     store.setAgentRuntimeRef(agentId, newRef);
     recordApplied(store, agentId, respec);

@@ -5176,7 +5176,7 @@ it('settles a persisted row of every operation and hold kind through start, in r
     'budget-pause': false, 'docs-sync': false, 'first-contact': false,
     'download-stop': false, 'knock-door': false, 'ops-tools-restart': true,
     'ops-tools-listed': true, 'bot-handover': false, 'owner-start': false,
-    'docker-elsewhere': false, 'setup-purged': true, 'judged-image': true, 'capability-alerts': true, 'owed-hook-attempt': false,
+    'docker-elsewhere': false, 'setup-purged': true, 'judged-image': true, 'capability-alerts': true, 'owed-hook-attempt': false, 'app-stop': true,
   } satisfies Record<import('../src/store/store.js').AgentHoldKind, boolean>;
   const outcomes = {
     'move-host': ['failed', /before it changed anything/], migrate: ['failed', /before anything was sent/],

@@ -15,7 +15,7 @@ import type { createInvitations } from '../src/orchestrator/members/invitations.
 import type { commandOwnersFor } from '../src/orchestrator/members/commandOwners.js';
 import type {
   admitMember, announceToMembers, denyPairing, grantChannelAccess, grantRoomAccess, inChannelConfigTurn,
-  removeUnboundChannelAccess, revokedScrubTargets, revokeMember, scrubChannelAllowlist, setDmPolicy, waitingInvitee, writeDmPolicy,
+  removeUnboundChannelAccess, revokedScrubTargets, revokeMember, scrubChannelAllowlist, setDmPolicy, waitingInvitees, writeDmPolicy,
 } from '../src/orchestrator/members/members.js';
 import type { createMembersAndInvites } from '../src/orchestrator/members/membersAndInvites.js';
 import type { createRoster } from '../src/orchestrator/members/roster.js';
@@ -309,7 +309,7 @@ type Common = {
 type Redemption = Data<'getInviteByCode' | 'markInviteRedeemed' | 'reactivateMembership' | 'setMembershipWebChat',
   'getAgent' | 'getMembership' | 'insertMembership' | 'transact'>;
 type Invites = Common & {
-  store: Redemption & Data<ClaimMethods | 'insertInvite' | 'setInviteRedeemedVia',
+  store: Redemption & Data<ClaimMethods | 'insertInvite' | 'setInviteRedeemedVia' | 'inviteJoinFor',
     ClaimSupport | 'agentHolds' | 'identityOfUserAnywhere' | 'knownChannelUserId' | 'listAgents'
     | 'listChannelsForAgent' | 'replaceAgentHold'>;
   consoleAccess: Pick<ConsoleAccess, 'ensureReady'>;
@@ -363,7 +363,7 @@ it('member announcements, denials, grants and door operations take exactly their
   type Unbound = Data<'getMemberByIdentity', 'getAgent' | 'getActiveMembershipByChannelUser'>;
 
   expectTypeOf<Parameters<typeof commandOwnersFor>[0]>().toEqualTypeOf<Pick<Store, 'memberIdentities' | 'knownChannelUserId'>>();
-  expectTypeOf<Parameters<typeof waitingInvitee>[0]>().toEqualTypeOf<Pick<Store, 'pairingWindows' | 'getMembership' | 'memberIdentities' | 'getAgent' | 'getActiveMembershipByChannelUser' | 'knownChannelUserId'>>();
+  expectTypeOf<Parameters<typeof waitingInvitees>[0]>().toEqualTypeOf<Data<'getMemberByIdentity', 'pairingWindows' | 'getMembership' | 'memberIdentities' | 'getAgent' | 'getActiveMembershipByChannelUser' | 'knownChannelUserId'>>();
   expectTypeOf<Parameters<typeof revokedScrubTargets>[0]>().toEqualTypeOf<Pick<Store, 'listMemberships' | 'memberIdentities' | 'getChannelForAgent'>>();
   expectTypeOf<Parameters<typeof inChannelConfigTurn>[0]>().toEqualTypeOf<Config>();
 

@@ -1,3 +1,4 @@
+import { buffer } from 'node:stream/consumers';
 /**
  * The full copy's file made through a stream (packExport, HB-0925): what a
  * large one and a failing gzip do to the process around it.
@@ -234,7 +235,8 @@ describe('export recovers from packing failures (HB-1502)', () => {
   it('keeps a successful export stopped without attempting recovery', async () => {
     const w = await exportWorld();
     const start = vi.spyOn(w.provider, 'start');
-    await expect(w.copies.download(w.store.getAgent('a1')!, false, 'run-elsewhere')).resolves.toMatchObject({ data: expect.any(Buffer) });
+    const file = await w.copies.download(w.store.getAgent('a1')!, false, 'run-elsewhere');
+    expect((await buffer(file.data)).length).toBe(file.length);
     expect(start).not.toHaveBeenCalled();
     expect(w.store.getAgent('a1')).toMatchObject({ state: 'STOPPED', exportedAt: expect.any(String) });
     expect((await w.provider.status(w.runtimeRef)).phase).toBe('stopped');

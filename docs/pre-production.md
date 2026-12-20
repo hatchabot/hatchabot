@@ -20,7 +20,7 @@ The wider threat model for family members on one machine is in
 | 2 | Un-sharing an AI source does not revoke it | Fixed in v2.87.0 |
 | 3 | The fleet media and search keys reach every account | **Open** |
 | 4 | First sign-in claims the whole installation | Fixed for accounts mode (v1.10.0, v2.31.1); **open** for Google sign-in without an allowlist |
-| 5 | Containers run without full capability restrictions | **Partly open** |
+| 5 | Agent capabilities and resource limits | Fixed (pending release). Daily volume monitoring accepted. |
 | 6 | Members can read more than they should | Fixed in v2.39.0 and v2.88.4 |
 | 7 | Operational gaps that bite at scale | **Partly open** (one item) |
 | 8 | Every DM member shares one conversation thread | **Open** (stated to members since v2.107.0) |
@@ -98,21 +98,30 @@ rest — to the first real account.
   nothing requires it. Fix: refuse identity mode without an allowlist, or a
   one-time claim code as in accounts mode.
 
-## 5. Containers run without full capability restrictions
+## 5. Agent capabilities and resource limits
 
-Agent containers execute model-generated shell and Python. They run as
-non-root (the main protection), with `--security-opt=no-new-privileges`
-(v0.120.0), `--memory`, `--pids-limit`, `--init`, capped logs, and on their own
-Docker network with inter-container traffic off (v1.16.0). The browser,
-memory-search and door containers also drop every capability.
+New and rebuilt agent containers run as the image’s non-root user with
+`--cap-drop ALL` and `--security-opt no-new-privileges`. They retain the
+memory and PID limits, capped logs, init process and isolated agent network.
+Rebuilding the runtime image strips the file capability from `/usr/bin/ping`
+and sets `org.hatchabot.caps-free=1`. Its ping uses unprivileged ICMP sockets.
+For older or pinned images without that label, Docker adds only `NET_RAW`
+back to the bounding set so the old ping binary can execute.
 
-**Still missing for agents:** `--cap-drop=ALL` (an agent container keeps
-Docker's default capabilities), a CPU limit (one agent can take every core),
-and a disk quota (an agent can fill the disk; `scripts/agent-disk-check.mjs`
-only warns). `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` caps how many agents one
-account can have. Fix: drop capabilities by default (with a compatibility
-check), add `--cpus`, and a per-agent volume quota where the storage driver
-allows one.
+On daemons that report a CPU count and enforce quotas, the default ceiling
+is half that count, at least one. `HATCHABOT_AGENT_CPUS` accepts a decimal
+rounded to hundredths and clamped to the host count. Zero disables the limit.
+An unknown count or unavailable quota support leaves CPU unlimited. Hatchabot
+logs the reason on the affected host’s first such probe.
+Existing agents pick up both container changes at their next rebuild.
+
+`HATCHABOT_MAX_AGENTS_PER_ACCOUNT` defaults to 10 live agents per member.
+The machine owner is exempt. Members already over the limit keep their
+agents. Setting it to 0 removes this cap.
+
+An agent can still fill the disk. The accepted safeguard is the daily
+volume-size measurement and warning in **Security check**. A hard per-volume
+quota would require XFS project quotas, which most installations lack.
 
 ## 6. FIXED — members could read more than they should
 
@@ -174,7 +183,7 @@ per-member, make it a visible per-agent setting, and — if per-member — route
 sender to their own session key. Until then the advice stands: for something
 private, give that person their own agent.
 
-## 9. PARTIALLY CLOSED — session resets: the guards exist, but a reset typed in the chat still loses the thread
+## 9. CLOSED — session resets save recent conversation context
 
 *Opened 2026-08-30; corrected 2026-08-31 and 2026-09-06.*
 
@@ -201,12 +210,11 @@ one as `<session>.jsonl.reset.<time>`.
 - v0.134.0 — **📥 Recover context** stages an ended conversation into the
   workspace and has the agent save what matters; v2.1.0 — after every rebuild
   Hatchabot checks for a reset and says so on the agent's card.
-
-**Still open:** nothing hooks OpenClaw's **`before_reset`** — the hook fires
-with the outgoing transcript's messages, the natural place to hang a
-checkpoint — so a `/new` or `/reset` typed in the chat still ends the thread
-with no checkpoint. What survives is what the agent chose to write to
-`MEMORY.md`, plus Recover context, which the owner has to run.
+- On stable OpenClaw 2026.9.7 or newer, the bundled `session-memory` hook
+  saves recent user and assistant text to a dated workspace note when someone
+  types `/new` or `/reset`, including a soft reset, and on automatic idle or
+  daily rollover. Existing agents get this default on their next rebuild,
+  respecting their existing hook settings.
 
 ## 10. Public access rests on its listener's trust rules (accepted risks)
 

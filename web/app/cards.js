@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: agents, agentsLoaded, archivedAgents, liveAgents, loadProposals, pairings, refresh, renderV2Joins,
+/* offers: agents, agentsLoaded, archivedAgents, liveAgents, loadProposals, knockAdmission, pairings, refresh, renderV2Joins,
    requestPairingRefresh */
 
 // ---- the cards your Hatchabot agent files ----------------------------------
@@ -217,6 +217,19 @@ function v2DismissProp(id) {
 }
 setInterval(() => { if ($('consoleDlg').open && v2Find(consoleAgentId)?.ops) void loadProposals(); }, 4000);
 
+/** The same seat choice everywhere the owner can answer a knock. */
+function knockAdmission(a, p, primary = true) {
+  if (a.ops) return { prompt: '', buttons: '' };
+  const choices = p.invitees || (p.invitee?.userId ? [p.invitee] : []);
+  const named = choices.length > 0;
+  const kind = p.kind || 'telegram';
+  return {
+    prompt: choices.length > 1 ? ' — is this one of the people you invited?' : named ? html` — is this <b class="pii">${choices[0].name || 'the person you invited'}</b>, whom you invited?` : '',
+    buttons: html`${choices.map(inv => html`<button class="primary" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`, '', `${inv.userId}`, `${inv.generation ?? ''}`])} title="Let them in as the person you invited: one row in Members, and the invite is done">Yes, it's <span class="pii">${inv.name || 'them'}${inv.handle ? ' (@' + inv.handle + ')' : ''}</span></button>`)}
+      <button class="${!named && primary ? 'primary' : ''}" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}${named ? html` title="Let them in as a new member; the invite keeps waiting for its person"` : ''}>${named ? 'Someone else' : 'Let them in'}</button>`,
+  };
+}
+
 /**
  * People knocking on your agents, on the home screen beside the changes waiting
  * for you. Admitting someone used to be the retired Telegram bot's job; without
@@ -232,15 +245,12 @@ function renderV2Joins() {
       const kind = p.kind || 'telegram';
       const who = p.meta?.firstName || p.meta?.username || p.id;
       const self = kind !== 'telegram' || !myAccount.telegramUserId;
-      // Someone a named invite on this agent still waits for may be writing from another account
-      // than the one it named: asked, and Yes links them to that person's own seat (HB-1519).
-      const inv = !a.ops && p.invitee?.userId ? p.invitee : null;
+      const admission = knockAdmission(a, p);
       rows.push(html`<div class="v2join">
-        <span class="grow">🔑 <b class="pii">${who}</b> wants to talk to <b>${a.name}</b>${kind === 'telegram' ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}${inv ? html` — is this <b class="pii">${inv.name || 'the person you invited'}</b>, whom you invited?` : ''}</span>
+        <span class="grow">🔑 <b class="pii">${who}</b> wants to talk to <b>${a.name}</b>${kind === 'telegram' ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}${admission.prompt}</span>
         <button ${onAction('click', 'denyPair', [`${a.id ?? ''}`, `${p.code ?? ''}`, `${who ?? ''}`, `${kind}`])} title="Turn this request away — they can ask again by messaging the bot">Not now</button>
         ${self ? html`<button ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, true, `${kind}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`])} title="This is you: admit and link this account to your login">That's me</button>` : ''}
-        ${inv ? html`<button class="primary" ${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`, '', `${inv.userId}`])} title="Let them in as the person you invited: one row in Members, and the invite is done">Yes, it's <span class="pii">${(inv.name || 'them').slice(0, 24)}</span></button>` : ''}
-        ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : html`<button ${inv ? '' : html`class="primary" `}${onAction('click', 'approve', [`${a.id ?? ''}`, `${p.code ?? ''}`, false, `${kind}`])}${inv ? html` title="Let them in as a new member; the invite keeps waiting for its person"` : ''}>${inv ? 'Someone else' : 'Let them in'}</button>`}
+        ${admission.buttons}
       </div>`);
     }
   }
@@ -250,7 +260,7 @@ function renderV2Joins() {
   return rows.length;
 }
 
-async function approve(id, code, asSelf, kind = 'telegram', who = '', asMember = '') {
+async function approve(id, code, asSelf, kind = 'telegram', who = '', asMember = '', generation = '') {
   // "That's me" is the one tap that grants an identity rather than a seat: it
   // binds that chat account to YOUR account, so every agent you make from then
   // on admits it at birth. A mis-tap on a stranger's card would hand them the
@@ -258,7 +268,7 @@ async function approve(id, code, asSelf, kind = 'telegram', who = '', asMember =
   // one asks, and says the name back.
   if (asSelf && !await askConfirm(`Link ${who || 'this account'} to you?\n\nOnly do this if that is YOUR OWN ${V2_CHAN_LABEL[kind] || kind} account. It becomes your identity everywhere: every agent you create will admit it without asking.\n\nIf it is somebody else, press Cancel and use "Let them in" instead.`)) return;
   try {
-    const res = await api(`/v1/agents/${id}/pairing/approve`, { method: 'POST', body: { code, kind, ...(asSelf ? { asSelf: true } : {}), ...(!asSelf && asMember ? { asMember } : {}) } });
+    const res = await api(`/v1/agents/${id}/pairing/approve`, { method: 'POST', body: { code, kind, ...(asSelf ? { asSelf: true } : {}), ...(!asSelf && asMember ? { asMember, generation } : {}) } });
     pairingsDrop(id, code, kind);
     if (asSelf && kind !== 'telegram') {
       toast(`Linked — that ${V2_CHAN_LABEL[kind] || kind} account is you on this agent.`, 6000);
@@ -396,7 +406,7 @@ async function refreshNow(withMeta, turn, replacement = false) {
           const was = JSON.stringify(pairings);
           pairings = {};
           for (const p of all) {
-            (pairings[p.agentId] ??= []).push({ kind: p.kind, code: p.code, id: p.channelUserId ?? p.telegramId, invitee: p.invitee,
+            (pairings[p.agentId] ??= []).push({ kind: p.kind, code: p.code, id: p.channelUserId ?? p.telegramId, invitee: p.invitee, invitees: p.invitees,
               meta: { username: p.username, firstName: p.firstName, lastName: p.lastName } });
           }
           return JSON.stringify(pairings) !== was;

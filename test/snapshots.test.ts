@@ -337,6 +337,29 @@ describe('a restore and the setup-values layer (#68)', () => {
     expect(w.store.getAgent('a1')!.paramFiles).toEqual({ soul: 'An old cook.\n', agents: 'old rules' });
   });
 
+  it.each([false, true])('restores the recorded fields without a setup layer (had fields: %s, HB-1197)', async (hadFields) => {
+    const w = fileWorld(SEED);
+    const old: TemplateParam = { key: 'style', label: 'Style', required: false, type: 'text', target: 'soul' };
+    const newer: TemplateParam = { ...old, key: 'mood' };
+    const env: TemplateParam = { ...old, key: 'connection', target: 'env' };
+    if (hadFields) w.store.setAgentParameters('a1', [old]);
+    const before = await captureSnapshot(w.deps, 'a1');
+    w.store.setAgentParameters('a1', [newer, env]);
+    w.store.setAgentParamState('a1', { mood: 'calm' }, { soul: '{{mood}}' });
+    // Previous readers distinguish SQL NULL (unrecorded), JSON null (clear the
+    // layer), and an object (install a layer) using only the params column.
+    const raw = w.store.rawDb().prepare('SELECT params FROM snapshots WHERE id = ?').pluck().get(before.id);
+    expect(typeof raw === 'string' ? JSON.parse(raw) : undefined).toBeNull();
+    await restoreSnapshot(w.deps, 'a1', before.id);
+    expect(w.store.getAgent('a1')!.paramFiles).toBeUndefined();
+    expect(w.store.getAgent('a1')!.parameters).toEqual(hadFields ? [old, env] : [env]);
+    w.store.setAgentParameters('a1', [newer, env]);
+    w.store.insertSnapshot({ id: 'old-null', agentId: 'a1', label: 'old', reason: 'manual', params: null,
+      files: SEED, createdAt: '2026-01-01' });
+    await restoreSnapshot(w.deps, 'a1', 'old-null');
+    expect(w.store.getAgent('a1')!.parameters).toEqual([newer, env]);
+  });
+
   it('puts back the setup fields the layer was written for, and keeps the env and data-source fields set up since (HB-0966)', async () => {
     const STYLE: TemplateParam = { key: 'style', label: 'Style', required: false, type: 'text', default: 'calm', target: 'soul' };
     const MOOD: TemplateParam = { key: 'mood', label: 'Mood', required: false, type: 'text', default: 'sunny', target: 'soul' };

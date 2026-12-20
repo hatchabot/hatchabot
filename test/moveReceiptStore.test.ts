@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, expectTypeOf, it, onTestFinished, vi } from 'vitest';
-import { checkSchemaVersion, SCHEMA_STEPS } from '../src/store/schemaVersion.js';
+import { schemaStanding, SCHEMA_STEPS } from '../src/store/schemaVersion.js';
 import { beginOperation, currentBootId, markInterrupted, newBootForTests } from '../src/orchestrator/coordination/operations.js';
 import { moveState, receiveMove, type MoveStateStore, type ReceiveMoveStore } from '../src/orchestrator/transfer/migrate.js';
 import type { MoveReceiptStore, MoveLease, MoveState } from '../src/store/moveReceiptStore.js';
@@ -889,7 +889,8 @@ it('the step-125 reader sees the secondary land during downgraded recovery', () 
   second.rawDb().close();
   const older = new Database(path);
   try {
-    checkSchemaVersion(older, SCHEMA_STEPS.slice(0, 125), { warn: () => {} });
+    // The released step-125 reader accepted recorded, additive steps.
+    expect(schemaStanding(older, SCHEMA_STEPS.slice(0, 125))).toMatchObject({ kind: 'newer', notAdditive: [], unrecorded: [] });
     // Step 125 resumes a RUNNING agent by completing its operation. Its
     // moveState reads the receipt, then only the operation named by op_id.
     const poll = (): MoveState => {
@@ -919,7 +920,8 @@ it.each(['operation', 'outcome', 'outcome with a replaced primary'])('re-upgrade
   first.rawDb().close();
   const older = new Database(path);
   try {
-    checkSchemaVersion(older, SCHEMA_STEPS.slice(0, 125), { warn: () => {} });
+    // The released step-125 reader accepted recorded, additive steps.
+    expect(schemaStanding(older, SCHEMA_STEPS.slice(0, 125))).toMatchObject({ kind: 'newer', notAdditive: [], unrecorded: [] });
     // The older attach and outcome writes know nothing about generations or closure.
     const op = 'downgrade-import';
     older.prepare(`INSERT INTO operations (id, kind, requested_at, params, status, boot_id, updated_at)

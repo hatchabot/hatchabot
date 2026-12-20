@@ -117,7 +117,7 @@
   function namedInviteKnocks(agentId, agentName) {
     const agent = { agentId, agentName, kind: 'telegram' };
     scenarioReply('GET /v1/pending', [
-      { ...agent, code: 'K1', channelUserId: '77', telegramId: '77', firstName: 'Rosa', invitee: { userId: 'u-rosa', name: 'Aunt Rosa' } },
+      { ...agent, code: 'K1', channelUserId: '77', telegramId: '77', firstName: 'Rosa', invitee: { userId: 'u-rosa', name: 'Aunt Rosa', generation: 'window-rosa', handle: 'rosa' } },
       { ...agent, code: 'K2', channelUserId: '78', telegramId: '78', firstName: 'Ben' },
     ]);
   }

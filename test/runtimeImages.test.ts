@@ -2,6 +2,7 @@ import { buildRelease } from '../src/openclaw/releaseLabel.mjs';
 import { expectedBuild, releaseLabels } from './fixtures/openclawReleases.js';
 import { describe, expect, it, vi } from 'vitest';
 import { APP_DEFAULT, testWorld } from './helpers/testWorld.js';
+import { MockProvider } from '../src/providers/mockProvider.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { needsSharedEmbedder } from '../src/orchestrator/machines/buildFailure.js';
@@ -13,12 +14,23 @@ import { until } from './helpers/until.js';
 // Runtime tab (v1.2.0): fleet image inventory, promote, base build, classes
 // carrying an image, and the 🧪 trial flag.
 
+const installer = vi.hoisted(() => ({
+  start: vi.fn(() => { throw new Error('unexpected image installation'); }),
+  underWay: vi.fn((_id: string) => false),
+  status: () => ({ idle: true }), stop: async () => {},
+}));
+vi.mock('../src/orchestrator/machines/imageInstalls.js', async (load) => ({
+  ...await load<typeof import('../src/orchestrator/machines/imageInstalls.js')>(),
+  createImageInstalls: () => installer,
+}));
+
 const OWNER = 'user-owner';
 const dockerfileRelease = buildRelease(/^ARG OPENCLAW_VERSION=(\S+)/m.exec(readFileSync('docker/Dockerfile.runtime', 'utf8'))![1])!;
 const as = { 'x-hatchabot-owner': OWNER };
 
-async function world(buildBase?: typeof APP_DEFAULT | ((o: { version?: string; candidate: boolean; logPath: string; engine?: 'none' | 'baked' }) => Promise<{ ok: boolean; error?: string }>)) {
+async function world(buildBase?: typeof APP_DEFAULT | ((o: { version?: string; candidate: boolean; logPath: string; engine?: 'none' | 'baked' }) => Promise<{ ok: boolean; error?: string }>), remotes = new Map<string, MockProvider>()) {
   const { store, provider, f, register } = testWorld();
+  provider.imageOpenclawVersion = '2026.9.4';
   provider.tags = [
     { tag: 'hatchabot-runtime:latest', imageId: 'img-A' },
     { tag: 'hatchabot-runtime:2026.7.1-2', imageId: 'img-A' },
@@ -33,7 +45,7 @@ async function world(buildBase?: typeof APP_DEFAULT | ((o: { version?: string; c
     store.insertAgent({ id, ownerId: OWNER, name, slug: name.toLowerCase(), state: 'PROVISIONING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
     store.setAgentRuntimeRef(id, runtimeRef); store.setAgentState(id, 'RUNNING');
   }
-  const routes = await register({ channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any, ...(buildBase ? { buildBase } : {}) });
+  const routes = await register({ remoteProviders: () => remotes, channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any, ...(buildBase ? { buildBase } : {}) });
   return { store, provider, f, routes };
 }
 
@@ -58,6 +70,25 @@ describe('GET /v1/runtime/images', () => {
     store.setAgentImage('a1', 'hatchabot-runtime:typo');
     const r = (await f.inject({ method: 'GET', url: '/v1/runtime/images', headers: as })).json();
     expect(r.tags.find((t: any) => t.tag === 'hatchabot-runtime:typo').exists).toBe(false);
+  });
+  it.each(['example-runtime', 'example-runtime@sha256:' + 'a'.repeat(64)])('resolves the configured default %s on both machines', async pin => {
+    vi.stubEnv('HATCHABOT_IMAGE', pin);
+    try {
+      const runner = new MockProvider();
+      const { f, store, provider } = await world(undefined, new Map([['desk:ssh://desk', runner]]));
+      store.insertHost({ id: 'desk', ownerId: OWNER, kind: 'cloud', provider: 'remote-docker', name: 'desk', settings: { dockerHost: 'ssh://desk' }, createdAt: 'now' });
+      for (const daemon of [provider, runner]) {
+        daemon.tags = [{ tag: 'example-runtime:latest', imageId: 'same' }];
+        const real = daemon.currentImageInfo.bind(daemon);
+        vi.spyOn(daemon, 'currentImageInfo').mockImplementation(ref => real(ref === pin && pin.includes('@') ? 'same' : ref));
+      }
+      const list = (await f.inject({ url: '/v1/runtime/images?runnerDefaults=1', headers: as })).json();
+      expect(list.default).toBe(pin.includes('@') ? pin : 'example-runtime:latest');
+      expect(list.latestImageId).toBe('same');
+      expect(list.tags.find((t: { isDefault: boolean }) => t.isDefault).tag).toBe(pin.includes('@') ? pin : 'example-runtime:latest');
+      expect(list.runners).toEqual([{ id: 'desk', name: 'desk', status: 'current' }]);
+      if (pin.includes('@')) for (const daemon of [provider, runner]) expect(daemon.currentImageInfo).toHaveBeenCalledWith(pin);
+    } finally { vi.unstubAllEnvs(); }
   });
   it('is host-owner only', async () => {
     const { f } = await world();
@@ -229,9 +260,83 @@ describe('POST /v1/runtime/images/promote', () => {
     store.setAgentImage('a2', 'hatchabot-runtime:2026.9.4'); // pinned: not a follower
     const res = await f.inject({ method: 'POST', url: '/v1/runtime/images/promote', headers: as, payload: { tag: 'hatchabot-runtime:2026.9.4' } });
     expect(res.statusCode).toBe(200);
-    expect(provider.tagged).toEqual([['hatchabot-runtime:2026.9.4', 'hatchabot-runtime:latest']]);
+    expect(provider.tags.find(t => t.tag === 'hatchabot-runtime:latest')?.imageId).toBe('img-B');
     expect(res.json().followers.map((a: any) => a.name)).toEqual(['Kitchen']);
   });
+  it('moves the exact image on a connected runner and reports an offline runner again when the page reloads', async () => {
+    const desk = new MockProvider(), shed = new MockProvider();
+    const base = 'hatchabot-runtime:latest', tag = 'hatchabot-runtime:2026.9.4';
+    desk.tags = [{ tag: base, imageId: 'img-A' }, { tag, imageId: 'other-image' }, { tag: 'hatchabot-runtime:copy', imageId: 'img-B' }];
+    shed.tags = [{ tag: base, imageId: 'img-A' }];
+    const offline = vi.spyOn(shed, 'listImageTags').mockRejectedValue(new Error('offline'));
+    const { f, store } = await world(undefined, new Map([['desk:ssh://desk', desk], ['shed:ssh://shed', shed]]));
+    for (const id of ['desk', 'shed']) store.insertHost({ id, ownerId: OWNER, kind: 'cloud', provider: 'remote-docker', name: id, settings: { dockerHost: `ssh://${id}` }, createdAt: 'now' });
+    store.setAgentHost('a1', 'desk'); store.setAgentHost('a2', 'shed');
+    const res = await f.inject({ method: 'POST', url: '/v1/runtime/images/promote', headers: as, payload: { tag } });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(desk.tags.find(t => t.tag === base)?.imageId).toBe('img-B');
+    expect(shed.tags.find(t => t.tag === base)?.imageId).toBe('img-A');
+    expect(res.json().followers.map((a: { id: string }) => a.id)).toEqual(['a1']);
+    expect(res.json().runners).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'desk', status: 'current' }), expect.objectContaining({ id: 'shed', status: 'unconfirmed' })]));
+    offline.mockRestore();
+    const list = await f.inject({ url: '/v1/runtime/images?runnerDefaults=1', headers: as });
+    expect(list.json().unpinned).toEqual([]);
+    expect(list.json().confirmedFollowers).toBe(1);
+    expect(list.json().runners).toContainEqual({ id: 'shed', name: 'shed', status: 'behind' });
+  });
+
+  it('checks the selected ID even when its tag moves before inspection', async () => {
+    const { f, provider, store } = await world();
+    const tag = 'hatchabot-runtime:candidate';
+    provider.tags.push({ tag, imageId: 'old', openclawVersion: '2026.7.1' });
+    provider.infoOverride.set(store.getAgent('a1')!.runtimeRef!, { openclawVersion: '2026.9.4' });
+    provider.infoOverride.set(store.getAgent('a2')!.runtimeRef!, { openclawVersion: '2026.7.1' });
+    const inspect = vi.spyOn(provider, 'currentImageInfo');
+    const list = provider.listImageTags.bind(provider);
+    vi.spyOn(provider, 'listImageTags').mockImplementationOnce(async () => {
+      const listed = await list();
+      provider.tags = [...listed.filter(t => t.tag !== tag),
+        { tag: 'hatchabot-runtime:older', imageId: 'old', openclawVersion: '2026.7.1' },
+        { tag, imageId: 'new', openclawVersion: '2026.9.4' }];
+      return listed;
+    });
+    const response = await f.inject({ method: 'POST', url: '/v1/runtime/images/promote', headers: as, payload: { tag } });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toMatch(/2026\.7\.1.*cannot read.*Kitchen/);
+    expect(inspect).toHaveBeenCalledWith('old');
+    expect(inspect).not.toHaveBeenCalledWith(tag);
+    expect(provider.tagged).toEqual([]);
+  });
+  it('refuses a candidate whose version cannot be inspected', async () => {
+    const { f, provider } = await world();
+    vi.spyOn(provider, 'currentImageInfo').mockResolvedValue({});
+    const response = await f.inject({ method: 'POST', url: '/v1/runtime/images/promote', headers: as, payload: { tag: 'hatchabot-runtime:2026.9.4' } });
+    expect(response.statusCode).toBe(409);
+    expect(provider.tagged).toEqual([]);
+  });
+  it.each(['absent', 'wrong CPU', 'already tagged for wrong CPU', 'busy', 'tag did not stick'])('leaves the runner behind or busy without installing: %s', async (why) => {
+    const runner = new MockProvider();
+    const base = 'hatchabot-runtime:latest';
+    runner.tags = [{ tag: base, imageId: why === 'already tagged for wrong CPU' ? 'img-B' : 'old' }];
+    if (why !== 'absent') runner.tags.push({ tag: 'hatchabot-runtime:copy', imageId: 'img-B' });
+    runner.daemonPlatform = async () => why.includes('CPU') ? 'linux/arm64' : 'linux/amd64';
+    if (why === 'tag did not stick') vi.spyOn(runner, 'tagImage').mockResolvedValue();
+    installer.underWay.mockImplementation(id => why === 'busy' && id === 'desk');
+    try {
+      const { f, store, provider } = await world(undefined, new Map([['desk:ssh://desk', runner]]));
+      store.insertHost({ id: 'desk', ownerId: OWNER, kind: 'cloud', provider: 'remote-docker', name: 'desk', settings: { dockerHost: 'ssh://desk' }, createdAt: 'now' });
+      store.setAgentHost('a2', 'desk');
+      const res = await f.inject({ method: 'POST', url: '/v1/runtime/images/promote', headers: as, payload: { tag: 'hatchabot-runtime:2026.9.4' } });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(provider.tags.find(t => t.tag === base)?.imageId).toBe('img-B');
+      expect(res.json().runners[0].status).toBe(why === 'busy' ? 'installing' : 'behind');
+      expect(res.json().followers.map((a: { id: string }) => a.id)).toEqual(['a1']);
+      expect(runner.tagged).toEqual([]);
+      expect(installer.start).not.toHaveBeenCalled();
+    } finally { installer.underWay.mockImplementation(() => false); installer.start.mockClear(); }
+  });
+
   it('upward across 2026.8 is the normal path; only an older default could strand migrated agents', async () => {
     // 2026-10-07: the guard was inverted and refused promoting 2026.9.8 over agents still on 2026.7.
     const { f, provider, store } = await world();
@@ -797,7 +902,7 @@ describe('a fleet whose default is in a registry with a port (HB-1357)', () => {
       expect(made.json().class.image).toBe(`${repo}:2026.9.4`);
       const up = await f.inject({ method: 'POST', url: '/v1/runtime/images/promote', headers: as, payload: { tag: `${repo}:2026.9.4` } });
       expect(up.statusCode, up.body).toBe(200);
-      expect(provider.tagged).toEqual([[`${repo}:2026.9.4`, `${repo}:latest`]]);
+      expect(provider.tags.find(t => t.tag === `${repo}:latest`)?.imageId).toBe('img-B');
       expect((await f.inject({ method: 'GET', url: `/v1/runtime/images/${encodeURIComponent(`${repo}:2026.9.4`)}/history`, headers: as })).statusCode).toBe(200);
       const del = await f.inject({ method: 'DELETE', url: `/v1/runtime/images/${encodeURIComponent(`${repo}:2026.9.6`)}`, headers: as });
       expect(del.statusCode, del.body).toBe(200);

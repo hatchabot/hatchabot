@@ -284,10 +284,14 @@ describe('"Forgot password?" by Telegram', () => {
       aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
     store.insertMembership({ id: 'seat', agentId: 'a1', userId: 'dev-owner', role: 'owner', status: 'active', channelUserId: '424242' });
     store.bindMemberIdentity('a1', 'dev-owner', 'discord', '434343');
-    store.insertMembership({ id: 'old', agentId: 'other', userId: me, role: 'user', status: 'active' });
+    store.pinFirstAccount(me);
+    store.insertAgent({ ...store.getAgent('a1')!, id: 'other', slug: 'other', ownerId: me });
+    store.insertMembership({ id: 'old', agentId: 'other', userId: me, role: 'owner', status: 'active' });
     store.bindMemberIdentity('other', me, 'discord', '434343');
     store.revokeMembership('other', me);
-    store.adoptLocalOwnerData(me);
+    store.insertMembership({ id: 'guest', agentId: 'a1', userId: 'acct-member', role: 'user', status: 'active' });
+    store.bindMemberIdentity('a1', 'acct-member', 'discord', '454545');
+    store.adoptLocalOwnerData(me, 'dev-owner', { pinned: true });
     const dm = vi.fn(async () => true);
     const r = recovery({ connectorFor: () => ({ dm }) as never }, {
       adoptionRecovery: new Store(db).adoptionRecovery,
@@ -296,6 +300,9 @@ describe('"Forgot password?" by Telegram', () => {
       listAllowedChannelUserIds: store.listAllowedChannelUserIds.bind(store),
       getChannelForAgent: () => ({ secretRef: 'bot', accountId: 'example' }),
     });
+    await r.svc.ask('member', PRIVATE);
+    expect(dm).not.toHaveBeenCalled();
+    expect(r.accounts[1]!.claimCode).toBeUndefined();
     await r.svc.ask('owner', PRIVATE);
     expect(r.accounts[0]!.claimCode).toBeUndefined();
     expect(r.sent).toHaveLength(0);
@@ -316,9 +323,12 @@ describe('"Forgot password?" by Telegram', () => {
     const db = new Database(':memory:');
     onTestFinished(() => { db.close(); });
     const store = new Store(db);
+    store.pinFirstAccount('acct-owner');
+    store.insertAgent({ id: 'a1', name: 'Garden', slug: 'garden', ownerId: 'acct-owner', state: 'RUNNING',
+      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
     store.insertMembership({ id: 'mine', agentId: 'a1', userId: 'acct-owner', role: 'owner', status: 'active', channelUserId: '424242' });
     store.setAccountTelegram('dev-owner', '434343');
-    store.adoptLocalOwnerData('acct-owner');
+    store.adoptLocalOwnerData('acct-owner', 'dev-owner', { pinned: true });
     const r = recovery({}, { adoptionRecovery: store.adoptionRecovery, knownChannelUserId: store.knownChannelUserId.bind(store) });
     expect(r.svc.settings('acct-owner').pendingRecovery).toEqual([{ kind: 'telegram', id: '434343' }]);
     await r.svc.ask('owner', PRIVATE);

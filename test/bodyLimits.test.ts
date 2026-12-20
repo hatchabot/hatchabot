@@ -34,6 +34,7 @@ async function world() {
   const routes: RouteOptions[] = [];
   f.addHook('onRoute', (r) => { routes.push(r); });
   await register();
+  await f.ready(); // the copy upload routes mount in their own parser scope, loaded at ready
   onTestFinished(() => f.close());
   return { db, f, routes };
 }
@@ -103,8 +104,9 @@ describe('a body is read only as far as its route can use it (HB-1688)', () => {
       'PUT /v1/agents/:id/fs/file',
     ]);
     const limits = new Set(routes.filter((r) => r.bodyLimit !== undefined).map((r) => r.bodyLimit));
-    // One limit: the Files cap (512 MB), which is over an import's 272 MB and its answers' line.
-    expect([...limits]).toEqual([512 * MB]);
+    // The legacy copy and setup line have a buffer ceiling. The file-backed parser
+    // enforces the wire limit itself, as bytes arrive.
+    expect(limits).toEqual(new Set([272 * MB + MB / 2, 512 * MB]));
     // …and the server's own is Fastify's, which no parser raises.
     expect(f.initialConfig.bodyLimit).toBe(MB);
   });

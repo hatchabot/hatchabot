@@ -1,12 +1,13 @@
 import { boundedOperationOutcome } from '../../domain/consoleIdentityShape.js';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { AppPendingStore } from '../../store/appPendingStore.js';
 import type { AgentApp, Store } from '../../store/store.js';
-import { appChoices, putTasksBack, TASKS_BACK, type AppOpParams } from './appOperations.js';
-import { ALLOW_SHARED, appOwnValues, dropAppPending, onePendingChange, pendingSecretRefs, resolvePendingValues, stashOldPendingSecrets, stashPendingSecrets } from './appPending.js';
+import { appChoices, guidanceAfterChange, legacyCreationRequest, putTasksBack, TASKS_BACK, type AppOpParams } from './appOperations.js';
+import { ALLOW_SHARED, appOwnValues, dropAppPendingInTurn, onePendingChange, pendingSecretRefs, resolvePendingValues, stashOldPendingSecrets, stashPendingSecrets } from './appPending.js';
 import {
   appChat,
   AppError,
@@ -34,7 +35,7 @@ import {
   type InstallDeps,
   type Installed,
 } from './apps.js';
-import { AgentBusyError, freedWithin, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS, whileBusy } from '../coordination/busy.js';
+import { AgentBusyError, freedWithin, heldFor, OWED_BUSY_WAIT_MS, OWED_BUSY_WAITS, whileBusy } from '../coordination/busy.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { beginOperation, rethrowIfCrash, SimulatedCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { slugify } from '../../domain/slug.js';
@@ -70,7 +71,11 @@ export interface AgentApps {
   /** What an install step inside this agent needs (its runtime, the facts it fills in, its timeline). The boot resume uses it too. */
   appDeps(a: Agent): InstallDeps;
   /** The agent's app as its page shows it, or null. */
-  appView(a: Agent): AppView | null;
+  appView(a: Agent, includeGuidance?: boolean): AppView | null;
+  /** Dismiss only the release the owner saw. */
+  dismissGuidance(a: Agent, sha: string): boolean;
+  /** The live settings compared with the facts that fill them, for the owner's App row. */
+  settingsStatus(a: Agent): Promise<'current' | 'update-needed' | 'unknown' | undefined>;
   /** What a repo's manifest says, and what it will ask for. `name`: a new agent's, so its chat comes filled in for it. */
   inspect(source: string, ref: string, name: string | undefined): Promise<AppInspection>;
   /**
@@ -81,7 +86,7 @@ export interface AgentApps {
    * run of it under way ends at its lock. One saved while it ran is run
    * after it, whether it went in or not.
    */
-  installNow(a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string): Promise<Installed>;
+  installNow(a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string, fromCreation?: boolean): Promise<Installed>;
   /** The install waiting for this agent as its page shows it, or null. */
   pendingView(a: Agent): PendingView | null;
   /**
@@ -89,17 +94,19 @@ export interface AgentApps {
    * run asked for when the agent runs. False when none waits. One
    * statement: a request that went meanwhile is not said to be retried.
    */
-  retryPending(a: Agent): boolean;
+  retryPending(a: Agent, requestId: string): boolean;
   /**
    * Save an install to run once the agent is ready (a new agent from a
    * repo): checked now, run after setup. `missing`: required settings with
-   * no value; `saved: false`: deleted or archived while the repo was read.
+   * no value; `saved: false`: deleted or archived during submission.
    */
-  savePending(a: Agent, o: { source: string; ref: string; values: Record<string, unknown>; allowShared: boolean }): Promise<PendingSaved>;
+  savePending(a: Agent, o: { source: string; ref: string; values: Record<string, unknown>; allowShared: boolean; fromCreation?: boolean }): Promise<PendingSaved>;
   /** Install the newest commit (or `ref`) from where it came. */
   update(a: Agent, had: AgentApp, o: { ref: string | null | undefined; values: Record<string, unknown> | null | undefined; allowShared: boolean; requestedBy: string }): Promise<AppUpdate>;
   /** Back to the release before the last install or update. */
   rollback(a: Agent, had: AgentApp, requestedBy: string): Promise<void>;
+  /** Cancel the displayed waiting request. A general Stop can drop it here only while no App is installed. */
+  cancelPending(a: Agent, requestId?: string): Promise<boolean>;
   /** Stop running it: its scheduled commands go, and a waiting install with them. How many tasks came off. */
   remove(a: Agent, had: AgentApp): Promise<number>;
   /**
@@ -128,11 +135,12 @@ export interface AgentApps {
 /** GET /v1/agents/:id/app's `app`. */
 export interface AppView {
   app: string; name: string; source: string; ref: string; sha: string; previousSha: string | null;
-  installedAt: string; testOk: boolean | null; tasks: string[];
+  guidance?: { reason: NonNullable<AgentApp['guidanceNotice']>; text?: string };
+  installedAt: string; testOk: boolean | null; tasks: string[]; hasFilledSettings?: true;
 }
 
 /** GET /v1/agents/:id/app's `pending`: where the waiting install is from, since when, and its failure. */
-export interface PendingView { source: string; since: string; error: string | null }
+export interface PendingView { requestId: string; source: string; since: string; error: string | null }
 
 /** POST /v1/apps/inspect's answer. */
 export interface AppInspection {
@@ -159,8 +167,8 @@ export type AgentAppsStore = {
   appPending: Pick<AppPendingStore,
     'getAppPending' | 'setAppPending' | 'listAppPendingRows' | 'replaceAppPendingValues' | 'setAppPendingError' | 'deleteAppPending'>;
 } & Pick<Store,
-  | 'withAppSecretRead' | 'retireAppSecrets' | 'getAgent' | 'getAgentApp' | 'setAgentApp' | 'deleteAgentApp' | 'getChannelForAgent' | 'accountTelegram' | 'emailForOwner'
-  | 'listConnections' | 'listConnectionAttachments' | 'activeOperationFor' | 'transact' | 'storeMigrationDone' | 'recordStoreMigration'>;
+  | 'agentHold' | 'setAgentHold' | 'withAppSecretRead' | 'retireAppSecrets' | 'getAgent' | 'getAgentApp' | 'setAgentApp' | 'deleteAgentApp' | 'getChannelForAgent' | 'accountTelegram' | 'emailForOwner'
+  | 'listConnections' | 'listConnectionAttachments' | 'listOperations' | 'activeOperationFor' | 'transact' | 'storeMigrationDone' | 'recordStoreMigration'>;
 
 /** What the apps need from the process they run in. Functions only, so a test hands them fakes. */
 export interface AgentAppsDeps {
@@ -204,11 +212,13 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     provider: providerFor(a.hostId), runtimeRef: a.runtimeRef!, facts: appFacts(a),
     log: (step, detail) => trace(a.id)(step, detail ?? {}),
   });
-  const appView = (a: Agent): AppView | null => {
+  const appView = (a: Agent, includeGuidance = true): AppView | null => {
     const r = store.getAgentApp(a.id);
     if (!r) return null;
     const m = r.manifest as AppManifest;
     return { app: r.app, name: m.name, source: r.source, ref: r.ref, sha: r.sha, previousSha: r.previousSha ?? null,
+      ...(r.guidanceNotice ? { guidance: { reason: r.guidanceNotice, ...(includeGuidance ? { text: appChat(m, a.slug) ?? '' } : {}) } } : {}),
+      ...(m.config?.fields.some((field) => field.from) ? { hasFilledSettings: true } : {}),
       installedAt: r.installedAt, testOk: r.testOk ?? null, tasks: m.tasks.map((t) => `${m.app}-${t.name}`) };
   };
   /**
@@ -323,13 +333,15 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
   };
   const withSteps = (d: InstallDeps, op: OpHandle): InstallDeps => ({ ...d, step: (k, detail) => op.step(k, detail) });
   /** The app record and its completed operation agree, or neither advances. `alsoThen`: more of the same change, in its transaction. */
-  const recordAppChange = (op: OpHandle, next: AgentApp, event: string, detail: Record<string, unknown>, message: string, alsoThen?: () => void): void => {
+  const recordAppChange = (op: OpHandle, slug: string, next: AgentApp, event: string, detail: Record<string, unknown>, message: string, alsoThen?: () => void): void => {
     store.transact(() => {
+      const row = op.get();
+      next.guidanceNotice = guidanceAfterChange(store.getAgentApp(next.agentId), next, slug, row.kind, row.params);
       store.setAgentApp(next);
       trace(next.agentId)(event, detail);
       op.done(message);
       alsoThen?.();
-    });
+    }, 'immediate');
   };
   /**
    * The request a direct install began over, forgotten in its record's
@@ -363,7 +375,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
    * (`superseded`), and what did that says how it went.
    */
   const installFromSource = async (a: Agent, source: string, ref: string, values: Record<string, unknown>, opts: {
-    allowShared?: boolean; requestedBy?: string; over?: Over; stillWanted?: () => boolean;
+    allowShared?: boolean; requestedBy?: string; fromCreation?: boolean; pendingGen?: string; over?: Over; stillWanted?: () => boolean;
   } = {}) => {
     const { allowShared = false, requestedBy, over, stillWanted } = opts;
     // What it had when asked, before the fetch: taken after it, an older
@@ -398,9 +410,13 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
             ? (await appJobs(appDeps(a), appTaskNames(replaced.manifest as AppManifest)).catch((e: unknown) => { throw outcome(e, { unchanged: true }); }))
               .filter((j) => j.enabled === false).map((j) => j.name)
             : [];
+          // Unmarked queued installs predate the origin flag. Creation seeded the
+          // first App's guidance into the persona before it queued the install.
+          const fromCreation = opts.fromCreation ?? (!!opts.pendingGen && !had && a.persona.trim() === appChat(rel.manifest, a.slug));
           op = beginOperation(deps.operations, 'app-install', a.id, {
             app: rel.manifest.app, toSha: rel.sha, fromSha: had?.app === rel.manifest.app ? had.sha : null,
-            fromApp: had?.app ?? null, source: label, ref, ...(fromAppOff.length ? { fromAppOff } : {}),
+            fromApp: had?.app ?? null, source: label, ref, fromCreation,
+            ...(opts.pendingGen ? { pendingGen: opts.pendingGen } : {}), ...(fromAppOff.length ? { fromAppOff } : {}),
           }, { requestedBy: requestedBy ?? a.ownerId });
           try {
             // Inside the put-back: a removal that took some of them off and
@@ -413,12 +429,15 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
             const check = sharedConfigCheck(a, rel.manifest, allowShared, had?.app === rel.manifest.app);
             return await installRelease({
               ...withSteps(appDeps(a), op), checkConfig: check, ...(had?.app === rel.manifest.app ? { recorded: had } : {}),
-              record: (installed) => recordAppChange(op!, {
+              record: (installed) => recordAppChange(op!, a.slug, {
                 agentId: a.id, app: installed.app, source: label, ref, sha: installed.sha, manifest: installed.manifest,
                 previousSha: had?.app === installed.app ? had.sha : undefined, previousManifest: had?.app === installed.app ? had.manifest : undefined,
                 installedAt: new Date().toISOString(), testOk: installed.test?.ok,
               }, 'app.installed', { app: installed.app, sha: installed.sha.slice(0, 12), source: label }, `${installed.app} ${installed.sha.slice(0, 12)} installed.`,
-              over ? () => forgetOver(a.id, over.was.gen) : undefined),
+              () => {
+                if (opts.pendingGen) dropAppPendingInTurn(store, secrets, a.id, opts.pendingGen);
+                else if (over) forgetOver(a.id, over.was.gen);
+              }),
             }, rel, values);
           } catch (e) {
             rethrowIfCrash(e);
@@ -481,7 +500,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
   const runPendingOnce = async (agentId: string, retry: boolean): Promise<{ held: string | null } | undefined> => {
     const p = waiting.getAppPending(agentId);
     const a = store.getAgent(agentId);
-    if (!p || (p.error && !retry) || !a || a.state !== 'RUNNING' || !a.runtimeRef) return;
+    if (!p?.gen || (p.error && !retry) || !a || a.state !== 'RUNNING' || !a.runtimeRef) return;
     // Under an operation that holds the agent (a restore by its id, which
     // starts it again before its end; a direct install): waited for, as any
     // holder is, and run once it lets go. Not one held for its owner's choice
@@ -493,6 +512,16 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
     // waited for, not skipped with nothing said (HB-1737).
     if (agentWorkRefusal(a.id)) return { held: p.gen };
     try {
+      // Upgrade at the old crash boundary: the first install committed, but
+      // its unmarked creation request was still waiting for the separate drop.
+      if (p.fromCreation === undefined && store.transact(() => {
+        const installed = store.getAgentApp(agentId);
+        if (!installed || installed.previousSha || appChat(installed.manifest as AppManifest, a.slug) !== a.persona.trim()) return false;
+        const [last] = store.listOperations([agentId], 1);
+        return !!last && last.status === 'succeeded' && last.params.toSha === installed.sha &&
+          last.params.app === installed.app && legacyCreationRequest(p, last) === p.gen &&
+          dropAppPendingInTurn(store, secrets, agentId, p.gen);
+      }, 'immediate')) return;
       // Its secrets read back under the waiting row's lock, and only while
       // the row is still this request. They are its own (HB-1735): a newer
       // request saved meanwhile, by this process or another, is never read
@@ -508,18 +537,15 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       });
       if (!read) return;
       await installFromSource(a, p.source, p.ref, read.values, {
-        allowShared: read.allowShared,
+        allowShared: read.allowShared, fromCreation: p.fromCreation, pendingGen: p.gen,
         // Forgotten (a direct install went in) or failed (one failed over it)
         // since it was read: not installed. Replaced by a newer save, it goes
         // in, and the newer one after it (HB-0929).
         stillWanted: () => {
           const now = waiting.getAppPending(agentId);
-          return !!now && (now.gen !== p.gen || (now.error ?? null) === (p.error ?? null));
+          return !!now?.gen && now.gen.split(':')[0] === p.gen!.split(':')[0] && (now.gen !== p.gen || (now.error ?? null) === (p.error ?? null));
         },
       });
-      // In: its secrets are in the app's config now, and nowhere else. Only
-      // this request: one saved while it ran is still to go in.
-      await dropAppPending(store, secrets, agentId, p.gen);
     } catch (e) {
       // Refused at the lifecycle lock, before anything began: another holder
       // took the agent while its source was read. Waited for too; it was the
@@ -644,6 +670,18 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
   return {
     appDeps,
     appView,
+    dismissGuidance: (a, sha) => store.transact(() => {
+      const row = store.getAgentApp(a.id);
+      if (!row || row.sha !== sha) return false;
+      if (row.guidanceNotice) store.setAgentApp({ ...row, guidanceNotice: undefined });
+      return true;
+    }, 'immediate'),
+    settingsStatus: async (a) => {
+      const m = store.getAgentApp(a.id)?.manifest as AppManifest | undefined;
+      if (a.state !== 'RUNNING' || !a.runtimeRef || !m?.config?.fields.some((f) => f.from)) return;
+      try { return (await staleFilledFields(appDeps(a), m)).length ? 'update-needed' : 'current'; }
+      catch (e) { rethrowIfCrash(e); return 'unknown'; }
+    },
 
     inspect: async (source, ref, name) => {
       const src = parseSource(source);
@@ -657,7 +695,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         ...(name ? { chat: appChat(rel.manifest, slugify(name)) ?? null } : {}) };
     },
 
-    installNow: async (a, source, ref, values, allowShared, requestedBy) => {
+    installNow: async (a, source, ref, values, allowShared, requestedBy, fromCreation) => {
       // An install waiting for this agent (a new agent's, failed or not yet
       // run) is superseded by this one once it is in: kept, the next start
       // installed it again, over this one or after Stop app (HB-0252).
@@ -666,7 +704,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       const was = waiting.getAppPending(a.id);
       let failed: { error: unknown } | undefined;
       try {
-        return await installFromSource(a, source, ref, values, { allowShared, requestedBy, ...(was ? { over: { was, source } } : {}) });
+        return await installFromSource(a, source, ref, values, { allowShared, requestedBy, fromCreation, ...(was ? { over: { was, source } } : {}) });
       } catch (e) {
         failed = { error: e };
         throw e;
@@ -691,19 +729,20 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
 
     pendingView: (a) => {
       const p = waiting.getAppPending(a.id);
-      return p ? { source: p.source, since: p.createdAt, error: p.error ?? null } : null;
+      return p ? { requestId: p.gen ?? 'legacy', source: p.source, since: p.createdAt, error: p.gen === null ? 'This request predates Stop app tracking. Choose Try again to install it, or cancel it.' : p.error ?? null } : null;
     },
 
-    retryPending: (a) => {
-      if (!waiting.setAppPendingError(a.id, null)) return false;
-      if (a.state === 'RUNNING') void runPendingApp(a.id);
+    retryPending: (a, requestId) => {
+      if (!waiting.setAppPendingError(a.id, null, requestId === 'legacy' ? null : requestId)) return false;
+      if (a.state === 'RUNNING') void runPendingApp(a.id, { failedToo: false });
       return true;
     },
 
-    savePending: async (a, { source, ref, values: given, allowShared }) => {
+    savePending: async (a, { source, ref, values: given, allowShared, fromCreation = false }) => {
       // The app's own values only: a key starting with `__` is Hatchabot's
       // own (the yes below is the route's `allowShared`, nothing in the
       // values), so it is dropped here, before anything reads them (HB-1755).
+      const stopGeneration = store.agentHold(a.id, 'app-stop');
       const values = appOwnValues(given);
       // Packed, where an inspection only lists the files (HB-1017): this is where a new agent's
       // install is accepted, so code over the size limit is refused here, not
@@ -733,11 +772,17 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         // that fails (a full disk, the process ending) leaves this one's
         // secrets with no row to name them, swept at the next start, and the
         // request waiting with its own.
-        store.transact(() => {
+        const committed = store.transact(() => {
+          if (store.agentHold(a.id, 'app-stop') !== stopGeneration) return false;
           const replaced = waiting.getAppPending(a.id);
-          waiting.setAppPending(a.id, { source, ref, values: { ...stash.values, ...(allowShared ? { [ALLOW_SHARED]: true } : {}) } });
+          waiting.setAppPending(a.id, { source, ref, fromCreation, values: { ...stash.values, ...(allowShared ? { [ALLOW_SHARED]: true } : {}) } });
           if (replaced) store.retireAppSecrets(secrets, pendingSecretRefs(a.id, replaced.values));
+          return true;
         }, 'immediate');
+        if (!committed) {
+          await stash.undo();
+          throw Object.assign(new AppError('The install was cancelled while its request was being prepared. Nothing was saved.'), { stale: true });
+        }
         return true;
       });
       if (!saved) return { saved: false };
@@ -756,13 +801,22 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       // The same commit has nothing new, unless what Hatchabot fills has moved
       // on (its bot changed): then Update writes it, as the same commit's install does.
       // One that cannot be told is said, not taken for "nothing new" (HB-1016).
-      const refreshed = at.sha === had.sha && !o.values
+      const hasValues = !!o.values && Object.keys(o.values).length > 0;
+      const refreshed = at.sha === had.sha && !hasValues
         ? await staleFilledFields(appDeps(a), at.manifest).catch((e: unknown) => {
           rethrowIfCrash(e);
           throw outcome(e instanceof AppError ? e : new AppError(`Could not check the settings Hatchabot fills for ${had.app} (${(e as Error)?.message ?? e}). Nothing was changed; try again.`), { unchanged: true });
         })
         : [];
-      if (at.sha === had.sha && !o.values && !refreshed.length) return { unchanged: true };
+      if (at.sha === had.sha && !hasValues && !refreshed.length) {
+        store.transact(() => {
+          const now = appStillAsWas(a, had);
+          const row = store.getAgentApp(a.id)!;
+          const guidanceNotice = guidanceAfterChange(row, row, now.slug, 'app-update', { hadNotice: !!had.guidanceNotice });
+          if (guidanceNotice !== row.guidanceNotice) store.setAgentApp({ ...row, guidanceNotice });
+        }, 'immediate');
+        return { unchanged: true };
+      }
       // Another app at its source now (its manifest's "app" changed): an
       // update would schedule its tasks beside the old app's and record them
       // under the old name, leaving the old ones running for good (audit #012).
@@ -775,13 +829,13 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       const done = await oneAppAtATime(a.ownerId, had.app, async () => {
         return whileBusy(a.id, 'app-update', () => {
           const now = appStillAsWas(a, had);
-          op = beginOperation(deps.operations, 'app-update', a.id, { app: had.app, toSha: rel.sha, fromSha: had.sha, fromApp: had.app, source: had.source, ref }, { requestedBy: o.requestedBy });
+          op = beginOperation(deps.operations, 'app-update', a.id, { app: had.app, toSha: rel.sha, fromSha: had.sha, fromApp: had.app, source: had.source, ref, hadNotice: !!had.guidanceNotice }, { requestedBy: o.requestedBy });
           // An update that points it at another mailbox (new values, or a new
           // default) is judged like an install; it never was.
           const check = sharedConfigCheck(now, rel.manifest, o.allowShared, had.app === rel.manifest.app);
           return installRelease({
             ...withSteps(appDeps(now), op), checkConfig: check, recorded: had,
-            record: (installed) => recordAppChange(op!, {
+            record: (installed) => recordAppChange(op!, now.slug, {
               ...had, ref, sha: installed.sha, manifest: installed.manifest,
               previousSha: rel.sha === had.sha ? had.previousSha : had.sha, previousManifest: rel.sha === had.sha ? had.previousManifest : had.manifest,
               installedAt: new Date().toISOString(), testOk: installed.test?.ok,
@@ -798,7 +852,7 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
         op = beginOperation(deps.operations, 'app-rollback', a.id, { app: had.app, toSha: had.previousSha!, fromSha: had.sha, fromApp: had.app }, { requestedBy });
         return switchTo({
           ...withSteps(appDeps(a), op),
-          record: () => recordAppChange(op!, {
+          record: () => recordAppChange(op!, a.slug, {
             ...had, sha: had.previousSha!, manifest: had.previousManifest, previousSha: had.sha, previousManifest: had.manifest,
             installedAt: new Date().toISOString(), testOk: undefined,
           }, 'app.rolled_back', { app: had.app, from: had.sha.slice(0, 12), to: had.previousSha!.slice(0, 12) }, `${had.app} is back on ${had.previousSha!.slice(0, 12)}.`),
@@ -806,16 +860,30 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       }).catch((e: unknown) => { appOpFailed(op, e); throw e; });
     },
 
+    cancelPending: (a, requestId) => onePendingChange(a.id, async () => store.transact(() => {
+      // Cancellation needs only the row, even during setup. Once an install has
+      // taken the runtime, its changes must finish before Stop can remove them.
+      if (store.getAgent(a.id)?.ownerId !== a.ownerId || agentGone(a.id) || (requestId === undefined && store.getAgentApp(a.id)) ||
+          heldFor(a.id) === 'app-install' || store.activeOperationFor(a.id)?.kind === 'app-install') {
+        throw Object.assign(new AppError('The install or the agent has changed. Reload its App row.'), { stale: true });
+      }
+      const dropped = dropAppPendingInTurn(store, secrets, a.id, requestId === 'legacy' ? null : requestId);
+      if (dropped) store.setAgentHold(a.id, 'app-stop', randomUUID());
+      return dropped;
+    }, 'immediate')),
     remove: async (a, had) => {
       const n = await whileBusy(a.id, 'app-remove', async () => {
         appStillAsWas(a, had);
         const removed = await removeTasks(appDeps(a), had.app, had.manifest as AppManifest);
-        store.deleteAgentApp(a.id);
         // An install still waiting for it goes too: kept, the next start
         // installed the App again and its tasks came back (HB-0252). One
         // whose source is being read now is refused once it has it (its app
         // changed meanwhile: appStillAsWas).
-        await dropAppPending(store, secrets, a.id);
+        await onePendingChange(a.id, async () => store.transact(() => {
+          dropAppPendingInTurn(store, secrets, a.id);
+          store.deleteAgentApp(a.id);
+          store.setAgentHold(a.id, 'app-stop', randomUUID());
+        }, 'immediate'));
         return removed;
       });
       trace(a.id)('app.removed', { app: had.app, tasks: n });

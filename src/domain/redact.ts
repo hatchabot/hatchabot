@@ -37,7 +37,7 @@ const KEY_START = String.raw`(?<![A-Za-z0-9_.-])`;
 // Curly, guillemet, CJK and fullwidth quotes too (HB-0501 review); one with no end goes to the end of the line.
 // A curly closer ends the value only before a separator or the line's end: ’ is also an apostrophe, and
 // ‘O’Brien2024’ kept "Brien2024’" when the first one did (HB-0501, final review).
-export const OTHER_QUOTED = String.raw`\u201C[^\n]{0,4000}?[\u201C\u201D](?=[\s,;&}\])\x60\"'.!?]|$)|\u2018[^\n]{0,4000}?[\u2018\u2019](?=[\s,;&}\])\x60\"'.!?]|$)|\u00AB[^\n]{0,4000}?\u00BB(?=[\s,;&}\])\x60\"'.!?]|$)|\u201E[^\n]{0,4000}?[\u201C\u201D](?=[\s,;&}\])\x60\"'.!?]|$)|\u300C[^\n]{0,4000}?\u300D(?=[\s,;&}\])\x60\"'.!?]|$)|\uFF02[^\n]{0,4000}?\uFF02(?=[\s,;&}\])\x60\"'.!?]|$)|[\u201C\u2018\u00AB\u201E\u300C\uFF02][^\n]{0,4000}`;
+export const OTHER_QUOTED = String.raw`[\u201C\u201D][^\n]{0,4000}?[\u201C\u201D](?=[\s,;&}\])\x60\"'.!?]|$)|[\u2018\u2019][^\n]{0,4000}?[\u2018\u2019](?=[\s,;&}\])\x60\"'.!?]|$)|\u00AB[^\n]{0,4000}?\u00BB(?=[\s,;&}\])\x60\"'.!?]|$)|\u201E[^\n]{0,4000}?[\u201C\u201D](?=[\s,;&}\])\x60\"'.!?]|$)|\u300C[^\n]{0,4000}?\u300D(?=[\s,;&}\])\x60\"'.!?]|$)|\uFF02[^\n]{0,4000}?\uFF02(?=[\s,;&}\])\x60\"'.!?]|$)|[\u201C\u201D\u2018\u2019\u00AB\u201E\u300C\uFF02][^\n]{0,4000}`;
 // First a closing quote before a separator or the line's end, in any reading, as for curly quotes: an apostrophe is a
 // quote too, and password='it's-x9' left "s-x9'". Then the plain readings, for a value with no such end, with the rest
 // of the word after them: password="abc"def1 is one shell word.
@@ -49,7 +49,7 @@ const QUOTED_VALUE = String.raw`"(?:[^"\\\n]|\\.)*"${SEP}|'[^'\n]*'${SEP}|'(?:[^
 // escape, and token="abc\" def" left " def"".
 const SHELL_QUOTED_VALUE = String.raw`"[^"\n]*"(?=[ \t]+(?:-{1,2}[A-Za-z][\w-]*[ \t]+)?[A-Za-z_][\w.-]*=)|${QUOTED_VALUE}`;
 // A whole `${{ … }}` or `${NAME}` first, so a reference is judged as one value, not cut at its space or brace.
-const BARE_VALUE = String.raw`\$\{\{[^}\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\}|(?:(?:Bearer|Basic|Token)\s+)?(?![\u201C\u2018\u00AB\u201E\u300C\uFF02])[^\s,;&"'}\])]+`;
+const BARE_VALUE = String.raw`\$\{\{[^}\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\}[^\s,;&"\x27}\])]*|(?:(?:Bearer|Basic|Token)\s+)?(?![\u201C\u201D\u2018\u2019\u00AB\u201E\u300C\uFF02])[^\s,;&"'}\])]+`;
 // "apiKey": "…", 'token': '…' — a JSON or object field.
 const QUOTED_FIELD = new RegExp(String.raw`(["'])(${CRED_KEY})\1(\s*(?:=>|[:=])\s*)(?:${QUOTED_VALUE}|${BARE_VALUE})`, 'gi');
 // TOKEN=…, password: …, ?token=…, password = … — a setting, a log line, a query. Not `==`.
@@ -79,7 +79,7 @@ const BARE_FIELD = new RegExp(String.raw`${KEY_START}(${CRED_KEY})(?:(=(?![=>])|
  */
 const QUOTE = String.raw`["'\u201C\u201D\u2018\u2019\u00AB\u00BB\u201E\u300C\u300D\uFF02]`;
 const VALUE_QUOTE = new RegExp(String.raw`\\*${QUOTE}`, 'y');
-const ESCAPED_BARE = /\$\{\{[^}\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\}|(?:(?:Bearer|Basic|Token)[ \t]+)?(?:[^\s,;&"'}\])\\\u201C\u201D\u2018\u2019\u00AB\u00BB\u201E\u300C\u300D\uFF02]|\\+(?!["']))+/iy;
+const ESCAPED_BARE = /\$\{\{[^}\n]*\}\}|\$\{[A-Za-z_][A-Za-z0-9_]*\}[^\s,;&"\x27}\])]*|(?:(?:Bearer|Basic|Token)[ \t]+)?(?:[^\s,;&"'}\])\\\u201C\u201D\u2018\u2019\u00AB\u00BB\u201E\u300C\u300D\uFF02]|\\+(?!["']))+/iy;
 // The quotes that close a value: a curly one by either of its pair, as an editor may turn both the same way.
 const CLOSERS: Record<string, string> = { '\u201C': '\u201C\u201D', '\u201D': '\u201C\u201D', '\u201E': '\u201C\u201D', '\u2018': '\u2018\u2019', '\u2019': '\u2018\u2019', '\u00AB': '\u00BB', '\u00BB': '\u00AB\u00BB', '\u300C': '\u300D', '\u300D': '\u300D' };
 const closers = (q: string) => CLOSERS[q] ?? q;
@@ -154,7 +154,7 @@ const maskQuotedCredentials = quotedFieldMasker(CRED_KEY, 'gi', (value) => /^\*+
  */
 const isShellFolder = (key: string, value: string) => /^(?:OLD)?PWD$/.test(key) && /^["']?(?:\/|~(?:\/|["']?$)|\{path)/.test(value);
 const masked = (value: string) => (value.startsWith('"') ? '"***"' : value.startsWith("'") ? "'***'"
-  : value.length > 1 && /^[\u201C\u2018\u00AB\u201E\u300C\uFF02]/.test(value) && /[\u201C\u201D\u2019\u00BB\u300D\uFF02]$/.test(value) ? `${value[0]}***${value.at(-1)}` : '***');
+  : value.length > 1 && /^[\u201C\u201D\u2018\u2019\u00AB\u201E\u300C\uFF02]/.test(value) && /[\u201C\u201D\u2019\u00BB\u300D\uFF02]$/.test(value) ? `${value[0]}***${value.at(-1)}` : '***');
 /**
  * A reference, not a value: $NAME (capitals, as settings are named),
  * ${name}, ${{ secrets.X }}. Anything else starting with $ is a value: every
@@ -311,7 +311,9 @@ const sameKeyLabel = (a: string, b: string) => a.startsWith(b) || b.startsWith(a
  */
 const PPK_START = /(?:PuTTY-User-Key-File-\d{1,2}:[ \t]*[\w@.-]+|(?<![\w-])Private-Lines:[ \t]*(\d{1,4}))[ \t]*(?=\r?\n|\\r\\n|\\n)/g;
 const PPK_BREAK_AT = /\r?\n|\\r\\n|\\n/y;
-const PPK_NEXT_BREAK = /\r?\n|\\r\\n|\\n/g;
+const PPK_REAL_BREAK = /\r?\n/g;
+// Consume escaped backslashes in pairs before considering an encoded line break.
+const PPK_NEXT_BREAK = /\\\\|\r?\n|\\r\\n|\\n/g;
 const PPK_HEADER = /^(?:Encryption|Comment|Public-Lines|Private-Lines|Key-Derivation|Argon2-[A-Za-z]{1,20}):/;
 const PPK_COUNT = /^(?:Public|Private)-Lines:[ \t]*(\d{1,4})$/;
 const PPK_END = /^Private-(?:MAC|Hash):[ \t]*[0-9A-Fa-f]*/;
@@ -372,6 +374,7 @@ const prefixShape = (prefix: string): PrefixShape | undefined => {
 interface PpkLine { content: string; at: number; end: number }
 function ppkBlock(text: string, start: number, firstEnd: number, count: number): { end?: number; read: number } {
   const prefix = text.slice(Math.max(0, start - 200), start).split(/\\[rn]|\n/).at(-1) ?? '';
+  const nextBreak = text[firstEnd] === '\\' ? PPK_NEXT_BREAK : PPK_REAL_BREAK;
   const shape = prefixShape(prefix);
   const tag = prefix.trim().split(/\s+/).at(-1) ?? '';
   // The line after the break at `pos`, its own text trimmed; undefined at the end or for a line too long to be one.
@@ -380,8 +383,10 @@ function ppkBlock(text: string, start: number, firstEnd: number, count: number):
     const br = PPK_BREAK_AT.exec(text);
     if (!br) return undefined;
     const lineAt = pos + br[0].length;
-    PPK_NEXT_BREAK.lastIndex = lineAt;
-    const end = PPK_NEXT_BREAK.exec(text)?.index ?? text.length;
+    nextBreak.lastIndex = lineAt;
+    let next = nextBreak.exec(text);
+    while (next?.[0] === '\\\\') next = nextBreak.exec(text);
+    const end = next?.index ?? text.length;
     if (end - lineAt > 8192) return undefined;
     const line = text.slice(lineAt, end), off = ppkContentAt(line, shape, tag), raw = line.slice(off);
     return { content: raw.trim(), at: lineAt + off + (raw.length - raw.trimStart().length), end };

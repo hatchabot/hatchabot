@@ -124,10 +124,10 @@ describe('the Telegram invite opens a knock window when sent (finding 1)', () =>
     // Shown in Alerts because anyone may knock here (a window shows only the handle it names).
     w.store.setAllowKnocks('a1', true);
     const pending = (await w.f.inject({ method: 'GET', url: '/v1/agents/a1/pairing', headers: H })).json();
-    expect(pending.map((p: { code: string; invitee?: unknown }) => [p.code, p.invitee])).toEqual([['ROSA2', { userId: 'u-rosa', name: 'Aunt Rosa' }]]);
+    expect(pending.map((p: { code: string; invitee?: unknown }) => [p.code, p.invitee])).toEqual([['ROSA2', { userId: 'u-rosa', name: 'Aunt Rosa', handle: 'rosa_made_up', generation: expect.any(String) }]]);
     const both = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/pairing/approve', headers: H, payload: { code: 'ROSA2', kind: 'telegram', asSelf: true, asMember: 'u-rosa' } });
     expect(both.statusCode).toBe(400);
-    const yes = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/pairing/approve', headers: H, payload: { code: 'ROSA2', kind: 'telegram', asMember: 'u-rosa' } });
+    const yes = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/pairing/approve', headers: H, payload: { code: 'ROSA2', kind: 'telegram', asMember: 'u-rosa', generation: pending[0].invitee.generation } });
     expect(yes.statusCode, yes.body).toBe(200);
     expect(yes.json().member).toMatchObject({ userId: 'u-rosa', displayName: 'Aunt Rosa', linkedInvitee: true });
     // One row for her, on her own seat; was: a second member-<uuid> row, and "never messaged" at the window's end.

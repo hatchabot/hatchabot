@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Restart the Hatchabot control plane, whichever service manager runs it.
+# Put release-specific upgrade work in scripts/upgrade-step.sh in the target tree.
 #   ./scripts/restart.sh
 set -euo pipefail
 [ -x "$(dirname "$0")/../.node/bin/node" ] && PATH="$(cd "$(dirname "$0")/.." && pwd)/.node/bin:$PATH" && export PATH  # a bundle install's own Node (install.sh)
@@ -30,10 +31,15 @@ if [ "$PROBE_ONLY" = 0 ]; then
 # sat broken exactly this way, 2026-09-05).
 ./scripts/ensure-deps.sh --quiet
 
+# upgrade.sh (including older drivers) runs this tree's restart on the way
+# forward and back. Probes above bypass the step and all service-manager calls.
+STEP="$(./scripts/upgrade-step.sh)" || { echo "Upgrade step failed. Trying the ordinary restart." >&2; STEP=""; }
 if [ "$(uname -s)" = "Darwin" ]; then
   PLIST="$HOME/Library/LaunchAgents/com.hatchabot.control-plane.plist"
-  launchctl unload -w "$PLIST" 2>/dev/null || true
-  launchctl load -w "$PLIST"
+  if [ "$STEP" != bootstrapped ]; then
+    launchctl unload -w "$PLIST" 2>/dev/null || true
+    launchctl load -w "$PLIST"
+  fi
 else
   systemctl --user restart hatchabot
 fi

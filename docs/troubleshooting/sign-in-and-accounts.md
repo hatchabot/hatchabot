@@ -508,7 +508,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** sign in as the new owner. The home screen reports how many shared-owner token rows ended, including expired rows still stored. The notice stays until dismissed, alongside the latest security alert. Check whether the client still uses a token created before the switch.
 - **Cause:** anyone with the household password could create a personal token. Adoption revokes those tokens in the same transaction that transfers ownership. On an older installation, an upgrade that repairs leftover shared data also saves this notice for the established owner’s next sign-in.
 - **Fix:** make a token in **Settings → Security → Access tokens** and replace the saved credential in the affected client. For the command line, use `hatchabot login`. A token issued by `accounts create --host-owner --cli-token` already belongs to the new owner. Open pairing windows for the shared owner close. Existing Telegram, Discord and Slack chats keep working. In **Settings → You**, confirm a carried-over Telegram or Discord ID that is yours before using it for password resets. Pairing as yourself again also confirms it. At the public address, either action asks for a fresh second factor. Until then, an existing confirmed seat can still receive resets, and new-device alerts stay available in the app.
-- **Fixed in:** — pending release (HB-1820)
+- **Fixed in:** `v2.205.0` (HB-1820)
 - **Code:** `src/store/store.ts` — `adoptLocalOwnerData`. `src/store/accountStore.ts` — `revokePersonalCliTokens`. `src/store/adoptOwnerColumns.ts` — `OWNER_COLUMNS`.
 
 ### A second-factor prompt or an open panel belongs to the previous account

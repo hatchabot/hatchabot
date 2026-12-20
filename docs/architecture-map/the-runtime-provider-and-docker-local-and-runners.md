@@ -7,8 +7,11 @@ Part of the architecture map: [docs/architecture-map.md](../architecture-map.md)
 Every agent is a Docker container plus one named volume holding its OpenClaw
 home (memory, config, sessions). The provider interface hides whether Docker is
 local, rootless, or a runner (another machine reached over SSH or TCP). Agents
-sit on an isolated Docker network. Memory caps and compressed swap are applied
-per container.
+sit on an isolated Docker network. Provision reads the selected image’s
+`org.hatchabot.caps-free` label for the capability drop. Older images keep
+`NET_RAW` in the bounding set for ping. `agentCpuLimit` resolves the CPU
+ceiling against the destination daemon before an agent is stopped or replaced.
+Memory caps and compressed swap are applied per container.
 
 - `src/domain/runtimeHost.ts` — `ProviderError`, `ContainerStats` give providers and the embedding service the same error and container readings.
 - `src/providers/provider.ts` — `RuntimeProvider`, `RuntimeSpec`: the interface every provider implements: what every provider does, and ten capabilities a provider has whole or not (`VolumeFiles`, `OneShots`, `OpsJails`, `HostAddresses`, `AgentContainers`, `ImageBuilds`, `ContainerResources`, `EmbedderHost`, `AgentBrowsers`, `RunnerMachine`; the members `files`, `oneShots`, `opsJails`, `hostAddresses`, `containers`, `images`, `resources`, `embedding`, `agentBrowsers`, `runner`), which a caller asks for once (`provider.images?.…`) and words its own refusal without (HB-1629).

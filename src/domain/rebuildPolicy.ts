@@ -53,6 +53,7 @@ export const SETUP_CHANGES: SetupChange[] = [
   { gen: 1, version: '2.158.2', level: 'optional', why: 'mixed disk and zram swap no longer qualifies for a compressed allowance' },
   { gen: 2, version: '2.189.0', level: 'optional', why: 'an unset Talk owner defaults to this agent on compatible runtimes' },
   { gen: 3, version: '2.200.0', level: 'optional', why: 'setup reports optional failures and verifies chat-app routing' },
+  { gen: 4, version: '2.208.0', level: 'optional', why: 'agents drop Linux capabilities, get a CPU share and keep a chat checkpoint on /reset' },
 ];
 
 export const CONTAINER_GEN = SETUP_CHANGES.reduce((n, c) => Math.max(n, c.gen), 0);

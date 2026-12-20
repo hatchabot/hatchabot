@@ -353,6 +353,27 @@
         if (fleetUsageDlg.open) fleetUsageDlg.close();
       }
     },
+    backupNamesUnreadableFolders: async () => {
+      const key = '/v1/backups';
+      const backups = [{ date: '2026-11-20', sizeBytes: 12, volumes: [], hasDb: false, hasKey: true, complete: false, finishedAt: '2026-11-20T04:00:00Z' }];
+      window.__override[key] = { dir: '/backups', keepDays: 7, unreadable: ['2026-11-21'], backups };
+      try {
+        await openAiDlg('backups');
+        const scope = $('bkDrillRow').previousElementSibling.textContent;
+        ok('the schedule explains the older-set and extraction limits', scope.includes('only in an older set') && scope.includes('an archive unextracted'));
+        const list = await until(() => $('bkList').textContent.includes('Could not read backup folders: 2026-11-21') && $('bkList').textContent);
+        ok('the older readable set remains listed', list.includes('2026-11-20'));
+        ok('the missing registry and run verdict are both visible', list.includes('no registry') && list.includes('incomplete (the run ended with a problem)'));
+        window.__override[key] = { backups: [], unreadable: ['2026-11-22'] };
+        await loadBackups();
+        const empty = $('bkList').textContent;
+        ok('the empty listing names the newly unreadable date', empty.includes('Could not read backup folders: 2026-11-22'));
+        ok('the old warning and readable backup are gone', !empty.includes('2026-11-21') && !empty.includes('2026-11-20'));
+      } finally {
+        delete window.__override[key];
+        if (aiDlg.open) aiDlg.close();
+      }
+    },
     backupSetSaysWhyIncomplete: async () => {
       // HB-1451 (1): an incomplete backup set says why, as its record has it; "the run did not finish" was said of every
       // set with no failed volume. Made-up sets.

@@ -56,9 +56,9 @@ export const renderSeedScript: ProvisionSpec['renderSeedScript'] = (workspace, s
   const labels = describeConfigCommands(cmds).map(seedStepLabel);
   // "Already so?" for a step's skipIf: the expression runs against the
   // parsed openclaw.json in ~20 ms, where the openclaw step it spares
-  // costs 4–8 s on 2026.9 (2026-09-28). Any doubt (no file, a throw)
-  // answers no, and the step runs.
-  script.push(`hb_already() { node -e 'let c={};try{c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"))}catch{}let ok=false;try{ok=!!new Function("c","require","return ("+process.argv[1]+")")(c,require)}catch{}process.exit(ok?0:1)' "$1"; }`);
+  // costs 4–8 s on 2026.9 (2026-09-28). On read failure existing guards
+  // see {}. Defaults that must preserve owner settings can skip on that failure.
+  script.push(`hb_already() { node -e 'let c;try{c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"))}catch{}let ok=false;try{ok=!!new Function("c","require","configUnreadable","return ("+process.argv[1]+")")(c??{},require,!c||typeof c!=="object"||Array.isArray(c))}catch{}process.exit(ok?0:1)' "$1"; }`);
   for (const [i, cmd] of cmds.entries()) {
     script.push(`__hb_step=${shellQuote(labels[i]!)}`);
     // Secrets reach openclaw through builtins and a private file, never

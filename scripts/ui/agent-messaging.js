@@ -12,18 +12,18 @@
         const text = (r) => r.textContent.replace(/\s+/g, ' ');
         ok('the first asks, by the name on the invite: ' + text(rows[0]), /is this Aunt Rosa, whom you invited\?/.test(text(rows[0])));
         const labels = (r) => [...r.querySelectorAll('button')].map((b) => b.textContent.trim());
-        ok('with Yes and Someone else: ' + labels(rows[0]).join(' | '), labels(rows[0]).includes("Yes, it's Aunt Rosa") && labels(rows[0]).includes('Someone else') && !labels(rows[0]).includes('Let them in'));
+        ok('with Yes and Someone else: ' + labels(rows[0]).join(' | '), labels(rows[0]).includes("Yes, it's Aunt Rosa (@rosa)") && labels(rows[0]).includes('Someone else') && !labels(rows[0]).includes('Let them in'));
         ok('a knock with no such invite is asked nothing: ' + labels(rows[1]).join(' | '), labels(rows[1]).includes('Let them in') && !/whom you invited/.test(text(rows[1])));
         const named = rows[0].querySelector('button.primary');
         const root = document.documentElement, alreadyDemo = root.classList.contains('demo');
         root.classList.add('demo');
         try {
           const name = named.querySelector('.pii');
-          ok('demo screenshots blur the name in Yes', name?.textContent === 'Aunt Rosa' && getComputedStyle(name).filter.includes('blur'));
+          ok('demo screenshots blur the name in Yes', name?.textContent === 'Aunt Rosa (@rosa)' && getComputedStyle(name).filter.includes('blur'));
         } finally { root.classList.toggle('demo', alreadyDemo); }
         window.__answer = { ...(window.__answer || {}), ['POST /v1/agents/' + a.id + '/pairing/approve']: [{ status: 200, body: { approved: true, member: { userId: 'u-rosa', displayName: 'Aunt Rosa', alreadyMember: false, linkedInvitee: true } } }] };
         window.__calls.length = 0;
-        [...rows[0].querySelectorAll('button')].find((b) => b.textContent.trim() === "Yes, it's Aunt Rosa").click();
+        [...rows[0].querySelectorAll('button')].find((b) => b.textContent.trim() === "Yes, it's Aunt Rosa (@rosa)").click();
         const sent = await until(() => window.__calls.find((c) => c.method === 'POST' && c.path === '/v1/agents/' + a.id + '/pairing/approve'));
         eq('Yes names the invitee', [sent.body.code, sent.body.asMember, sent.body.asSelf], ['K1', 'u-rosa', undefined]);
         await until(() => /as the person you invited/.test($('toastBox').textContent));
@@ -33,6 +33,56 @@
         delete window.__routes['GET /v1/pending'];
         requestPairingRefresh();
         await refresh(false);
+      }
+    },
+    namedKnockChoicesInEveryView: async () => {
+      const a = v2Find('a1');
+      const path = '/v1/agents/' + a.id + '/pairing/approve';
+      const channels = '/v1/agents/' + a.id + '/channels';
+      try {
+        namedInviteKnocks(a.id, a.name);
+        scenarioReply('GET ' + channels, { channels: [{ kind: 'telegram' }], imageSupports: [] });
+        scenarioReply('POST ' + path, { approved: true, member: {} });
+        for (const [tab, scope] of [['home', '#v2JoinList'], ['overview', '#v2Pane .v2notices'], ['messaging', '#v2Chans']]) {
+          for (const [label, userId] of [["Yes, it's Aunt Rosa (@rosa)", 'u-rosa'], ['Someone else', undefined]]) {
+            v2Close();
+            requestPairingRefresh();
+            await refresh(false);
+            if (tab !== 'home') openV2Agent(a.id, tab);
+            const button = await until(() => byText(scope + ' button', label));
+            ok(tab + ' names the invitee', button.parentElement.textContent.includes('is this Aunt Rosa, whom you invited?'));
+            window.__calls.length = 0;
+            button.click();
+            const sent = await until(() => window.__calls.find(c => c.method === 'POST' && c.path === path));
+            eq(tab + ' ' + label, sent.body, { code: 'K1', kind: 'telegram', ...(userId ? { asMember: userId, generation: 'window-rosa' } : {}) });
+            await until(() => $('toastBox').textContent.includes('now a member'));
+          }
+        }
+      } finally {
+        v2Close();
+        for (const key of ['GET /v1/pending', 'GET ' + channels, 'POST ' + path]) delete window.__routes[key];
+        requestPairingRefresh(); await refresh(false);
+      }
+    },
+    chooseOverlappingKnockInvite: async () => {
+      const a = v2Find('a1'), path = '/v1/agents/a1/pairing/approve';
+      try {
+        scenarioReply('POST ' + path, { approved: true, member: { linkedInvitee: true } });
+        for (const name of ['Rosa', 'Guest']) {
+          for (const handle of ['one', 'two']) {
+            scenarioReply('GET /v1/pending', [{ agentId: a.id, agentName: a.name, kind: 'slack', code: 'K3', channelUserId: 'U0GUEST',
+              invitees: ['one', 'two'].map(h => ({ userId: 'seat-' + h, name, handle: h, generation: 'window-' + h })) }]);
+            requestPairingRefresh(); await refresh(false);
+            window.__calls.length = 0;
+            byText('#v2JoinList button', "Yes, it's " + name + ' (@' + handle + ')').click();
+            const sent = await until(() => window.__calls.find(c => c.method === 'POST' && c.path === path));
+            eq('only the chosen seat and window are sent', sent.body, { code: 'K3', kind: 'slack', asMember: 'seat-' + handle, generation: 'window-' + handle });
+            await until(() => $('toastBox').textContent.includes('as the person you invited'));
+          }
+        }
+      } finally {
+        delete window.__routes['GET /v1/pending']; delete window.__routes['POST ' + path];
+        requestPairingRefresh(); await refresh(false);
       }
     },
     namedKnocksEndWithSession: async () => {

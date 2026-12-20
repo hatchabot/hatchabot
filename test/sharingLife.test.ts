@@ -147,35 +147,56 @@ describe('the agent cap while a copy is being made (HB-1121)', () => {
   const create = (w: Awaited<ReturnType<typeof makeWorld>>, name: string) =>
     w.f.inject({ method: 'POST', url: '/v1/agents', headers: as(), payload: { name, aiProfileId: 'p1', hostId: 'h1' } });
 
-  for (const via of ['clone', 'derive', 'template import', 'inbox accept', 'full copy import'] as const) {
+  const routes = ['clone', 'derive', 'template import', 'inbox accept', 'full copy import', 'restore from file'] as const;
+  async function preparedCopy(via: typeof routes[number]) {
+    const w = await makeWorld();
+    await seedRunningAgent(w);
+    await w.secrets.put('agent-env/fx-1', 'fixture-value');
+    w.store.insertAgentEnv({ id: 'fx-1', agentId: 'a1', name: 'SEARCH_KEY', secretRef: 'agent-env/fx-1', createdAt: 'now' });
+    // A setup field its copies answer with a credential (the write held below).
+    w.store.setAgentParameters('a1', [{ key: 'api_key', label: 'Key', required: false, type: 'text', target: 'env' }]);
+    const values = { api_key: 'made-up-value' };
+    let into = w;
+    let file: Buffer | undefined;
+    if (via === 'template import' || via === 'inbox accept') {
+      file = (await w.f.inject({ method: 'GET', url: '/v1/agents/a1/export?excludeMemory=1', headers: as() })).rawPayload;
+      if (via === 'inbox accept') w.store.insertShare({ id: 'sh-1', fromOwner: 'user-friend', toEmail: ['owner', 'example.test'].join('@'), toOwner: OWNER, agentName: 'Kitchen', blob: file, createdAt: 'now' });
+    } else if (via === 'full copy import' || via === 'restore from file') {
+      file = (await w.f.inject({ method: 'GET', url: '/v1/agents/a1/backup', headers: as() })).rawPayload;
+      // Restored on another install, which has one agent of its own.
+      into = await makeWorld();
+      await seedRunningAgent(into, { id: 'b1', name: 'Garden', slug: 'garden', accountId: 'gardenbot' });
+    }
+    const post = (url: string, payload: unknown, type?: string) =>
+      into.f.inject({ method: 'POST', url, headers: { ...as(), ...(type ? { 'content-type': type } : {}) }, payload: payload as string });
+    const copy = () => via === 'clone' ? post('/v1/agents/a1/clone', { name: 'Kitchen Copy', telegram: false })
+      : via === 'derive' ? post('/v1/agents/a1/derive', { name: 'Kitchen Child', values })
+      : via === 'template import' ? post('/v1/agents/import?wait=1&name=Kitchen%20Two', Buffer.concat([Buffer.from(JSON.stringify({ values }) + '\n'), file!]), 'application/vnd.hatchabot.import')
+      : via === 'inbox accept' ? post('/v1/inbox/sh-1/accept', { name: 'Their Kitchen', values })
+      : post(via === 'restore from file' ? '/v1/agents/restore' : '/v1/agents/import?wait=1', file!, 'application/octet-stream');
+    return { into, copy };
+  }
+
+  for (const via of routes) {
+    it(`${via}: refuses a member at the cap and admits the machine owner`, async () => {
+      const { into, copy } = await preparedCopy(via);
+      process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = '1';
+      into.db!.prepare("UPDATE hosts SET owner_id = 'house' WHERE kind = 'local'").run();
+      const refused = await copy();
+      expect(refused.statusCode, refused.body).toBe(429);
+      expect(refused.json().error).toContain('limit of 1 agents');
+      into.db!.prepare("UPDATE hosts SET owner_id = ? WHERE kind = 'local'").run(OWNER);
+      const accepted = await copy();
+      expect(accepted.statusCode, accepted.body).toBe(201);
+      expect(into.store.getAgent(accepted.json().id)?.ownerId).toBe(OWNER);
+    });
+
     it(`${via}: the copy counts once while it is made, not as its row and its place both`, async () => {
-      const w = await makeWorld();
-      await seedRunningAgent(w);
-      await w.secrets.put('agent-env/fx-1', 'fixture-value');
-      w.store.insertAgentEnv({ id: 'fx-1', agentId: 'a1', name: 'SEARCH_KEY', secretRef: 'agent-env/fx-1', createdAt: 'now' });
-      // A setup field its copies answer with a credential (the write held below).
-      w.store.setAgentParameters('a1', [{ key: 'api_key', label: 'Key', required: false, type: 'text', target: 'env' }]);
-      const values = { api_key: 'made-up-value' };
-      let into = w;
-      let file: Buffer | undefined;
-      if (via === 'template import' || via === 'inbox accept') {
-        file = (await w.f.inject({ method: 'GET', url: '/v1/agents/a1/export?excludeMemory=1', headers: as() })).rawPayload;
-        if (via === 'inbox accept') w.store.insertShare({ id: 'sh-1', fromOwner: 'user-friend', toEmail: ['owner', 'example.test'].join('@'), toOwner: OWNER, agentName: 'Kitchen', blob: file, createdAt: 'now' });
-      } else if (via === 'full copy import') {
-        file = (await w.f.inject({ method: 'GET', url: '/v1/agents/a1/backup', headers: as() })).rawPayload;
-        // Restored on another install, which has one agent of its own.
-        into = await makeWorld();
-        await seedRunningAgent(into, { id: 'b1', name: 'Garden', slug: 'garden', accountId: 'gardenbot' });
-      }
+      const { into, copy } = await preparedCopy(via);
       const held = holdCopyWrites(into);
+      vi.spyOn(into.store, 'isMachineOwner').mockReturnValue(false);
       process.env.HATCHABOT_MAX_AGENTS_PER_ACCOUNT = '3';
-      const post = (url: string, payload: unknown, type?: string) =>
-        into.f.inject({ method: 'POST', url, headers: { ...as(), ...(type ? { 'content-type': type } : {}) }, payload: payload as string });
-      const copying = via === 'clone' ? post('/v1/agents/a1/clone', { name: 'Kitchen Copy', telegram: false })
-        : via === 'derive' ? post('/v1/agents/a1/derive', { name: 'Kitchen Child', values })
-        : via === 'template import' ? post('/v1/agents/import?wait=1&name=Kitchen%20Two', Buffer.concat([Buffer.from(JSON.stringify({ values }) + '\n'), file!]), 'application/vnd.hatchabot.import')
-        : via === 'inbox accept' ? post('/v1/inbox/sh-1/accept', { name: 'Their Kitchen', values })
-        : post('/v1/agents/import?wait=1', file!, 'application/octet-stream');
+      const copying = copy();
       try {
         await held.started;
         // Its first agent and the copy: two of three, so one more fits, and then no more.

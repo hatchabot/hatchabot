@@ -93,12 +93,17 @@ it('keeps the runner arguments for images and management jails, in order and wit
 printf '%s\\n' "$DOCKER_CONTEXT" "$DOCKER_CERT_PATH" >> contexts
 shift 3
 case "$1 $2" in
+  "version --format") echo linux/arm64 ;;
   "network inspect") exit 1 ;;
   "images "*) echo 'fixture-runtime:latest|aaaaaaaaaaaa|today|1GB' ;;
   "ps -aq") echo 'container-id' ;;
   "ps -a") echo 'fixture-agent|gen' ;;
   "container inspect") echo '[]' ;;
   "image inspect")
+    if [ "$3" = "-f" ]; then
+      echo '${id}|2026.9.8||baked|||stock|linux/amd64'
+      exit 0
+    fi
     case "$5" in
       ${version}) exit 1 ;;
       published:fixture) echo '2026.9.8' ;;
@@ -115,7 +120,8 @@ esac
       return { ref: 'published:fixture', openclawVersion, pinned: true };
     },
   });
-  await p.currentImageInfo();
+  expect(await p.daemonPlatform()).toBe('linux/arm64');
+  expect(await p.currentImageInfo()).toMatchObject({ imageId: id, platform: 'linux/amd64', openclawVersion: '2026.9.8' });
   await p.listImageTags();
   await p.tagImage(tag, version);
   await p.imageHistory(tag);

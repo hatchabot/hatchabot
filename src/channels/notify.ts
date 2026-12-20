@@ -1,3 +1,4 @@
+import type { ChannelConnector } from './connector.js';
 import type { Store } from '../store/store.js';
 import type { SecretStore } from '../secrets/secretStore.js';
 
@@ -16,12 +17,12 @@ export async function notifyAgentChat(
   secrets: SecretStore,
   agentId: string,
   text: string,
-  opts: { chatIds?: string[]; fetchImpl?: typeof fetch } = {},
+  opts: { chatIds?: string[]; fetchImpl?: typeof fetch; beforeSend?: () => boolean } = {},
 ): Promise<number> {
   const row = store.getChannelForAgent(agentId);
   if (!row) return 0; // no bot attached — nothing to post to
   const token = await secrets.get(row.secretRef).catch(() => null);
-  if (!token) return 0;
+  if (!token || opts.beforeSend?.() === false) return 0;
   // Default audience = every active member (the same set #farewell messages);
   // callers can narrow it (e.g. just the owner who triggered the action).
   const ids = (opts.chatIds ?? store.listAllowedChannelUserIds(agentId)).filter((id) => /^\d{1,32}$/.test(id));
@@ -53,7 +54,7 @@ export interface OwnerChatDeps {
   store: Store;
   secrets: SecretStore;
   /** The connector's direct message, for the apps that have one. */
-  dmFor(kind: 'discord' | 'slack'): ((secret: string, userId: string, text: string) => Promise<boolean>) | undefined;
+  dmFor(kind: 'discord' | 'slack'): ChannelConnector['dm'];
   fetchImpl?: typeof fetch;
 }
 
@@ -69,8 +70,10 @@ export function ownerChatRoutes(deps: OwnerChatDeps, ownerId: string, agentId?: 
   const telegram = store.knownChannelUserId(ownerId);
   const routes: OwnerRoute[] = [];
   for (const via of new Set([manager?.id, agentId])) {
-    if (!via) continue;
+    if (!via || store.getAgent(via)?.ownerId !== ownerId) continue;
     if (telegram && store.getChannelForAgent(via, 'telegram')) routes.push({ via, kind: 'telegram', to: telegram });
+    const seat = store.getMembership(via, ownerId);
+    if (seat?.role !== 'owner' || seat.status !== 'active') continue;
     const ids = store.memberIdentities(via, ownerId);
     for (const kind of ['discord', 'slack'] as const) {
       const to = ids[kind];
@@ -87,14 +90,22 @@ export function ownerChatRoutes(deps: OwnerChatDeps, ownerId: string, agentId?: 
  */
 export async function tellOwner(deps: OwnerChatDeps, ownerId: string, agentId: string, text: string): Promise<boolean> {
   for (const r of ownerChatRoutes(deps, ownerId, agentId)) {
+    const row = deps.store.getChannelForAgent(r.via, r.kind);
+    if (!row) continue;
+    const current = () => {
+      const now = deps.store.getChannelForAgent(r.via, r.kind);
+      return now?.id === row.id && now.secretRef === row.secretRef && now.accountId === row.accountId &&
+        ownerChatRoutes(deps, ownerId, agentId).some(s => s.via === r.via && s.kind === r.kind && s.to === r.to);
+    };
     if (r.kind === 'telegram') {
-      const opts = { chatIds: [r.to], ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}) };
+      const opts = { chatIds: [r.to], beforeSend: current, ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}) };
       if ((await notifyAgentChat(deps.store, deps.secrets, r.via, text, opts).catch(() => 0)) > 0) return true;
       continue;
     }
-    const row = deps.store.getChannelForAgent(r.via, r.kind);
-    const secret = row && await deps.secrets.get(row.secretRef).catch(() => undefined);
-    if (secret && await deps.dmFor(r.kind)?.(secret, r.to, text).catch(() => false)) return true;
+    const secret = await deps.secrets.get(row.secretRef).catch(() => undefined);
+    try {
+      if (secret && current() && await deps.dmFor(r.kind)?.(secret, r.to, text, current)) return true;
+    } catch { return false; } // The connector could not confirm a post already handed to the platform.
   }
   return false;
 }

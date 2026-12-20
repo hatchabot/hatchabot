@@ -356,6 +356,14 @@ describe("the boot's pass gives an agent marked running before it all of what fo
       upPollMs: 1, isInFlight: () => false, stopped: stop.signal, warn: () => {},
     });
     const looked = vi.spyOn(w.provider, 'status');
+    // A request from before Stop tracking waits for the owner, including on Start.
+    const gen = w.store.getAppPending('study')!.gen;
+    const setGen = w.store.rawDb().prepare("UPDATE agent_app_pending SET gen = ? WHERE agent_id = 'study'");
+    setGen.run(null);
+    await after.runWaitingAppWhenUp(w.store.getAgent('study')!);
+    expect(looked).not.toHaveBeenCalled();
+    expect(ran).toEqual([]);
+    setGen.run(gen);
     // The pass's own sweep sends the install as on a running agent: on a stopped container it fails, marked for Try again (agentApps.ts).
     const sent: string[] = [];
     const { run } = bootPass(w, {

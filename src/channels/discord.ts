@@ -43,6 +43,11 @@ export function discordConnector(f: FetchLike = fetch): ChannelConnector {
   const get = (path: string, token: string) =>
     callJson(f, 'Discord', `${API}${path}`, { method: 'GET', headers: { Authorization: `Bot ${token}` } });
 
+  function checkBusy({ status, body }: { status: number; body: unknown }) {
+    if (status >= 200 && status < 300 && (!body || typeof body !== 'object' || !('id' in body))) throw new ConnectorError('Discord did not return a readable answer. Try again in a minute.', true);
+    if (status === 429 || status >= 500) throw new ConnectorError(`Discord is busy right now (${status}) — try again in a minute.`, true);
+  }
+
   return {
     kind: 'discord',
     label: 'Discord',
@@ -60,15 +65,22 @@ export function discordConnector(f: FetchLike = fetch): ChannelConnector {
     // only works for people who share a server with the bot; a refusal is
     // simply false. Used for the farewells and moving notes Telegram members
     // get, and the "this bot is now X" marker on a reused pool bot.
-    async dm(secret, userId, text) {
+    async dm(secret, userId, text, beforeSend) {
       if (!/^\d{15,25}$/.test(userId)) return false;
       const headers = { Authorization: `Bot ${secret}`, 'content-type': 'application/json' };
+      let posting = false;
       try {
         const ch = await callJson(f, 'Discord', `${API}/users/@me/channels`, { method: 'POST', headers, body: JSON.stringify({ recipient_id: userId }) });
         if (ch.status !== 200 || !ch.body?.id) return false;
+        if (beforeSend && !beforeSend()) return false;
+        posting = true;
         const msg = await callJson(f, 'Discord', `${API}/channels/${encodeURIComponent(String(ch.body.id))}/messages`, { method: 'POST', headers, body: JSON.stringify({ content: text.slice(0, 2000) }) });
+        if (beforeSend && msg.status >= 500) throw new Error('Discord did not confirm delivery.');
         return msg.status === 200;
-      } catch { return false; }
+      } catch (err) {
+        if (posting && beforeSend) throw err; // Receipt is unknown. Do not retry the note on another app.
+        return false;
+      }
     },
 
     // A bot's shown name IS its username (bots have no display name of their
@@ -98,11 +110,12 @@ export function discordConnector(f: FetchLike = fetch): ChannelConnector {
       const token = cleanField(creds, FIELDS[0]!);
       const me = await get('/users/@me', token);
       if (me.status === 401) throw new ConnectorError('Discord refused the bot token. Press Reset Token on the application\'s "Bot" page and paste the new one.');
-      if (me.status === 429 || me.status >= 500) throw new ConnectorError(`Discord is busy right now (${me.status}) — try again in a minute.`, true);
+      checkBusy(me);
       if (me.status !== 200 || !me.body?.id) throw new ConnectorError(`Discord refused the bot token (${me.status}).`);
       if (!me.body.bot) throw new ConnectorError('That is not a bot token. Take it from the application\'s "Bot" page.');
 
       const app = await get('/applications/@me', token);
+      checkBusy(app);
       if (app.status !== 200 || !app.body?.id) throw new ConnectorError(`Discord would not describe the application (${app.status}).`);
 
       const warnings: string[] = [];

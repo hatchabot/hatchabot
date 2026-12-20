@@ -13,12 +13,13 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { applyLegacyEnv, defaultBackupsDir, defaultDbPath } from './envCompat.js';
 import { dockerNames } from './domain/dockerNames.js';
 import { otherInstallsHere, sharedFolderFix, sharedFolderWords } from './store/folderMark.js';
 import { activeValues, envValue, inlineComments, launchdValues } from './config/envFile.js';
 import { zonedTarget } from './config/installTls.js';
-import { foreignSet, ownerMark, readSetStatus } from './orchestrator/backups/backupFiles.js';
+import { backupDirectories, ownerMark, readSetStatus } from './orchestrator/backups/backupFiles.js';
 import { setAgeDays } from './orchestrator/backups/recoveryReadiness.js';
 import { mayReachPrivateListener, funnelStatus, serveLeftOnMainPort, serveStatus, tailnetInfo, targetsPort } from './ops/tailnet.js';
 import { opsPort } from './ops/opsServer.js';
@@ -79,7 +80,7 @@ export interface DoctorFacts {
     sharedWith?: { folder: string; others: string[] } };
   service: { manager: 'systemd' | 'launchd' | 'none'; active?: boolean; enabled?: boolean;
     /** Linux: the RUNNING service process is not in the docker group, though the user is. */
-    dockerDenied?: boolean };
+    dockerDenied?: boolean; definitionAdvice?: string };
   /**
    * `other`: something answered, but not Hatchabot (its page has no version marker): another program on the port, or a proxy sending the address elsewhere (HB-1111).
    * `status`: the answer was not a 2xx, Hatchabot's (with its version) or not.
@@ -90,7 +91,7 @@ export interface DoctorFacts {
    * `unreadable`: date-named folders newer than `lastSet` (or any, with none) that this user cannot read, newest first.
    * `keptUnlisted`: the sets the last run whose retention ran kept only for volumes no agent here has had (HB-1380), still there, with their size.
    */
-  backups: { dir: string; lastSet?: string; ageDays?: number; complete?: boolean; failed?: number; replacing?: number; unreadable?: string[]; keptUnlisted?: KeptUnlisted[] };
+  backups: { dir: string; lastSet?: string; hasDb?: boolean; ageDays?: number; complete?: boolean; failed?: number; replacing?: number; unreadable?: string[]; keptUnlisted?: KeptUnlisted[] };
   /**
    * A `timeout` (or Homebrew's `gtimeout`) on this PATH: the backup and the
    * restore drill bound each Docker call with it. false: neither, so a call
@@ -333,10 +334,11 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
   out.push(f.db.present ? { level: 'ok', text: `Database ${f.db.path}${f.db.sizeMb !== undefined ? ` (${f.db.sizeMb.toFixed(1)} MB)` : ''}` } : { level: 'warn', text: `Database not created yet at ${f.db.path}`, fix: 'It appears on first start' });
   if (f.db.present && f.db.schema) out.push(schemaLine(f.db.schema));
   if (f.db.sharedWith?.others.length) out.push({ level: 'fail', text: sharedFolderWords(f.db.sharedWith.folder, f.db.sharedWith.others), fix: sharedFolderFix(f.db.path) });
-  if (f.service.manager === 'none') out.push({ level: 'warn', text: 'No background service installed — Hatchabot will not start with the machine', fix: './scripts/install-service.sh' });
-  else if (!f.service.active) out.push({ level: 'fail', text: `Service is installed (${f.service.manager}) but not running`, fix: f.service.manager === 'systemd' ? 'systemctl --user start hatchabot; journalctl --user -u hatchabot -n 50' : './scripts/restart.sh' });
+  if (f.service.manager === 'none') out.push({ level: 'warn', text: 'No background service installed — Hatchabot will not start with the machine', fix: f.service.definitionAdvice || './scripts/install-service.sh' });
+  else if (!f.service.active) out.push({ level: 'fail', text: `Service is installed (${f.service.manager}) but not running`, fix: f.service.manager === 'systemd' ? 'systemctl --user start hatchabot; journalctl --user -u hatchabot -n 50' : f.service.definitionAdvice || './scripts/restart.sh' });
   else if (f.service.dockerDenied) out.push({ level: 'fail', text: 'Service running, but it cannot use Docker — it started before your user joined the docker group, so agents fail to start (your terminal has the group, which is why the rest looks fine)', fix: 'sudo systemctl restart user@$(id -u)   (or reboot)' });
   else out.push({ level: f.service.enabled === false ? 'warn' : 'ok', text: `Service running (${f.service.manager})${f.service.enabled === false ? ' — but not enabled at boot' : ''}`, ...(f.service.enabled === false ? { fix: 'systemctl --user enable hatchabot' } : {}) });
+  if (f.service.manager !== 'none' && f.service.definitionAdvice) out.push({ level: 'warn', text: 'Background service definition needs attention', fix: f.service.definitionAdvice });
   const cp = f.controlPlane;
   const otherFix = 'Another program has the port, or a proxy sends this address elsewhere: see who listens (ss -ltnp on Linux · lsof -nP -iTCP -sTCP:LISTEN on macOS) and check PORT in .env · journalctl --user -u hatchabot -n 50 (Linux)';
   const logsFix = 'journalctl --user -u hatchabot -n 50 (Linux) · ./scripts/restart.sh';
@@ -363,7 +365,8 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
       fix: !failed && replacing ? 'Nothing to repair: the next backup takes it (journalctl --user -u hatchabot-backup -n 30 names the agent)' : 'journalctl --user -u hatchabot-backup -n 30',
     });
   }
-  else out.push({ level: 'ok', text: `Backups: last set ${f.backups.lastSet}` });
+  else if (f.backups.hasDb !== false) out.push({ level: 'ok', text: `Backups: last set ${f.backups.lastSet}` });
+  if (f.backups.hasDb === false) out.push({ level: 'warn', text: `Backup set ${f.backups.lastSet} has no registry`, fix: 'Check the database copy in journalctl --user -u hatchabot-backup -n 30.' });
   const unread = f.backups.unreadable ?? [];
   if (unread.length) {
     out.push({
@@ -1187,40 +1190,23 @@ function counted(failedVolumes: string[], replacing: string[]): { failed?: numbe
 }
 
 export function backupFacts(bdir: string, now: number, mark: string | undefined, registry?: ReadonlySet<string>): DoctorFacts['backups'] {
-  // Each entry on its own: the one readdir that threw (a file named like a
-  // date, or a set this user cannot read) ended the scan, so doctor said
-  // there was no backup beside good sets (HB-1118). A file is no set, and is
-  // passed over, as the app's list (listBackups) passes over what it cannot
-  // read; a folder that cannot be read and is newer than the last set read
-  // is named, not passed over in silence: the age doctor gives is then an
-  // older set's (review of HB-1118). Doctor still counts a set as the
-  // listing does not: by any .sqlite in it.
   const unreadable: string[] = [];
-  const hasDb = (d: string) => {
-    try { return readdirSync(join(bdir, d)).some((f) => f.endsWith('.sqlite')); } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'ENOTDIR' && code !== 'ENOENT') unreadable.push(d);
-      return false;
-    }
-  };
   try {
-    const sets = readdirSync(bdir).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && hasDb(d)).sort().reverse();
-    // No mark, no check: foreignSet given undefined reads this process's key (the shell's here).
-    const last = sets.find((d) => !(mark && foreignSet(join(bdir, d), mark)));
-    const newer = unreadable.filter((d) => !last || d > last).sort().reverse();
-    const named = newer.length ? { unreadable: newer } : {};
-    if (!last) return { dir: bdir, ...named };
-    const st = readSetStatus(join(bdir, last));
-    // From the newest of this install's runs whose retention ran: one that
-    // failed pruned nothing, and its record names none.
+    let last: string | undefined;
+    let hasDb = true;
     let kept: KeptUnlisted[] = [];
-    for (const d of sets) {
-      if (mark && foreignSet(join(bdir, d), mark)) continue;
-      const k = keptUnlistedSets(bdir, d, registry); // the volumes the database names now (HB-1433)
+    for (const set of backupDirectories(bdir, mark, { unreadable })) {
+      const { date } = set;
+      if (!last) { last = date; hasDb = set.hasDb; }
+      // The newest own set whose retention ran names the older sets it kept.
+      const k = keptUnlistedSets(bdir, date, registry);
       if (k) { kept = k; break; }
     }
+    const named = unreadable.length ? { unreadable } : {};
+    if (!last) return { dir: bdir, ...named };
+    const st = readSetStatus(join(bdir, last));
     return {
-      dir: bdir, lastSet: last, ageDays: setAgeDays(last, now),
+      dir: bdir, lastSet: last, hasDb, ageDays: setAgeDays(last, now),
       ...(st.complete !== undefined ? { complete: st.complete } : {}),
       // Those left out while their files were replaced are among the failed
       // volumes too, for an older reader: counted apart here (HB-1205).
@@ -1243,6 +1229,15 @@ export function backupFacts(bdir: string, now: number, mark: string | undefined,
 export function hatchabotUid(uid: number | undefined, env: NodeJS.ProcessEnv): number | undefined {
   const sudo = env.SUDO_UID;
   return uid === 0 && sudo !== undefined && /^[1-9]\d*$/.test(sudo) ? Number(sudo) : uid;
+}
+
+export function serviceFacts(platform = process.platform, step = fileURLToPath(new URL('../scripts/upgrade-step.sh', import.meta.url))): DoctorFacts['service'] {
+  const service: DoctorFacts['service'] = platform === 'darwin'
+    ? { manager: existsSync(join(homedir(), 'Library/LaunchAgents/com.hatchabot.control-plane.plist')) || existsSync(join(homedir(), 'Library/LaunchAgents/com.agentclaw.control-plane.plist')) ? 'launchd' : 'none', active: !!sh('launchctl', ['list', 'com.hatchabot.control-plane']) || !!sh('launchctl', ['list', 'com.agentclaw.control-plane']) }
+    : sh('systemctl', ['--user', 'cat', 'hatchabot.service']) ? { manager: 'systemd', active: sh('systemctl', ['--user', 'is-active', 'hatchabot']) === 'active', enabled: sh('systemctl', ['--user', 'is-enabled', 'hatchabot']) === 'enabled', dockerDenied: serviceDockerDenied() } : { manager: 'none' };
+  service.definitionAdvice = sh(step, ['--check'])
+    ?? `Could not check the service launcher. Run ./scripts/upgrade-step.sh --check from the install folder. The service installer is ${platform === 'darwin' ? './scripts/setup-host.sh' : './scripts/install-service.sh'}.`;
+  return service;
 }
 
 export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>): Promise<DoctorFacts> {
@@ -1318,9 +1313,7 @@ export async function gatherFacts(urlIn?: string, envIn?: Record<string, string>
     // an archived agent's, which is made anew when restored.
     ? rows.filter((l) => l.split('|')[1] === 'bridge' && l.endsWith('|running')).length
     : 0;
-  const service: DoctorFacts['service'] = process.platform === 'darwin'
-    ? { manager: existsSync(join(homedir(), 'Library/LaunchAgents/com.hatchabot.control-plane.plist')) || existsSync(join(homedir(), 'Library/LaunchAgents/com.agentclaw.control-plane.plist')) ? 'launchd' : 'none', active: !!sh('launchctl', ['list', 'com.hatchabot.control-plane']) || !!sh('launchctl', ['list', 'com.agentclaw.control-plane']) }
-    : sh('systemctl', ['--user', 'cat', 'hatchabot.service']) ? { manager: 'systemd', active: sh('systemctl', ['--user', 'is-active', 'hatchabot']) === 'active', enabled: sh('systemctl', ['--user', 'is-enabled', 'hatchabot']) === 'enabled', dockerDenied: serviceDockerDenied() } : { manager: 'none' };
+  const service = serviceFacts();
   const controlPlane = await probeControlPlane(url, env.HATCHABOT_TLS_CERT, env.HATCHABOT_BIND);
   const df = sh('df', ['-Pk', '.']); // -P: one line per filesystem on macOS too
   const diskFreeGb = df ? Number(df.split('\n').pop()!.split(/\s+/)[3]) / 1e6 : undefined;

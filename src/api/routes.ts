@@ -411,6 +411,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   const machines = createMachines({
     store, operations, providerFor, trace,
     disownPauseOnStop,
+    removing: (hostId) => hostProviders.removing(hostId),
     beginRemoval: (hostId) => hostProviders.beginRemoval(hostId),
     embedderOf: (hostId) => later.memorySearch.forRemoval(hostId),
     forgetEmbedder: (hostId) => { later.memorySearch.forget(hostId); },
@@ -517,7 +518,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   const schedules = createSchedules({
     shutdown, store, providerFor, trace, agentGone, oweRebuild,
     // The owner notes (above); called only by a request or a pass.
-    noteReach: (ownerId) => ownerNoteReach(ownerId),
+    noteReach: ownerNoteReach,
     taskNotePush: { waiting: (ownerId, headline, detail, opts) => taskNotePush.waiting(ownerId, headline, detail, opts) },
     appUrl: () => appUrlFor(),
     applyFilesCap: (a, kind) => applyFilesCap(a, kind),
@@ -1004,7 +1005,7 @@ function registerFeatures(app: FastifyInstance, {
   registerDefinitionRoutes(app, ctx);
   registerAgentSecretRoutes(app, ctx);
   registerConsoleRoutes(app, ctx, shutdown, stopConsoles, sessions);
-  registerAppRoutes(app, ctx);
+  registerAppRoutes(app, ctx, sessions.publicAccess);
   registerHomeScreenRoutes(app, ctx);
   registerScheduleRoutes(app, ctx);
   registerMemoryRoutes(app, ctx);

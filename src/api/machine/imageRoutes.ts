@@ -7,9 +7,9 @@ import { imageRepository } from '../../domain/imageRepository.js';
 import type { Agent } from '../../domain/types.js';
 import { baseProblem, buildLogPath, checkTag, deriveTag, derivedBuildProblem, dockerfileProblem, readLogTail, removeDerivedImage } from '../../orchestrator/machines/derivedImage.js';
 import { needsSharedEmbedder } from '../../orchestrator/machines/buildFailure.js';
-import { baseBuildEnv, baseBuildTag, blockedMessage, cleanPackages, movesFleetDefault, promoteRefusal, someNames, strandedFollowers, type MakeDefault } from '../../orchestrator/machines/runtimeImages.js';
+import { baseBuildEnv, baseBuildTag, blockedMessage, cleanPackages, confirmedFollowers, movesFleetDefault, promoteRefusal, someNames, withTag, strandedFollowers, type MakeDefault } from '../../orchestrator/machines/runtimeImages.js';
 import { probeImageCapabilities } from '../../orchestrator/machines/runtimeCaps.js';
-import { ProviderError } from '../../providers/provider.js';
+import { ProviderError, type ImageTagInfo } from '../../providers/provider.js';
 import { ownerIdOf } from '../principal.js';
 import { IMAGE_TAG_RE, MACHINE_OWNER_ONLY, zodMessage, type RouteContext } from '../routeContext.js';
 
@@ -48,17 +48,27 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
   const { isBuilding, buildDerived, forgetDerived, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
 
   /** Fleet runtime images: every tag on the local daemon, who is pinned where, what :latest points at. */
-  app.get('/v1/runtime/images', async (req, reply) => {
+  app.get<{ Querystring: { runnerDefaults?: string } }>('/v1/runtime/images', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const localHost = store.listHosts(ownerIdOf(req)).find((h) => h.kind === 'local');
-    let tags: { tag: string; imageId: string; createdAt?: string; size?: string; openclawVersion?: string }[] = [];
+    let tags: ImageTagInfo[] = [];
     const inUsePending = readImagesInUse(localHost);
     try { if (localHost) tags = await providerFor(localHost.id).listImageTags(); } catch { /* daemon hiccup: empty list, not a 500 */ }
     const inUse = await inUsePending;
-    const latestRow = tags.find((t) => t.tag === DEFAULT_BASE);
+    const base = withTag(DEFAULT_BASE);
+    if (base.includes('@') && localHost) {
+      const pinned = await providerFor(localHost.id).currentImageInfo(base).catch(() => undefined);
+      if (pinned?.imageId) {
+        const alias = tags.find(t => (t.fullImageId ?? t.imageId) === pinned.imageId);
+        tags = [...tags, { ...alias, ...pinned, tag: base, imageId: alias?.imageId ?? pinned.imageId, fullImageId: pinned.imageId }];
+      }
+    }
+    const latestRow = tags.find(t => t.tag === base);
     const latestId = latestRow?.imageId;
+    const defaults = req.query.runnerDefaults === '1'
+      ? await ctx.machines.promotion.runnerDefaults(latestRow?.fullImageId ?? latestId) : undefined;
     // Human answer to "what does :latest point to?": the version tags sharing its image id.
-    const resolvesTo = tags.filter((t) => t.tag !== DEFAULT_BASE && t.imageId === latestId && !t.tag.includes(':derived-')).map((t) => t.tag);
+    const resolvesTo = tags.filter((t) => t.tag !== base && t.imageId === latestId && !t.tag.includes(':derived-')).map((t) => t.tag);
     const derived = new Map(store.listDerivedImages().map((d) => [d.tag, d]));
     const me = ownerIdOf(req);
     const active = store.listAllActiveAgents().filter((a) => a.state !== 'ARCHIVED' && (!localHost || a.hostId === localHost.id)); // local daemon only
@@ -72,19 +82,19 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
         : latestRow?.createdAt && t.createdAt ? (t.createdAt > latestRow.createdAt ? 'newer' : 'older') : 'other';
     const baseBuild = baseBuildNow();
     return {
-      default: DEFAULT_BASE,
+      default: base,
       // Why Promote is off (HATCHABOT_IMAGE pins the default), or null: the page says it before anyone confirms one (HB-1256).
       promoteRefused: promoteRefusal(DEFAULT_BASE),
-      latestImageId: latestId,
+      latestImageId: latestId, ...(defaults ? { runners: defaults, confirmedFollowers: confirmedFollowers(everyAgent, latestId ? localHost?.id : undefined, defaults).length } : {}),
       containersChecked: !!inUse,
       defaultInfo: latestRow ? { resolvesTo, openclawVersion: latestRow.openclawVersion, size: latestRow.size, createdAt: latestRow.createdAt } : null,
       building: { base: baseBuild.running ? { version: baseBuild.version, candidate: baseBuild.candidate, startedAt: baseBuild.startedAt } : null },
       unpinned: active.filter((a) => !a.image).map(agentRow),
       tags: tags
-        .sort((x, y) => (x.tag === DEFAULT_BASE ? -1 : y.tag === DEFAULT_BASE ? 1 : 0) || (y.createdAt ?? '').localeCompare(x.createdAt ?? '') || x.tag.localeCompare(y.tag))
+        .sort((x, y) => (x.tag === base ? -1 : y.tag === base ? 1 : 0) || (y.createdAt ?? '').localeCompare(x.createdAt ?? '') || x.tag.localeCompare(y.tag))
         .map((t) => ({
           ...t,
-          isDefault: t.tag === DEFAULT_BASE,
+          isDefault: t.tag === base,
           isLatest: !!latestId && t.imageId === latestId,
           exists: !!t.imageId,
           relation: relation(t),
@@ -111,7 +121,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const tag = req.params.tag;
     if (!IMAGE_TAG_RE.test(tag) || !tag.startsWith(`${RUNTIME_REPO}:`)) return reply.code(400).send({ error: `Only ${RUNTIME_REPO}:* tags are managed here.` });
-    if (tag === DEFAULT_BASE) {
+    if (tag === withTag(DEFAULT_BASE)) {
       // Under a pin of HATCHABOT_IMAGE Promote is off: the setting names the default (HB-1256).
       return reply.code(400).send({ error: promoteRefusal(DEFAULT_BASE)
         ? 'That is the fleet default, as HATCHABOT_IMAGE pins it: set HATCHABOT_IMAGE in .env to another image and restart Hatchabot first.'
@@ -166,37 +176,17 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (!body.success) return reply.code(400).send({ error: 'That image tag is not valid.' });
     const tag = String(body.data.tag ?? '').trim();
     if (!IMAGE_TAG_RE.test(tag)) return reply.code(400).send({ error: 'That image tag is not valid.' });
-    if (tag === DEFAULT_BASE) return reply.code(400).send({ error: 'That is already the fleet default.' });
+    if (tag === withTag(DEFAULT_BASE)) return reply.code(400).send({ error: 'That is already the fleet default.' });
     if (tag.includes(':derived-')) return reply.code(400).send({ error: 'A derived image is pinned per agent or per class, not promoted — every agent would inherit its packages.' });
     // HATCHABOT_IMAGE naming a version tag or a digest is the owner's pin:
     // retagged, it named another image under every agent on it (HB-1256).
     const pinned = promoteRefusal(DEFAULT_BASE);
     if (pinned) return reply.code(409).send({ error: pinned });
-    const localHost = store.listHosts(ownerIdOf(req)).find((h) => h.kind === 'local');
-    if (!localHost) return reply.code(400).send({ error: 'No local host.' });
-    const provider = providerFor(localHost.id);
-    const tags = await provider.listImageTags();
-    if (!tags.some((t) => t.tag === tag)) return reply.code(404).send({ error: `${tag} is not built on this machine.` });
-    // Promote retags the LOCAL daemon only; agents on runners keep their runner's :latest.
-    const followers = store.listAllActiveAgents().filter((a) => !a.image && a.hostId === localHost.id && a.state !== 'ARCHIVED');
-    // The checks PATCH image makes, for everyone who follows the default
-    // (night review, 2026-09-28): no way back across the 2026.8 line (a
-    // migrated volume cannot be read by 2026.7), and no engine-free image
-    // while the shared memory service is off (no follower could be built).
-    const target = await provider.currentImageInfo(tag).catch(() => ({} as { openclawVersion?: string; embedEngine?: string }));
+    if (!ctx.holdOnce(req, 'runtime-image-promote')) return reply.code(409).send({ error: 'A promotion is underway. Try again when it finishes.' });
     const embedder = memorySearch.local;
-    if (target.embedEngine === 'none' && !embedder.enabled && !embedder.external) {
-      return reply.code(409).send({ error: `${tag} has no memory search engine of its own and the shared service is off, so no agent could be built on it. Turn the service on first (Settings → Hosts).` });
-    }
-    // Only a target BELOW 2026.8 can strand anyone (the same check as PATCH
-    // image), archived followers too (strandedFollowers). Everyone who runs
-    // the tag that moves: one pinned to it as well as the unpinned (HB-1187).
-    const stuck = await strandedFollowers(store, localHost.id, provider, target.openclawVersion, { tag: DEFAULT_BASE, defaultBase: DEFAULT_BASE });
-    if (stuck.length) {
-      return reply.code(409).send({ error: `${tag} runs OpenClaw ${target.openclawVersion}, which cannot read the data of agents already on 2026.8 or newer (${someNames(stuck)}). Pin those agents to their current image first, or keep the newer default.` });
-    }
-    await provider.tagImage(tag, DEFAULT_BASE);
-    return { promoted: tag, now: DEFAULT_BASE, followers: followers.map((a) => ({ id: a.id, name: a.name, mine: a.ownerId === ownerIdOf(req) })) };
+    const result = await ctx.machines.promotion.promote(tag, ownerIdOf(req), !!(embedder.enabled || embedder.external));
+    if (result.code) return reply.code(result.code).send({ error: result.error });
+    return result;
   });
 
   /**

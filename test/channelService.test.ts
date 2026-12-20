@@ -84,7 +84,7 @@ afterEach(() => {
 });
 
 let seq = 0;
-function world(opts: { knockCacheMs?: number; sweepEveryMs?: number; nameRetryMs?: number; pool?: Record<string, unknown> } = {}): World {
+function world(opts: { pushReach?: (store: Store) => boolean | 'limited'; knockCacheMs?: number; sweepEveryMs?: number; nameRetryMs?: number; pool?: Record<string, unknown> } = {}): World {
   const db = new Database(':memory:');
   const store = new Store(db);
   const secrets = new LocalSecretStore(db, Buffer.alloc(32, 7));
@@ -131,7 +131,13 @@ function world(opts: { knockCacheMs?: number; sweepEveryMs?: number; nameRetryMs
     connectors: { slack: fakeConnector(() => w, 'slack'), discord: fakeConnector(() => w, 'discord') },
     oweRebuild: (agentId) => { w.owed.push(agentId); },
     nameRetryMs: opts.nameRetryMs ?? 0,
-    opsPush: { waiting: async (ownerId, headline) => { w.pushes.push({ ownerId, headline }); return true; } },
+    opsPush: { waiting: async (ownerId, headline, _detail, options) => {
+      const reach = opts.pushReach?.(store) ?? true;
+      if (reach === 'limited') options?.onLimited?.();
+      if (reach !== true) return false;
+      w.pushes.push({ ownerId, headline });
+      return true;
+    } },
     knockCacheMs: opts.knockCacheMs ?? 0,
     sweepEveryMs: opts.sweepEveryMs ?? 0,
     // The bot changes (botChanges.ts) are held through the routes (test/channelChanges.test.ts).
@@ -752,11 +758,12 @@ describe('knocks', () => {
     expect(w.pushes).toEqual([{ ownerId: OWNER, headline: `🔑 made_up_owner wants to talk to "Agent ${id}".` }]);
   });
 
-  it('the sweep turns strangers away, tells a reachable owner once, and keeps quiet for an owner it cannot reach', async () => {
-    const w = world();
-    // The owner's management agent has a Telegram bot: they can be pushed to. The neighbour has none.
+  it.each(['telegram', 'slack'] as const)('the sweep turns strangers away, tells a reachable %s owner once, and keeps quiet for an owner it cannot reach', async kind => {
+    let capped = false;
+    const w = world({ pushReach: store => capped ? 'limited' : !!store.memberIdentities('ops1', OWNER)[kind] });
+    // Only the owner's manager has a chat app.
     w.agent('ops1', { ops: true });
-    w.channel('ops1', 'telegram', 'OpsBot');
+    w.channel('ops1', kind, 'OpsBot');
     w.agent('a1');
     w.channel('a1', 'telegram', 'HomeBot');
     w.member('a1', OWNER, { role: 'owner', telegram: '9001' });
@@ -772,6 +779,10 @@ describe('knocks', () => {
 
     const { sweepPendingPairings } = w.channels.knocks;
     await sweepPendingPairings();
+    expect(w.pushes).toEqual([]);
+    w.member('ops1', OWNER, { role: 'owner', telegram: '9001' });
+    if (kind === 'slack') w.store.bindMemberIdentity('ops1', OWNER, kind, 'U0OWNER');
+    await sweepPendingPairings();
     expect(w.requests.get('rt-a1')!.map((r) => r.code)).toEqual(['GUEST1']); // the stranger is turned away
     expect(w.traced.some((t) => t.agentId === 'a1' && t.event === 'pairing.stranger_turned_away')).toBe(true);
     expect(w.pushes).toEqual([{ ownerId: OWNER, headline: '🔑 Someone wants to talk to "Agent a1".' }]);
@@ -779,6 +790,12 @@ describe('knocks', () => {
 
     await sweepPendingPairings();
     expect(w.pushes).toHaveLength(1); // told once
+    w.requests.set('rt-a1', [{ id: '9042', code: 'LATER2' }]);
+    capped = true;
+    await sweepPendingPairings();
+    capped = false;
+    await sweepPendingPairings();
+    expect(w.pushes).toHaveLength(1); // a knock the hourly limit already suppressed stays quiet
   });
 
   it('the sweep opens the door of a running agent with "Anyone can knock" on, once, and of no other (HB-1264)', async () => {

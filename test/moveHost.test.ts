@@ -43,6 +43,51 @@ async function crossDaemonWorld(): Promise<{ w: World; target: MockProvider; dep
 }
 
 describe('moveAgentToHost — across two daemons', () => {
+  it('starts, rebuilds and moves an existing member agent over its cap', async () => {
+    const w = await world();
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '1');
+    try {
+      const id = await seedRunningAgent(w);
+      await seedRunningAgent(w, { id: 'garden', slug: 'garden', name: 'Garden', accountId: 'gardenbot' });
+      w.db!.prepare("UPDATE hosts SET owner_id = 'house' WHERE kind = 'local'").run();
+      w.store.insertHost({ id: 'h2', ownerId: w.owner, name: 'Runner', kind: 'cloud', provider: 'mock2', settings: {}, createdAt: 'now' });
+      const target = new MockProvider();
+      w.providers.set('mock2', target);
+      const post = (path: string, payload: object = {}) => w.f.inject({ method: 'POST', headers: as(), url: `/v1/agents/${id}/${path}`, payload });
+      const ref = w.store.getAgent(id)!.runtimeRef!;
+      expect((await post('stop')).statusCode).toBe(200);
+      expect((await post('start')).statusCode).toBe(200);
+      const predecessor = await w.provider.status(ref, true);
+      expect(predecessor.phase).toBe('running');
+
+      // The daemon has no CPU quota controller. Keep the predecessor running until
+      // its replacement ceiling is decided, then carry that decision into provision.
+      let finish!: (n: null) => void;
+      const deciding = new Promise<null>(resolve => { finish = resolve; });
+      const probe = vi.spyOn(w.provider, 'agentCpuLimit').mockReturnValue(deciding);
+      const stop = vi.spyOn(w.provider, 'stop');
+      const build = vi.spyOn(w.provider, 'provision');
+      const rebuilt = await post('rebuild');
+      expect(rebuilt.statusCode).toBe(202);
+      try {
+        await vi.waitFor(() => expect(probe).toHaveBeenCalled());
+        expect(stop).not.toHaveBeenCalled();
+        expect(build).not.toHaveBeenCalled();
+        expect(await w.provider.status(ref, true)).toMatchObject(predecessor);
+      } finally { finish(null); }
+      await vi.waitFor(() => expect(w.store.getOperation(rebuilt.json().operation.id)?.status).toBe('succeeded'));
+      expect(build).toHaveBeenCalledWith(expect.objectContaining({ cpuLimit: null }));
+      const running = await w.provider.status(ref, true);
+      if (running.phase !== 'running' || predecessor.phase !== 'running') throw new Error('Expected running containers before and after the rebuild');
+      expect(running.instanceRef).not.toBe(predecessor.instanceRef);
+
+      const moved = await post('move-host?wait=1', { hostId: 'h2' });
+      expect(moved.statusCode, moved.body).toBe(200);
+      expect(w.store.getAgent(id)).toMatchObject({ hostId: 'h2', state: 'RUNNING' });
+      expect((await target.status(w.store.getAgent(id)!.runtimeRef!)).phase).toBe('running');
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('recovers the prior empty skill selection from the durable move record after interruption', async () => {
     const { w, target, deps } = await crossDaemonWorld();
     try {

@@ -14,6 +14,16 @@
 - **CHANGELOG.md is written with the change**, not at release time — every
   user-visible commit adds a line under the version it ships in.
 
+## Work a release needs at upgrade time
+
+Put idempotent host changes in `scripts/upgrade-step.sh`. Both bundle and Git upgrades run the target tree’s `scripts/restart.sh` after installing its files and dependencies. It calls the step before restarting. Add new work before the service refresh so it finishes before a macOS bootstrap starts the job. Keep the doctor check read-only. The production deploy calls the same step in the checked-out tree before its systemd restart. A health probe does neither.
+
+The step changes only a recognised older start command in the installed user service. It keeps the owner’s other settings and the file mode, replaces the file from a checked snapshot and reloads the manager. On macOS a successful bootstrap starts the job. A refusal prints a warning and the driver proceeds to its ordinary restart and health check. Doctor also reports user drop-ins that set `ExecStart`.
+
+A deploy driven by a copy of `deploy-release.sh` from before the hook skips the step even when the target release includes it. Doctor reports the older launcher. From the target checkout run `./scripts/upgrade-step.sh && systemctl --user restart hatchabot`.
+
+Rollback and interrupted repair run the restored release’s step when it exists. An older step leaves an unknown newer launcher in place and warns. **A release introducing a launcher that older steps cannot recognise must say in its Upgrading notes that rollback requires reinstalling the restored release’s unit.** Doctor’s unknown-launcher advice also explains this rollback requirement. A target from before the hook uses its historical restart behavior. Use its service installer with the saved service PATH when its launcher needs restoring.
+
 ## Branches
 
 - Work happens in the private dev repo `cksci/hatchabot-dev` (every clone's
@@ -483,55 +493,58 @@ among them. Anything else is "could not check".
 
 ### How CI gates a release
 
-CI is checked once, before the tag is made: `scripts/release.sh` runs
-`release-check.sh --wait-ci`, which asks the dev repo's CI run for the
-version commit's push to `main`, waits for one still going, and tags
-nothing unless it passed (step 4 above). Nothing asks CI after that:
+Before tagging, `scripts/release.sh` runs `release-check.sh --wait-ci` on
+the dev repo. It waits for CI to pass on the version commit's push to
+`main` (step 4 above).
 
-- The public repo's release workflow cannot ask the dev repo's CI: the dev
-  repo is private and another owner's, and the workflow's token reads only
-  the public repo.
-- It could ask the public repo's own CI, which runs on the publisher's push
-  of the release commit to `main` (the same files), but that run does not
-  pass today: its `test` job does not finish within its time limit on
-  GitHub's runners, so every release commit's run ends `cancelled`
-  (HB-1640). Asking it would stop every release.
+The public repo builds a separate release commit. Its **check** job runs
+`release-check.sh "${TAG#v}" --tagged --wait-ci` before building. The
+**publish** job asks again, before writing to the registry or changing a
+release: **Re-run failed jobs** reuses the check job's answer and the built
+artifacts, so a CI run rerun and failed since would otherwise not count. It
+asks with `gh` alone and does not wait (the check job waited), because a job
+that can write runs no project code. Both jobs use `GH_TOKEN` with
+`actions: read` to look up the public repo's `ci.yml` run for that
+commit's push to `main`.
 
-So the workflow's **check** runs `release-check.sh --tagged` without
-`--wait-ci`, and with `--tagged` CI is asked only with `--wait-ci`. A tag
-made by `release.sh` passed CI in the dev repo; a tag made by hand, past
-`release.sh`, and pushed to the dev repo is not CI-checked anywhere: the
-publisher publishes it as it publishes any. Tag only with `release.sh`.
+The run has up to 180 seconds to appear (`HATCHABOT_CI_APPEAR_SECS`) and
+a pending run has up to 45 minutes to finish (`HATCHABOT_CI_WAIT_SECS`).
+The first lookup counts toward the appearance deadline. Each request gets
+only the time left. If GitHub cannot confirm a pass, the job stops.
 
-Once the next published release shows all four public CI test shards green
-within 20 minutes on GitHub's runners (HB-1640),
-the release workflow turns the check on with one flag: **`--wait-ci`** on
-the `release-check.sh "${TAG#v}" --tagged` line of `release.yml`'s **check**
-job. It then asks the public repo's run of `ci.yml` for the publisher's push
-of the tag's commit to `main`. By default the run gets up to 180 seconds to
-appear (`HATCHABOT_CI_APPEAR_SECS`) and a pending run gets up to 45 minutes
-to finish (`HATCHABOT_CI_WAIT_SECS`). The appearance clock starts before
-the first lookup. Each request gets only the time left on its deadline.
-A missing run, failure, late result
-or unreadable answer stops the release. With the flag,
-the job also needs `GH_TOKEN: ${{ github.token }}` in that step's `env`
-(its `actions: read` lets it list runs) and a `timeout-minutes` above the
-wait (it is 10), and the test that holds the line as it is today changes with
-it (`test/scriptsRelease.test.ts`, "the release workflow runs --tagged
-without --wait-ci").
+The public gate was enabled after v2.207.0's four public test shards
+passed on GitHub's runners (HB-1640). A tag runs the workflow stored at
+its own commit. A tag on a commit from before the gate runs without it,
+even if pushed by hand today. Make tags with `release.sh`.
+
+To look up CI, set `TAG` to the release tag. Read its full **public commit
+SHA** from the publisher's annotated tag, then use it in the run lookup:
+
+```sh
+sha=$(git ls-remote public "refs/tags/$TAG^{}" | cut -f1)
+gh run list -R hatchabot/hatchabot --workflow ci.yml --commit "${sha:?public tag commit missing}" --event push --branch main --limit 1
+```
+
+- **No run.** CI runs on the tip of each push to public `main`. If the
+  tagged commit was inside a push, it has no run of its own. Release a new
+  version, or leave the refs alone and ask the repository owner.
+- **Still pending after 45 minutes.** Wait for CI on that SHA to turn green,
+  then rerun the **Release** run for the tag.
+- **Failed or cancelled.** Inspect the CI run. For a transient failure or
+  cancellation, rerun that CI run and wait for it to pass, then rerun the
+  **Release** run. For a reproducible failure, fix it in the dev repo and
+  release a new version.
 
 ### What the release workflow does
 
-`.github/workflows/release.yml` (started on the public repo by the
-publisher's push of the tag `vX.Y.Z`; never in the dev repo; one run per
-tag, so a release tagged soon after another waits for nothing and is never
-cancelled):
+The publisher's push of `vX.Y.Z` starts the public repo's
+`.github/workflows/release.yml` at the tagged commit. Each tag has its own run.
 
-1. **check** (read-only): `scripts/release-check.sh --tagged` — the tag
-   names a commit on `main`, and `package.json` and CHANGELOG there say the
-   version; CI is not asked yet (above, "How CI gates a release") — and the
-   notes against the privacy fingerprints (`privacy-ci.mjs --text`; no
-   fingerprints fails).
+1. **check** runs `scripts/release-check.sh --tagged --wait-ci` read-only.
+   The tag must name a commit on `main`, its `package.json` and CHANGELOG
+   must say the version, and public CI must pass for that commit.
+   `privacy-ci.mjs --text` checks the notes against the privacy fingerprints.
+   Missing fingerprints stop the job.
 2. **bundles** and **image** (read-only, nothing pushed): the three bundles
    with their `.sha256` (`bundles.yml`), and the multi-arch runtime image as
    OCI archives with its index made in advance (`runtime-image-build.yml`,
@@ -545,12 +558,13 @@ cancelled):
    `.sha256` files and the manifest, then `gh attestation verify` on each.
    Anyone can check a download the same way:
    `gh attestation verify <file> --repo hatchabot/hatchabot`.
-5. **publish** (the one job that can write; it runs no project code): the
-   image pushed by its index digest and tagged `:vX.Y.Z` (refused if that tag
-   names another digest), a **draft** release with the notes, every bundle,
-   `.sha256` and the manifest, the draft's asset list checked against the
-   manifest (names, sizes, digests), then — the tag checked to name that
-   commit — the release published.
+5. **publish** first asks, with `gh`, that the public CI run for the
+   commit used for the artifacts still passed, a retry of the job too. The
+   job then pushes the image by its index digest and tags it `:vX.Y.Z` (refused if that tag
+   names another digest). It creates a **draft** release with the notes,
+   every bundle, their `.sha256` files and the manifest. It checks the asset
+   names, sizes and digests against the manifest and confirms that the tag
+   still names the checked commit before publishing.
 6. **latest**: when it is the newest release — asked again as **publish**
    publishes it, since another tag's run may have come meanwhile — `:latest`
    moves to its image (`promote-images.yml`). `:beta` and `:stable` move only when
@@ -823,7 +837,7 @@ images name a digest (`node:24-slim@sha256:…`). A tag can be moved by
 whoever controls it; a SHA or digest cannot. The jobs that build run with a
 read-only token; only the small jobs that attest, push or upload (`attest`
 and `publish` in release.yml, `publish` in runtime-image.yml, `move` in
-promote-images.yml) can write, and they run no project code.
+promote-images.yml) can write, and they check out no code.
 `test/workflowPins.test.ts` fails CI when a `uses:` is not a SHA, a checkout
 keeps its git credentials, a job that installs or builds can write, or an
 image pin is missing.

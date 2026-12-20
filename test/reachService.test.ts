@@ -348,7 +348,7 @@ describe('/v1/config', () => {
       const inside = r.config.view(false);
       expect(inside).toMatchObject({
         authMode: 'accounts', publicAddress: false, notice: 'Maintenance on Sunday', needsSetup: false, localAccounts: true,
-        setupCodeRequired: false, maxAgentsPerAccount: 0, rebuildConcurrency: 2, appUrl: 'https://hatchabot.example.org',
+        setupCodeRequired: false, maxAgentsPerAccount: 10, rebuildConcurrency: 2, appUrl: 'https://hatchabot.example.org',
         linkUrl: 'https://box.example-tailnet.ts.net:8443', handover: 2,
       });
       const outside = r.config.view(true);

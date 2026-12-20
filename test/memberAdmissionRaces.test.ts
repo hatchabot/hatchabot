@@ -22,7 +22,10 @@ async function fixture(identity = false) {
     await register({ authMode: 'identity', verifier });
   }
   await seedRunningAgent(w);
-  await seedRunningAgent(w, { id: 'a2', slug: 'second', accountId: 'secondbot', members: [{ userId: 'user-guest', displayName: 'Guest', channelUserId: '555' }] });
+  // Joining by invite carries only the account's own Telegram identity: its owner seat on an agent it owns.
+  // A guest seat on someone else's agent stays there (HB-1519).
+  if (identity) await seedRunningAgent(w, { id: 'a2', slug: 'second', accountId: 'secondbot', owner: 'user-guest', ownerChannelUserId: '555' });
+  else await seedRunningAgent(w, { id: 'a2', slug: 'second', accountId: 'secondbot', members: [{ userId: 'user-guest', displayName: 'Guest', channelUserId: '555' }] });
   w.provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [{ id: '555', code: 'CODE1' }] }), stderr: '' });
   return w;
 }

@@ -42,7 +42,7 @@ export interface PairingChanges {
 }
 
 /** A request to let in, as the route read it. */
-export interface ApproveAsk { code?: string | undefined; kind?: string | undefined; asSelf?: boolean | undefined; asMember?: string | undefined }
+export interface ApproveAsk { code?: string | undefined; kind?: string | undefined; asSelf?: boolean | undefined; asMember?: string | undefined; generation?: string | undefined }
 
 /** What pairing needs from the process it runs in. Functions only, so a test hands them fakes. */
 export interface PairingDeps {
@@ -97,8 +97,8 @@ async function approve(p: Pairing, agent: Agent & { runtimeRef: string }, ask: A
     // "That's me — link & approve" (owner-only by construction: the route
     // asks whose agent it is). Binds the owner seat + links the account's Telegram.
     const asSelf = ask.asSelf === true;
-    const asMember = !asSelf && kind === 'telegram' ? ask.asMember : undefined;
-    if (ask.asMember && !asMember) return refuse(400, asSelf ? 'Either this is you, or the person invited: not both.' : 'Only a Telegram request can be linked to an invite.');
+    const asMember = ask.asMember;
+    if (asSelf && asMember) return refuse(400, 'Either this is you, or the person invited: not both.');
     if (!channel) return refuse(404, 'Not found');
     // Linking yourself is fine; letting anyone else into it is not (2026-09-30).
     if (agent.ops && !asSelf) return refuse(400, OPS_ALONE);
@@ -113,7 +113,7 @@ async function approve(p: Pairing, agent: Agent & { runtimeRef: string }, ask: A
         agentName: agent.name,
         sharedMemory: agent.sharedMemory,
         asSelf,
-        ...(asMember ? { asMember } : {}),
+        ...(asMember ? { asMember, generation: ask.generation } : {}),
       },
     );
     // The Telegram invite's knock window has done its job once its person

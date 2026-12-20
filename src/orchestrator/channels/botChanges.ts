@@ -620,7 +620,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     if (outcome === 'spare-gone') return refuse(409, 'That spare bot left the pool meanwhile — pick another one.');
     if (outcome === 'parked') return refuse(409, 'That bot is already parked.');
     if (outcome === 'kept') return refuse(409, KEPT_FOR_RESTORE);
-    // The owner's identity on this channel: known from any agent they are on,
+    // The owner's identity on this channel: known from an owner seat on one of their own agents,
     // it is bound here now and the rebuild admits it — no first message to
     // wait for. Not known, the owner's own first DM shows up as a knock they
     // approve with "That's me": a Discord bot is visible to a whole server,

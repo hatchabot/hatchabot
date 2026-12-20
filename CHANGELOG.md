@@ -2,6 +2,50 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.208.0] — 2026-12-20
+
+### Upgrading
+
+- **Rebuild your agents when convenient** (none is forced): a rebuild gives an agent the new container limits and the chat checkpoint on `/new` and `/reset` described below. A tab left open asks you to **Reload**.
+- **The chat checkpoint** (OpenClaw 2026.9.7 or newer) saves up to 15 recent messages to the agent's workspace memory when a conversation is reset or rolls over, and memory search finds them, even with session search turned off. To keep an agent from saving them, set `hooks.internal.entries.session-memory.enabled` to `false` in its OpenClaw config **before** you rebuild it; a rebuild keeps that choice. Notes already saved stay on the volume after a rollback.
+- **New setting `HATCHABOT_AGENT_CPUS`:** the CPUs each agent may use. By default half the CPUs of the machine whose Docker runs the agent; `0` means no limit.
+- **`HATCHABOT_MAX_AGENTS_PER_ACCOUNT` now defaults to 10** and never counts the machine's owner. A member already over 10 keeps their agents; only creating more is refused. Set `0` for no cap. If you set it to limit your own agents, it no longer does: use `HATCHABOT_MAX_AGENTS_TOTAL` for that.
+- **Runtime images:** an image built with this release drops all Linux capabilities from its agents (its `ping` works without one). Agents on an older image keep only the one `ping` needs until their image is rebuilt.
+- **Upgrades put the service's start command in place.** When the installed service runs an older Hatchabot launcher, the upgrade replaces only that line of the unit (or launchd plist) and reloads it; your own settings in the file stay. When it cannot, it says why and the upgrade goes on as before. A deploy driven by an older `deploy-release.sh`, as the first deploy of this release is, skips this. If `hatchabot doctor` reports an older launcher afterwards, run `./scripts/upgrade-step.sh && systemctl --user restart hatchabot` from the install folder when the agents are idle.
+- **A Download copy larger than the old limit** (about 192 MiB compressed) is written in a new format that only this release and later import, so v2.207.0 cannot import it after a rollback. Copies within the old limit keep the old format. Importing a copy is limited by `HATCHABOT_FILE_MAX_MB` (512 MB by default): raise it to cover the whole file before importing a larger one.
+- Five database steps (145 to 149) add columns. All are additive, so a rollback to v2.207.0 still runs on the database.
+- Hatchabot refuses a database that a newer release changed with a step it cannot run, even when the database's version number matches its own. A database changed only by additive steps still opens, as before.
+- Notes for scheduled tasks you already follow keep going where they went (Telegram, else Discord). To get a task's notes on Slack, choose **Tell me on Slack** on that task. After a rollback to v2.207.0, a task set to Slack sends its notes to Telegram.
+- A named invitation remembers its chat app (Telegram for invitations made before this release). If the person writes from another app, the invitation keeps waiting and the knock asks you.
+- A chat account that an owner confirmed for someone's seat stays with that agent. Joining another agent, setting up their own Hatchabot agent, and recovery use only accounts the person linked themselves or holds on agents they own, so they may be asked to pair once more.
+- The manual volume restore in the README changed. It extracts into a fresh volume first and keeps a rollback volume until you remove it.
+- **Runtime images → Promote** no longer installs anything on runners. It makes the image the default on a runner only when that runner already holds the same image for its platform, and lists the others as behind.
+- **Try again** on a waiting App in a page opened before the upgrade asks you to reload the row.
+
+### Changed
+
+- **`/new` and `/reset` keep a checkpoint.** On OpenClaw 2026.9.7 or newer, an agent saves the last 15 messages of a conversation to its memory when you reset it or it rolls over, with no model call, and a bare `/new` reads today's and yesterday's notes back. An agent gets it at its next rebuild; a hook setting you made yourself is left as it is.
+- **The App row tells you when an App's instructions change.** After an **Update** or **Roll back** that changes what the agent should be told, the row says so and shows the new text to copy into the agent's instructions; nothing is written to the agent for you. **Update** on the release you already have shows the current text too.
+- **Agents run with fewer privileges and a CPU share.** A rebuilt agent's container drops Linux capabilities and may use half the machine's CPUs by default (`HATCHABOT_AGENT_CPUS`). The disk is watched by the daily volume measurement, as before.
+- **Upgrades fix the service's start command themselves**, as described under Upgrading, and `hatchabot doctor` says when the installed service needs it.
+
+### Fixed
+
+- **Settings → Backups** and `hatchabot doctor` show a dated backup set even when its registry is missing, and say that the registry is missing. Restoring one agent offers a set that holds only its volume archive.
+- The restore drill picks its set from the run record, skips incomplete sets, runs after today's backup, and Settings says what it covers.
+- A database restored from a SQL dump that lost its version number is checked against the schema it claims before Hatchabot repairs the number. A dump with a gap in its steps, from a newer release, or with a missing table or column is refused, with what to do.
+- When an agent's volume goes missing, the nightly backup keeps its newest archive. Holding a failed agent keeps the reason it failed and puts it back when released.
+- A snapshot taken without setup values stays readable by an older release after a rollback, and keeps its file fields.
+- When you invited someone by name, the home card, Overview and the Telegram panel show the handle you invited and confirm exactly that invitation, on Telegram, Slack and Discord. When two invitations wait for the same handle, neither is offered: let the person in as someone new.
+- Waiting proposals reach you on Slack when it is your only chat with the Hatchabot agent, and try your next chat app when one refuses. A spending alert that cannot be delivered is logged once and retried.
+- Checking a Discord bot token survives Discord being busy or sending an unreadable answer, without using up the allowance for refused tokens.
+- **Stop** cancels an App install that is still waiting, and a waiting replacement can be discarded while the installed App keeps running. The App row asks for **Update** when settings Hatchabot fills, such as the agent's bot, have changed. **Update** after a failed first install sends you back to **Install** with its source and settings.
+- **Runtime images → Promote** checks the image's platform and OpenClaw version on each runner and says which runners are current, behind or unconfirmed. `hatchabot image tags` lists each runner.
+- Usage shows prices for Haiku 5.5, Mythos 5.1 and Mythos 5.2. Haiku 5.5 is estimated at its base rate, so a call with more than 100,000 prompt tokens costs more than shown.
+- **Report a problem** masks more forms of credentials in a draft (curl's user option, Docker's auths, credential defaults, escaped keys) and keeps diagnostic settings readable. The Hatchabot agent matches a reported problem to the release that fixed that exact case.
+- **Download copy** works for agents of any size: it streams from a file instead of holding the agent in memory, so the refusal near 192 MiB is gone. A copy cut short, a full disk or a client that leaves cleans up after itself, and an import over the limit names `HATCHABOT_FILE_MAX_MB`.
+- A release becomes public only after the public repository's own checks pass on its commit.
+
 ## [2.207.0] — 2026-12-19
 
 ### Upgrading

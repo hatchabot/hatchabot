@@ -4,7 +4,7 @@ import type { GatewayHealthCredential } from './provider.js';
 import { readSetting, serviceEnvironment } from '../config/liveSettings.js';
 import { currentShutdown } from '../util/appShutdown.js';
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { PassThrough, pipeline, type Readable } from 'node:stream';
+import { addAbortSignal, PassThrough, pipeline, type Readable } from 'node:stream';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer, connect } from 'node:net';
 import { type FileHandle, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -37,7 +37,7 @@ import type {
 } from './provider.js';
 import { DAEMON_KIND_FORMAT, daemonKind, readPinned, type DaemonKind, type PinAsk } from './daemonKind.js';
 import { contextUnansweredWords } from './dockerContext.js';
-import { EmbedderUntouchedError, isDiskFull, OneShotNotGoneError, ProviderError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, parseByteSize, parseCgroupMemory, parseChannelsLabel, parseEmbedEngineLabel, parsePluginInstallLabel, parsePluginsLabel, type ContainerStats } from './provider.js';
+import { DISK_FULL_COPY, EmbedderUntouchedError, isDiskFull, OneShotNotGoneError, ProviderError, VOLUME_GONE, VolumeGoneError, VolumeUntouchedError, parseByteSize, parseCgroupMemory, parseChannelsLabel, parseEmbedEngineLabel, parsePluginInstallLabel, parsePluginsLabel, type ContainerStats } from './provider.js';
 import { redactConsoleIdentities } from '../domain/consoleIdentityShape.js';
 import { captureSeedOutput, type SeedMarkers } from './seedCapture.js';
 import { SEED_STEP_MARK } from '../domain/seedOutput.js';
@@ -184,10 +184,9 @@ const STREAM_STALL_MS = Math.min(IO_TIMEOUT_MS, 2 * 60_000);
 const OWN_COPY_IMPORT_TIMEOUT_MS = IO_TIMEOUT_MS * 4;
 const EXPORT_FAILED = "Couldn't snapshot the agent's state.";
 const EXPORT_VOLUME_GONE = "This agent's data isn't on that machine, so nothing was copied.";
-const DISK_FULL_COPY = "This machine's disk is full, so the agent's state could not be copied. Free some space, then try again.";
 
 /** The one-shot that tars a volume to stdout: read-only, no network, no caches. */
-function exportArgs(volume: string, flags: string[], portable?: PortableCopyConfig & { image: string }, measure = false, stateRoot?: string): string[] {
+function exportArgs(volume: string, flags: string[], portable?: PortableCopyConfig & { image: string }, measure: boolean | 'inspect' = false, stateRoot?: string): string[] {
   const run = ['run', '--rm', ...flags, '--network', 'none', '-v', `${volume}:/vol:ro`];
   if (!portable) return [...run, 'alpine', 'tar', 'cz', ...STATE_CACHE_EXCLUDES, '-C', '/vol', '.'];
   return [...run, '--pull=never', '--tmpfs', '/tmp', '--user', '0:0', '--entrypoint', 'node', portable.image,
@@ -959,6 +958,7 @@ export class LocalDockerProvider implements RuntimeProvider {
     const image = spec.image ?? this.image;
     if (!IMAGE_REF_RE.test(image)) throw new ProviderError(`bad image ref ${image}`, 'That image name is not valid.');
     await this.#images.ensureRuntimeTag(image);
+    const cpuLimit = spec.cpuLimit === undefined ? await this.agentCpuLimit(spec.agentId, runtimeRef) : spec.cpuLimit;
 
     // `docker volume create` is idempotent by name — a retry reuses the volume.
     await this.#client.must(['volume', 'create', volume], 'Could not create the agent volume.');
@@ -981,6 +981,11 @@ export class LocalDockerProvider implements RuntimeProvider {
       await this.#migrateToHomeLayout(volume);
       await this.#seed(volume, spec);
     });
+
+    // Seeding may have pulled the selected image onto this daemon for the first time.
+    const label = await this.#client.must(['image', 'inspect', '--format', '{{ index .Config.Labels "org.hatchabot.caps-free" }}', image],
+      'Could not read the capabilities label on the agent image.');
+    const capsFree = label.stdout.trim() === '1';
 
     // Replace any existing container so a re-provision picks up new env/mounts.
     // Safe because all durable state lives on the volume. A browser that keeps
@@ -1005,7 +1010,10 @@ export class LocalDockerProvider implements RuntimeProvider {
       // An agent runs AI-authored code reachable by anyone in its rooms — deny
       // it privilege escalation via setuid binaries. Cheap, safe hardening for
       // the shared multi-account box (family-member hardening 2026-09-08).
-      '--security-opt', 'no-new-privileges',
+      '--cap-drop', 'ALL',
+      // Older ping binaries carry cap_net_raw=ep and cannot exec outside that bounding set.
+      ...(capsFree ? [] : ['--cap-add', 'NET_RAW']),
+      '--user', 'node', '--security-opt', 'no-new-privileges',
       // One misbehaving agent must not fill the disk or the box. Overridable
       // for hosts that want to run bigger agents.
       '--log-opt', 'max-size=10m',
@@ -1036,6 +1044,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       // plain disk swap, which is slow and puts the agent's memory on disk.
       // An empty setting is the default, as everywhere else (HB-1401).
       ...(await this.#memoryArgs(spec.memory ?? orDefault(readSetting('HATCHABOT_AGENT_MEMORY'), '3g'), spec.memorySwap)),
+      ...(cpuLimit === null ? [] : ['--cpus', String(cpuLimit)]),
       '--pids-limit', process.env.HATCHABOT_AGENT_PIDS ?? '512',
       // `hostname` inside the container answers "<agent>.<host>" — the moving
       // agent's compass (see provisioning/runtimeSpec.ts, which derives it per host).
@@ -1759,6 +1768,11 @@ export class LocalDockerProvider implements RuntimeProvider {
   }
 
   // The required provider image methods and the concrete adapter’s existing entry points.
+  async daemonPlatform(): Promise<string | undefined> {
+    const result = await this.#client.run(['version', '--format', '{{.Server.Os}}/{{.Server.Arch}}']);
+    const platform = result.stdout.trim();
+    return result.code === 0 && /^[a-z0-9]+\/[a-z0-9_]+$/.test(platform) ? platform : undefined;
+  }
   currentImageInfo(image?: string) { return this.#images.currentImageInfo(image); }
   listImageTags() { return this.#images.listImageTags(); }
   tagImage(from: string, to: string) { return this.#images.tagImage(from, to); }
@@ -1911,6 +1925,42 @@ export class LocalDockerProvider implements RuntimeProvider {
     if (res.code !== 0) throw new ProviderError(`docker update failed: ${res.stderr.slice(-300)}`, "Couldn't change the container's memory cap.");
   }
 
+  #lastCpuWarning?: string;
+  async agentCpuLimit(agentId: string, runtimeRef: string): Promise<number | null> {
+    const setting = readSetting('HATCHABOT_AGENT_CPUS')?.trim();
+    const decimal = setting && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(setting);
+    const override = decimal && Number.isFinite(Number(setting)) ? Number(setting) : undefined;
+    if (override === 0 && !/[1-9]/.test(setting!)) {
+      this.#lastCpuWarning = undefined;
+      return null;
+    }
+
+    let info: { NCPU?: number; CpuCfsQuota?: boolean; CPUCfsQuota?: boolean; CpuCfsPeriod?: boolean; CPUCfsPeriod?: boolean } | undefined;
+    try {
+      const answer = await this.#client.run(['info', '--format', '{{json .}}']);
+      if (answer.code === 0) info = JSON.parse(answer.stdout);
+    } catch { /* A failed probe leaves the agent unlimited. */ }
+    const count = info?.NCPU;
+    const quotas = info?.CpuCfsQuota ?? info?.CPUCfsQuota;
+    const period = info?.CpuCfsPeriod ?? info?.CPUCfsPeriod;
+    let reason: string | undefined;
+    let limit: number | null = null;
+    if (count === undefined || !Number.isSafeInteger(count) || count < 1) {
+      reason = 'Docker CPU count unknown; CPU limit omitted.';
+    } else if (quotas === false || period === false) {
+      reason = 'Docker CPU quotas are not enforced; CPU limit omitted.';
+    } else if (quotas !== true) {
+      reason = 'Docker CPU quota support unknown; CPU limit omitted.';
+    } else {
+      const requested = override ?? Math.max(1, count / 2);
+      if (requested > count) reason = `Requested ${requested} CPUs; clamped to the Docker host’s ${count}.`;
+      limit = Math.max(0.01, Number(Math.min(requested, count).toFixed(2)));
+    }
+    if (reason && reason !== this.#lastCpuWarning) this.#volumeEvent('runtime.cpu_limit', { agentId, runtimeRef, reason });
+    this.#lastCpuWarning = reason;
+    return limit;
+  }
+
   /** --memory and --memory-swap for a cap and an allowance on this host (see provision). */
   async #memoryArgs(memory: string, swap: string | undefined): Promise<string[]> {
     const compressed = swap ? (await this.compressedSwap()).compressed : false;
@@ -2012,11 +2062,12 @@ export class LocalDockerProvider implements RuntimeProvider {
     return (res.stdout + res.stderr).trim();
   }
 
-  async inspectPortableState(runtimeRef: string, portable: PortableCopyConfig): Promise<PortableStateInspection> {
+  async inspectPortableState(runtimeRef: string, portable: PortableCopyConfig, options?: { skipSize?: boolean; signal?: AbortSignal }): Promise<PortableStateInspection> {
     const image = (await this.info(runtimeRef)).imageId || this.image;
-    const result = await this.#readArchive(runtimeRef, { ...portable, image }, true);
+    const mode = options?.skipSize ? 'inspect' : true;
+    const result = await this.#readArchive(runtimeRef, { ...portable, image }, mode, options?.signal);
     const inspection = JSON.parse(result.toString()) as PortableStateInspection;
-    if (!Number.isSafeInteger(inspection.bytes) || inspection.bytes <= 0 || !Array.isArray(inspection.omittedEnv)) {
+    if (!Number.isSafeInteger(inspection.bytes) || inspection.bytes < (options?.skipSize ? 0 : 1) || !Array.isArray(inspection.omittedEnv)) {
       throw new ProviderError('invalid portable archive measurement', EXPORT_FAILED);
     }
     return { ...inspection, image };
@@ -2026,24 +2077,24 @@ export class LocalDockerProvider implements RuntimeProvider {
     return this.#readArchive(runtimeRef, portable && { ...portable, image: portable.image ?? (await this.info(runtimeRef)).imageId ?? this.image });
   }
 
-  async #readArchive(runtimeRef: string, portable?: PortableCopyConfig & { image: string }, measure = false): Promise<Buffer> {
+  async #readArchive(runtimeRef: string, portable?: PortableCopyConfig & { image: string }, measure: boolean | 'inspect' = false, signal?: AbortSignal): Promise<Buffer> {
     const { volume } = this.#names(runtimeRef);
     // Asked first: `-v name:/vol` CREATES a volume that is not there, empty,
     // and its archive is a valid empty tarball. An export from the wrong
     // machine (or of a volume already gone) "succeeded" with nothing in it,
     // and a move went on to retire the real one (concurrency review,
     // 2026-10-09). The nightly backup script checks the same way.
+    signal?.throwIfAborted();
     await this.#requireVolume(volume, EXPORT_VOLUME_GONE, EXPORT_FAILED);
-    const stateRoot = portable && await this.#gatewayPath(runtimeRef, 'state');
-    if (portable && stateRoot !== '/home/node/.openclaw' && stateRoot !== '/home/node') {
-      throw new ProviderError(PORTABLE_STATE_DIR_ERROR, PORTABLE_STATE_DIR_ERROR);
-    }
+    signal?.throwIfAborted();
+    const stateRoot = await this.#portableStateRoot(runtimeRef, portable);
+    signal?.throwIfAborted();
     const one = this.#oneShot('ex');
     try {
       const { stdout } = await execFileP(
         this.docker,
         this.#client.argv(exportArgs(volume, one.flags, portable, measure, stateRoot)),
-        { env: serviceEnvironment(), encoding: 'buffer', maxBuffer: 1024 * 1024 * 1024, timeout: IO_TIMEOUT_MS, killSignal: 'SIGKILL' },
+        { signal, env: serviceEnvironment(), encoding: 'buffer', maxBuffer: 1024 * 1024 * 1024, timeout: IO_TIMEOUT_MS, killSignal: 'SIGKILL' },
       );
       return stdout as Buffer;
     } catch (err) {
@@ -2051,7 +2102,8 @@ export class LocalDockerProvider implements RuntimeProvider {
       // one-shot behind; so does one cut off (a dropped SSH link: 255,
       // docker's own failure: 125, a signal), whose tar may read on there (HB-1114).
       const e = err as { killed?: boolean; code?: unknown; signal?: unknown };
-      if (e?.killed || /maxBuffer/i.test(String(err)) || !!e?.signal || (typeof e?.code === 'number' && cutOff({ code: e.code }))) await this.#reapOneShot(one.name);
+      if (signal?.aborted || e?.killed || /maxBuffer/i.test(String(err)) || !!e?.signal || (typeof e?.code === 'number' && cutOff({ code: e.code }))) await this.#reapOneShot(one.name);
+      signal?.throwIfAborted();
       const portableMessage = portable ? portableArchiveProblem((err as { stderr?: Buffer }).stderr) : EXPORT_FAILED;
       throw new ProviderError(
         portable ? portableMessage : `volume export failed: ${redactConsoleIdentities(String(err)).slice(0, 500)}`,
@@ -2061,14 +2113,25 @@ export class LocalDockerProvider implements RuntimeProvider {
     }
   }
 
-  async exportStateToFile(runtimeRef: string, file: string): Promise<void> {
+  async #portableStateRoot(runtimeRef: string, portable?: PortableCopyConfig) {
+    const stateRoot = portable && await this.#gatewayPath(runtimeRef, 'state');
+    if (portable && stateRoot !== '/home/node/.openclaw' && stateRoot !== '/home/node') {
+      throw new ProviderError(PORTABLE_STATE_DIR_ERROR, PORTABLE_STATE_DIR_ERROR);
+    }
+    return stateRoot;
+  }
+
+  async exportStateToFile(runtimeRef: string, file: string, portable?: PortableCopyConfig, signal?: AbortSignal): Promise<void> {
     const { volume } = this.#names(runtimeRef);
     await this.#requireVolume(volume, EXPORT_VOLUME_GONE, EXPORT_FAILED);
     // Written beside it and renamed only once docker said the archive is
     // whole: whoever finds `file` may rely on it to put an agent back.
     const part = `${file}.part`;
     try {
-      await this.#pipeExport(volume, part);
+      const stateRoot = await this.#portableStateRoot(runtimeRef, portable);
+      const config = portable && { ...portable, image: portable.image ?? (await this.info(runtimeRef)).imageId ?? this.image };
+      signal?.throwIfAborted();
+      await this.#pipeExport(volume, part, config, stateRoot, signal);
       // On the disk, not just in its cache, before anyone relies on it: the
       // caller goes on to empty the volume this is the only copy of.
       const handle = await open(part, 'r+');
@@ -2089,10 +2152,10 @@ export class LocalDockerProvider implements RuntimeProvider {
   }
 
   /** The archive into `part`, a new owner-only file (it holds the agent's secrets). Resolves when it is written AND docker exited 0. */
-  #pipeExport(volume: string, part: string): Promise<void> {
+  #pipeExport(volume: string, part: string, portable?: PortableCopyConfig & { image: string }, stateRoot?: string, signal?: AbortSignal): Promise<void> {
     const one = this.#oneShot('ex');
     return new Promise<void>((resolve, reject) => {
-      const child = spawn(this.docker, this.#client.argv(exportArgs(volume, one.flags)), { env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(this.docker, this.#client.argv(exportArgs(volume, one.flags, portable, false, stateRoot)), { env: serviceEnvironment(), stdio: ['ignore', 'pipe', 'pipe'] });
       let stderr = '', trailingSpace = '';
       // Keep trailing whitespace separately until another word makes it
       // internal. Keep one extra address (48 characters) in case the next
@@ -2116,7 +2179,11 @@ export class LocalDockerProvider implements RuntimeProvider {
       };
       const settled = () => {
         if (over || !written || exit === undefined) return;
-        if (exit !== 0) { fail(new ProviderError(`volume export failed (${exit}): ${stderr.slice(-500)}`, EXPORT_FAILED)); return; }
+        if (exit !== 0) {
+          const message = isDiskFull(stderr) ? DISK_FULL_COPY : portable ? portableArchiveProblem(stderr) : EXPORT_FAILED;
+          fail(new ProviderError(portable ? message : `volume export failed (${exit}): ${stderr.slice(-500)}`, message));
+          return;
+        }
         over = true;
         clearTimeout(timer);
         resolve();
@@ -2125,6 +2192,7 @@ export class LocalDockerProvider implements RuntimeProvider {
       timer.unref();
       child.on('error', fail);
       child.on('close', (code) => { exit = code ?? 1; settled(); });
+      if (signal) addAbortSignal(signal, child.stdout);
       pipeline(child.stdout, createWriteStream(part, { flags: 'wx', mode: 0o600 }), (err) => {
         if (!err) { written = true; settled(); return; }
         fail(new ProviderError(
@@ -2960,8 +3028,12 @@ export class LocalDockerProvider implements RuntimeProvider {
   /** How many CPUs the daemon's machine has (a runner's, not this one's). */
   async #daemonCpus(): Promise<number> {
     if (!this.remote) return cpus().length || 8;
+    return await this.#reportedDaemonCpus() ?? 4;
+  }
+  async #reportedDaemonCpus(): Promise<number | undefined> {
     const r = await this.#client.run(['info', '--format', '{{.NCPU}}']);
-    return Number(r.stdout.trim()) || 4;
+    const n = Number(r.stdout.trim());
+    return r.code === 0 && Number.isSafeInteger(n) && n > 0 ? n : undefined;
   }
   async #containerState(name: string): Promise<'running' | 'stopped' | 'absent'> {
     const r = await this.#client.run(['inspect', '--format', '{{.State.Running}}', name]);

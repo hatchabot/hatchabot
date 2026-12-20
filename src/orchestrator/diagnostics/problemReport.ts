@@ -737,7 +737,7 @@ function maskPeople(text: string, people: Iterable<string> | undefined, ids: Ite
 
 // A bare value: stops where redactCredentialFields' does. Keeps a reference to a setting, which is not a value.
 // Curly, guillemet, CJK and fullwidth quotes as quotes: DB_PASS: “a b c” left "b c”".
-const FIELD_VALUE = String.raw`"[^"\n]*"|'[^'\n]*'|${OTHER_QUOTED}|(?![\u201C\u2018\u00AB\u201E\u300C\uFF02])[^\s,;&"'}\])]+`;
+const FIELD_VALUE = String.raw`\$\{[\w.?$()[\], ]*\}[^\s,;&"\x27}\])]*|"[^"\n]*"|'[^'\n]*'|${OTHER_QUOTED}|(?![\u201C\u2018\u00AB\u201E\u300C\uFF02])[^\s,;&"'}\])]+`;
 const isSettingRef = (v: string) => /^\$(?:[A-Z_][A-Z0-9_]*|\{[A-Za-z_]\w*\})$/.test(v);
 const hasLetterAndDigit = (v: string) => /\p{L}/u.test(v) && /\d/.test(v);
 const manyDigits = (v: string) => /^\d{4,}$/.test(v);
@@ -746,7 +746,7 @@ const manyDigits = (v: string) => /^\d{4,}$/.test(v);
 // A template's reference is code too, as when any { counted: --token ${t.json.token}, data-key="${esc(key)}".
 // Not one with a shell default in it (${PASS:-x}), and not one holding a quote.
 const isMask = (v: string) => /^["'\u201C\u2018]?(?:\*+|\{[a-z-]+\})["'\u201D\u2019]?[.,;:!?)\]}>]*$/.test(v)
-  || (/^["']?\$\{[\w.?$()[\], ]*(?:\}|$)/.test(v) && !/:[-=?+]/.test(v));
+  || (/^["']?\$\{[\w.?$()[\], ]*\}["\x27]?$/.test(v) && !/:[-=?+]/.test(v));
 const PLAIN_VALUE = /^(?:\d{1,3}|true|false|yes|no|ok|null|none|on|off)$/i;
 const TEST_PASS = /^(?:tests?|num|total|n)[_.-]?pass$/i;
 // camelCase, which needs no separator: dbPass, mqttPass, sshKey, appKey. Never bypass or monkey: the end has its capital.
@@ -763,15 +763,65 @@ const PASS_OR_KEY = String.raw`(?:[\w.-]*[_.-])?(?:pass|PASS|Pass|pw|PW|Pw)|${CA
 // A ternary's `? 'session-key' : rt?.source` is kept by quotedFieldMasker itself; any other unquoted value goes.
 const maskQuotedPassAndKey = quotedFieldMasker(PASS_OR_KEY, 'g',
   (v, key) => isSettingRef(v) || /^\*+$|^\{[a-z-]+\}$/.test(v) || TEST_PASS.test(key) || PLAIN_VALUE.test(v));
-/**
- * Docker's config.json: "auth":"<base64 of user:password>", too short for the long-key rule. Only a value that
- * decodes to a name and a colon: "auth": "oauth" or "auth": true stays.
- */
-const maskDockerAuth = quotedFieldMasker('auths?', 'g', (v, _key, quoted) => !quoted || !/^[A-Za-z0-9+/]{4,}={0,2}$/.test(v)
-  || !/^[^:\s]{1,256}:/.test(Buffer.from(v, 'base64').toString('latin1')));
+// Docker stores both basic credentials and opaque identity tokens in a quoted auth field.
+const maskAuthField = quotedFieldMasker('auths?', 'g', (v, key, quoted) => {
+  if (!quoted || /^(?:oauth|disabled|enabled|none|basic|bearer)$/i.test(v) || isMask(v)) return true;
+  if (key === 'auth') return false;
+  // A plural auths field is usually an object. Keep its older check for a credential supplied as a string.
+  return !/^[A-Za-z0-9+/]{4,}={0,2}$/.test(v) || !/^[^:\s]{1,256}:/.test(Buffer.from(v, 'base64').toString('latin1'));
+});
+// Inside Docker's auths object even a word that looks like an auth mode is a credential.
+const maskRegistryAuth = quotedFieldMasker('auth', 'g', (v, _key, quoted) => !quoted || isMask(v));
+function maskDockerAuth(text: string): string {
+  const scopes = /(?<!\\)(\\*)"auths\1"\s*:\s*\{/g;
+  let out = '', last = 0, m;
+  while ((m = scopes.exec(text))) {
+    const escapeDepth = m[1]!.length;
+    let end = scopes.lastIndex, depth = 1, quoted = false, slashes = 0;
+    while (depth && end < text.length) {
+      const c = text[end++];
+      if (c === '\\') { slashes++; continue; }
+      if (c === '"' && slashes >= escapeDepth && (slashes - escapeDepth) % (2 * (escapeDepth + 1)) === 0) quoted = !quoted;
+      else if (!quoted && c === '{') depth++;
+      else if (!quoted && c === '}') depth--;
+      slashes = 0;
+    }
+    out += text.slice(last, m.index) + maskRegistryAuth(text.slice(m.index, end));
+    last = scopes.lastIndex = end;
+  }
+  return maskAuthField(out + text.slice(last));
+}
 // "credentials": "bob:x", "db_creds": "…". Not fetch's credentials: 'include', 'same-origin' or 'omit'.
 const maskCredentialsField = quotedFieldMasker(String.raw`(?:[\w.-]*[_.-])?(?:credentials?|Credentials?|CREDENTIALS?|creds|Creds|CREDS)|${CAMEL}Credentials?`, 'g',
-  (v, _key, quoted) => !quoted || /^\*+$|^\{[a-z-]+\}$/.test(v) || isSettingRef(v) || PLAIN_VALUE.test(v) || /^(?:include|same-origin|omit)$/.test(v));
+  (v, _key, quoted) => (!quoted && !v.includes(':')) || /^\*+$|^\{[a-z-]+\}$/.test(v) || isSettingRef(v) || PLAIN_VALUE.test(v) || /^(?:include|same-origin|omit)$/.test(v));
+// Only a Docker command gets the numeric or same-name user/group exception. Read
+// a bounded command prefix so many "-u" options on a long line stay cheap.
+function dockerUserOption(text: string, at: number): boolean {
+  const start = Math.max(0, at - 2048);
+  const prefix = text.slice(start, at);
+  const line = prefix.lastIndexOf('\n');
+  if (start && line < 0) return false;
+  let command = '';
+  for (const [word] of prefix.slice(line + 1).matchAll(/[;&|()]|(?:\\.|'[^']*'?|"(?:\\.|[^"\\])*"?|[^\s'"\\;&|()])+/g)) {
+    if (/^[;&|()]$/.test(word)) command = '';
+    else if ((!command && word !== 'sudo') || word === 'curl') command = word;
+  }
+  return command === 'docker';
+}
+
+function maskUserOptions(text: string): string {
+  // Find the option even inside a pasted or quoted command. Its argument is one
+  // shell word, including adjacent quoted pieces and escaped spaces or separators.
+  return text.replace(/(^|[\s;&|(`'"])(--user(?:=|(?:\s|\\\r?\n)+)|-u(?:\s|\\\r?\n)*)((?:\\[\s\S]|'(?:[^']*'|[^'\n]*)|"(?:(?:\\[\s\S]|[^"\\])*"|[^"\n]*)|[^\s'"\\;&|<>()])+)/gm,
+    (m, before: string, option: string, arg: string, at: number) => {
+      const colon = arg.indexOf(':');
+      if (colon < 0) return m;
+      const quote = /^['"]/.exec(arg)?.[0] ?? '';
+      const user = arg.slice(quote.length, colon), pass = arg.slice(colon + 1, quote && arg.endsWith(quote) ? -1 : undefined);
+      if ((/^\d+$/.test(user) && /^\d+$/.test(pass) || user === pass) && dockerUserOption(text, at + before.length)) return m;
+      return before + option + quote + '***:***' + quote;
+    });
+}
 /**
  * Credentials written the ways redactSecrets leaves alone, for a public report
  * only (redact.ts is shared with logs and errors, where "pass=12" and a word
@@ -781,7 +831,7 @@ const maskCredentialsField = quotedFieldMasker(String.raw`(?:[\w.-]*[_.-])?(?:cr
  * digit in it, or is 4 digits or more. After a bare "token" digits alone stay (max token 4096).
  */
 function maskCredentialForms(text: string): string {
-  const first = text
+  const first = maskUserOptions(text)
     // --password hunter2xyz, --token abc123def. Not --password-stdin, or the next option.
     .replace(/(^|[\s'"(])(--?[A-Za-z0-9_-]*(?:password|passwd|passphrase|pass|pwd|token|secret|api-?key))[ \t]+(?!-)("[^"\n]*"|'[^'\n]*'|[^\s'"]+)/gim,
       (m, at: string, flag: string, v: string) => (isSettingRef(v) || isMask(v) ? m : `${at}${flag} ***`))
@@ -804,16 +854,17 @@ function maskCredentialForms(text: string): string {
       return sep === '=' || key === 'PASS' || hasLetterAndDigit(v) || manyDigits(v) ? `${key}${sep}***` : m;
     })
     // got bearer abc123def, basic dXNlcjpw: a value after the word, as a header writes it (HB-0499). Only a token's
-    // characters (RFC 6750's), 8 or more, with a letter and a digit, base64's padding or a capital inside, or 20 not all
+    // characters (RFC 6750's), with a letter and a digit, base64's padding or a capital inside, or 20 not all
     // letters. Not "a bearer token", "basic read-only access", "basic v2.173.1", "Basic Information</i>" or "bearer (x)".
     .replace(/(?<![\w-])(bearer|basic)([ \t]+)([^\s'"`,;)\]}]+)/gi, (m, word: string, gap: string, v: string) => {
       const end = trailingAt(v, '.:!?');
       const value = v.slice(0, end);
-      // The 8 count base64's padding (basic Ym9iOmE=); a phrase is lowercase words (P-aZpirnuXNeavY is no phrase); digits alone are a token.
-      const tokenLike = /^(?=.{8,}$)[A-Za-z0-9._~+/-]+=*$/.test(value) && !/^[a-z]+(?:-[a-z]+)+$/.test(value) && !/^v?\d+(?:\.\d+)+(?:-[\w.]+)?$/.test(value);
+      // A phrase is lowercase words (P-aZpirnuXNeavY is no phrase); digits alone are a token.
+      const tokenLike = /^[A-Za-z0-9._~+/-]+=*$/.test(value) && !/^[A-Z]?[a-z]+(?:-[A-Z]?[a-z]+)+$/.test(value) && !/^v\d+$/.test(value) && !/^v?\d+(?:\.\d+)+(?:-[\w.]+)?$/.test(value);
       // Both cases and a - or _ (base64url: CDQh-rmc), unless it is words: Step-By-Step.
       const mixedUrl = /[A-Z]/.test(value) && /[a-z]/.test(value) && /[-_]/.test(value) && !/^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)+$/.test(value);
       const secret = tokenLike && (/^\d+$/.test(value) || (/\d/.test(value) && /[A-Za-z]/.test(value)) || /=$/.test(value) || /[a-z][A-Z]/.test(value) || mixedUrl
+        || (/^bearer$/i.test(word) && value.length >= 8 && /[a-z0-9][-_][a-z0-9]/i.test(value))
         || (value.length >= 20 && !/^[A-Za-z]+$/.test(value)));
       return secret && !isMask(value) && !isSettingRef(value) ? `${word}${gap}***${v.slice(end)}` : m;
     });
@@ -825,11 +876,6 @@ function maskCredentialForms(text: string): string {
     .replace(new RegExp(String.raw`(?<![\w.-])(${CAMEL_PASS}|${CAMEL}Key)(=(?![=>])|[:\uFF1A][ \t]*)(${FIELD_VALUE})`, 'g'), (m, key: string, sep: string, v: string) => {
       if (isSettingRef(v) || isMask(v) || PLAIN_VALUE.test(v) || TEST_PASS.test(key) || looksLikeCode(v)) return m;
       return key.endsWith('Key') && sep !== '=' && !/\d/.test(v) ? m : `${key}${sep}***`;
-    })
-    // curl's -u with a password. Not docker's user and group: -u 1000:1000, or the same name twice.
-    .replace(/(^|\s)(-u[ \t]*|--user[ =])(["']?)([^\s:'"]+):([^\s'"]+)/gm, (m, at: string, flag: string, q: string, a: string, b: string) => {
-      if ((/^\d+$/.test(a) && /^\d+$/.test(b)) || a === b || isMask(b)) return m;
-      return `${at}${flag}${q}***:***`;
     })
     .replace(/\b((?:Set-)?Cookie:)[ \t]*[^\n'"]+/gi, '$1 ***')
     .replace(/(?<![\w-])([\w-]*_session=)(?!\*)[^\s;,&'"]+/gi, '$1***')
@@ -865,9 +911,19 @@ export function redactForPublic(text: string, ctx: PublicRedactContext = localCo
   return out;
 }
 
+// A credential-name rule may consume the env call's opening word first. Mask the
+// literal fallback while the Laravel expression is still intact.
+function maskEnvDefaults(text: string): string {
+  const credentialName = /(?:pass(?:word|wd|phrase)?|pwd|token|secret|key|credentials?)$/i;
+  return text.replace(/(?:['"]([\w.-]+)['"]\s*(?:=>|:)\s*)?\benv\([ \t]*['"]([\w.-]+)['"][ \t]*,[ \t]*("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')/g,
+    (m, field: string | undefined, name: string, literal: string) => credentialName.test(field ?? '') || credentialName.test(name)
+      ? m.slice(0, -literal.length) + literal[0] + '***' + literal[0] : m);
+}
+
 function maskOnce(text: string, ctx: PublicRedactContext): string {
   // Key material first: a known value or a shorter rule cutting a block's lines would leave the rest of it behind.
-  let out = maskCredentialForms(redactSecrets(maskKnownValues(maskKeyMaterial(String(text ?? '').replace(OLD_MASK, '{$1}')), ctx.secrets)));
+  const material = maskKeyMaterial(String(text ?? '').replace(OLD_MASK, '{$1}'));
+  let out = maskCredentialForms(redactSecrets(maskEnvDefaults(maskKnownValues(material, ctx.secrets))));
   // A URL's credentials are masked above; ssh://pat:pw@mybox kept the machine after them.
   out = out.replace(/\/\/\*\*\*:\*\*\*@(?!\{)[^\s/:?#'"<>()]+/g, '//***:***@{host}');
   // Longest first, and before home: a folder inside home keeps its "~/…" form.
@@ -1346,10 +1402,17 @@ export function knownProblems(appDir: string, text: string, max = 3): Array<{ ti
   for (const [i, e] of index.entries.entries()) {
     let score = shared[i]!;
     for (const q of e.knownTitleQuoted) if (mine.includes(q)) score += q.length;
-    if (score > 0) found.push({ e, score });
+    if (score > 0) {
+      // Several entries can quote the same setting. The rest of a reported heading distinguishes them.
+      if (mine.includes(knownNorm(e.title))) score += e.title.length;
+      found.push({ e, score });
+    }
   }
   found.sort((a, b) => b.score - a.score || playbookOrder(a.e, b.e, index.newest));
-  return found.slice(0, max).map(({ e }) => ({ title: e.title, ...(e.fixedIn ? { fixedIn: e.fixedIn } : {}), file: e.file }));
+  return found.slice(0, max).map(({ e }) => {
+    const fixedIn = reportedFix(e, text);
+    return { title: e.title, ...(fixedIn ? { fixedIn } : {}), file: e.file };
+  });
 }
 const knownNorm = (v: string) => v.toLowerCase().replace(/[“”‘’]/g, "'").replace(/\s+/g, ' ').replace(/^[\s.,;:]+|[\s.,;:]+$/g, '');
 const knownQuoted = (v: string) => [...v.matchAll(/"([^"\n]{10,240})"|'([^'\n]{10,240})'|`([^`\n]{10,240})`|“([^”\n]{10,240})”/g)]
@@ -1403,7 +1466,8 @@ const matchQuoted = (v: string) => [...v.matchAll(/"([^"\n]{8,240})"|'([^'\n]{8,
 const matchWords = (v: string) => matchNorm(v).replace(/['"`]/g, ' ').split(' ').filter(Boolean);
 
 /** An entry of the playbook; `file` is the one it is in (repository-relative), where a reader is sent for it. */
-interface PlaybookEntry { title: string; titleQuoted: string[]; titleKeys: Set<string>; knownTitleQuoted: string[]; body: string; fixedIn?: string; text: string; file: string }
+interface FixCase { description: string; fixedIn: string }
+interface PlaybookEntry { fixCases?: FixCase[]; title: string; titleQuoted: string[]; titleKeys: Set<string>; knownTitleQuoted: string[]; body: string; fixedIn?: string; text: string; file: string }
 /**
  * The playbook split, normalized and indexed once per version of the file
  * (its time and size): a query only looks up. Every symptom phrase was a
@@ -1479,6 +1543,44 @@ const joined = (parts: string[]) => {
 };
 
 let playbookCache: { stamp: string; index: PlaybookIndex } | undefined;
+/** A semicolon can introduce a qualifier before its version ("the advice for a runner, v…").
+ * Parentheses can mention affected releases. Keep them in the description only. */
+function documentedFixes(line: string): FixCase[] {
+  const cases: FixCase[] = [];
+  let start = 0, release = '';
+  let separator: RegExpMatchArray | undefined;
+  for (const m of line.matchAll(/\([^)]*\)|;|,\s*(?=`?v\d)|\bv\d+\.\d+\.\d+\b/g)) {
+    if (m[0].startsWith('(')) continue;
+    if (!m[0].startsWith('v')) {
+      if (release) separator ??= m;
+      continue;
+    }
+    if (separator) {
+      cases.push({ fixedIn: release, description: line.slice(start, separator.index).trim() });
+      start = separator.index! + separator[0].length;
+      separator = undefined;
+      release = '';
+    }
+    release ||= m[0];
+  }
+  if (release) cases.push({ fixedIn: release, description: line.slice(start).trim() });
+  return cases;
+}
+
+/** Later clauses describe exceptions to the initial fix. If the symptom does not
+ * distinguish the cases, the manager still gets their full descriptions. */
+function reportedFix(entry: PlaybookEntry, symptom: string): string | undefined {
+  if (!entry.fixCases) return entry.fixedIn;
+  const words = (s: string) => (s.toLowerCase().match(/\b[a-z]{3,}\b/g) ?? [])
+    .filter(w => !STOP.has(w) && !['the', 'and', 'for', 'one', 'was', 'are', 'its', 'during', 'fixed', 'release', 'advice', 'original'].includes(w))
+    .map(w => w.replace(/(?:ed|s)$/, ''));
+  const reported = new Set(words(symptom));
+  const matches = entry.fixCases.filter(c => words(c.description).some(w => reported.has(w)));
+  const specific = matches.filter(c => c !== entry.fixCases![0]);
+  if (specific.length === 1) return specific[0]!.fixedIn;
+  return matches.length === 1 ? matches[0]!.fixedIn : undefined;
+}
+
 /** The playbook of the release in appDir (playbook.ts: the index's area files, or the one file), indexed once per version of its files. */
 function playbookIndex(appDir: string): PlaybookIndex | undefined {
   const stamp = playbookStamp(appDir);
@@ -1497,8 +1599,11 @@ function playbookIndex(appDir: string): PlaybookIndex | undefined {
   const { text: known, starts: knownStarts } = joined(blocks.map(knownNorm));
   const entries: PlaybookEntry[] = blocks.map((block, i) => {
     const title = block.split('\n')[0]!.trim();
-    const fixedIn = /^- \*\*Fixed in:\*\*\s*`?(v[\d.]+)`?/m.exec(block)?.[1];
+    const releaseLine = /^- \*\*Fixed in:\*\*[ \t]*(`?v\d.*)$/m.exec(block)?.[1] ?? '';
+    const fixCases = documentedFixes(releaseLine);
+    const fixedIn = fixCases[0]?.fixedIn;
     return {
+      ...(fixCases.length > 1 ? { fixCases } : {}),
       title,
       titleQuoted: matchQuoted(title),
       titleKeys: new Set(matchWords(title).filter((x) => x.length >= 4 && !STOP.has(x))),
@@ -1576,7 +1681,7 @@ const MAX_SYMPTOM_QUOTES = 100;
  */
 export function matchKnownProblems(appDir: string, symptom: string, installed: string, max = 3): {
   installed: string;
-  matches: Array<{ title: string; score: number; fixedIn?: string; fixedInNewerRelease?: boolean; text: string; file: string }>;
+  matches: Array<{ title: string; score: number; fixedIn?: string; fixedInNewerRelease?: boolean; fixCases?: Array<FixCase & { fixedInNewerRelease: boolean }>; text: string; file: string }>;
 } {
   const index = playbookIndex(appDir);
   if (!index) return { installed, matches: [] };
@@ -1603,7 +1708,7 @@ export function matchKnownProblems(appDir: string, symptom: string, installed: s
       if (i !== last) { scores[i]! += 2; last = i; }
     }
   }
-  const scored: Array<{ title: string; score: number; fixedIn?: string; fixedInNewerRelease?: boolean; text: string; file: string }> = [];
+  const scored: Array<{ title: string; score: number; fixedIn?: string; fixedInNewerRelease?: boolean; fixCases?: Array<FixCase & { fixedInNewerRelease: boolean }>; text: string; file: string }> = [];
   for (const [i, e] of entries.entries()) {
     let score = scores[i]!;
     for (const q of e.titleQuoted) if (sym.includes(q)) score += 12;
@@ -1614,7 +1719,11 @@ export function matchKnownProblems(appDir: string, symptom: string, installed: s
     for (const w of e.titleKeys) { if (symKeys.has(w)) score += 1; else all = false; }
     if (all) score += 1;
     if (score < 5) continue;
-    scored.push({ title: e.title, score, ...(e.fixedIn ? { fixedIn: e.fixedIn, fixedInNewerRelease: newerRelease(e.fixedIn, installed) } : {}), text: e.text, file: e.file });
+    const fixedIn = reportedFix(e, symptom);
+    scored.push({ title: e.title, score, text: e.text, file: e.file,
+      ...(fixedIn ? { fixedIn, fixedInNewerRelease: newerRelease(fixedIn, installed) } : {}),
+      ...(e.fixCases ? { fixCases: e.fixCases.map(c => ({ ...c, fixedInNewerRelease: newerRelease(c.fixedIn, installed) })) } : {}),
+    });
   }
   // Equal scores: the newest fix first, then by title (playbookOrder), never by where the entry is.
   scored.sort((a, b) => b.score - a.score || playbookOrder(a, b, index.newest));

@@ -76,6 +76,7 @@ export class MockProvider implements RuntimeProvider {
   // names) as an object of its own.
   files: VolumeFiles | undefined = this;
   images: ImageBuilds | undefined = this;
+  async agentCpuLimit(_agentId: string, _runtimeRef: string): Promise<number | null> { return null; }
   resources: ContainerResources | undefined = this;
   embedding: EmbedderHost | undefined = this;
   agentBrowsers: AgentBrowsers | undefined = this;
@@ -407,12 +408,13 @@ export class MockProvider implements RuntimeProvider {
   imagePluginInstall: 'link' | 'npm' = 'link';
   /** What the mock image claims to run; tests set a 2026.8+ version to see the port paths. */
   imageOpenclawVersion = 'mock';
+  async daemonPlatform() { return 'linux/amd64'; }
   async currentImageInfo(image?: string): Promise<RuntimeInfo> {
     // A named tag answers with that tag's id from `tags` (tests set them), and none named is
     // the provider's image, as the real providers read it (HB-1557); one not in `tags` answers 'mock-image'.
     const ref = image ?? this.image;
-    const known = this.tags.find((t) => t.tag === ref);
-    return { imageId: known?.imageId ?? 'mock-image', buildInputs: known?.buildInputs, openclawVersion: known?.openclawVersion ?? this.imageOpenclawVersion, channels: this.imageChannels, embedEngine: this.imageEmbedEngine, plugins: this.imagePlugins, pluginInstall: this.imagePluginInstall };
+    const known = this.tags.find((t) => t.tag === ref) ?? this.tags.find((t) => t.imageId === ref && t.openclawVersion) ?? this.tags.find((t) => t.imageId === ref);
+    return { platform: 'linux/amd64', imageId: known?.imageId ?? 'mock-image', buildInputs: known?.buildInputs, openclawVersion: known?.openclawVersion ?? this.imageOpenclawVersion, channels: this.imageChannels, embedEngine: this.imageEmbedEngine, plugins: this.imagePlugins, pluginInstall: this.imagePluginInstall };
   }
 
   tags: ImageTagInfo[] = [{ tag: 'hatchabot-runtime:latest', imageId: 'mock-image' }];
@@ -635,10 +637,10 @@ export class MockProvider implements RuntimeProvider {
     if (!this.stateStore.has(runtimeRef)) this.stateStore.set(runtimeRef, gzipSync(Buffer.alloc(1024)));
   }
 
-  async inspectPortableState(runtimeRef: string, portable: PortableCopyConfig): Promise<PortableStateInspection> {
+  async inspectPortableState(runtimeRef: string, portable: PortableCopyConfig, options?: { skipSize?: boolean; signal?: AbortSignal }): Promise<PortableStateInspection> {
     const data = this.#savedState(runtimeRef);
     if (!this.#archivedVolume(data)) return { bytes: data.length, omittedEnv: [] };
-    return JSON.parse((await mockPortableState(data, portable, true)).toString());
+    return JSON.parse((await mockPortableState(data, portable, options?.skipSize ? 'inspect' : true, options?.signal)).toString());
   }
 
   async exportState(runtimeRef: string, portable?: PortableCopyConfig): Promise<Buffer> {
@@ -658,8 +660,8 @@ export class MockProvider implements RuntimeProvider {
   }
 
   /** Through exportState, so a test that replaces it decides this too. */
-  async exportStateToFile(runtimeRef: string, file: string): Promise<void> {
-    await writeFile(file, await this.exportState(runtimeRef), { mode: 0o600 });
+  async exportStateToFile(runtimeRef: string, file: string, portable?: PortableCopyConfig, signal?: AbortSignal): Promise<void> {
+    await writeFile(file, await this.exportState(runtimeRef, portable), { mode: 0o600, signal });
   }
 
   async importState(runtimeRef: string, data: Buffer): Promise<void> {

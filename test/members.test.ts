@@ -1,7 +1,7 @@
 import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
-import { admitMember, AdmitError, announceToMembers, denyPairing, revokeMember, RevokeError, waitingInvitee } from '../src/orchestrator/members/members.js';
+import { admitMember, AdmitError, announceToMembers, denyPairing, revokeMember, RevokeError, waitingInvitees } from '../src/orchestrator/members/members.js';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -101,58 +101,78 @@ describe('admitMember', () => {
     const soon = () => new Date(Date.now() + 30 * 60_000).toISOString();
     const invited = (store: Store, userId = 'u-rosa', expect: string | null = 'rosa_made_up') => {
       store.insertMembership({ id: `m-${userId}`, agentId: 'a1', userId, role: 'user', displayName: 'Aunt Rosa', status: 'active' });
-      store.openPairingWindow('a1', soon(), userId, { ...(expect ? { expect } : {}), kind: 'telegram' });
+      return store.openPairingWindow('a1', soon(), userId, { ...(expect ? { expect } : {}), kind: 'telegram' });
     };
 
     it('a knock during an open, named invite may be its person: let in as them, they take that seat, its window closes, and Members has one row', async () => {
       const { store, provider, opts } = await setup();
-      invited(store);
-      expect(waitingInvitee(store, 'a1', 'telegram', '555')).toMatchObject({ userId: 'u-rosa', displayName: 'Aunt Rosa' });
-      const res = await admitMember({ store, provider }, { ...opts, asMember: 'u-rosa' });
+      const generation = invited(store);
+      expect(waitingInvitees(store, 'a1', 'telegram', '555')).toMatchObject([{ userId: 'u-rosa', displayName: 'Aunt Rosa' }]);
+      const res = await admitMember({ store, provider }, { ...opts, asMember: 'u-rosa', generation });
       // Was: a second member-<uuid> row for the same person, and "never messaged" at the window's end.
       expect(res).toMatchObject({ userId: 'u-rosa', displayName: 'Aunt Rosa', channelUserId: '555', alreadyMember: false, linkedInvitee: true });
       expect(store.getMembership('a1', 'u-rosa')).toMatchObject({ status: 'active', channelUserId: '555' });
       expect(store.listMemberships('a1').map((m) => m.userId).sort()).toEqual(['u-rosa', 'u1']);
       expect(store.pairingWindows('a1')).toEqual([]);
-      expect(waitingInvitee(store, 'a1', 'telegram', '555')).toBeUndefined();
+      expect(waitingInvitees(store, 'a1', 'telegram', '555')).toEqual([]);
       expect(provider.execLog.some((a) => a[0] === 'message' && a[1] === 'send' && a.includes('555'))).toBe(true);
     });
 
-    it('nobody is offered for an invite that names no one, a knock window, a seat already linked, or two invites at once; a plain let-in works as before', async () => {
+    it('nobody is offered for an invite that names no one, a knock window, or a seat already linked; a plain let-in works as before', async () => {
       for (const arrange of [
         (store: Store) => invited(store, 'u-rosa', null),
         (store: Store) => { store.openPairingWindow('a1', soon(), 'knock:made-up-invite', { expect: 'rosa_made_up', kind: 'telegram' }); },
         (store: Store) => { invited(store); store.bindMembershipChannelUser('a1', 'u-rosa', '777'); },
-        (store: Store) => { invited(store); invited(store, 'u-ben', 'ben_made_up'); },
       ]) {
         const { store, provider, opts } = await setup();
         arrange(store);
-        expect(waitingInvitee(store, 'a1', 'telegram', '555')).toBeUndefined();
+        expect(waitingInvitees(store, 'a1', 'telegram', '555')).toEqual([]);
         const res = await admitMember({ store, provider }, opts);
         expect(res.userId).toMatch(/^member-/);
         expect(res.linkedInvitee).toBeUndefined();
       }
     });
 
+    it.each([['Guest', 'Guest'], ['Rosa', 'Rosa'], ['Rosa', 'Ben']])('withholds seats named %s and %s with the same handle while a plain approval preserves both windows', async (first, second) => {
+      const { store, provider, opts } = await setup();
+      const generations = ['first', 'second'].map(id => {
+        const generation = invited(store, id, 'same_handle');
+        store.rawDb().prepare('UPDATE memberships SET display_name = ? WHERE user_id = ?').run(id === 'first' ? first : second, id);
+        return generation;
+      });
+      expect(waitingInvitees(store, 'a1', 'telegram', '555')).toEqual([]);
+      await expect(admitMember({ store, provider }, { ...opts, asMember: 'first', generation: generations[0] })).rejects.toThrow(/no longer waiting/);
+      store.openPairingWindow('a1', soon(), 'second', { expect: 'distinct_handle', generation: generations[1] });
+      expect(waitingInvitees(store, 'a1', 'telegram', '555')).toHaveLength(2);
+      const separate = await admitMember({ store, provider }, opts);
+      expect(store.getActiveMembershipByChannelUser('a1', '555')?.userId).toBe(separate.userId);
+      expect(separate.userId).toMatch(/^member-/);
+      expect(store.memberIdentities('a1', 'first')).toEqual({});
+      expect(store.memberIdentities('a1', 'second')).toEqual({});
+      expect(store.pairingWindows('a1').map(w => w.generation).sort()).toEqual(generations.sort());
+    });
+
     it.each(['owner', 'member'])('a returning %s cannot be offered or approved as the named invitee', async who => {
       const { store, provider, opts } = await setup();
       invited(store);
-      const card = waitingInvitee(store, 'a1', 'telegram', '555')!;
+      const card = waitingInvitees(store, 'a1', 'telegram', '555')[0]!;
       expect(card.userId).toBe('u-rosa');
       if (who === 'owner') store.setAccountTelegram('u1', '555');
       else store.insertMembership({ id: 'm2', agentId: 'a1', userId: 'u2', role: 'user', channelUserId: '555', status: 'active' });
-      expect(waitingInvitee(store, 'a1', 'telegram', '555')).toBeUndefined();
-      await expect(admitMember({ store, provider }, { ...opts, asMember: card.userId })).rejects.toThrow(/no longer waiting/);
+      expect(waitingInvitees(store, 'a1', 'telegram', '555')).toEqual([]);
+      await expect(admitMember({ store, provider }, { ...opts, asMember: card.userId, generation: card.generation })).rejects.toThrow(/no longer waiting/);
       expect(provider.execLog.some(a => a[0] === 'pairing' && a[1] === 'approve')).toBe(false);
       expect(store.pairingWindows('a1').map(w => w.openedFor)).toEqual(['u-rosa']);
     });
 
     it('an invite that is no longer waiting for that person is refused before anything is approved', async () => {
       const { store, provider, opts } = await setup();
-      invited(store);
-      await expect(admitMember({ store, provider }, { ...opts, asMember: 'u-someone-else' })).rejects.toBeInstanceOf(AdmitError);
+      const generation = invited(store);
+      await expect(admitMember({ store, provider }, { ...opts, asMember: 'u-someone-else', generation })).rejects.toBeInstanceOf(AdmitError);
       store.closePairingWindow('a1');
-      await expect(admitMember({ store, provider }, { ...opts, asMember: 'u-rosa' })).rejects.toThrow(/no longer waiting/);
+      const replacement = store.openPairingWindow('a1', soon(), 'u-rosa', { expect: 'rosa_new' });
+      await expect(admitMember({ store, provider }, { ...opts, asMember: 'u-rosa', generation })).rejects.toThrow(/no longer waiting/);
+      expect(store.pairingWindows('a1').map(w => w.generation)).toEqual([replacement]);
       expect(provider.execLog.some((a) => a.join(' ').startsWith('pairing approve'))).toBe(false);
       expect(store.listAllowedChannelUserIds('a1')).toEqual([]);
     });
@@ -680,6 +700,45 @@ describe('revoking across channels', () => {
 });
 
 describe('admitting on Slack and Discord', () => {
+  function roomKnock(provider: MockProvider, sender: string, code: string, duringRooms = () => {}) {
+    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [{ id: sender, code }] }), stderr: '' });
+    const exec = provider.execShellOnVolume.bind(provider);
+    provider.execShellOnVolume = async (ref, script, options) => {
+      const result = await exec(ref, script, options);
+      if (script.includes('const chRooms = cfg.channels')) duringRooms();
+      return result;
+    };
+  }
+
+  it.each(['discord', 'slack'] as const)('a linked sender is never offered another seat on %s', async kind => {
+    const { store, provider, opts } = await setup();
+    const sender = kind === 'slack' ? 'U0GRAN' : DISCORD_ID;
+    store.insertMembership({ id: 'seat', agentId: 'a1', userId: 'invited', role: 'user', status: 'active' });
+    const generation = store.openPairingWindow('a1', new Date(Date.now() + 60_000).toISOString(), 'invited', { kind, expect: 'invited' });
+    roomKnock(provider, sender, opts.code);
+    expect(waitingInvitees(store, 'a1', kind, sender).map(person => person.userId)).toEqual(['invited']);
+    store.bindMemberIdentity('a1', 'u1', kind, sender);
+    expect(waitingInvitees(store, 'a1', kind, sender)).toEqual([]);
+    await expect(admitMember({ store, provider }, { ...opts, kind, asMember: 'invited', generation })).rejects.toThrow(/no longer waiting/);
+    expect(provider.execLog.some(a => a[0] === 'pairing' && a[1] === 'approve')).toBe(false);
+  });
+
+  it('rechecks a chosen Slack seat after granting room access and takes back a stale approval', async () => {
+    const { store, provider, opts } = await setup();
+    store.insertMembership({ id: 'seat', agentId: 'a1', userId: 'invited', role: 'user', status: 'active' });
+    const generation = store.openPairingWindow('a1', new Date(Date.now() + 60_000).toISOString(), 'invited', { kind: 'slack', expect: 'invited' });
+    let replacement: string | undefined;
+    roomKnock(provider, 'U0GRAN', opts.code, () => {
+      store.closePairingWindow('a1', 'slack:invited');
+      replacement = store.openPairingWindow('a1', new Date(Date.now() + 60_000).toISOString(), 'invited', { kind: 'slack', expect: 'replacement' });
+    });
+    await expect(admitMember({ store, provider }, { ...opts, kind: 'slack', accountId: 'hatchabot', asMember: 'invited', generation }))
+      .rejects.toThrow(/no longer waiting/);
+    expect(store.pairingWindows('a1').map(w => w.generation)).toEqual([replacement]);
+    expect(store.memberIdentities('a1', 'invited').slack).toBeUndefined();
+    expect(provider.execLog.some(a => a[0] === 'sh-volume' && a[1]?.includes('delete from channel_pairing_allow_entries') && a[1]?.includes('U0GRAN'))).toBe(true);
+  });
+
   it.each(['slack', 'discord'] as const)('refuses %s admission and removes the unbound DM approval when room access fails', async (kind) => {
     const { store, provider, opts } = await setup();
     const id = kind === 'slack' ? 'U0GUEST' : DISCORD_ID;
@@ -704,13 +763,7 @@ describe('admitting on Slack and Discord', () => {
 
   it('removes an unbound approval when the owner seat changes during room access (HB-0718)', async () => {
     const { store, provider, opts } = await setup();
-    provider.execResponses.set('sh', { code: 0, stdout: JSON.stringify({ requests: [{ id: 'U0GRAN', code: 'SLK1' }] }), stderr: '' });
-    const exec = provider.execShellOnVolume.bind(provider);
-    provider.execShellOnVolume = async (ref, script, options) => {
-      const result = await exec(ref, script, options);
-      if (script.includes('const chRooms = cfg.channels')) store.bindMemberIdentity('a1', 'u1', 'slack', 'U0OTHER');
-      return result;
-    };
+    roomKnock(provider, 'U0GRAN', 'SLK1', () => store.bindMemberIdentity('a1', 'u1', 'slack', 'U0OTHER'));
     await expect(admitMember({ store, provider }, { ...opts, kind: 'slack', accountId: 'hatchabot', code: 'SLK1', asSelf: true })).rejects.toBeInstanceOf(AdmitError);
     expect(store.memberIdentities('a1', 'u1')).toEqual({ slack: 'U0OTHER' });
     const scripts = provider.execLog.filter((a) => a[0] === 'sh-volume').map((a) => a[1]!);

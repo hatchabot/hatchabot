@@ -67,8 +67,19 @@ codebase gets deployed, updated and rolled back from Hatchabot.
   that is not a command task (a reminder of the owner's).
 - `env`, `command`, `chat`: placeholders `{app_dir}` (the live release),
   `{data_dir}`, `{agent}` (the OpenClaw agent id), `{name}`, `{env}` (the env
-  as `K=V …`). `chat` is filled in once, when a new agent is made from the
-  app (its SOUL.md); an update does not change it.
+  as `K=V …`). Creating an agent from an App fills in `chat` for its
+  SOUL.md, using the description when expanded chat is empty. Installing an
+  App on an existing agent offers these instructions on its App row. After **Update** or **Roll back**, the row shows the new
+  instructions if the expanded text changed. Use **Copy** to replace the App
+  notes in SOUL.md, or remove the old notes if the release has none. Choose
+  **Dismiss** when finished. The notice survives later releases with the same
+  text. At the public address, **Show instructions** asks for a fresh second
+  factor when needed. **Update** reoffers the installed text only while the
+  configured ref still points to the installed commit. After a rollback, the
+  ref may point to the release you just left. To request the installed commit
+  explicitly, run `hatchabot app update <agent> --ref <installed-sha>`, then
+  read the notice in **Overview → App**. Hatchabot leaves edits to the agent’s
+  instructions to you.
 - `config.fields`: written to `{data_dir}/<file>` as JSON. A field is asked for
   (`required`, `default`) or filled by Hatchabot (`from`). Values already in the
   file are kept on update; new fields get their defaults. A value given as empty
@@ -81,7 +92,7 @@ codebase gets deployed, updated and rolled back from Hatchabot.
   gets one item, a `number` filled from `owner.telegram` the number); one
   that does not fit stops the install. The file keeps what was filled when it
   was installed: after the fact changes (the agent's bot, Telegram linked later),
-  press Update. On the same commit it rewrites those fields and says which. A
+  the running agent’s App row says **Update needed**. Press **Update**. On the same commit it rewrites those fields and says which. A
   `list` given as items has them trimmed and blanks dropped, as `a, b` is. `"secret": true`
   marks a password or key: the dialog asks for it in a hidden box, never
   filled in, and a new agent's install that waits for the agent to be ready
@@ -220,7 +231,12 @@ API: `POST /v1/apps/inspect`, `GET|POST|DELETE /v1/agents/:id/app`,
   as soon as the agent is running (`POST /v1/agents/:id/app/pending`, run when
   provisioning finishes), so closing the browser does not lose it. A second
   request replaces a waiting one, and goes in after one already running. A
-  direct install of an app retires a waiting one, and so does Stop app.
+  direct install of an app retires a waiting one, and so does Stop app. Use
+  **Cancel install** on a waiting install, even before setup finishes or while the agent
+  is stopped. Cancelling a waiting replacement keeps the installed App. API
+  clients use the row’s `pending.requestId` for **Try again** (POST it as
+  `requestId` to `/app/pending`) or **Cancel install** (DELETE the App with
+  `pendingOnly=true` and `requestId`). If the request changed, reload the row.
 - **The agent's page → App**: which app, which commit, from where, and whether
   its tests passed, with **⬆ Update** (the newest commit; its tests run first
   and the running version stays if they fail, with their output shown),

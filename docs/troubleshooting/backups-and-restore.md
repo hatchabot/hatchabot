@@ -80,7 +80,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The agent is FAILED with “The agent runtime is missing — tap Retry to rebuild it.” For a local Docker endpoint, doctor counts its volume as missing. For a runner, check the backup report while that runner is reachable. On older releases the nightly backup could still report a complete set.
 - **Cause:** The backup treated every failed agent without a volume as a failed first setup.
 - **Fix:** Upgrade and run the backup again. Its report now names the missing volume and marks the set incomplete. Normal retention keeps the newest available archive for that volume. Locate the volume on its Docker or restore that archive. A first setup that purged its own volume still has nothing to back up. While the volume is missing, scheduled restore drills skip each new incomplete set and keep drilling the newest older complete set. If none remains, the drill reports `no-complete-set`. To check the archives a particular night captured, run `./scripts/restore-drill.sh /path/to/backups/YYYY-MM-DD` with that set’s directory.
-- **Fixed in:** — pending release (HB-1740).
+- **Fixed in:** `v2.206.0` (HB-1740).
 - **Code:** `scripts/backup-volumes.sh`, `src/doctor.ts` — `localAgentVolumes`.
 
 ### Backups stop with "no hatchabot-* volumes found" when every agent is on a runner
@@ -395,9 +395,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A restore or a move of a large agent was refused at about 1 GB compressed
 - **Check:** the restore said "Its current state could not be copied first", or the move "Couldn't read the agent's state", and the log shows `maxBuffer` for that agent.
 - **Cause:** the copy of its volume was held in one Buffer in the Hatchabot process, capped at 1 GB.
-- **Fix:** upgrade. The copy now goes to a private file (`restore-safety-<install's mark>/` beside the backups for a restore, `move-copies-<database mark>/` in the data folder for a move, so a backup folder on a NAS plays no part in a move) and needs that much free disk there; a full disk says so and nothing is changed, whether it is the copy or the backup being staged that does not fit. Download copy still has its own limit of about 190 MB. A copy past `HATCHABOT_DOCKER_IO_TIMEOUT_MS` (15 minutes) still fails, with nothing changed; raise it for a very large agent. A move also stays under `HATCHABOT_IMPORT_MAX_GB` on the machine it goes to.
+- **Fix:** upgrade. The copy now goes to a private file (`restore-safety-<install's mark>/` beside the backups for a restore, `move-copies-<database mark>/` in the data folder for a move, so a backup folder on a NAS plays no part in a move) and needs that much free disk there; a full disk says so and nothing is changed, whether it is the copy or the backup being staged that does not fit. For the historical Download copy limit, see the next entry. A copy past `HATCHABOT_DOCKER_IO_TIMEOUT_MS` (15 minutes) still fails, with nothing changed; raise it for a very large agent. A move also stays under `HATCHABOT_IMPORT_MAX_GB` on the machine it goes to.
 - **Fixed in:** `v2.172.0`
 - **Code:** `src/providers/localDockerProvider.ts` — `exportStateToFile`, `importStateFromFile`; `src/orchestrator/backups/backupFiles.ts` — `restoreAgentFromBackup`, `newMoveCopy`, `sweepMoveCopies`; `src/orchestrator/transfer/moveHost.ts` — `moveAgentToHost`
+
+### Download copy refuses an agent near 192 MiB of compressed state
+- **Check:** Download copy says the saved state is “too large to move as a single file”. Large settings could bring the cutoff below 192 MiB.
+- **Cause:** older releases buffered the full volume and wrote its base64 inside a size-limited JSON file.
+- **Fix:** upgrade the source and receiving installations, then download again. Hatchabot streams the copy from private temporary storage. When the volume outgrows the old format, the file carries the settings followed by the compressed volume. If the service reports a full disk, free space on the database’s filesystem and retry. The next startup removes abandoned stages from that database’s move-copy folder. A cleanup warning after Restore leaves its reported outcome intact. For a framed upload, a 413 means the complete request (including setup answers) must fit under the destination’s `HATCHABOT_FILE_MAX_MB` (512 MiB by default), and the settings header must fit in 4 MiB. Raise the file limit for a larger volume and restart. The provider separately checks the expanded volume against `HATCHABOT_IMPORT_MAX_GB`.
+- **Fixed in:** `v2.208.0` (HB-0066).
+- **Code:** `src/orchestrator/transfer/downloadFile.ts` — `downloadFile`, `readCopyUpload`; `src/providers/localDockerProvider.ts` — `exportStateToFile`, `importStateFromFile`
 
 ### A restore on a nearly full disk left a healthy agent FAILED, "its memory may be half-restored"
 - **Check:** the agent's failure names a safety copy under `restore-safety-<install's mark>/` (`restore-safety/` before this), both failures in the message say `No space left on device`, and `df` shows the disk nearly full. Its volume is as it was before the restore.
@@ -640,3 +647,52 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** on affected versions, cancel the second-factor question before switching agents. If a copy finished, its filename identifies the downloaded agent. Keep the private copy secure.
 - **Fixed in:** — awaiting release (HB-1671).
 - **Code:** `web/app/templates.js` — `downloadAgent`; `web/app/signin.js` — `sfFetch`.
+
+### A SQL restore marks an agent’s export history uncertain
+- **Check:** On the restored database before its first start, compare `PRAGMA user_version` with the step numbers in `schema_steps`. A SQL dump can restore every step while the header reads zero.
+- **Cause:** Startup used the header to decide which backfills to run again.
+- **Fix:** Start the restored dump with the fixed release. If the schema contains later migration columns but the ledger is empty, startup refuses before replaying any backfill. For an empty ledger, a ledger gap or a structural mismatch, restore a complete dump or database backup. If the ledger extends past this release, startup leaves the header alone and opens the database only when every step past this release is recorded as additive. A required safety copy is taken before the header is repaired. If an earlier start already changed the rows, restore the original dump again first.
+- **Fixed in:** `v2.208.0` (HB-1871).
+- **Code:** `src/store/schemaVersion.ts` — `effectiveSchemaVersion`; `src/store/store.ts`
+
+### A complete SQL dump is refused for a missing channels_kind_account_ci index
+- **Check:** The error names `channels_kind_account_ci`. On the restored database, run `SELECT kind, account_id FROM channels GROUP BY kind, account_id COLLATE NOCASE HAVING count(*) > 1`.
+- **Cause:** An older installation could skip this unique index when channel accounts differed only in case. Recovery expected the index from a fresh database.
+- **Fix:** If the query finds a collision, start the complete dump with the fixed release. It preserves both channel records. If the query finds none, restore a complete backup.
+- **Fixed in:** `v2.208.0` (HB-1871).
+- **Code:** `src/store/schemaVersion.ts` — `effectiveSchemaVersion`.
+
+### Files created after the backup survive a manual restore
+- **Check:** Compare the archive listing with the restored volume, including hidden directories.
+- **Cause:** The older manual procedure extracted over the existing tree.
+- **Fix:** Stop the agent, stage the archive in a fresh volume, and keep the verified rollback volume until the restored files are checked. Follow step 3 of “Restoring from backup” in the README.
+- **Fixed in:** `v2.208.0` (HB-1898).
+- **Code:** `README.md`; `src/providers/localDockerProvider.ts` — `importState`
+
+### A scheduled drill passes but an agent has no drilled backup
+- **Check:** Check the set date and the volumes in the drill record. The agent may only appear in an older set.
+- **Cause:** The scheduled drill chooses the newest set for this install marked complete or without a run record. It skips unreadable or invalid records. It checks the database, saved key and archives there, and attempts volume restores within its time limit.
+- **Fix:** Run the drill against the dated set that contains the agent, or back up the agent again and drill that set.
+- **Fixed in:** `v2.208.0` (HB-1899).
+- **Code:** `scripts/restore-drill.sh`; `src/config/envCatalog.ts`
+
+### Restoring a snapshot from before the first setup layer leaves later file fields
+- **Check:** After restoring, compare the setup fields for SOUL.md and AGENTS.md with the ones present when you took the snapshot.
+- **Cause:** Older snapshots with no setup layer omitted the file field list.
+- **Fix:** Take new snapshots with the fixed release to preserve the field list, including an empty list. Earlier releases still read such snapshots as having no setup layer. For older snapshots, check the file fields manually. Environment and data-source fields retain their current definitions.
+- **Fixed in:** `v2.208.0` (HB-1197).
+- **Code:** `src/orchestrator/files/snapshots.ts` — `captureSnapshot`, `restoreParamLayer`
+
+### A nightly backup says complete with a failed agent’s volume missing
+- **Check:** Check whether Docker has the other local agents’ volumes. Compare the missing agent’s volume with the captured list in backup-status.json.
+- **Cause:** An unrelated FAILED reason, such as an interrupted rebuild, used to exempt the missing volume from the individual hold. The backup then treated it as a failed first setup.
+- **Fix:** Upgrade and allow reconciliation to run. Restore the missing volume from its original Docker or a known good backup, then run another backup. The backup can recognize the loss from the copied registry before the first sweep. An individual hold keeps the newest copy while ordinary pruning continues. Returning the volume restores the agent’s earlier failure reason.
+- **Fixed in:** `v2.208.0` (HB-1743).
+- **Code:** `src/orchestrator/coordination/dockerHold.ts` — `liveForHold`; `src/orchestrator/lifecycle/reconcile.ts` — `sweepDockerHolds`; `scripts/backup-volumes.sh`
+
+### Doctor and Settings disagree on the newest backup
+- **Check:** Inspect the dated folders. Look for hatchabot.sqlite or agentclaw.sqlite and check whether the service account can list each folder.
+- **Cause:** The app used to count folders without a registry and silently skip unreadable ones. Doctor accepted unrelated SQLite files.
+- **Fix:** Check the permissions on the dates named in Settings → Backups or by doctor. A registry, run record or volume archive identifies a set. A missing registry prevents a database restore, but the agent’s whole archive is still a restore choice.
+- **Fixed in:** `v2.208.0` (HB-1351).
+- **Code:** `src/orchestrator/backups/backupFiles.ts` — `backupDirectories`; `src/doctor.ts` — `backupFacts`; `web/app/backups.js` — `loadBackups`

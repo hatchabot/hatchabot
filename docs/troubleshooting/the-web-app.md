@@ -53,7 +53,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** let one agent’s Setup log finish loading. Close it and open another agent’s log. The heading changes immediately, but the previous rows stay visible until the second read finishes.
 - **Cause:** the dialog reused its event list when the selected agent changed.
 - **Fix:** wait for the selected log to load. With the fix, switching agents shows **Loading…** until the selected agent’s events or read error arrive.
-- **Fixed in:** — pending release (HB-1885).
+- **Fixed in:** `v2.207.0` (HB-1885).
 - **Code:** `web/app/connections.js` — `openSetupLog`, `loadSetupLog`.
 
 ### Asking for image help closes a security or recovery dialog
@@ -128,18 +128,26 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ### Creating an agent says "N of -1 agents used — at the limit", and the create goes through anyway
 - **Symptom:** the new-agent dialog says the account is at its limit with a negative cap (`2 of -1 agents used`), while creating an agent is not refused.
-- **Check:** `grep HATCHABOT_MAX_AGENTS_PER_ACCOUNT .env`: a value that is not a positive number (negative, a word, `Infinity`) is no cap at all for the create path and the security check. A word or `Infinity` reached the page as no number and showed no cap, as before.
-- **Cause:** the page was handed the cap as `Number` reads the text, while the create path (`capacity.ts`) and the security check read a positive number, else no cap (HB-1730).
-- **Fix:** upgrade: the page is handed the cap the create path enforces, so such a value shows no cap, as nothing enforces one. To have a cap, set a positive number (0 or unset is none) and restart.
-- **Fixed in:** — (unreleased, HB-1730).
-- **Code:** `src/orchestrator/reach/appConfig.ts` — `createAppConfig`; `src/config/envCatalog.ts` — `maxAgentsPerAccount`, `positiveNumber`; `src/orchestrator/lifecycle/capacity.ts` — `createCapacity`; `web/app/create.js`
+- **Check:** inspect `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` in the install settings. A negative value used to reach the dialog as a negative cap.
+- **Cause:** the page interpreted the setting differently from the create route (HB-1730).
+- **Fix:** upgrade. The dialog uses the same setting as the server. With HB-0081, a blank or malformed value uses the default of 10 for members. Set 0 to disable this cap.
+- **Fixed in:** — (unreleased, HB-1730 and HB-0081).
+- **Code:** `src/orchestrator/reach/appConfig.ts` — `createAppConfig`; `src/config/envCatalog.ts` — `maxAgentsPerAccount`; `src/orchestrator/lifecycle/capacity.ts` — `createCapacity`; `web/app/create.js`
+
+### I can’t create more agents
+- **Symptom:** creating or importing an agent says “You've reached the limit of 10 agents on this server. Delete one first.” The number can differ.
+- **Check:** compare your live agents with the limit in the refusal message. For a move to another install, check the destination account. Stopped agents count. Archived agents and agents someone else shared with you do not count.
+- **Cause:** each member gets 10 live agents by default. If a lower limit takes effect, existing agents keep running and the server refuses another until there is room. A move to another installation checks available space before the source stops and checks again at import. The machine owner is exempt from this cap.
+- **Fix:** archive agents until your count is below the limit, or ask the machine owner to raise `HATCHABOT_MAX_AGENTS_PER_ACCOUNT` and restart Hatchabot. Setting it to 0 removes the per-account limit. Separate member and server-wide limits still apply if configured.
+- **Fixed in:** — (unreleased, HB-0081).
+- **Code:** `src/orchestrator/lifecycle/capacity.ts` — `createCapacity`; `src/config/envCatalog.ts` — `maxAgentsPerAccount`.
 
 ### On a phone, a message at the foot of the screen runs off its right edge
 - **Symptom:** a short message at the foot of the screen (a toast), such as `"…" is in the form below — change it and Save.` after pressing Edit on a scheduled task, runs past the right edge of a phone's screen, and its end cannot be read.
 - **Check:** the message names something typed as one long word with no spaces (a task, file or agent name). Messages with spaces wrap.
 - **Cause:** the toast's box was held to the screen's width, but a word longer than the box was not broken, so it overflowed the box.
 - **Fix:** upgrade: a toast breaks a long word to stay inside the screen. Until then, rotate the phone or read the name in the list.
-- **Fixed in:** — pending release (found by HB-1671's phone check).
+- **Fixed in:** `v2.205.0` (found by HB-1671's phone check).
 - **Code:** `web/index.html` (the `.toast` style); `web/app/panels.js` — `editCronJob`
 
 ### Pressing Personality leaves the agent on Overview
@@ -148,7 +156,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Overview is still selected and the browser's Network panel shows no request for `SOUL.md`. Press Personality again and check that the editor opens.
 - **Cause:** a fleet refresh could replace the tab buttons between pressing and releasing the pointer. The replacement lost the click that opens the editor.
 - **Fix:** press the tab again, or upgrade to a version that keeps the buttons in place when the tab row stays the same.
-- **Fixed in:** — pending release (HB-1827).
+- **Fixed in:** `v2.205.0` (HB-1827).
 - **Code:** `web/app/sheet.js` — `v2RenderSheet`, `v2RefreshSheet`; `web/app/connections.js` — `prepareEdit`, `loadEditFile`.
 
 ### Install as an app or Report a problem does nothing during page load
@@ -164,7 +172,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** press and hold Close through a fleet refresh, then release. The sheet stays open. A second click closes it.
 - **Cause:** the refresh replaced the pressed header button before the browser delivered its click.
 - **Fix:** click Close again. After upgrading, Close stays in place for the current opening, even when a poll updates the elapsed time of an active operation.
-- **Fixed in:** — pending release (HB-1833).
+- **Fixed in:** `v2.205.0` (HB-1833).
 - **Code:** `web/app/sheet.js` — `v2RenderSheetBar`.
 
 ### The fleet shows another account's agents or reverts to an older source or host list

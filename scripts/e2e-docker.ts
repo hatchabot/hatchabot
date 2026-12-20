@@ -61,6 +61,9 @@ if (!botToken) {
     await waitHealthy(runtimeRef);
     console.log('  ✅ gateway healthy');
 
+    const ping = await provider.execShell(runtimeRef, 'test "$(id -un)" = node && /usr/bin/ping -c1 127.0.0.1');
+    if (ping.code !== 0) throw new Error(`Agent loopback ping failed (exit ${ping.code}): ${ping.stderr}`);
+
     const agents = await provider.exec(runtimeRef, ['agents', 'list', '--json']);
     console.log(`  agents list (code ${agents.code}): ${agents.stdout.trim().slice(0, 200)}`);
 

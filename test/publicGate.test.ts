@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { agentRow, at } from './helpers/publicWorld.js';
 import { Jar, publicApp, type PublicApp, PUBLIC_HOST } from './helpers/publicApp.js';
 import { totp } from '../src/api/signIn/totp.js';
 import { PASS_COOKIE } from '../src/api/publicAccess.js';
@@ -109,6 +110,30 @@ describe('the public listener: who gets what', () => {
     expect((await h.app.inject({ url: '/v1/agents', headers: { cookie: String(login.headers['set-cookie']).split(';')[0]! } })).statusCode).toBe(200);
     const jar2 = await h.signIn('careful', m2.password);
     expect((await h.pub('/v1/agents', { jar: jar2 })).json.secondFactor).toBe('required');
+  });
+
+  it('keeps App notice metadata visible after step-up expires and withholds the expanded guidance (HB-0269)', async () => {
+    const app = h = await publicApp({ fullRoutes: true, port: 0 });
+    const owner = await app.addAccount('owner', { owner: true });
+    await app.sessions.publicAccess.evaluate();
+    const jar = await app.signIn('owner', owner.password, { totpSecret: owner.totpSecret });
+    const value = 'made-up-garden-setting';
+    app.store.insertAgent(agentRow('garden', owner.id));
+    app.store.setAgentApp({ agentId: 'garden', app: 'garden', source: '/apps/garden', ref: 'HEAD', sha: 'a'.repeat(40), installedAt: 'now',
+      guidanceNotice: 'changed', manifest: { app: 'garden', name: 'Garden', chat: 'Run {env}', env: { SETTING: value }, tasks: [] } });
+    const path = '/v1/agents/garden/app';
+    const fresh = await app.pub(path, { jar });
+    expect(fresh.json.app.guidance.text).toContain(value);
+    await at(11 * 60_000, async () => {
+      const metadata = await app.pub(path, { jar });
+      expect(metadata.status).toBe(200);
+      expect(metadata.json.app.guidance).toEqual({ reason: 'changed' });
+      expect(JSON.stringify(metadata.json)).not.toContain(value);
+      const reveal = await app.pub(path + '?showGuidance=true', { jar });
+      expect(reveal.status).toBe(401);
+      expect(reveal.json.secondFactor).toBe('step-up');
+      expect(JSON.stringify(reveal.json)).not.toContain(value);
+    });
   });
 
   it('machine-level routes need the second factor given again recently (step-up); a member without one is refused', async () => {

@@ -1,13 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { backupFacts, browserFacts, checkoutFacts, doctorReport, envMap, metaVersion, probeControlPlane, publicAccessFacts, registryVolumes, releaseBehind, serviceBackupMark, type DoctorFacts } from '../src/doctor.js';
+import { backupFacts, browserFacts, checkoutFacts, doctorReport, envMap, metaVersion, probeControlPlane, publicAccessFacts, registryVolumes, releaseBehind, serviceBackupMark, serviceFacts, type DoctorFacts } from '../src/doctor.js';
 import * as publicIntent from '../src/ops/publicIntent.js';
 import { buildReport } from '../src/orchestrator/diagnostics/problemReport.js';
 import { ownerMark } from '../src/orchestrator/backups/backupFiles.js';
 import { cpuMs } from './helpers/cpuTime.js';
+import { serviceWorld, loader } from './helpers/serviceWorld.js';
 import { scriptEnv } from './helpers/scriptEnv.js';
 import Database from 'better-sqlite3';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, statSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -25,6 +26,51 @@ const healthy: DoctorFacts = {
 };
 
 describe('hatchabot doctor report', () => {
+  it.each(['Linux', 'Darwin'] as const)('reports older, custom, foreign and missing services through the read-only %s check', (os) => {
+    const dirs: string[] = [];
+    try {
+      const w = serviceWorld(os, dirs);
+      for (const [key, val] of Object.entries(w.env)) vi.stubEnv(key, val);
+      const installer = os === 'Linux' ? './scripts/install-service.sh' : './scripts/setup-host.sh';
+      const inspect = () => serviceFacts(os === 'Linux' ? 'linux' : 'darwin', join(w.repo, 'scripts/upgrade-step.sh'));
+      for (const [data, advice] of [
+        [w.current, ''], [w.old, 'uses an older Hatchabot launcher'],
+        [w.current.replace(loader, 'node dist/index.js'), 'unknown or custom launcher'],
+        [w.old.replaceAll('install ', 'foreign '), installer],
+      ] as const) {
+        writeFileSync(w.unit, data);
+        const ino = statSync(w.unit).ino;
+        const service = inspect();
+        const fix = service.definitionAdvice;
+        const warnings = doctorReport({ ...healthy, service }).filter(line => line.text === 'Background service definition needs attention');
+        expect(warnings.map(line => line.fix)).toEqual(advice ? [fix] : []);
+        if (!advice) expect(fix).toBe('');
+        else expect(fix).toContain(advice);
+        if (data === w.old) {
+          expect(fix).toContain(os === 'Linux' ? './scripts/upgrade-step.sh && systemctl --user restart hatchabot' : 'launchctl load -w');
+          expect(fix).not.toContain('restart.sh');
+        }
+        if (data.includes('dist/index.js')) {
+          expect(fix).toContain('On rollback');
+          expect(fix).toContain(loader);
+        }
+        expect(readFileSync(w.unit, 'utf8')).toBe(data);
+        expect(statSync(w.unit).ino).toBe(ino);
+      }
+      rmSync(w.unit);
+      const missing = inspect();
+      expect(missing.manager).toBe('none');
+      const report = doctorReport({ ...healthy, service: missing });
+      expect(report.find(line => line.text.includes('No background service installed'))?.fix).toContain(installer);
+      if (os === 'Darwin') expect(JSON.stringify(report)).not.toContain('install-service.sh');
+      expect(existsSync(w.unit)).toBe(false);
+      expect(w.calls().filter(call => /daemon-reload|restart|bootout|bootstrap|unload| load /.test(call))).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps a private pending-switch filename out of the doctor and the public problem report', async () => {
     const envPath = 'paper-moon-household';
     const filename = publicIntent.publicIntentPath(envPath);
@@ -512,10 +558,10 @@ describe('doctor reads a backup set\'s age as the app does (HB-0386)', () => {
     try {
       for (const d of ['2026-11-01', '2026-11-03']) { mkdirSync(join(dir, d)); writeFileSync(join(dir, d, 'hatchabot.sqlite'), ''); }
       const now = new Date(2026, 10, 4, 12).getTime();
-      expect(backupFacts(dir, now, undefined)).toEqual({ dir, lastSet: '2026-11-03', ageDays: 1 });
+      expect(backupFacts(dir, now, undefined)).toEqual({ dir, lastSet: '2026-11-03', hasDb: true, ageDays: 1 });
       // Newer than either, and no set: nothing to say of it.
       writeFileSync(join(dir, '2026-11-04'), 'not a set');
-      expect(backupFacts(dir, now, undefined)).toEqual({ dir, lastSet: '2026-11-03', ageDays: 1 });
+      expect(backupFacts(dir, now, undefined)).toEqual({ dir, lastSet: '2026-11-03', hasDb: true, ageDays: 1 });
       const lines = doctorReport({ ...healthy, backups: backupFacts(dir, now, undefined) }).filter((l) => /[Bb]ackup/.test(l.text));
       expect(lines).toEqual([{ level: 'ok', text: 'Backups: last set 2026-11-03' }]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -530,7 +576,7 @@ describe('doctor reads a backup set\'s age as the app does (HB-0386)', () => {
       for (const d of locked) chmodSync(join(dir, d), 0o000); // a root-made set, as a backup run with sudo leaves one
       const now = new Date(2026, 10, 6, 12).getTime();
       const facts = backupFacts(dir, now, undefined);
-      expect(facts).toEqual({ dir, lastSet: '2026-11-03', ageDays: 3, unreadable: ['2026-11-05'] });
+      expect(facts).toEqual({ dir, lastSet: '2026-11-03', hasDb: true, ageDays: 3, unreadable: ['2026-11-05'] });
       const lines = doctorReport({ ...healthy, backups: facts }).filter((l) => /[Bb]ackup/.test(l.text));
       expect(lines.map((l) => l.level)).toEqual(['warn', 'warn']); // three days old, and the newer one unread
       expect(lines[1]).toMatchObject({ text: `Backup set 2026-11-05 in ${dir} could not be read: newer than the last set read (2026-11-03)`, fix: expect.stringContaining(`sudo chown -R $(id -un) ${dir}/2026-11-05`) });

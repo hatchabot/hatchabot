@@ -152,6 +152,32 @@ const sharing = (map: Map<string, string>, hooks: Pick<MemSecretsOptions, 'befor
 const OLD_PASSWORD = 'made-up-first-password';
 const NEW_PASSWORD = 'made-up-newer-password';
 
+it.each([false, true])('reopening after an older creation committed retires only its own waiting request (replacement %s, HB-0269)', async replacement => {
+  const { first, restart, dir } = twoStores();
+  const notes = 'Keep a weekly meal plan.';
+  const sha = 'c'.repeat(40);
+  first.setAgentPersona('meals', notes);
+  first.setAppPending('meals', { source: dir, ref: 'HEAD', values: FIRST });
+  // A request saved during provisioning, before the original install started.
+  first.rawDb().prepare('UPDATE agent_app_pending SET created_at = ? WHERE agent_id = ?').run('2026-10-01T00:00:00Z', 'meals');
+  const now = '2026-10-01T00:01:00Z';
+  const installed = { agentId: 'meals', app: MANIFEST.app, sha, source: dir, ref: 'HEAD', manifest: { ...MANIFEST, chat: notes }, installedAt: now };
+  first.setAgentApp(installed);
+  first.insertOperation({ id: 'install-one', agentId: 'meals', kind: 'app-install', status: 'succeeded', requestedAt: now,
+    params: { app: MANIFEST.app, source: dir, ref: 'HEAD', toSha: sha, fromApp: null }, bootId: 'old-boot', updatedAt: now, finishedAt: now });
+  if (replacement) first.setAppPending('meals', { source: dir, ref: 'HEAD', values: NEWER });
+  const reopened = restart();
+  const { apps, w } = appsOver(reopened, dir);
+  await apps.runPendingApp('meals');
+  expect(reopened.getAgentApp('meals')).toEqual(installed);
+  if (replacement) {
+    expect(reopened.getAppPending('meals')).toMatchObject({ values: NEWER, error: expect.stringContaining('not a git repository') });
+  } else {
+    expect(w.traced).toEqual([]);
+    expect(reopened.getAppPending('meals')).toBeUndefined();
+  }
+});
+
 it("a failed run's failure goes on the request it ran: a newer request another connection saved just before it is written keeps no error", async () => {
   const { first, second, dir } = twoStores();
   const { apps, w } = appsOver(first, dir);
@@ -319,7 +345,7 @@ it('an aborted outer transaction leaves every waiting-install write unmade for t
   expect(second.getAppPending('garden')!.gen).toBe(stale);
 });
 
-it('the request saved before a restart is the one the next start runs: its failure goes on it, a failed one waits for Try again, and a row an older release wrote is matched too', async () => {
+it('the request saved before a restart is the one the next start runs: its failure goes on it, a failed one waits for Try again, and a pre-Stop-tracking row waits for the owner', async () => {
   const { first, dir, restart } = twoStores();
   const saved = first.setAppPending('meals', { source: dir, ref: 'HEAD', values: FIRST });
   first.setAppPending('garden', { source: dir, ref: 'HEAD', values: FIRST });
@@ -334,20 +360,70 @@ it('the request saved before a restart is the one the next start runs: its failu
 
   const restarted = restart();
   // What the boot sweep runs (bootRecovery.ts): not the one that failed.
-  expect(restarted.listAppPendingAgents().sort()).toEqual(['meals', 'pantry']);
+  expect(restarted.listAppPendingAgents()).toEqual(['meals']);
   expect(restarted.getAppPending('meals')!.gen).toBe(saved);
   expect(restarted.getAppPending('pantry')!.gen).toBeNull();
   const { apps, w } = appsOver(restarted, dir);
   for (const id of restarted.listAppPendingAgents()) await apps.runPendingApp(id);
-  // Each failure went on the request that ran, the older release's too.
+  // Even a setup-triggered run cannot start the old request.
   expect(restarted.getAppPending('meals')).toMatchObject({ gen: saved, error: expect.stringMatching(/not a git repository/) });
-  expect(restarted.getAppPending('pantry')).toMatchObject({ gen: null, error: expect.stringMatching(/not a git repository/) });
+  const pantry = restarted.getAgent('pantry')!;
+  await apps.runPendingApp('pantry');
+  expect(restarted.getAppPending('pantry')).toMatchObject({ gen: null, error: undefined });
+  expect(apps.pendingView(pantry)?.error).toContain('Choose Try again');
+  expect(apps.retryPending(pantry, apps.pendingView(pantry)!.requestId)).toBe(true);
+  await vi.waitFor(() => expect(restarted.getAppPending('pantry')?.error).toMatch(/not a git repository/));
+  expect(restarted.getAppPending('pantry')!.gen).toEqual(expect.any(String));
   expect(restarted.getAppPending('garden')).toMatchObject({ error: 'tests failed (made-up)' });
   // And forgetting it, by the request read after the restart, deletes it.
   expect(await dropAppPending(restarted, w.secrets, 'meals', saved)).toBe(true);
-  expect(await dropAppPending(restarted, w.secrets, 'pantry', null)).toBe(true);
+  expect(await dropAppPending(restarted, w.secrets, 'pantry', restarted.getAppPending('pantry')!.gen)).toBe(true);
   expect(restarted.listAppPendingAgents()).toEqual([]);
   expect(restarted.getAppPending('garden')).toBeDefined();
+});
+
+it('a save begun before Stop cannot replace a submission begun after Stop (HB-0270)', async () => {
+  const { first, second, dir } = twoStores();
+  const map = new Map<string, string>();
+  const { apps, w } = appsOver(first, dir, { serve: true, secrets: sharing(map) });
+  const { apps: other } = await elsewhere(second, dir, { serve: true, secrets: sharing(map) });
+  const a = first.getAgent('garden')!;
+  const submission = (password: string) => ({ source: dir, ref: 'HEAD', values: { ...FIRST, app_password: password }, allowShared: false });
+  await apps.savePending(a, submission(OLD_PASSWORD));
+  w.beforeGit = async () => {
+    w.beforeGit = undefined;
+    expect(await other.cancelPending(a)).toBe(true);
+    expect(await other.savePending(a, submission(NEW_PASSWORD))).toMatchObject({ saved: true });
+  };
+  await expect(apps.savePending(a, submission(OLD_PASSWORD))).rejects.toMatchObject({ stale: true });
+  const kept = first.getAppPending(a.id)!.values;
+  expect(await resolvePendingValues(w.secrets, a.id, kept)).toEqual(submission(NEW_PASSWORD).values);
+  expect([...map.keys()]).toEqual(pendingSecretRefs(a.id, kept));
+});
+
+it('Stop during a source read discards its secrets and a later save cannot revive that run (HB-0270)', async () => {
+  const { first, dir, restart } = twoStores();
+  const { apps, w } = appsOver(first, dir, { serve: true, secrets: new MemSecrets() });
+  const garden = first.getAgent('garden')!;
+  await apps.savePending(garden, { source: dir, ref: 'HEAD', values: { ...FIRST, app_password: OLD_PASSWORD }, allowShared: false });
+  const [secret] = pendingSecretRefs('garden', first.getAppPending('garden')!.values);
+  expect(await w.secrets.get(secret!)).toBe(JSON.stringify(OLD_PASSWORD));
+  first.setAgentState('garden', 'RUNNING');
+  first.setAgentRuntimeRef('garden', 'mock://garden');
+  const running = first.getAgent('garden')!;
+  w.beforeGit = async () => {
+    w.beforeGit = undefined;
+    await whileBusy('garden', 'docs-sync', async () => {
+      expect(await apps.cancelPending(running)).toBe(true);
+    });
+    first.setAppPending('garden', { source: dir, ref: 'HEAD', values: NEWER });
+  };
+  await apps.runPendingApp('garden');
+  expect(w.beforeGit).toBeUndefined();
+  await expect(w.secrets.get(secret!)).rejects.toThrow();
+  expect(w.traced).toEqual(['app.pending']);
+  expect(first.listOperations(['garden'])).toEqual([]);
+  expect(restart().getAppPending('garden')?.values).toEqual(NEWER);
 });
 
 it('Try again clears the failure of the request waiting and runs it; on a request another connection forgot just before, it says none waits and runs nothing', async () => {
@@ -358,19 +434,20 @@ it('Try again clears the failure of the request waiting and runs it; on a reques
     first.setAppPendingError(id, 'tests failed (made-up)');
   }
   // A stopped agent's: cleared, and run when it runs.
-  expect(apps.retryPending(first.getAgent('garden')!)).toBe(true);
-  expect(apps.pendingView(first.getAgent('garden')!)).toEqual({ source: dir, since: expect.any(String), error: null });
+  expect(apps.retryPending(first.getAgent('garden')!, first.getAppPending('garden')!.gen!)).toBe(true);
+  expect(apps.pendingView(first.getAgent('garden')!)).toEqual({ requestId: expect.any(String), source: dir, since: expect.any(String), error: null });
+  const mealsRequest = apps.pendingView(first.getAgent('meals')!)!.requestId;
   // A running one's: cleared, and run now (it fails again here).
-  expect(apps.retryPending(first.getAgent('meals')!)).toBe(true);
+  expect(apps.retryPending(first.getAgent('meals')!, mealsRequest)).toBe(true);
   await vi.waitFor(() => expect(w.traced).toEqual(['app.install_failed']));
-  expect(apps.pendingView(first.getAgent('meals')!)).toEqual({ source: dir, since: expect.any(String), error: expect.stringMatching(/not a git repository/) });
+  expect(apps.pendingView(first.getAgent('meals')!)).toEqual({ requestId: expect.any(String), source: dir, since: expect.any(String), error: expect.stringMatching(/not a git repository/) });
   // Forgotten by another connection just as its failure is cleared.
   const cleared = interleave(first, 'SET error = ?', () => {
     expect(second.deleteAppPending('meals')).toBe(true);
   });
   // A run asked for reads the waiting row first (runPendingOnce): none may.
   const looked = vi.spyOn(first.appPending, 'getAppPending');
-  expect(apps.retryPending(first.getAgent('meals')!)).toBe(false);
+  expect(apps.retryPending(first.getAgent('meals')!, mealsRequest)).toBe(false);
   expect(cleared()).toBe(1);
   await new Promise((r) => setTimeout(r, 20));
   expect(looked).not.toHaveBeenCalled();
@@ -390,11 +467,11 @@ it('an install now that fails marks the request waiting when it began failed, sa
   expect(second.getAppPending('meals')).toMatchObject({ gen: began, values: FIRST });
   const said = second.getAppPending('meals')!.error!;
   expect(said).toBe(`Not installed: while this waited, an install of ${dir} was started on it directly, and it failed: ${dir} is not a git repository. Try again to install this one instead.`);
-  expect(apps.pendingView(meals)).toEqual({ source: dir, since: expect.any(String), error: said });
+  expect(apps.pendingView(meals)).toEqual({ requestId: expect.any(String), source: dir, since: expect.any(String), error: said });
   // The boot sweep leaves it for Try again, which runs it.
   expect(second.listAppPendingAgents()).toEqual([]);
   expect(w.traced).toEqual([]);
-  expect(apps.retryPending(meals)).toBe(true);
+  expect(apps.retryPending(meals, began)).toBe(true);
   await vi.waitFor(() => expect(w.traced).toEqual(['app.install_failed']));
   // One that already failed keeps its own failure.
   const own = second.getAppPending('meals')!.error;
@@ -644,11 +721,11 @@ it('a direct install refused as busy never began: the request waiting when it wa
 });
 
 /** A waiting install as the store gives it back, written out here rather than taken from the store. */
-interface ExpectedPending { source: string; ref: string; values: Record<string, unknown>; createdAt: string; error?: string; gen: string | null }
+interface ExpectedPending { fromCreation?: boolean; source: string; ref: string; values: Record<string, unknown>; createdAt: string; error?: string; gen: string | null }
 
 interface PendingOperations {
   getAppPending(agentId: string): ExpectedPending | undefined;
-  setAppPending(agentId: string, p: { source: string; ref: string; values: Record<string, unknown> }): string;
+  setAppPending(agentId: string, p: { source: string; ref: string; values: Record<string, unknown>; fromCreation?: boolean }): string;
   listAppPendingRows(): Array<{ agentId: string; source: string; ref: string; vals: string }>;
   replaceAppPendingValues(agentId: string, was: string, values: Record<string, unknown>): boolean;
   setAppPendingError(agentId: string, error: string | null, gen?: string | null): boolean;
@@ -657,6 +734,8 @@ interface PendingOperations {
 
 /** The shared Store operations the apps service reads and writes beside them, each written out here. */
 interface SharedOperations {
+  agentHold: Store['agentHold'];
+  setAgentHold: Store['setAgentHold'];
   withAppSecretRead<T>(secrets: SecretStore, refs: string[], read: () => Promise<T>): Promise<T>;
   retireAppSecrets(secrets: SecretStore, refs: string[]): void;
   getAgent(id: string): Agent | undefined;
@@ -668,6 +747,7 @@ interface SharedOperations {
   emailForOwner(ownerId: string): string | undefined;
   listConnections(ownerId: string): Array<{ id: string; kind: string; email: string; services: string[]; createdAt: string; clientId: string | null; clientSecretAt: string | null }>;
   listConnectionAttachments(connectionId: string): Array<{ agentId: string; attachedAt: string | null; materializedAt: string | null }>;
+  listOperations(agentIds: string[], limit?: number, opts?: { exceptKinds?: readonly string[] }): OperationRow[];
   activeOperationFor(agentId: string): OperationRow | undefined;
   transact<T>(fn: () => T, mode?: 'deferred' | 'immediate'): T;
   storeMigrationDone(name: string): boolean;
@@ -710,10 +790,10 @@ it('the apps service and its waiting-install helpers reach only those operations
   expectTypeOf<Parameters<typeof stashOldPendingSecrets>[0]>().toEqualTypeOf<OldPendingStore>();
   expectTypeOf<Flat<OldPendingStore>>().toEqualTypeOf<{ appPending: Pick<PendingOperations, 'listAppPendingRows' | 'replaceAppPendingValues'> }>();
   // What the routes asked the store for: the view, an install that supersedes the waiting one, and Try again.
-  expectTypeOf<AgentApps['pendingView']>().toEqualTypeOf<(a: Agent) => { source: string; since: string; error: string | null } | null>();
+  expectTypeOf<AgentApps['pendingView']>().toEqualTypeOf<(a: Agent) => { requestId: string; source: string; since: string; error: string | null } | null>();
   expectTypeOf<AgentApps['installNow']>().toEqualTypeOf<
-    (a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string) => Promise<Installed>>();
-  expectTypeOf<AgentApps['retryPending']>().toEqualTypeOf<(a: Agent) => boolean>();
+    (a: Agent, source: string, ref: string, values: Record<string, unknown>, allowShared: boolean, requestedBy: string, fromCreation?: boolean) => Promise<Installed>>();
+  expectTypeOf<AgentApps['retryPending']>().toEqualTypeOf<(a: Agent, requestId: string) => boolean>();
   // An install that leaves the waiting request in place is the service's own (installNow's and a waiting run's), never offered (HB-0252).
   expectTypeOf<'installFromSource' extends keyof AgentApps ? true : false>().toEqualTypeOf<false>();
 });

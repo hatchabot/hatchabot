@@ -1,5 +1,22 @@
   // Copying, archiving, deleting and rebuilding an agent, and a plan for a new one (made-up data).
   Object.assign(T, {
+    newAgentShowsMemberCap: async () => {
+      const saved = { appConfig, myAccount, agents };
+      try {
+        appConfig = { ...appConfig, maxAgentsPerAccount: 10 };
+        agents = Array.from({ length: 10 }, () => ({ role: 'owner', state: 'RUNNING' }));
+        myAccount = { ...myAccount, hostOwner: false };
+        openCreateDialog();
+        ok('a member sees the limit', $('agentCountNote').textContent.includes('10 of 10 agents used — at the limit'));
+        $('createDlg').close();
+        myAccount.hostOwner = true;
+        openCreateDialog();
+        eq('the owner has no per-account cap', $('agentCountNote').textContent, '');
+      } finally {
+        $('createDlg').close();
+        ({ appConfig, myAccount, agents } = saved);
+      }
+    },
     downloadCopyPurpose: async () => {
       const path = '/v1/agents/a1/backup', before = calls('GET', path).length;
       const click = HTMLAnchorElement.prototype.click, saved = [];

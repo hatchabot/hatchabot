@@ -56,6 +56,8 @@ export interface DockerHold {
   context?: string;
   /** Its state when it was held. */
   was: AgentState;
+  /** The failure displayed before the hold took over. */
+  priorFailure?: string;
   /** Its owner chose "Rebuild here, empty": its next setup or rebuild lets the hold go and makes the volume. */
   here?: true;
   /**
@@ -101,15 +103,16 @@ export function isThisMachine(host: Host): boolean {
  * the caller's to judge, `isThisMachine`): not deleted or being deleted, with
  * a runtime, and not one whose first setup failed and purged its volume
  * (`SETUP_PURGED`, whatever its state since: its Retry waiting on its bot, or
- * cut off by a restart; or, from before that mark, FAILED for another reason
- * than a missing runtime), unless it is held already. The nightly backup and
- * the doctor's `localAgentVolumes` count them so too.
+ * cut off by a restart), unless it is held already. When no volumes are
+ * present, a FAILED agent with an unrelated reason still does not establish
+ * a whole-machine hold. When other volumes are present, only a recorded
+ * purge explains why this agent needs no volume.
  */
-export function liveForHold(store: Pick<Store, 'agentHold'>, a: Agent): boolean {
+export function liveForHold(store: Pick<Store, 'agentHold'>, a: Agent, someVolumesPresent = false): boolean {
   if (a.state === 'DELETED' || a.state === 'DELETING' || !a.runtimeRef) return false;
   if (dockerHoldOf(store, a.id)) return true;
   if (store.agentHold(a.id, SETUP_PURGED) !== undefined) return false;
-  return !(a.state === 'FAILED' && a.stateReason !== RUNTIME_MISSING_REASON);
+  return someVolumesPresent || a.state !== 'FAILED' || a.stateReason === RUNTIME_MISSING_REASON;
 }
 
 /** The store, as much of it as a hold reads and writes. */
@@ -219,10 +222,10 @@ function readHold(raw: string): DockerHold {
   try {
     const v = JSON.parse(raw) as Partial<DockerHold> | null;
     if (v && typeof v === 'object' && typeof v.was === 'string') {
-      const text = (k: 'volume' | 'setupError') => (typeof v[k] === 'string' && v[k] ? { [k]: v[k] } : {});
+      const text = (k: 'volume' | 'setupError' | 'priorFailure') => (typeof v[k] === 'string' && v[k] ? { [k]: v[k] } : {});
       const copying = Array.isArray(v.copying) ? v.copying.filter((n): n is string => typeof n === 'string' && !!n).slice(0, 5) : [];
       return { was: v.was, at: String(v.at ?? ''), ...(typeof v.context === 'string' ? { context: v.context } : {}), ...(v.here === true ? { here: true as const } : {}), ...(v.alone === true ? { alone: true as const } : {}),
-        ...text('volume'), ...text('setupError'), ...(copying.length ? { copying, ...(typeof v.copyingContext === 'string' && v.copyingContext ? { copyingContext: v.copyingContext } : {}) } : {}) };
+        ...text('volume'), ...text('setupError'), ...text('priorFailure'), ...(copying.length ? { copying, ...(typeof v.copyingContext === 'string' && v.copyingContext ? { copyingContext: v.copyingContext } : {}) } : {}) };
     }
   } catch { /* a hold all the same */ }
   return { was: 'STOPPED', at: '' };
@@ -282,7 +285,9 @@ export function holdOnDocker(store: DockerHoldStore, listed: Pick<Agent, 'id' | 
     let hold: DockerHold;
     if (!kept) {
       const setupError = lastSetupError(store, agentId);
-      hold = { was: now.state, at: new Date().toISOString(), ...(context ? { context } : {}), ...(how.alone ? { alone: true as const, ...how.copy } : {}), ...(setupError ? { setupError } : {}) };
+      hold = { was: now.state,
+        ...(now.state === 'FAILED' && now.stateReason ? { priorFailure: now.stateReason } : {}),
+        at: new Date().toISOString(), ...(context ? { context } : {}), ...(how.alone ? { alone: true as const, ...how.copy } : {}), ...(setupError ? { setupError } : {}) };
       store.setAgentHold(agentId, DOCKER_HOLD, JSON.stringify(hold));
     } else if (how.alone && !kept.alone && !kept.here && showable) {
       const { copying: _gone, copyingContext: _was, ...rest } = kept;
@@ -310,7 +315,7 @@ function showHeld(store: DockerHoldStore, now: Agent, words: string): void {
  * Let the hold go: the Docker has the agent's volume now, or the agent is no
  * longer this machine's. Its state is put back where the hold's words still
  * show: stopped with no reason (reconcile then marks it running, stopped or
- * missing by its container), or failed with a missing runtime, whose Retry
+ * missing by its container), or failed with its earlier reason. A missing runtime’s Retry
  * makes its container on that volume. One whose state changed since is left
  * as it is. False when another let it go first.
  */
@@ -323,7 +328,7 @@ export function releaseDockerHold(store: DockerHoldStore, agentId: string): bool
     const now = store.getAgent(agentId);
     if (!now || now.stateReason !== heldReason(hold)) return true;
     if (now.state === 'STOPPED') store.setAgentState(agentId, 'STOPPED');
-    else if (now.state === 'FAILED') store.setAgentState(agentId, 'FAILED', RUNTIME_MISSING_REASON);
+    else if (now.state === 'FAILED') store.setAgentState(agentId, 'FAILED', hold.priorFailure ?? RUNTIME_MISSING_REASON);
     return true;
   }, 'immediate');
 }

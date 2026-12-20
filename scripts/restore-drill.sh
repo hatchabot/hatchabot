@@ -141,7 +141,18 @@ umask 077
 # A set's own record (backup-status.json, written by backup-volumes.sh) says
 # whether its run finished with every volume in. A set from before the record
 # has none and is taken as it is.
-set_state() { local s; s="$(grep -m1 -o '"state":"[a-z]*"' "$1/backup-status.json" 2>/dev/null || true)"; s="${s#\"state\":\"}"; printf '%s' "${s%\"}"; }
+set_state() {
+  node -e '
+    const fs = require("node:fs");
+    const file = process.argv[1];
+    try {
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })) process.exit(0);
+      if (!fs.statSync(file).isFile()) throw Error();
+      const { state } = JSON.parse(fs.readFileSync(file, "utf8"));
+      console.log(["complete", "incomplete", "running"].includes(state) ? state : "invalid");
+    } catch { console.log("unreadable"); }
+  ' "$1/backup-status.json" || echo unreadable
+}
 # Whose set it is: set_owner (scripts/backup-owner.sh), as backup-volumes.sh's
 # retention reads it. Another install's set (two installs share the folder) is
 # not this one's to prove: a drill of it said this install could recover from
@@ -355,7 +366,7 @@ else
   take_lock
   # The newest set whose run finished: a partial or still-running one is not
   # what a restore would use, and drilling it proved nothing (2026-10-09).
-  # Its record first (a grep), its owner only for a set it would take, newest
+  # Its run record first, its owner only for a set it would take, newest
   # first, and it stops at the first one kept: the owner of every set was read
   # before, a node for each one from before the owner file (second review).
   BACKUP=""

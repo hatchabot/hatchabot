@@ -27,6 +27,7 @@ export const COVERAGE: Record<string, string> = {
   'POST /v1/agents/:id/app/pending': 'app: later — a new agent from a repo installs its app when ready (the web app\'s From a repo)',
   'POST /v1/agents/:id/app/update': 'app: later — update an agent\'s app (hatchabot app update)',
   'POST /v1/agents/:id/app/rollback': 'app: later — roll an agent\'s app back (hatchabot app rollback)',
+  'DELETE /v1/agents/:id/app/pending': 'app: later — cancel the displayed waiting install',
   'DELETE /v1/agents/:id/app': 'app: later — stop an agent\'s app (hatchabot app remove)',
   'POST /v1/agents/:id/restore': 'restore_agent',
   'POST /v1/agents/:id/clone': 'clone_agent',

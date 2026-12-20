@@ -10,7 +10,7 @@ import { needsPortHeal } from '../../openclaw/configWriter.js';
 import { fetchOpenclawDistTags, type OpenclawDistTags } from '../../openclaw/npmVersion.js';
 import { quoteOutput } from '../../ops/notify.js';
 import { beginOperation, currentBootId, handleFor, type OperationRecorder, type Operation, type OpHandle } from '../coordination/operations.js';
-import type { EmbedEngine, ImagesInUse, RuntimeProvider } from '../../providers/provider.js';
+import type { EmbedEngine, ImagesInUse, ImageTagInfo, RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
 import { appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
 import { descendants } from '../../util/processTree.js';
@@ -229,16 +229,89 @@ export function baseBuildTag(env: NodeJS.ProcessEnv, defaultVersion: string | un
  * default (`defaultBase`, HATCHABOT_IMAGE) is it. A pin of HATCHABOT_IMAGE to
  * a version tag left the agents pinned to that tag unasked (HB-1187).
  */
-export async function strandedFollowers(store: Store, hostId: string, provider: RuntimeProvider, version: string | undefined, onto?: { tag: string; defaultBase: string }): Promise<string[]> {
+export async function strandedFollowers(store: Pick<Store, 'listAllActiveAgents'>, hostId: string, provider: RuntimeProvider, version: string | undefined, onto?: { tag: string; defaultBase: string; requireKnown?: boolean }): Promise<string[]> {
   if (!version || needsPortHeal(version)) return [];
   const runsIt = (a: Agent) => (onto ? withTag(a.image || onto.defaultBase) === withTag(onto.tag) : !a.image);
   const stuck: string[] = [];
   for (const a of store.listAllActiveAgents()) {
     if (!runsIt(a) || a.hostId !== hostId || !a.runtimeRef) continue;
     const running = await provider.info(a.runtimeRef).catch(() => ({} as { openclawVersion?: string }));
+    if (onto?.requireKnown && !buildRelease(running.openclawVersion)) throw new Error(`Cannot verify the OpenClaw version of ${a.name}.`);
     if (running.openclawVersion && needsPortHeal(running.openclawVersion)) stuck.push(a.name);
   }
   return stuck;
+}
+
+type PromotionStore = Pick<Store, 'listRunnerHostIds' | 'getHost' | 'listHosts' | 'listAllActiveAgents'>;
+const listedId = (row?: ImageTagInfo) => row?.fullImageId ?? row?.imageId;
+
+export function confirmedFollowers(agents: Agent[], localId: string | undefined, runners: { id: string; status: string }[]): Agent[] {
+  const updated = new Set(runners.filter(r => r.status === 'current').map(r => r.id));
+  if (localId) updated.add(localId);
+  return agents.filter(a => !a.image && updated.has(a.hostId) && a.state !== 'ARCHIVED');
+}
+
+/** Promote only copies already present on the daemon. The install service exposes only its busy check here. */
+export function createImagePromotion(store: PromotionStore, providerFor: RuntimeImagesDeps['providerFor'],
+  configuredBase: string, installs: { underWay(hostId: string): boolean }, removing?: (id: string) => boolean) {
+  const base = withTag(configuredBase);
+  const runners = () => store.listRunnerHostIds().flatMap(id => {
+    const host = store.getHost(id);
+    return host?.settings.dockerHost ? [host] : [];
+  });
+  const busy = (id: string) => removing?.(id) ? 'being removed' : installs.underWay(id) ? 'installing' : undefined;
+
+  async function runnerDefaults(imageId?: string, promote?: RuntimeInfo) {
+    return Promise.all(runners().map(async host => {
+      const row = { id: host.id, name: host.name };
+      const status = busy(host.id);
+      if (status) return { ...row, status };
+      if (!imageId) return { ...row, status: 'local image unknown' };
+      try {
+        const provider = providerFor(host.id);
+        const defaultId = async () => base.includes('@') ? (await provider.currentImageInfo(base)).imageId
+          : listedId((await provider.listImageTags()).find(t => t.tag === base));
+        const current = await defaultId();
+        const behind = { ...row, status: 'behind' };
+        if (current !== imageId && !promote) return behind;
+        const image = await provider.currentImageInfo(imageId);
+        if (image.imageId !== imageId || !image.platform || image.platform !== await provider.daemonPlatform()) return behind;
+        if (current === imageId) return { ...row, status: 'current' };
+        const stuck = await strandedFollowers(store, host.id, provider, promote!.openclawVersion, { tag: base, defaultBase: base, requireKnown: true });
+        if (stuck.length) return { ...behind, reason: 'The older image cannot read agent data on this runner.' };
+        const nowBusy = busy(host.id);
+        if (nowBusy) return { ...row, status: nowBusy };
+        await provider.tagImage(imageId, base);
+        return { ...row, status: await defaultId() === imageId ? 'current' : 'behind' };
+      } catch { return { ...row, status: 'unconfirmed' }; }
+    }));
+  }
+
+  async function promote(tag: string, owner: string, sharedSearch: boolean) {
+    const local = store.listHosts(owner).find(h => h.kind === 'local');
+    if (!local) return { code: 400, error: 'No local host.' } as const;
+    const provider = providerFor(local.id);
+    const id = listedId((await provider.listImageTags()).find(t => t.tag === tag));
+    if (!id) return { code: 404, error: `${tag} is not built on this machine.` } as const;
+    const target = await provider.currentImageInfo(id).catch(() => undefined);
+    if (!target || target.imageId !== id || !buildRelease(target.openclawVersion) || !target.embedEngine ||
+        !target.platform || target.platform !== await provider.daemonPlatform().catch(() => undefined)) {
+      return { code: 409, error: `Cannot verify the platform or OpenClaw compatibility of ${tag}.` } as const;
+    }
+    if (target.embedEngine === 'none' && !sharedSearch) return { code: 409, error: `${tag} has no memory search engine of its own and the shared service is off, so no agent could be built on it. Turn the service on first (Settings → Hosts).` } as const;
+    try {
+      const stuck = await strandedFollowers(store, local.id, provider, target.openclawVersion, { tag: base, defaultBase: base, requireKnown: true });
+      if (stuck.length) return { code: 409, error: `${tag} runs OpenClaw ${target.openclawVersion}, which cannot read the data of agents already on 2026.8 or newer (${someNames(stuck)}). Pin those agents to their current image first, or keep the newer default.` } as const;
+    } catch (err) { return { code: 409, error: (err as Error).message } as const; }
+    await provider.tagImage(id, base);
+    if (listedId((await provider.listImageTags()).find(t => t.tag === base)) !== id) {
+      return { code: 409, error: `Could not confirm that ${base} names the selected image.` } as const;
+    }
+    const results = await runnerDefaults(id, target);
+    const followers = confirmedFollowers(store.listAllActiveAgents(), local.id, results);
+    return { promoted: tag, now: base, runners: results, followers: followers.map(a => ({ id: a.id, name: a.name, mine: a.ownerId === owner })) };
+  }
+  return { promote, runnerDefaults };
 }
 
 /** An image named with no tag or digest is its :latest, as docker reads it. */

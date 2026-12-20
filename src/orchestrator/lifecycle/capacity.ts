@@ -6,7 +6,7 @@ import { underWay } from '../../util/queues.js';
  * The agent caps (HB-0808 step 11, part 2), checked by EVERY path that
  * creates or revives a live agent (create, import, restore from file, clone,
  * derive, accept a shared template, un-archive). ARCHIVED agents don't count —
- * they hold no bot, container or port. Unset caps = no limit. Part of the
+ * they hold no bot, container or port. Part of the
  * agent lifecycle service (agentLifecycle.ts).
  *
  * Agents being made right now (a clone's export, an import's checks run for
@@ -20,6 +20,8 @@ import { underWay } from '../../util/queues.js';
  * the process, and a row that was made counts itself.
  */
 export interface Capacity {
+  /** Check availability for a move preview without reserving a place. */
+  problem(ownerId: string, machineOwner: () => boolean): string | undefined;
   /**
    * Why this owner may not make one more agent now, or undefined; undefined
    * also takes a place for the request (`reqId`) until it is let go.
@@ -38,14 +40,15 @@ export function createCapacity(deps: { store: Store }): Capacity {
   const capProblemNow = (ownerId: string, machineOwner: () => boolean): string | undefined => {
     const liveCount = store.listAgents(ownerId).filter((a) => a.state !== 'ARCHIVED').length + capHeld.count(ownerId);
     const maxPerAccount = envSettings.maxAgentsPerAccount.read();
-    if (maxPerAccount > 0 && liveCount >= maxPerAccount) return `You've reached the limit of ${maxPerAccount} agents on this server. Delete one first.`;
+    if (maxPerAccount > 0 && liveCount >= maxPerAccount && !machineOwner()) return `You've reached the limit of ${maxPerAccount} agents on this server. Delete one first.`;
     const maxPerMember = envSettings.maxAgentsPerMember.read();
-    if (maxPerMember > 0 && !machineOwner() && liveCount >= maxPerMember) return `Members may run up to ${maxPerMember} agents on this server. Delete one first, or ask the host owner.`;
+    if (maxPerMember > 0 && liveCount >= maxPerMember && !machineOwner()) return `Members may run up to ${maxPerMember} agents on this server. Delete one first, or ask the host owner.`;
     const maxTotal = envSettings.maxAgentsTotal.read();
     if (maxTotal > 0 && store.countLiveAgents() + capHeld.total >= maxTotal) return `This server is at its capacity of ${maxTotal} agents. Ask the host owner to free one up.`;
     return undefined;
   };
   return {
+    problem: capProblemNow,
     claim: (reqId, owner, machineOwner) => {
       const problem = capProblemNow(owner, machineOwner);
       if (!problem && !capHolds.has(reqId)) capHolds.set(reqId, capHeld.enter(owner));

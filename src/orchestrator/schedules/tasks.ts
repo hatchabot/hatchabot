@@ -21,6 +21,7 @@ export interface NewTask {
   tz?: string;
   announce?: boolean;
   notify?: boolean;
+  destination?: 'slack' | 'telegram';
 }
 
 /** What an edit changes (each field left out is kept). */
@@ -39,20 +40,20 @@ export type ScheduleRefusal = { refused: 'not-found' | 'conflict' | 'failed'; er
  */
 export interface ScheduledTasks {
   /** Its tasks, the template tasks still waiting, the ones told on the owner's phone, and whether a note can reach them. Throws when the tasks cannot be read. */
-  list(agent: Agent): Promise<{ crons: Cron[]; waiting: WaitingTask[]; notes: string[]; noteReach: boolean }>;
+  list(agent: Agent): Promise<{ crons: Cron[]; waiting: WaitingTask[]; notes: string[]; noteReach: boolean; slackNotes?: string[]; slackReach?: boolean }>;
   /** The template tasks still waiting, tried again now; what still waits. */
   retryWaiting(agent: Agent): Promise<{ waiting: WaitingTask[] }>;
   /** A new task, pointed where its results go. Its id, and whether it is told on the phone. */
   add(agent: Agent, task: NewTask): Promise<ScheduleRefusal | { id?: string; noted: boolean }>;
   /** Told on the owner's phone when it runs, or not (HB-0537): Hatchabot's own setting; the task is not touched. */
-  setNote(agent: Agent, jobId: string, on: boolean): void;
+  setNote(agent: Agent, jobId: string, on: boolean | 'slack'): void;
   /**
    * A task changed in place, and switched on or off with it (`turn`), its
    * note kept once the rest took (`notify`, HB-0559).
    */
-  edit(agent: Agent, jobId: string, change: TaskEdit, turn?: boolean, notify?: boolean): Promise<ScheduleRefusal | { ok: true; edited: boolean; enabled?: boolean }>;
+  edit(agent: Agent, jobId: string, change: TaskEdit, turn?: boolean, notify?: boolean | 'slack'): Promise<ScheduleRefusal | { ok: true; edited: boolean; enabled?: boolean }>;
   /** On or off, and its note kept once that took. False when OpenClaw would not. */
-  setEnabled(agent: Agent, jobId: string, enabled: boolean, notify?: boolean): Promise<boolean>;
+  setEnabled(agent: Agent, jobId: string, enabled: boolean, notify?: boolean | 'slack'): Promise<boolean>;
   /** Run it now; its output goes the task's own way. False when OpenClaw would not. */
   runNow(agent: Agent, jobId: string): Promise<boolean>;
   /** Its recent runs. Throws when they cannot be read. */
@@ -73,8 +74,8 @@ export interface ScheduledTasksDeps {
   store: TasksStore;
   providerFor: (hostId: string) => RuntimeProvider;
   trace: Trace;
-  /** Whether a task's note can reach its owner through their Hatchabot agent's Telegram bot or Discord. */
-  noteReach: (ownerId: string) => boolean;
+  /** Whether a task's note can reach its owner through their Hatchabot agent on the selected app. Older callers ask about Telegram. */
+  noteReach: (ownerId: string, kind?: 'telegram' | 'slack') => boolean;
 }
 
 // Crons live in the agent's own OpenClaw gateway store on its durable volume
@@ -89,19 +90,19 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
     name: t.name, message: t.message, cron: t.cron, everyMs: t.everyMs, tz: t.tz, why: t.why ?? null,
   }));
 
-  const setNote = (agent: Agent, jobId: string, on: boolean) => {
+  const setNote = (agent: Agent, jobId: string, on: boolean | 'slack') => {
     store.cronMarks.setCronNote(agent.id, jobId, on, Date.now());
-    trace(agent.id)('cron.note_set', { id: jobId, on });
+    trace(agent.id)('cron.note_set', { id: jobId, on: !!on, ...(on === 'slack' ? { destination: on } : {}) });
   };
 
   return {
-    list: async (agent) => ({
-      crons: await listCrons(providerFor(agent.hostId), agent.runtimeRef!, agent.slug),
-      waiting: waitingTasks(agent.id),
-      // The tasks told on the owner's phone when they run, and whether a note can reach them (HB-0537).
-      notes: store.cronMarks.cronNotes(agent.id).map((n) => n.jobId),
-      noteReach: deps.noteReach(agent.ownerId),
-    }),
+    list: async (agent) => {
+      const crons = await listCrons(providerFor(agent.hostId), agent.runtimeRef!, agent.slug);
+      const notes = store.cronMarks.cronNotes(agent.id);
+      return { crons, waiting: waitingTasks(agent.id), notes: notes.map(n => n.jobId),
+        noteReach: deps.noteReach(agent.ownerId), slackReach: deps.noteReach(agent.ownerId, 'slack'),
+        slackNotes: notes.filter(n => n.destination === 'slack').map(n => n.jobId) };
+    },
 
     // Template tasks still waiting (a gateway that refused them at setup): try
     // again now, rather than at the next start, wake or rebuild (HB-0231).
@@ -141,7 +142,7 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
       trace(agent.id)('cron.created', { name: task.name, cron: task.cron, everyMinutes: task.everyMinutes });
       // Told on the phone when it runs (HB-0537): only with the new task's id to keep it under.
       const noted = task.notify === true && !!out.id;
-      if (noted) store.cronMarks.setCronNote(agent.id, out.id!, true, Date.now());
+      if (noted) store.cronMarks.setCronNote(agent.id, out.id!, task.destination === 'slack' ? 'slack' : true, Date.now());
       return { id: out.id, noted };
     },
 
@@ -154,7 +155,7 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
       // Kept once the rest of the request took, not before: an edit refused
       // or failed still turned the note on or off (HB-0559).
       const keepNote = () => {
-        if (typeof notify !== 'boolean') return;
+        if (notify === undefined) return;
         setNote(agent, jobId, notify);
       };
       const provider = providerFor(agent.hostId);
@@ -218,7 +219,7 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
         setCronEnabled(providerFor(agent.hostId), agent.runtimeRef!, jobId, enabled),
       );
       if (!ok) return false;
-      if (typeof notify === 'boolean') setNote(agent, jobId, notify);
+      if (notify !== undefined) setNote(agent, jobId, notify);
       return true;
     },
 

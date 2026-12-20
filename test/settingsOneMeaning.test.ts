@@ -66,7 +66,7 @@ describe('HATCHABOT_PREFIX and HATCHABOT_IMAGE: empty is the default, as the scr
     try {
       const set = join(base, '2026-11-02');
       mkdirSync(set);
-      for (const f of ['example-default-garden-vol.tgz', 'live-kitchen-vol.tgz', 'agentclaw-vol-0123.tgz', 'hatchabot-porch-vol.tgz']) writeFileSync(join(set, f), '');
+      for (const f of ['hatchabot.sqlite', 'example-default-garden-vol.tgz', 'live-kitchen-vol.tgz', 'agentclaw-vol-0123.tgz', 'hatchabot-porch-vol.tgz']) writeFileSync(join(set, f), '');
       const names = () => listBackups(base, { others: true })[0]!.volumes.map((v) => v.name);
       vi.stubEnv('HATCHABOT_PREFIX', '');
       expect(names()).toEqual(['example-default-garden-vol', 'live-kitchen-vol', 'porch-vol', 'vol-0123']);

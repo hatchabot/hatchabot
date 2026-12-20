@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { backupsDir, ownerMark, SCRIPT_KILL_GRACE_MS, scriptDeadline } from './backupFiles.js';
+import { backupDate, backupsDir, ownerMark, SCRIPT_KILL_GRACE_MS, scriptDeadline } from './backupFiles.js';
 
 const SCRIPT = resolve(fileURLToPath(import.meta.url), '../../../../scripts/restore-drill.sh');
 
@@ -126,7 +126,7 @@ export function drillDue(o: {
   every: DrillEvery;
   now: Date;
   /** The newest set: its date and whether its run is still going. */
-  newestSet?: { date: string; running?: boolean };
+  newestSet?: { date: string; running?: boolean; finishedAt?: string };
   backupRunning: boolean;
   drillRunning: boolean;
   /** When the last drill started (ISO), any trigger. */
@@ -139,8 +139,8 @@ export function drillDue(o: {
   if (o.backupRunning || o.newestSet?.running) return { due: false, why: 'a backup is running' };
   const h = o.now.getHours();
   if (h < DRILL_HOURS.from || h >= DRILL_HOURS.to) return { due: false, why: 'outside the quiet hours' };
-  const today = `${o.now.getFullYear()}-${String(o.now.getMonth() + 1).padStart(2, '0')}-${String(o.now.getDate()).padStart(2, '0')}`;
-  if (!o.newestSet || o.newestSet.date !== today) return { due: false, why: "today's backup has not run" };
+  const today = backupDate(o.now);
+  if (!o.newestSet || o.newestSet.date !== today || !o.newestSet.finishedAt) return { due: false, why: "today's backup has not run" };
   const last = Date.parse(o.lastDrillAt ?? '');
   // A little short of the period, so a drill that started at 05:10 last week is due at 05:00.
   const period = (o.every === 'daily' || o.lastDrillPassed === false ? 1 : 7) * 86_400_000 - 3 * 3600_000;

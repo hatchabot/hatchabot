@@ -63,6 +63,7 @@ export const ROLLBACK_MARK_SUFFIX = '.rolled-back';
  *   harmless and needed.
  */
 export const HOLDS_AFTER_ROLLBACK: Record<AgentHoldKind, { fate: 'drop' | 'keep'; why: string }> = {
+  'app-stop': { fate: 'keep', why: 'the last App cancellation identifies submissions that began before Stop' },
   'model-apply': { fate: 'drop', why: 'served, it writes a model to the agent\'s runtime' },
   'class-limits': { fate: 'keep', why: 'account cleanup detached a surviving agent; its container needs the limits that apply to it now' },
   'class-detach': { fate: 'drop', why: 'served, it takes the agent out of its class and changes its limits' },

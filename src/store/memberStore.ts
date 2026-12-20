@@ -73,10 +73,10 @@ export class MemberStore {
   }): void {
     this.db
       .prepare(
-        `INSERT INTO invites (id, agent_id, code, role, created_by, created_at, expires_at, expect_handle, web_chat)
-         VALUES (@id, @agentId, @code, @role, @createdBy, @createdAt, @expiresAt, @expectHandle, @webChat)`,
+        `INSERT INTO invites (id, agent_id, code, role, created_by, created_at, expires_at, expect_handle, expect_app, web_chat)
+         VALUES (@id, @agentId, @code, @role, @createdBy, @createdAt, @expiresAt, @expectHandle, @expectApp, @webChat)`,
       )
-      .run({ ...i, expectHandle: expectedHandle(i.expectHandle) ?? null, webChat: i.webChat ? 1 : 0 });
+      .run({ ...i, expectApp: i.expectHandle ? 'telegram' : null, expectHandle: expectedHandle(i.expectHandle) ?? null, webChat: i.webChat ? 1 : 0 });
   }
 
   getInviteByCode(code: string):
@@ -88,6 +88,7 @@ export class MemberStore {
         expiresAt: string;
         redeemedAt?: string;
         expectHandle?: string;
+        expectApp?: ChannelKind;
         webChat: boolean;
       }
     | undefined {
@@ -101,6 +102,7 @@ export class MemberStore {
       expiresAt: r.expires_at,
       // Read as it is matched: one kept by an older release as typed (a link) is its name, or names nobody.
       expectHandle: expectedHandle(r.expect_handle),
+      expectApp: r.expect_handle ? (r.expect_app ?? 'telegram') : undefined,
       redeemedAt: r.redeemed_at ?? undefined,
       webChat: r.web_chat === 1,
     };
@@ -144,16 +146,20 @@ export class MemberStore {
   inviteJoinFor(agentId: string, userId: string): { handle?: string; via?: string; byAppInvite?: true } {
     const r = this.db
       .prepare(
-        `SELECT i.expect_handle h, i.redeemed_via v FROM invites i
+        `SELECT i.expect_handle AS handle, i.expect_app AS app, i.redeemed_via AS via FROM invites i
            LEFT JOIN memberships m ON m.agent_id = i.agent_id AND m.user_id = i.redeemed_by
           WHERE i.agent_id = ? AND i.redeemed_by = ? AND i.web_chat = 0
             AND (m.joined_at IS NULL OR julianday(m.joined_at) IS NULL
                  OR julianday(i.redeemed_at) >= julianday(m.joined_at) - 5.0 / 86400)
           ORDER BY i.redeemed_at DESC LIMIT 1`,
       )
-      .get(agentId, userId) as { h: string | null; v: string | null } | undefined;
+      .get(agentId, userId) as { handle: string | null; app: string | null; via: string | null } | undefined;
     // `byAppInvite`: there is one, even when it names neither (joined before either was recorded).
-    return r ? { handle: expectedHandle(r.h), via: r.v ?? undefined, byAppInvite: true } : {};
+    if (!r) return {};
+    const expectedApp = r.handle ? r.app ?? 'telegram' : undefined;
+    const via = r.via ?? expectedApp;
+    const handle = expectedApp && via !== expectedApp ? NAMES_NOBODY : expectedHandle(r.handle);
+    return { handle, via, byAppInvite: true };
   }
 
   /**

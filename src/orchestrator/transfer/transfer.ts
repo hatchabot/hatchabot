@@ -1,3 +1,6 @@
+import type { AgentApp } from '../../store/store.js';
+import { downloadFile, isLargeCopy, MAX_COPY_HEADER, MAX_COPY_JSON_BYTES, readCopyUpload, type UploadOptions, UploadedCopy } from './downloadFile.js';
+import { Readable } from 'node:stream';
 import { boundedOperationOutcome, redactConsoleIdentities } from '../../domain/consoleIdentityShape.js';
 import { requireSettledClass } from '../coordination/classDetach.js';
 import { telegramCredentialOwner } from '../../channels/telegramSpare.js';
@@ -48,8 +51,9 @@ import { briefCause } from '../../domain/redact.js';
  * Export/import: an agent as a single portable file, so "move it to another
  * machine" is download-here, upload-there (§ the distributed-hosts direction).
  *
- * The archive is gzipped JSON: a manifest (identity, members, channel + bot
+ * The legacy archive is gzipped JSON: a manifest (identity, members, channel + bot
  * token when moving, AI hints) plus the runtime volume snapshot base64-inlined.
+ * Larger downloads carry the manifest followed by the tgz (downloadFile.ts).
  * Kept files restore web-only. Both kinds can contain private credentials.
  *
  * The cardinal rule of a move: the source copy must never poll again once the
@@ -262,7 +266,7 @@ export interface ExportManifest {
     /** Its installed app's record (agent_apps): the code, config and tasks ride
      *  the volume, and this is what Update, Roll back and Stop app manage them
      *  by (audit #006). Who may use those is judged where they are asked. */
-    app?: { app: string; source: string; ref: string; sha: string; manifest: unknown; previousSha?: string; previousManifest?: unknown; installedAt: string; testOk?: boolean };
+    app?: Omit<AgentApp, 'agentId'>;
   };
   /**
    * `ranOn`: the source its container ran on there (its applied source), and
@@ -462,6 +466,7 @@ const ManifestSchema = z.object({
       previousManifest: appManifestSchema.optional(),
       installedAt: z.string().max(64),
       testOk: z.boolean().optional(),
+      guidanceNotice: z.enum(['changed', 'current']).optional().catch(undefined),
     }).refine((r) => r.manifest.app === r.app && (!r.previousManifest || r.previousManifest.app === r.app) && !r.previousSha === !r.previousManifest))
       .optional().catch(undefined),
   }),
@@ -513,7 +518,7 @@ const ManifestSchema = z.object({
 });
 
 /** Uncompressed ceiling — a gzip bomb must not OOM the control plane. */
-export const MAX_STATE_BYTES = 256 * 1024 * 1024;
+export const MAX_STATE_BYTES = MAX_COPY_JSON_BYTES;
 
 /**
  * Largest raw (gzipped-tar) state that still fits under MAX_STATE_BYTES once
@@ -591,19 +596,27 @@ export async function exportImage({ provider, store }: ImageDeps, agent: Agent):
 
 export type CopyPurpose = PortableCopyConfig['purpose'];
 
+type ExportDeps = { dbPath?: string } & Omit<ProvisionDeps, 'operations'> & { afterStart: (agentId: string) => void };
+interface ExportOptions {
+  purpose?: CopyPurpose;
+  downloadHold?: string;
+  machineOwner?: boolean;
+  source?: { version: string | undefined; image: ExportManifest['image'] };
+}
+interface ExportResult<T> { filename: string; data: T; dropped: string[] }
+export type DownloadedCopy = ExportResult<Readable> & { length: number };
+export type DeliverCopy = (file: DownloadedCopy, onFinish?: () => void) => Promise<void>;
+interface DownloadOptions {
+  signal?: AbortSignal;
+  /** For HTTP keep copies, settle the restart record at the response's finish event. */
+  deliverBackup?: (file: DownloadedCopy) => Promise<void>;
+}
+export function exportAgent(deps: ExportDeps, agentId: string, opts: ExportOptions & DownloadOptions & { download: true }): Promise<DownloadedCopy>;
+export function exportAgent(deps: ExportDeps, agentId: string, opts?: ExportOptions): Promise<ExportResult<Buffer>>;
 export async function exportAgent(
-  // An export records no operation. `afterStart`: what follows a start (the
-  // after-start's startHooksFor), for a running agent started again after a
-  // failed copy (HB-1756). Never throws.
-  deps: Omit<ProvisionDeps, 'operations'> & { afterStart: (agentId: string) => void },
-  agentId: string,
-  { purpose = 'keep', machineOwner = false, source, downloadHold }: {
-    purpose?: CopyPurpose;
-    downloadHold?: string;
-    machineOwner?: boolean;
-    source?: { version: string | undefined; image: ExportManifest['image'] };
-  } = {},
-): Promise<{ filename: string; data: Buffer; dropped: string[] }> {
+  deps: ExportDeps, agentId: string,
+  { purpose = 'keep', machineOwner = false, source, downloadHold, download, signal, deliverBackup }: ExportOptions & DownloadOptions & { download?: boolean } = {},
+): Promise<ExportResult<Buffer | Readable> & { length?: number }> {
   const { store, secrets, provider } = deps;
   const log = deps.log ?? (() => {});
 
@@ -678,7 +691,7 @@ export async function exportAgent(
   const installedApp: ExportManifest['agent']['app'] = appRow && {
     app: appRow.app, source: appRow.source, ref: appRow.ref, sha: appRow.sha, manifest: appRow.manifest,
     ...(appRow.previousSha ? { previousSha: appRow.previousSha, previousManifest: appRow.previousManifest } : {}),
-    installedAt: appRow.installedAt, ...(appRow.testOk !== undefined ? { testOk: appRow.testOk } : {}),
+    guidanceNotice: appRow.guidanceNotice, installedAt: appRow.installedAt, ...(appRow.testOk !== undefined ? { testOk: appRow.testOk } : {}),
   };
   // Its data sources: a repo with its key (the clone on the volume needs it to
   // pull and push), a folder as a declaration (audit, 2026-10-23).
@@ -778,20 +791,14 @@ export async function exportAgent(
     image,
     state: '',
   };
-  // Too big to travel: say so BEFORE the stop. The size check after the tar
-  // used to be the first (up to a minute of downtime on the biggest agents,
-  // only to refuse; review, 2026-09-29), and the first one here bounded the
-  // rest of the file from the whole agent and profile rows, reading its
-  // memberships, app and data sources twice, plus room for what came after
-  // (reviews of HB-0582). Now it is this file's own measure: the agent is
-  // stopped only for what this file can carry, and the check after the tar
-  // holds the state to the same.
+  // Measure the settings before stopping. Peer transfers have to fit the
+  // legacy format. A download that outgrows it carries the tgz separately.
   let metaBytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
   let allowance = stateAllowance(metaBytes);
   // No room at all beside them: refused at once, not after measuring the
   // volume (a trial compress of it) only to refuse it (twelfth review).
-  if (allowance < NO_ROOM_BYTES) throw tooLarge(0, allowance, metaBytes);
-  const inspection = await provider.inspectPortableState(agent.runtimeRef, portable);
+  if (!download && allowance < NO_ROOM_BYTES) throw tooLarge(0, allowance, metaBytes);
+  const inspection = await provider.inspectPortableState(agent.runtimeRef, portable, { skipSize: download, signal });
   const omittedEnv = new Set(inspection.omittedEnv);
   const broken = missing.find(name => !omittedEnv.has(name));
   if (broken) throw new TransferError(`Env var "${broken}" has no stored value (its secret is missing). Remove it in Settings → Environment, then export again.`);
@@ -803,24 +810,37 @@ export async function exportAgent(
     metaBytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
     allowance = stateAllowance(metaBytes);
   }
-  if (allowance < NO_ROOM_BYTES || inspection.bytes > allowance) throw tooLarge(inspection.bytes, allowance, metaBytes);
+  if (download && metaBytes > MAX_COPY_HEADER) throw new TransferError('The settings alone exceed the 4 MiB copy settings limit. Reduce them and try again.');
+  if (!download && (allowance < NO_ROOM_BYTES || inspection.bytes > allowance)) throw tooLarge(inspection.bytes, allowance, metaBytes);
   portable.allowedEnv = manifest.envVars.map(e => e.name);
   portable.image = inspection.image;
 
   // Quiesce for a consistent snapshot. Both kinds of download leave it stopped.
   const wasRunning = agent.state === 'RUNNING';
+  signal?.throwIfAborted();
   await stopAndConfirm(provider, agent.runtimeRef);
+  let reader: Readable | undefined;
   try {
     if (wasRunning) store.setAgentState(agentId, 'STOPPED');
     // Restore writes the destination config. Only the manifest may carry a bot:
     // even stale config backups can contain credentials for a detached channel.
-    const state = await provider.exportState(agent.runtimeRef, portable);
-    // The whole file, not the state alone, must fit what an import reads back
-    // (HB-0582), using the allowance of this same manifest measured above.
-    if (state.length > allowance) throw tooLarge(state.length, allowance, metaBytes);
-    manifest.exportedAt = new Date().toISOString(); // when the state was taken; the same length as the one measured
-    // Off the event loop, the state a piece at a time (HB-0925).
-    const data = await packExport(manifest, state);
+    let data: Buffer | Readable;
+    let bytes: number;
+    let length: number;
+    if (download) {
+      const file = await downloadFile(provider, agent.runtimeRef, portable, manifest, allowance, signal, deps.dbPath);
+      reader = file.data;
+      ({ data, bytes, length } = file);
+      signal?.throwIfAborted();
+    } else {
+      // Peer transfers still negotiate the legacy, bounded representation.
+      const state = await provider.exportState(agent.runtimeRef, portable);
+      bytes = state.length;
+      if (bytes > allowance) throw tooLarge(bytes, allowance, metaBytes);
+      manifest.exportedAt = new Date().toISOString();
+      data = await packExport(manifest, state);
+      length = data.length;
+    }
     // A sleeping agent stays down as an ordinary stopped one: asleep, the wake
     // poll here kept reading its bot and started it the moment a message came,
     // next to the copy that now answers it elsewhere (night review, 2026-09-27).
@@ -835,13 +855,15 @@ export async function exportAgent(
       if (agent.hibernatedAt) store.setHibernated(agentId, null);
       // A backup can follow a copy already running elsewhere. Preserve that earlier mark.
       if (purpose === 'run-elsewhere') store.setAgentExportedAt(agentId, new Date().toISOString());
-      // A completed backup has no export mark. Commit its release from restart
-      // recovery with the file's other metadata so it stays stopped after a crash.
+      // An HTTP backup keeps its restart record until the full response finishes.
       if (downloadHold) store.clearAgentHold(agentId, 'download-stop', downloadHold);
-      log('agent.exported', { agentId, bytes: state.length, ...(dropped.length ? { dropped } : {}) });
+      log('agent.exported', { agentId, bytes, ...(dropped.length ? { dropped } : {}) });
     });
-    return { filename: `${agent.slug}.hatchabot`, data, dropped };
+    const filename = `${agent.slug}.hatchabot`;
+    if (reader && deliverBackup) await deliverBackup({ filename, data: reader, dropped, length });
+    return { filename, data, dropped, length };
   } catch (err) {
+    reader?.destroy();
     rethrowIfCrash(err);
     // No file reached the caller: every failure after the confirmed stop,
     // including packing and saving its result, restores a running source.
@@ -1189,12 +1211,43 @@ export function importProfile(store: ProvisionDeps['store'], ownerId: string, ve
     profiles[0]);
 }
 
+function parseCopyManifest(raw: unknown): ExportManifest {
+  const parsed = ManifestSchema.safeParse(raw);
+  if (!parsed.success) {
+    const bad = parsed.error.issues[0];
+    throw new TransferError(
+      raw && typeof raw === 'object' && [EXPORT_FORMAT, LEGACY_EXPORT_FORMAT].includes((raw as any).format)
+        ? `That export is malformed or from an incompatible version (${bad?.path.join('.') || 'manifest'}).`
+        : "That file isn't a Hatchabot export.",
+    );
+  }
+  // Belt and suspenders: the slug also has to survive our own slugifier
+  // unchanged before it becomes a container name or workspace path.
+  if (slugify(parsed.data.agent.slug) !== parsed.data.agent.slug) {
+    throw new TransferError('That export has an unusable agent id.');
+  }
+
+  return parsed.data as ExportManifest;
+}
+
+export function readAgentUpload(stream: AsyncIterable<Buffer>, options: UploadOptions) {
+  return readCopyUpload(stream, options, raw => {
+    try { parseCopyManifest(raw); }
+    catch (err) { throw Object.assign(err as Error, { statusCode: 400 }); }
+  });
+}
+
 export async function importAgent(
-  deps: ProvisionDeps,
-  data: Buffer,
+  deps: ProvisionDeps & { dbPath?: string },
+  data: Buffer | UploadedCopy,
   opts: ImportOptions,
 ): Promise<Agent> {
-  return importAgentInner(deps, data, opts);
+  // In-process callers with a complete file still use the counted stage.
+  if (Buffer.isBuffer(data) && isLargeCopy(data)) data = await readAgentUpload(Readable.from([data]), { legacyLimit: data.length, framedLimit: data.length, dbPath: deps.dbPath });
+  if (!(data instanceof UploadedCopy)) return importAgentInner(deps, data, opts);
+  data.claimed = true; // an asynchronous HTTP response can now finish while the restore runs
+  try { return await importAgentInner(deps, data, opts); }
+  finally { await data.dispose(); }
 }
 
 /**
@@ -1225,7 +1278,7 @@ function checkImportPoolBot(store: Pick<ProvisionDeps['store'], 'telegramPoolHas
 
 async function importAgentInner(
   deps: ProvisionDeps,
-  data: Buffer,
+  data: Buffer | UploadedCopy,
   opts: ImportOptions,
 ): Promise<Agent> {
   const { store, secrets, provider } = deps;
@@ -1236,35 +1289,17 @@ async function importAgentInner(
   try {
     // Inflated on zlib's threads, not the event loop's (HB-0925), a few at a
     // time (HB-1162), and its state decoded a piece at a time (HB-1168).
-    ({ raw, state: unpacked } = await unpackExport(data));
+    if (data instanceof UploadedCopy) raw = data.manifest;
+    else ({ raw, state: unpacked } = await unpackExport(data));
   } catch {
     throw new TransferError("That file isn't a Hatchabot export (or is too large).");
   }
-  const parsed = ManifestSchema.safeParse(raw);
-  if (!parsed.success) {
-    const bad = parsed.error.issues[0];
-    throw new TransferError(
-      raw && typeof raw === 'object' && [EXPORT_FORMAT, LEGACY_EXPORT_FORMAT].includes((raw as any).format)
-        ? `That export is malformed or from an incompatible version (${bad?.path.join('.') || 'manifest'}).`
-        : "That file isn't a Hatchabot export.",
-    );
-  }
-  const manifest: ExportManifest = parsed.data as ExportManifest;
+  const manifest = parseCopyManifest(raw);
   const dropped = (['setup', 'switches', 'app'] as const).filter((k) => (raw as { agent?: Record<string, unknown> }).agent?.[k] !== undefined && manifest.agent[k] === undefined);
-  // Belt and suspenders: the slug also has to survive our own slugifier
-  // unchanged before it becomes a container name or workspace path.
-  if (slugify(manifest.agent.slug) !== manifest.agent.slug) {
-    throw new TransferError('That export has an unusable agent id.');
-  }
-
-  // Cap the state on import the way export already caps it (transfer.ts:187) —
-  // the import side had no bound at all, so an oversized/crafted `.hatchabot`
-  // went straight into `tar xz` on the shared volume. This rejects anything past
-  // the ~190 MB gzipped ceiling before it can fill the host disk. (A tighter
-  // extracted-size quota is tracked as a follow-up; decompressing here would
-  // either spike control-plane RAM or reject legit large agents.)
-  const stateBuf = unpacked ?? Buffer.from(manifest.state, 'base64');
-  if (stateBuf.length > MAX_RAW_STATE_BYTES) {
+  // The legacy decoder holds the state in memory. A framed upload already
+  // has a bounded file, and the provider checks its expanded size on restore.
+  const stateBuf = data instanceof UploadedCopy ? undefined : unpacked ?? Buffer.from(manifest.state, 'base64');
+  if (stateBuf && stateBuf.length > MAX_RAW_STATE_BYTES) {
     throw new TransferError(
       `This archive's state is ~${(stateBuf.length / 1e6).toFixed(0)} MB — too large to import ` +
         `(the limit is about ${(MAX_RAW_STATE_BYTES / 1e6).toFixed(0)} MB).`,
@@ -1580,7 +1615,8 @@ async function importAgentInner(
     }
     store.setAgentRuntimeRef(agent.id, runtimeRef);
     op.step('created');
-    await provider.importState(runtimeRef, stateBuf);
+    if (data instanceof UploadedCopy) await provider.importStateFromFile(runtimeRef, data.file);
+    else await provider.importState(runtimeRef, stateBuf!);
     op.step('state-copied');
     const respec = await buildRuntimeSpec(deps, agent.id);
     await provider.provision(respec);
@@ -1618,7 +1654,7 @@ async function importAgentInner(
     if (app) {
       store.setAgentApp({ agentId: agent.id, app: app.app, source: app.source, ref: app.ref, sha: app.sha, manifest: app.manifest,
         ...(app.previousSha ? { previousSha: app.previousSha, previousManifest: app.previousManifest } : {}),
-        installedAt: app.installedAt, ...(app.testOk !== undefined ? { testOk: app.testOk } : {}) });
+        guidanceNotice: app.guidanceNotice, installedAt: app.installedAt, ...(app.testOk !== undefined ? { testOk: app.testOk } : {}) });
     }
     log('agent.imported', { agentId: agent.id, slug: agent.slug, from: manifest.exportedAt });
     const done = store.setAgentState(agent.id, 'RUNNING');

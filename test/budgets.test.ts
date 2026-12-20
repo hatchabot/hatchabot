@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gate } from './support/patchWorld.js';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
@@ -96,8 +100,8 @@ describe('the calendar', () => {
 // The pass
 // ---------------------------------------------------------------------------
 
-function world() {
-  const store = new Store(new Database(':memory:'));
+function world(path = ':memory:') {
+  const store = new Store(new Database(path));
   store.insertHost({ id: 'h1', ownerId: OWNER, kind: 'local', provider: 'mock', name: 'box', settings: {}, createdAt: 'now' } as never);
   store.insertAIProfile({ id: 'key', ownerId: OWNER, name: 'API key', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/key', createdAt: 'now' } as never);
   const agent = (id: string, name: string, extra: Record<string, unknown> = {}, owner = OWNER) => store.insertAgent({
@@ -1470,17 +1474,50 @@ describe('budgets that act together, and messages that did not get through', () 
     expect(told[1]).toMatchObject({ via: 'Hatchabot', text: expect.stringContaining('This Hatchabot has used 84% of its $50 budget') });
   });
 
+  it('a delayed step 1 success preserves step 2 already logged by another connection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-spend-'));
+    const path = join(dir, 'budget.db');
+    const { agent, deps, store } = world(path);
+    const other = new Store(new Database(path));
+    const first = gate();
+    try {
+      agent('s2', 'Errands');
+      store.setSpendAlert('s2', OWNER, 10, iso(NOW));
+      store.setModelProfile('s2', profile(NOW, opus(NOW - HOUR, 12)), iso(NOW));
+      const slow = runBudgets({ ...deps, tell: async () => { first.reach(); await first.held; return true; } }, NOW);
+      await first.reached;
+      other.setModelProfile('s2', profile(NOW, opus(NOW - HOUR, 22)), iso(NOW));
+      const attempts: boolean[] = [];
+      const retry = { ...deps, store: other, tell: async () => false, log: (event: string, d: Record<string, unknown>) => {
+        if (event === 'budget.step_told') attempts.push(d.told === true);
+      } };
+      await runBudgets(retry, NOW + MIN);
+      first.open(); await slow;
+      expect(other.budgets.spendAlertState('s2', '2026-10')).toMatchObject({ kTold: 1, kFailed: 2 });
+      await runBudgets(retry, NOW + 2 * HOUR);
+      expect(attempts).toEqual([false]);
+    } finally {
+      first.open(); other.rawDb().close(); store.rawDb().close(); rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('a "tell me every $X" step that did not get through is tried again (#62)', async () => {
     const { store, agent, deps, told } = world();
+    const deliveries: string[] = [];
+    deps.log = (event, detail) => { if (event === 'budget.step_told') deliveries.push(eventLabel(event, detail)); };
     let reach = false;
     deps.tell = async (owner, a, text) => { if (!reach) return false; told.push({ owner, via: a.name, text }); return true; };
     agent('s2', 'Errands');
     store.setSpendAlert('s2', OWNER, 10, iso(NOW));
     store.setModelProfile('s2', profile(NOW, opus(NOW - HOUR, 12)), iso(NOW));
     await runBudgets(deps, NOW);
+    const restarted = { ...deps, store: new Store(store.rawDb()) };
+    await runBudgets(restarted, NOW + 5 * MIN, { record: false });
+    expect(deliveries).toEqual([expect.stringContaining('could not reach the owner')]);
     reach = true;
     await runBudgets(deps, NOW + 10 * MIN, { record: false });
     expect(told.map((t) => t.text)).toEqual([expect.stringContaining('"Errands" has spent $12.00 in October')]);
+    expect(deliveries).toEqual([expect.stringContaining('could not reach the owner'), expect.stringContaining('told the owner')]);
   });
 
   it('a paused agent\'s reply that failed to send is sent on the next sweep (#184)', async () => {

@@ -6,12 +6,20 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Memory and conversations
 
+### A typed /new or /reset starts a fresh chat without a checkpoint
+
+- **Check:** After resetting an ordinary chat containing user and assistant messages, look in the agent's workspace for `memory/YYYY-MM-DD-HHMM.md`. The write finishes in the background. Look for `Session context saved to` in the gateway log. Incognito chats skip this write.
+- **Cause:** Earlier builds did not enable OpenClaw's bundled `session-memory` hook. The seed also skips older or prerelease images, an explicit opt-out, and hook settings it cannot read directly.
+- **Fix:** Upgrade Hatchabot and rebuild the agent with stable OpenClaw 2026.9.7 or newer. Check the agent’s OpenClaw config, including any file referenced by `$include`. If you want the checkpoint, allow internal hooks and enable the `session-memory` entry. For a chat that ended before the rebuild, use **Recover context**.
+- **Fixed in:** `v2.208.0` (HB-0090).
+- **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`. `src/openclaw/compatibility.ts` — `supportsSessionMemoryHook`.
+
 ### A restart during a source switch loses the requested conversation recovery
 
 - **Check:** Activity shows the rebuild finished on the requested source. The setup log has no completed conversation-recovery launch for that rebuild.
 - **Cause:** The history service acknowledged the request before staging the transcript. Restarting in that interval lost the request.
 - **Fix:** Upgrade. The request stays pending through staging. After a lost launch reply the service reads the existing worker's receipt. If a previous release already lost the request, use the agent's conversation recovery action.
-- **Fixed in:** — pending release (HB-1665).
+- **Fixed in:** `v2.205.0` (HB-1665).
 - **Code:** `src/orchestrator/memory/contextRecovery.ts` — `afterRebuild`. `src/orchestrator/memory/transcript.ts` — `recordedRecoveryLaunch`.
 
 ### After a quiet night the agent says it has no context ("this is a fresh session")
@@ -132,7 +140,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** check whether the archive overlapped shutdown or a second API registration failed against the same store. The archive cases in `test/start.test.ts` compare the database and the fixture door's file in both situations.
 - **Cause:** cleanup detached the running embedder's key-retirement callback before the archive finished, or removed it while rolling back the second registration.
 - **Fix:** restart the affected memory search service from Settings → Hosts to refresh its keys. Upgrade to the release containing the shutdown fix.
-- **Fixed in:** — unreleased (HB-1651).
+- **Fixed in:** `v2.204.0` (HB-1651).
 - **Code:** `src/store/store.ts` — `setAgentState`, `embedKeyListeners`; `src/orchestrator/memorySearch/memorySearch.ts` — `createMemorySearch`, `onEmbedKeyRetired`.
 
 ### Memory search answers "rate limited" while an agent indexes a lot of text

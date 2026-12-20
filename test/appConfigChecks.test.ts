@@ -266,7 +266,7 @@ globalThis.fetch = async (url, init = {}) => {
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.calls.find((c) => c.path === '/v1/apps/inspect').body.name).toBe('Garden Helper');
     expect(r.calls.find((c) => c.path === '/v1/agents' && c.method === 'POST').body.persona).toBe('filled in for Garden Helper');
-    expect(r.calls.find((c) => c.path === '/v1/agents/new1/app').body.values).toEqual({});
+    expect(r.calls.find((c) => c.path === '/v1/agents/new1/app').body).toMatchObject({ values: {}, fromCreation: true });
   });
 
   it('a required setting with no default, or a value not of its type, stops it before an agent is made', () => {

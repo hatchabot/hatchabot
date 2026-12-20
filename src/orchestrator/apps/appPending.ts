@@ -153,16 +153,21 @@ export function onePendingChange<T>(agentId: string, fn: () => Promise<T>): Prom
  * agent (HB-0627).
  */
 export async function dropAppPending(store: PendingDropStore, secrets: SecretStore, agentId: string, gen?: string | null, inTurn?: () => void): Promise<boolean> {
-  const waiting = store.appPending;
   return onePendingChange(agentId, async () => {
-    const p = waiting.getAppPending(agentId);
-    const dropped = !!p && (gen === undefined || p.gen === gen) && store.transact(() => {
-      if (!waiting.deleteAppPending(agentId, p.gen)) return false;
-      store.retireAppSecrets(secrets, pendingSecretRefs(agentId, p.values));
-      return true;
-    });
+    const dropped = dropAppPendingInTurn(store, secrets, agentId, gen);
     inTurn?.();
     return dropped;
+  });
+}
+
+/** For a caller already in onePendingChange, so its check and the drop share that turn. */
+export function dropAppPendingInTurn(store: PendingDropStore, secrets: SecretStore, agentId: string, gen?: string | null): boolean {
+  const waiting = store.appPending;
+  const p = waiting.getAppPending(agentId);
+  return !!p && (gen === undefined || p.gen === gen) && store.transact(() => {
+    if (!waiting.deleteAppPending(agentId, p.gen)) return false;
+    store.retireAppSecrets(secrets, pendingSecretRefs(agentId, p.values));
+    return true;
   });
 }
 
@@ -189,7 +194,7 @@ export async function stashOldPendingSecrets(
     try { values = JSON.parse(row.vals) as Record<string, unknown>; } catch { unknown.push(row.agentId); continue; }
     // Values still in the row itself (a marker is already a reference).
     const plain = Object.fromEntries(Object.entries(values).filter(([k, v]) =>
-      k !== ALLOW_SHARED && v !== undefined && v !== '' && !(v && typeof v === 'object' && REF in (v as Record<string, unknown>))));
+      !k.startsWith('__') && v !== undefined && v !== '' && !(v && typeof v === 'object' && REF in (v as Record<string, unknown>))));
     if (!Object.keys(plain).length) continue;
     const m = await manifestFor(row.source, row.ref).catch(() => undefined);
     if (!m) { unknown.push(row.agentId); continue; }

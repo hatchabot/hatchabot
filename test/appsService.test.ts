@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 import { createAppsAndSources, type AppsAndSources } from '../src/orchestrator/apps/appsAndSources.js';
+import { guidanceAfterChange } from '../src/orchestrator/apps/appOperations.js';
 import { AppError, type Git } from '../src/orchestrator/apps/apps.js';
 import { isBusy } from '../src/orchestrator/coordination/busy.js';
 import { MAX_DATA_SOURCES } from '../src/orchestrator/apps/dataSourceLimits.js';
@@ -256,12 +257,63 @@ describe('the apps', () => {
     expect(w.warned).toEqual(['app.pending_run_failed']);
   });
 
+  it('compares the expanded instructions when only a manifest variable changed (HB-0269)', () => {
+    const old = { agentId: 'garden', app: 'demoapp', ref: 'main', source: '/apps/demo', sha: SHA, installedAt: 'now',
+      manifest: { ...MANIFEST, chat: 'Run {env} report for {agent}', env: { MODE: 'weekly' } } };
+    const next = { ...old, sha: 'b'.repeat(40), manifest: { ...old.manifest, env: { MODE: 'daily' } } };
+    expect(guidanceAfterChange(old, next, 'garden', 'app-update')).toBe('changed');
+    expect(guidanceAfterChange(next, old, 'garden', 'app-rollback')).toBe('changed');
+    const later = { ...next, sha: 'c'.repeat(40) };
+    expect(guidanceAfterChange(next, later, 'garden', 'app-update')).toBeUndefined();
+    expect(guidanceAfterChange({ ...next, guidanceNotice: 'changed' }, later, 'garden', 'app-update')).toBe('changed');
+  });
+
+  it('uses the trimmed creation instructions including the description fallback (HB-0269)', async () => {
+    const w = world();
+    const a = agent(w, 'garden');
+    w.manifest = { ...MANIFEST, chat: '{env}', description: '  Record the harvest.  ', env: {} };
+    const first = { agentId: a.id, app: 'demoapp', source: w.repo, ref: 'HEAD', sha: SHA, manifest: w.manifest, installedAt: 'now' };
+    const literal = { ...first, sha: 'b'.repeat(40), manifest: { ...MANIFEST, chat: 'Record the harvest. ', env: { MODE: 'first' } } };
+    expect((await w.svc.installed.inspect(w.repo, 'HEAD', a.name)).chat).toBe('Record the harvest.');
+    w.store.setAgentApp({ ...first, guidanceNotice: 'current' });
+    expect(w.svc.installed.appView(a)?.guidance?.text).toBe('Record the harvest.');
+    expect(guidanceAfterChange(first, literal, a.slug, 'app-update')).toBeUndefined();
+    const unusedEnv = { ...literal, sha: 'c'.repeat(40), manifest: { ...literal.manifest, env: { MODE: 'second' } } };
+    expect(guidanceAfterChange(literal, unusedEnv, a.slug, 'app-update')).toBeUndefined();
+    expect(guidanceAfterChange({ ...literal, guidanceNotice: 'current' }, unusedEnv, a.slug, 'app-update')).toBe('current');
+    const empty = { ...first, sha: 'd'.repeat(40), manifest: { ...MANIFEST, chat: '  ', description: 'Manifest summary.' } };
+    expect(guidanceAfterChange(literal, empty, a.slug, 'app-update')).toBe('changed');
+    w.store.setAgentApp({ ...empty, guidanceNotice: 'changed' });
+    expect(w.svc.installed.appView(a)?.guidance).toEqual({ reason: 'changed', text: '' });
+  });
+
+  it('preserves a dismissal while a same-SHA Update is reading the source (HB-0269)', async () => {
+    const w = world();
+    const a = agent(w, 'garden');
+    w.store.setAgentApp({ agentId: a.id, app: 'demoapp', source: w.repo, ref: 'HEAD', sha: SHA,
+      manifest: MANIFEST, installedAt: 'now', guidanceNotice: 'current' });
+    const had = w.store.getAgentApp(a.id)!;
+    w.beforeGit = () => {
+      w.beforeGit = undefined;
+      expect(w.svc.installed.dismissGuidance(a, SHA)).toBe(true);
+    };
+    const opts = { ref: null, values: {}, allowShared: false, requestedBy: OWNER };
+    expect(await w.svc.installed.update(a, had, opts)).toEqual({ unchanged: true });
+    expect(w.svc.installed.appView(a)?.guidance).toBeUndefined();
+    expect(w.gitCalls.flat()).not.toContain('archive');
+  });
+
   it('an update with nothing new says so; a source that now holds another app is not installed as an update', async () => {
     const w = world();
     const a = agent(w, 'a1');
     w.store.setAgentApp({ agentId: 'a1', app: 'demoapp', source: w.repo, ref: 'HEAD', sha: SHA, manifest: MANIFEST, installedAt: 'now' });
     const had = w.store.getAgentApp('a1')!;
     expect(await w.svc.installed.update(a, had, { ref: undefined, values: undefined, allowShared: false, requestedBy: OWNER })).toEqual({ unchanged: true });
+    // A pre-notice row can request the creation text again, with no working runtime.
+    expect(w.svc.installed.appView(a)?.guidance).toEqual({ reason: 'current', text: 'cd /home/node/.openclaw/apps/demoapp/current for a1' });
+    expect(w.svc.installed.appView(a, false)?.guidance).toEqual({ reason: 'current' });
+    expect(w.svc.installed.dismissGuidance(a, SHA)).toBe(true);
+    expect(w.store.getAgentApp(a.id)).toEqual(had);
     w.sha = 'b'.repeat(40);
     w.manifest = { ...MANIFEST, app: 'otherapp' };
     expect(await w.svc.installed.update(a, had, { ref: null, values: null, allowShared: false, requestedBy: OWNER })).toEqual({ otherApp: 'otherapp', sha: 'b'.repeat(40) });

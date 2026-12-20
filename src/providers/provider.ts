@@ -46,6 +46,8 @@ export interface RuntimeSpec {
    * which is what fleet-wide promote moves.
    */
   image?: string;
+  /** Destination CPU ceiling decided before stopping a predecessor. Null means unlimited. */
+  cpuLimit?: number | null;
   /** Memory cap for the container ("4g"); absent = the provider's default. */
   memory?: string;
   /**
@@ -431,6 +433,7 @@ export interface RuntimeProvider {
    * (tags like :latest are reassigned in place).
    */
   /** The default image, or the named one (an agent's pinned image). */
+  daemonPlatform(): Promise<string | undefined>;
   currentImageInfo(image?: string): Promise<RuntimeInfo>;
 
   /** Every tag of the runtime image repo on this daemon (candidates, versions, derived). Throws when Docker cannot be asked: none read is not none there (HB-0973). */
@@ -471,7 +474,7 @@ export interface RuntimeProvider {
   modelCallLog(runtimeRef: string, sinceIso: string): Promise<string>;
 
   /** Measure the portable archive and identify channel environment references before stopping the source. */
-  inspectPortableState(runtimeRef: string, portable: PortableCopyConfig): Promise<PortableStateInspection>;
+  inspectPortableState(runtimeRef: string, portable: PortableCopyConfig, options?: { skipSize?: boolean; signal?: AbortSignal }): Promise<PortableStateInspection>;
   /**
    * Snapshot the runtime's persistent state (the OpenClaw state dir) as a
    * gzipped tarball. The runtime should be stopped first for a consistent
@@ -487,7 +490,7 @@ export interface RuntimeProvider {
    * synced after the rename, so the name is on the disk too. A full disk
    * reads as such (isDiskFull); a volume that is gone as VolumeGoneError.
    */
-  exportStateToFile(runtimeRef: string, file: string): Promise<void>;
+  exportStateToFile(runtimeRef: string, file: string, portable?: PortableCopyConfig, signal?: AbortSignal): Promise<void>;
 
   /**
    * Restore a snapshot produced by exportState into the runtime's volume,
@@ -670,6 +673,8 @@ export interface ImageBuilds {
 
 /** RuntimeProvider['resources']: containers' CPU and memory, measured and limited. */
 export interface ContainerResources {
+  /** Resolve the CPU ceiling on this host before replacing an agent. Null means unlimited. */
+  agentCpuLimit(agentId: string, runtimeRef: string): Promise<number | null>;
   /** Live CPU and memory of every Hatchabot container on this daemon (docker stats). */
   stats(): Promise<ContainerStats[]>;
   /**
@@ -764,6 +769,7 @@ export function parseByteSize(s: string): number {
 }
 
 export interface RuntimeInfo {
+  platform?: string;
   /** The inspected image’s org.hatchabot.build-inputs label, when present. */
   buildInputs?: string;
   imageId?: string;
@@ -833,6 +839,8 @@ export function parseImageFacts(out: string): ImageFacts | undefined {
 
 /** One tag of the runtime image repository on a daemon, and what its labels say (listImageTags). */
 export interface ImageTagInfo {
+  /** Immutable ID from inspect, including its digest prefix (imageId is the short display ID). */
+  fullImageId?: string;
   tag: string;
   imageId: string;
   createdAt?: string;
@@ -926,6 +934,8 @@ export function parseChannelsLabel(v: string | undefined): string[] {
 
 /** What an owner hears when an agent's volume is not on its machine. */
 export const VOLUME_GONE = "This agent's stored files are not on its machine: its volume is gone.";
+
+export const DISK_FULL_COPY = "This machine's disk is full, so the agent's state could not be copied. Free some space, then try again.";
 
 /** A disk (or quota) that ran out, as an errno on the error or in a tool's words. */
 export function isDiskFull(err: unknown): boolean {

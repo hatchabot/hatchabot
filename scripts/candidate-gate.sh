@@ -166,9 +166,27 @@ release="$(node "$ROOT/scripts/runtime-pins.mjs" installed-release "$VERSION" 2>
 [ "$img" = "$TAG" ] && printf '%s\n' "$runs" | tr -s ' \t' '\n\n' | sed -e 's/^[(v]*//' -e 's/[),;:]*$//' | grep -qxF -- "$release" && ok || bad "image $img, runs '$runs'"
 
 step "openclaw doctor accepts the config Hatchabot wrote (no errors; no post-upgrade findings)"
-errs="$(inagent "openclaw doctor --lint --json --severity-min error 2>/dev/null" | json 'v=>(v.findings||[]).map(f=>f.checkId+": "+f.message).join(" | ")')"
-post="$(inagent "openclaw doctor --post-upgrade --json 2>/dev/null" | json 'v=>(v.findings||[]).map(f=>JSON.stringify(f)).join(" | ")')"
-[ -z "$errs" ] && [ -z "$post" ] && ok || bad "${errs:-}${errs:+ · }${post:-}"
+doctor_findings() {
+  docker exec "$CONTAINER" openclaw doctor "$@" --json | node -e '
+    try {
+      const report = JSON.parse(require("fs").readFileSync(0, "utf8"));
+      if (!Array.isArray(report?.findings)) throw new Error();
+      if (report.findings.length) {
+        console.log(process.argv[1] + " findings: " + JSON.stringify(report.findings));
+        process.exitCode = 1;
+      }
+    } catch {
+      console.log("doctor " + process.argv[1] + " returned no valid findings report");
+      process.exitCode = 1;
+    }' -- "$1"
+  local status=("${PIPESTATUS[@]}")
+  if (( status[0] != 0 )); then echo "doctor $1 failed"; return 1; fi
+  return "${status[1]}"
+}
+doctor_errors=()
+lint="$(doctor_findings --lint --severity-min error)" || doctor_errors+=("${lint:-could not check lint report}")
+post="$(doctor_findings --post-upgrade)" || doctor_errors+=("${post:-could not check post-upgrade report}")
+if [ "${#doctor_errors[@]}" = 0 ]; then ok; else bad "${doctor_errors[*]}"; fi
 
 step "memory search provider is under $MEMKEY and matches the engine"
 prov="$(inagent "openclaw config get $MEMKEY.provider 2>/dev/null" | tr -d '\"[:space:]')"
@@ -316,16 +334,19 @@ fi
 # plugins the gateway never loaded (HB-1598). One query. With a Brave key the
 # answer must be Brave's; without one DuckDuckGo's, which turns machines away
 # at times: that is a warning, since it says nothing about the image.
-NAMED="$(docker exec "$CONTAINER" node -e 'try{const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));const p=c.tools&&c.tools.web&&c.tools.web.search&&c.tools.web.search.provider;if(typeof p==="string"&&/^[a-z0-9_-]{1,32}$/.test(p))process.stdout.write(p)}catch{}' 2>/dev/null)"
-if [ -n "$NAMED" ]; then WANT="$NAMED"; elif [ "$BRAVE_KEY" = yes ]; then WANT=brave; else WANT=duckduckgo; fi
-step "a web search through the agent's running gateway is answered by $WANT"
-out="$(docker exec -i "$CONTAINER" node - web_search '{"query":"weather forecast","count":3}' "$SLUG" < "$ROOT/scripts/gateway-tool.cjs" 2>&1 \
-  | node "$ROOT/scripts/core-live-helpers.mjs" search "$WANT")"
-case "${out%%$'\t'*}" in
-  pass) ok ;;
-  warn) warn "${out#*$'\t'}" ;;
-  *) bad "${out#*$'\t'}" ;;
-esac
+if ! WANT="$(node "$ROOT/scripts/core-live-helpers.mjs" fleet-provider)"; then
+  step "read the fleet's search provider"
+  bad "could not read the fleet search settings with the machine-owner token"
+else
+  step "a web search through the agent's running gateway is answered by $WANT"
+  out="$(docker exec -i "$CONTAINER" node - web_search '{"query":"weather forecast","count":3}' "$SLUG" < "$ROOT/scripts/gateway-tool.cjs" 2>&1 \
+    | node "$ROOT/scripts/core-live-helpers.mjs" search "$WANT")"
+  case "${out%%$'\t'*}" in
+    pass) ok ;;
+    warn) warn "${out#*$'\t'}" ;;
+    *) bad "${out#*$'\t'}" ;;
+  esac
+fi
 
 echo
 echo "Results ($PASS passed, $FAILED failed$([ "$WARNED" = 0 ] || echo ", $WARNED warned")) for $TAG:"

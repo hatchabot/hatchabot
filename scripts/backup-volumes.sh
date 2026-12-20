@@ -22,12 +22,7 @@
 #   ./scripts/backup-volumes.sh            # manual run
 #   HATCHABOT_BACKUP_DIR=/mnt/nas/claw …   # override destination
 #
-# Restore (agent must be stopped; --user root because a FRESH volume is
-# root-owned and the image's own user can't mkdir in it — the new-machine
-# case. Verified by scripts/restore-drill.sh, which caught exactly this):
-#   docker run --rm --user root -v <volume>:/data -v <backup-dir>:/in:ro \
-#     hatchabot-runtime:latest \
-#     bash -c 'cd /data && tar xzf /in/<volume>.tgz --no-same-owner && chown -R 1000:1000 /data'
+# To restore a volume, follow README.md, “Restoring from backup”, step 3.
 # The tarballs leave out caches the agent rebuilds on start (TAR_EXCLUDES
 # below), so a restored volume without them is complete.
 set -euo pipefail
@@ -537,9 +532,28 @@ registry="$(node -e '
     ? `SELECT a.id id, a.runtime_ref ref, a.state st, ${reason} reason, h.settings s FROM agents a LEFT JOIN hosts h ON h.id = a.host_id` +
       " WHERE a.state != ? AND a.runtime_ref IS NOT NULL"
     : `SELECT id, runtime_ref ref, state st, ${reason} reason, NULL s FROM agents a WHERE state != ? AND runtime_ref IS NOT NULL`;
-  const holds = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get("table", "agent_holds");
+  const table = (name) => db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get("table", name);
+  const holds = table("agent_holds");
   const kind = (k) => new Set(holds ? db.prepare("SELECT agent_id FROM agent_holds WHERE kind = ?").all(k).map((h) => h.agent_id) : []);
   const held = kind("docker-elsewhere"), purged = kind("setup-purged");
+  const alone = new Set();
+  if (holds && db.prepare("PRAGMA table_info(agent_holds)").all().some(c => c.name === "value")) {
+    for (const h of db.prepare("SELECT agent_id, value FROM agent_holds WHERE kind = ?").all("docker-elsewhere")) {
+      try { if (JSON.parse(h.value).alone === true) alone.add(h.agent_id); } catch { /* keep the whole-machine hold */ }
+    }
+  }
+  const ran = new Set();
+  if (table("operations")) {
+    for (const id of db.prepare("SELECT DISTINCT agent_id FROM operations WHERE kind IN (?, ?, ?, ?, ?)").pluck()
+      .all("rebuild", "restore-backup", "import", "move-host", "restore-snapshot")) ran.add(id);
+  }
+  if (table("agent_events")) {
+    const events = ["runtime.ready", "runtime.healthy", "runtime.rebuilt", "runtime.syncing", "runtime.settling",
+      "runtime.self_restarted", "reconcile.marked_running", "reconcile.marked_stopped", "agent.restored", "agent.imported"];
+    const evidence = db.prepare(`SELECT DISTINCT agent_id FROM agent_events WHERE event IN (${events.map(() => "?")})
+      OR (event = ? AND CASE WHEN json_valid(detail) THEN json_extract(detail, ?) END = ?)`);
+    for (const id of evidence.pluck().all(...events, "reconcile.interrupted", "$.was", "REBUILDING")) ran.add(id);
+  }
   for (const r of db.prepare(q).all("DELETED")) {
     const v = vol(r.ref);
     console.log("known\t" + v);
@@ -548,9 +562,17 @@ registry="$(node -e '
     try { endpoint = JSON.parse(r.s).dockerHost; } catch { /* no settings: local Docker */ }
     const host = typeof endpoint === "string" ? endpoint.trim() : "";
     let group = "local";
-    if (!held.has(r.id) && (r.st === "FAILED" || purged.has(r.id))) {
-      // RUNTIME_MISSING_REASON, as localAgentVolumes in doctor reads it.
-      group = !purged.has(r.id) && r.reason === "The agent runtime is missing — tap Retry to rebuild it." ? "reconciled" : "failed";
+    if (alone.has(r.id)) group = "reconciled";
+    else if (!held.has(r.id)) {
+      if (purged.has(r.id)) group = "failed";
+      else if (r.st === "FAILED") {
+        const missing = r.reason === "The agent runtime is missing — tap Retry to rebuild it.";
+        const rebuild = r.reason === "The rebuild was interrupted — tap Retry.";
+        // A modern registry marks the purge of a failed first setup. If its
+        // trail has been pruned, keep the missing volume required. Old
+        // registries without holds can still prove it ran from their records.
+        group = holds || ran.has(r.id) || missing || rebuild ? "reconciled" : "failed";
+      }
     }
     if (host) console.log(["remote", v, host, group].join("\t"));
     else console.log(group + "\t" + v);

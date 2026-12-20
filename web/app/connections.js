@@ -100,14 +100,15 @@ function agentNotices(a, opts = {}) {
         const kind = p.kind || 'telegram', tg = kind === 'telegram';
         // Slack and Discord have no account-level link, so "That's me" is always offered there.
         const selfBtn = !tg || !myAccount.telegramUserId;
+        const admission = knockAdmission(a, p, !selfBtn);
         return html`
         <div class="pair">
-          <span class="grow">🔑 <b class="pii">${p.meta?.firstName || p.meta?.username || p.id}</b> wants to talk to this agent${tg ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}</span>
+          <span class="grow">🔑 <b class="pii">${p.meta?.firstName || p.meta?.username || p.id}</b> wants to talk to this agent${tg ? '' : ` on ${V2_CHAN_LABEL[kind] || kind}`}${admission.prompt}</span>
           <button ${onAction('click', 'denyPair', [`${a.id}`, `${p.code ?? ''}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`, `${kind}`])}
                   title="Turn this request away. They can ask again by messaging the bot.">Not now</button>
           ${selfBtn ? html`<button class="primary" ${onAction('click', 'approve', [`${a.id}`, `${p.code ?? ''}`, true, `${kind}`, `${(p.meta?.firstName || p.meta?.username || p.id) ?? ''}`])}
                   title="${tg ? 'This is your own Telegram: bind it to your login so every agent you make admits you automatically — no more pairing with yourself.' : `This is you on ${V2_CHAN_LABEL[kind] || kind}: link it to you on this agent.`}">That's me — link</button>` : ''}
-          ${a.ops ? '' /* the manager is its owner's alone: the server answers 400 (review, 2026-10-09) */ : html`<button class="${selfBtn ? '' : 'primary'}" ${onAction('click', 'approve', [`${a.id}`, `${p.code ?? ''}`, false, `${kind}`])}>Let them in</button>`}
+          ${admission.buttons}
         </div>`;
       })}
       ${(members[a.id] ?? []).length > 1 ? html`

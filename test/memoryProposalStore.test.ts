@@ -10,7 +10,7 @@ import { autoSnapshot, captureSnapshot } from '../src/orchestrator/files/snapsho
 import { createProposals, type Proposals, type ProposalsStore } from '../src/orchestrator/memory/proposals.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import type { MemoryProposalStore } from '../src/store/memoryProposalStore.js';
-import { Store, type OperationRow, type SnapshotParams, type StoredSnapshot } from '../src/store/store.js';
+import { Store, type OperationRow, type StoredSnapshot } from '../src/store/store.js';
 
 /**
  * A child's lesson waiting on its master (src/orchestrator/memory/proposals.ts),
@@ -267,10 +267,7 @@ interface SharedOperations {
   getAgent(id: string): Agent | undefined;
   setAgentParamFile(id: string, key: 'soul' | 'agents' | 'persona', text: string | undefined): void;
   latestSnapshot(agentId: string): StoredSnapshot | undefined;
-  insertSnapshot(s: {
-    id: string; agentId: string; label: string; reason: string; files: Record<string, string>; createdAt: string;
-    params?: SnapshotParams | null;
-  }): void;
+  insertSnapshot(s: StoredSnapshot & { agentId: string }): void;
   pruneAutoSnapshots(agentId: string, keep: number, spare?: string[]): number;
   activeOperationFor(agentId: string): OperationRow | undefined;
   transact<T>(fn: () => T, mode?: 'deferred' | 'immediate'): T;

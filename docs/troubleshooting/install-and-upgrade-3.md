@@ -154,7 +154,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** compare the service stop time with the operation in Activity or the sample in the service log. For a proposal, look for its lesson in the master's playbook and in the pending list. On a release with the fix, a drain that used all ten seconds logs `shutdown deadline reached` under the service name `drain`.
 - **Cause:** earlier releases closed SQLite as soon as they received the stop signal. An image copy or usage pass could still be writing its result. Shutdown could also reopen a merge during its playbook write or interrupt setup before it saved the first-contact watch.
 - **Fix:** on an older release, let the operation finish before restarting. With the fix, the service stops admitting requests and gives tracked work up to ten seconds to settle. Admitted ordinary HTTP requests can finish on the main, proxy and public listeners during that time. If the client disconnects while its handler is running, the response hooks can still finish their writes during the drain. During the drain, a large write stays in the WAL until the checkpoint helper runs. At the deadline the service closes the remaining sockets and skips or ends the optional WAL checkpoint. The serving lock is released even if a response is stalled or an open iterator prevents SQLite from closing. Work from the stopped service cannot issue a late database write or compaction command. A host that supplied the SQLite handle can continue using it. A staged settings change and the startup tidy’s backup for an abandoned change are discarded. The replacement reads committed changes from the WAL. After a deadline, check the operation in Activity when the service starts again.
-- **Fixed in:** — pending release (HB-1695).
+- **Fixed in:** `v2.204.0` (HB-1695).
 - **Code:** `src/util/appShutdown.ts` — `AppShutdown`, `trackedWork`; `src/api/appShutdown.ts` — `installAppShutdown`; `test/appShutdown.test.ts`
 
 ### The service exits 143 on stop or upgrade
@@ -162,9 +162,29 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** a stop or upgrade ends the service with status 143. Its log ends without evidence of an orderly shutdown. If a rollback note was waiting, its timestamp can stay at the time the note was written.
 - **Check:** on Linux, check the stop time and status in `journalctl --user -u hatchabot`, then look for `node_modules/.bin/tsx` in the start command shown by `systemctl --user cat hatchabot`. On macOS, check the job's last exit status with `launchctl list com.hatchabot.control-plane` and look for the same command in `~/Library/LaunchAgents/com.hatchabot.control-plane.plist`. When a rollback note was due for a new timestamp, an orderly stop logs `holds.rollback_note_restamped`.
 - **Cause:** the tsx command runs the service as a child. If its event loop stays busy through two 30 ms waits, tsx can kill the child before its shutdown handler finishes and exit 143.
-- **Fix:** upgrade to a release with the corrected launcher. An ordinary upgrade restarts the saved definition. On Linux, read the existing unit’s PATH with `systemctl --user show hatchabot --property=Environment`. Set the shell variable `unit_path` to that complete PATH value, including its Node and Docker directories. From the install folder run `PATH="$unit_path" ./scripts/install-service.sh`. This keeps the Node version that loads the installed SQLite binary. On macOS, rerun `./scripts/setup-host.sh` from the install folder. Check that the rewritten command runs `node --import` with the install’s own `node_modules/tsx/dist/loader.mjs` and starts `src/index.ts`.
-- **Fixed in:** — pending release (HB-1710).
-- **Code:** `deploy/hatchabot.service`, `scripts/launchd-plist.sh`, `src/store/rollbackMark.ts` — `restampRollbackMark`, `test/startService.test.ts`
+- **Fix:** upgrade to a release containing HB-1681. It changes only the recognised older launcher. An older `deploy-release.sh` driving a deploy skips the step even if the new tree includes it. Run `hatchabot doctor` in the target checkout. For an older launcher on Linux run `./scripts/upgrade-step.sh && systemctl --user restart hatchabot`. On macOS run the launchctl repair command printed by doctor. For a custom launcher, edit the start command by hand, keeping the other settings. On rollback across an unknown newer launcher, follow the release’s Upgrading notes to reinstall the restored unit.
+- On releases with the corrected launcher that predate HB-1681, reinstall the definition by hand. On macOS, run `./scripts/setup-host.sh`. On Linux with an installer-written unit, run the following in Bash from the install folder. It reads the service’s quoted or legacy unquoted PATH so the installer uses the Node that loads the installed SQLite binary.
+
+  ```bash
+  (
+    set -o pipefail
+    # A marker after each match makes an empty or duplicate assignment visible.
+    unit_path="$(systemctl --user cat hatchabot.service |
+      sed -n -e 's/^Environment="PATH=\(.*\)"$/\1./p' \
+             -e 's/^Environment=PATH=\([^[:space:]"\\]*\)$/\1./p' |
+      sed -e 's/%%/%/g' -e 's/\\\(["\\]\)/\1/g')" || exit 1
+    unit_path="${unit_path%.}"
+    if [[ -z "$unit_path" || "$unit_path" = *$'\n'* ]]; then
+      echo 'No single installer PATH found. Check the service PATH before reinstalling.' >&2
+      exit 1
+    fi
+    PATH="$unit_path" ./scripts/install-service.sh
+  )
+  ```
+
+- If the file is missing, unreadable or belongs to another checkout, verify which checkout should run the service. Restore read access or use that checkout’s installer from a shell with its Node and Docker on PATH.
+- **Fixed in:** `v2.204.0` (launcher). Automatic service updates pending release (HB-1681, HB-1710).
+- **Code:** `deploy/hatchabot.service`, `scripts/launchd-plist.sh`, `scripts/upgrade-step.sh`, `src/store/rollbackMark.ts` — `restampRollbackMark`, `test/startService.test.ts`, `test/upgradeStep.test.ts`
 
 ### Hatchabot keeps running after stopping npm, or never starts in dev mode
 
@@ -172,7 +192,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** run `npm pkg get scripts.start scripts.dev` in the install folder. A start command beginning with `node` can leave a shell between npm and Node. In the affected dev command, `--watch` comes immediately before `--import`.
 - **Cause:** npm forwards TERM to its script shell. When that shell has a separate Node child, the child can miss TERM. The Node 22.0.0 watcher also drops the argument following `--watch`, which removes the preload flag in the affected command.
 - **Fix:** if a service is still running, identify the Hatchabot Node child for that install and send it SIGTERM before restarting. Upgrade to the corrected scripts. Both use `exec node`, and dev places `--watch` after the preload path.
-- **Fixed in:** — pending release (HB-1710).
+- **Fixed in:** `v2.204.0` (HB-1710).
 - **Code:** `package.json`, `test/startService.test.ts`
 
 ### An embedded start rejects the providers option

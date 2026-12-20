@@ -380,11 +380,11 @@ Commands:
   image log <name>             Show the last build's output
   image pin <agent> <name-or-tag>       Pin an agent to an image (next rebuild)
   image tags                   Every runtime image tag on this machine, who is
-                               pinned to each, which one is the fleet default.
+                               pinned to each, and where the default is current.
   image try <agent> <tag>      Pin ONE agent to a tag and rebuild it now (memory
                                kept) — the safe way to test a candidate.
-  image promote <tag>          Make a built candidate the fleet default; agents
-                               without a pin adopt it on their next rebuild.
+  image promote <tag>          Make a candidate the default here and on runners
+                               that already hold a compatible copy.
   image unpin <agent>          Return an agent to the fleet default image
 
 Global options:
@@ -2467,10 +2467,10 @@ async function main() {
           (a.previousSha ? `; previous ${String(a.previousSha).slice(0, 12)}` : '') + `\n  tasks: ${a.tasks.join(', ') || 'none'}` +
           (a.testOk === false ? '\n  its tests failed' : a.testOk ? '\n  its tests passed' : ''));
       };
-      const install = async (agentId: string, source: string, values: Record<string, string>) => {
+      const install = async (agentId: string, source: string, values: Record<string, string>, fromCreation = false) => {
         console.log('installing (copying, testing, scheduling)…');
         try {
-          const r: any = await (await jsonPost(`/v1/agents/${agentId}/app`, { source, ref: flags.get('ref'), values })).json();
+          const r: any = await (await jsonPost(`/v1/agents/${agentId}/app`, { source, ref: flags.get('ref'), values, ...(fromCreation ? { fromCreation } : {}) })).json();
           show(r);
         } catch (e: any) {
           if (e?.data?.test?.output) console.log(e.data.test.output);
@@ -2513,7 +2513,7 @@ async function main() {
         const profile = picked.hit?.id ?? fail(picked.problem!);
         const host = (hosts.find((h) => h.kind === 'local') ?? hosts[0])?.id ?? fail('no host configured');
         const created: any = await (await jsonPost('/v1/agents', {
-          name, persona: (look.chat ?? look.manifest.chat) || look.manifest.description || undefined, aiProfileId: profile, hostId: host,
+          name, persona: (look.chat ?? (look.manifest.chat || look.manifest.description))?.trim() || undefined, aiProfileId: profile, hostId: host,
           telegram: flags.has('no-telegram') ? false : undefined,
         })).json();
         console.log(`creating "${name}"…`);
@@ -2523,7 +2523,7 @@ async function main() {
           try { await jsonPost(`/v1/agents/${a.id}/model`, { model: look.manifest.model }); } catch (e: any) { console.log(`note: model not set (${e.message})`); }
         }
         if (look.connections.length) console.log(look.connections.map((c: any) => `note: attach a ${c.kind} connection for ${c.purpose} (its settings → Connections)`).join('\n'));
-        await install(a.id, source, kv(rest.slice(1)));
+        await install(a.id, source, kv(rest.slice(1)), true);
         if (a.deepLink) console.log(`Say hi to claim it: ${a.deepLink}`);
         return;
       }
@@ -2865,8 +2865,11 @@ async function main() {
       }
 
       if (sub === 'tags') {
-        const r = (await (await api(ctx, '/v1/runtime/images')).json()) as any;
-        console.log(`fleet default: ${r.default}  (${r.unpinned.length} agents follow it)`);
+        const r = (await (await api(ctx, '/v1/runtime/images?runnerDefaults=1')).json()) as any;
+        const count = r.confirmedFollowers;
+        const followers = typeof count === 'number' ? `  (${count} agent(s) without a pin on confirmed machines)` : '';
+        console.log(`default on this machine: ${r.default}${followers}`);
+        for (const host of r.runners ?? []) console.log(`  ${host.name}: ${host.status}`);
         for (const t of r.tags) {
           const kind = t.derived ? `derived ${t.derived.status}` : t.isLatest ? 'same as default' : t.exists ? 'candidate' : 'NOT BUILT';
           const pins = t.pinned.map((a: any) => a.name).join(', ');
@@ -2891,7 +2894,8 @@ async function main() {
       if (sub === 'promote') {
         const tag = rest[1] ?? fail('usage: hatchabot image promote <tag>');
         const r = (await (await jsonPost('/v1/runtime/images/promote', { tag: await toTag(tag) }, 'POST')).json()) as any;
-        console.log(`${r.promoted} is now ${r.now}. ${(r.followers ?? []).length} agent(s) without a pin will adopt it on rebuild — hatchabot list shows "update available"; rebuild them via Bulk actions or: hatchabot rebuild <agent>`);
+        console.log(`${r.promoted} is now ${r.now} on this machine. ${(r.followers ?? []).length} agent(s) without a pin on confirmed machines will adopt it on rebuild — hatchabot list shows "update available"; rebuild them via Bulk actions or: hatchabot rebuild <agent>`);
+        for (const host of r.runners ?? []) console.log(`  ${host.name}: ${host.status}${host.reason ? ' — ' + host.reason : ''}`);
         return;
       }
       fail(`unknown: hatchabot image ${sub}\n  try: list | tags | derive | rebuild | rm | log | pin | unpin | try | promote`);

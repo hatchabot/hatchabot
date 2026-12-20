@@ -56,8 +56,9 @@ import type {
   DiscordBotRow,
 } from '../domain/types.js';
 import { assertTransition } from '../domain/stateMachine.js';
-import { SCHEMA_STEPS, applySchemaSteps, checkSchemaVersion, type SchemaStanding, type SchemaStep } from './schemaVersion.js';
-import { beginSchemaWork, copyBeforeSchemaSteps, type FolderRoom, type SchemaWork } from './schemaCopy.js';
+import { SCHEMA_STEPS, migrateRecordedSteps, type SchemaStanding, type SchemaStep } from './schemaVersion.js';
+import type { FolderRoom, SchemaWork } from './schemaCopy.js';
+import { prepareSchema } from './schemaRecovery.js';
 import { machineOwners } from './machineOwner.js';
 import { ConnectionStore } from './connectionStore.js';
 export { REMOVED_OWNER, type ConnectionCleanup } from './connectionStore.js';
@@ -122,7 +123,7 @@ export { lastOkFrom, tokenRise, type PracticeUsageRow, type TokenIncidentRow } f
  *    provision makes it or a sweep finds it (dockerHold.ts `SETUP_PURGED`);
  *  - `judged-image`: what a source switch's check judged its rebuild on, as JSON (coordination/judgedImage.ts, HB-1772).
  */
-export type AgentHoldKind = 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt';
+export type AgentHoldKind = 'app-stop' | 'class-detach' | 'class-limits' | 'model-waits-image' | 'model-apply' | 'embed-reindex' | 'skip-pool' | 'pending-joins' | 'budget-pause' | 'docs-sync' | 'first-contact' | 'download-stop' | 'knock-door' | 'ops-tools-restart' | 'ops-tools-listed' | 'bot-handover' | 'owner-start' | 'docker-elsewhere' | 'setup-purged' | 'judged-image' | 'capability-alerts' | 'owed-hook-attempt';
 
 /** How a group section sorts itself: A→Z by name, or newest first. */
 export type SectionSort = 'name' | 'time' | 'activity';
@@ -169,6 +170,8 @@ const MAX_PORT = 65535;
 export interface AgentApp {
   agentId: string; app: string; source: string; ref: string; sha: string; manifest: unknown;
   previousSha?: string; previousManifest?: unknown; installedAt: string; testOk?: boolean;
+  /** An undismissed App row notice. Its text comes from the installed manifest. */
+  guidanceNotice?: 'changed' | 'current';
 }
 
 /** The person-level preferences the app keeps (owner_prefs). */
@@ -187,6 +190,15 @@ interface StoreOpenOptions {
   statfs?: FolderRoom;
   /** A service startup check after schema compatibility and before the first migration write. */
   beforeMigrate?: (db: Database.Database) => void;
+}
+
+function makeReferenceStore(db: Database.Database, steps: readonly SchemaStep[]): void {
+  new Store(db, steps);
+}
+
+/** Apply numbered steps directly, with the same locked compatibility and recovery checks as startup. */
+export function applySchemaSteps(db: Database.Database, steps: readonly SchemaStep[] = SCHEMA_STEPS, release?: string): number {
+  return migrateRecordedSteps(db, steps, makeReferenceStore, release);
 }
 
 export class Store {
@@ -241,20 +253,8 @@ export class Store {
     this.consoleImageDigests = new ConsoleImageDigests(db);
     this.publicCleanup = new PublicCleanupStore(db, options.instanceLock?.databasePath);
     this.usage = new UsageStore(db);
-    // Before anything here touches it: a database a newer release changed in
-    // a way this one cannot work with stops the start (SchemaTooNewError);
-    // one newer by additive steps only is warned of once (schemaVersion.ts).
-    const schema = checkSchemaVersion(this.db, steps);
-    options.beforeMigrate?.(this.db);
-    // Then, before anything changes it either: a copy of it, when a step due
-    // here is one a release before this cannot read. Not made, the start
-    // stops with nothing changed (SchemaCopyError; schemaCopy.ts, HB-1634).
-    // From before the copy until all below is done, or the start failed, a
-    // marker beside the database (<database>.schema-work, this pid) lets the
-    // health waits of restart.sh and deploy-release.sh know the start is busy.
-    const work = beginSchemaWork(this.db, schema.kind === 'behind' ? steps : []);
+    const { schema, work } = prepareSchema(db, steps, makeReferenceStore, options);
     try {
-      if (work) copyBeforeSchemaSteps(this.db, steps, options);
       this.#migrateTables(schema, steps, work);
     } finally {
       work?.end();
@@ -2803,9 +2803,6 @@ export class Store {
     })();
   }
 
-  // ---- Events --------------------------------------------------------------
-
-  /** Keep the newest `keep` events per agent; older ones are pruned on write. */
   /** The app an agent runs (docs/apps-in-agents.md), or undefined. */
   getAgentApp(agentId: string): AgentApp | undefined {
     const r = this.db.prepare(`SELECT * FROM agent_apps WHERE agent_id = ?`).get(agentId) as Record<string, any> | undefined;
@@ -2813,19 +2810,20 @@ export class Store {
     return {
       agentId: r.agent_id, app: r.app, source: r.source, ref: r.ref, sha: r.sha, manifest: JSON.parse(r.manifest),
       previousSha: r.previous_sha ?? undefined, previousManifest: r.previous_manifest ? JSON.parse(r.previous_manifest) : undefined,
+      guidanceNotice: r.guidance_notice ?? undefined,
       installedAt: r.installed_at, testOk: r.test_ok === null ? undefined : r.test_ok === 1,
     };
   }
 
   setAgentApp(a: AgentApp): void {
     this.db.prepare(
-      `INSERT INTO agent_apps (agent_id, app, source, ref, sha, manifest, previous_sha, previous_manifest, installed_at, test_ok)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO agent_apps (agent_id, app, source, ref, sha, manifest, previous_sha, previous_manifest, installed_at, test_ok, guidance_notice)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent_id) DO UPDATE SET app=excluded.app, source=excluded.source, ref=excluded.ref, sha=excluded.sha,
          manifest=excluded.manifest, previous_sha=excluded.previous_sha, previous_manifest=excluded.previous_manifest,
-         installed_at=excluded.installed_at, test_ok=excluded.test_ok`,
+         installed_at=excluded.installed_at, test_ok=excluded.test_ok, guidance_notice=excluded.guidance_notice`,
     ).run(a.agentId, a.app, a.source, a.ref, a.sha, JSON.stringify(a.manifest), a.previousSha ?? null,
-      a.previousManifest ? JSON.stringify(a.previousManifest) : null, a.installedAt, a.testOk === undefined ? null : a.testOk ? 1 : 0);
+      a.previousManifest ? JSON.stringify(a.previousManifest) : null, a.installedAt, a.testOk === undefined ? null : a.testOk ? 1 : 0, a.guidanceNotice ?? null);
   }
 
   // ---- An app install waiting for its agent: AppPendingStore's (appPendingStore.ts) ----
@@ -2850,7 +2848,7 @@ export class Store {
 
   /** Agents with an app waiting to go in that has not failed (the boot sweep runs them; bootRecovery.ts). */
   listAppPendingAgents(): string[] {
-    return (this.db.prepare(`SELECT agent_id FROM agent_app_pending WHERE error IS NULL`).all() as Array<{ agent_id: string }>).map((r) => r.agent_id);
+    return (this.db.prepare(`SELECT agent_id FROM agent_app_pending WHERE error IS NULL AND gen IS NOT NULL`).all() as Array<{ agent_id: string }>).map((r) => r.agent_id);
   }
 
   /** A one-time migration that runs outside the store (async): has it finished? */
@@ -3338,22 +3336,13 @@ export class Store {
 
   // ---- Snapshots ---------------------------------------------------------
 
-  insertSnapshot(s: {
-    id: string;
-    agentId: string;
-    label: string;
-    reason: string;
-    files: Record<string, string>;
-    createdAt: string;
-    /** The setup-values layer then; null = it had none, undefined = not recorded. */
-    params?: SnapshotParams | null;
-  }): void {
+  insertSnapshot(s: StoredSnapshot & { agentId: string }): void {
     this.db
       .prepare(
-        `INSERT INTO snapshots (id, agent_id, label, reason, files, created_at, params)
-         VALUES (@id, @agentId, @label, @reason, @files, @createdAt, @params)`,
+        `INSERT INTO snapshots (id, agent_id, label, reason, files, created_at, params, file_fields)
+         VALUES (@id, @agentId, @label, @reason, @files, @createdAt, @params, @fileFields)`,
       )
-      .run({ ...s, files: JSON.stringify(s.files), params: s.params === undefined ? null : JSON.stringify(s.params) });
+      .run({ ...s, files: JSON.stringify(s.files), fileFields: s.fileFields ? JSON.stringify(s.fileFields) : null, params: s.params === undefined ? null : JSON.stringify(s.params) });
   }
 
   listSnapshots(agentId: string): Array<{
@@ -3402,6 +3391,7 @@ export class Store {
       reason: r.reason,
       createdAt: r.created_at,
       files: safeJson(r.files, {}),
+      ...(r.file_fields != null ? { fileFields: safeJson<TemplateParam[] | undefined>(r.file_fields, undefined) } : {}),
       ...(r.params != null ? { params: safeJson<SnapshotParams | null>(r.params, null) } : {}),
     };
   }
@@ -5547,10 +5537,8 @@ export class Store {
   }
 
   /**
-   * The Telegram identity this user is already known by, from any of their
-   * agents. Once one first-contact claim has bound it, every LATER agent can
-   * trust the same person from birth — creating agent #5 should not make the
-   * owner pair with their own bot a fifth time.
+   * The account's Telegram identity, explicitly linked or bound to one of
+   * its own owner seats. A guest seat belongs to its agent alone.
    */
   knownChannelUserId(userId: string): string | undefined {
     // The explicit account-level link wins; the membership scan remains as the
@@ -5566,8 +5554,8 @@ export class Store {
     // targets must not pick it up again (A069).
     const r = this.db
       .prepare(
-        `SELECT channel_user_id FROM memberships
-         WHERE user_id = ? AND channel_user_id IS NOT NULL AND status = 'active'
+        `SELECT channel_user_id FROM memberships m JOIN agents a ON a.id = m.agent_id AND a.owner_id = m.user_id
+         WHERE user_id = ? AND channel_user_id IS NOT NULL AND status = 'active' AND role = 'owner'
            AND channel_user_id NOT IN (SELECT channel_user_id FROM telegram_unlinks WHERE owner_id = ?)
          ORDER BY joined_at DESC LIMIT 1`,
       )
@@ -5690,13 +5678,15 @@ export class Store {
   }
 
   /**
-   * This user's identity on a channel, from ANY agent they are bound on (their
-   * own or one they were admitted to) — the newest binding. The seed for a
-   * new attachment, so a person known here never faces a first-knock claim.
+   * Seed a new attachment from the newest active owner seat on the user's
+   * own agents. Another agent's owner may vouch for a guest on that agent
+   * alone.
    */
   identityOfUserAnywhere(userId: string, kind: Exclude<ChannelKind, 'telegram'>): string | undefined {
     const r = this.db
-      .prepare(`SELECT channel_user_id FROM member_identities WHERE user_id = ? AND kind = ? ORDER BY bound_at DESC LIMIT 1`)
+      .prepare(`SELECT i.channel_user_id FROM member_identities i JOIN memberships m USING (agent_id, user_id)
+        JOIN agents a ON a.id = i.agent_id AND a.owner_id = i.user_id
+        WHERE i.user_id = ? AND i.kind = ? AND m.status = 'active' AND m.role = 'owner' ORDER BY i.bound_at DESC LIMIT 1`)
       .get(userId, kind) as { channel_user_id: string } | undefined;
     return r?.channel_user_id;
   }
@@ -5771,13 +5761,14 @@ function rowToChannel(r: any): Channel {
  * into, as a snapshot keeps them, with the setup fields the layer was written
  * for (its file fields; absent in a snapshot taken before they were kept).
  */
-export interface SnapshotParams { values: Record<string, string>; soul?: string; agents?: string; fields?: TemplateParam[] }
+export interface SnapshotParams { noLayer?: true; values: Record<string, string>; soul?: string; agents?: string; fields?: TemplateParam[] }
 
 /** One snapshot, files included. `params`: null = no setup-values layer then; absent = taken before it was recorded. */
 export interface StoredSnapshot {
   id: string; label: string; reason: string; createdAt: string;
   files: Record<string, string>;
   params?: SnapshotParams | null;
+  fileFields?: TemplateParam[];
 }
 
 /** One row of `operations` (orchestrator/coordination/operations.ts has the meaning of each field). */

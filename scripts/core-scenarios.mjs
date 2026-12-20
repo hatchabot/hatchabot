@@ -23,36 +23,56 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { RELIED_PLUGINS } from '../src/openclaw/configWriter.ts';
-import { cleanupAgents, createAgent, gatewayTool, inAgent, log, requireRoom, scenario, summary, workspaceOf } from './live-lib.mjs';
-import { CORE_PAGE, corePageChecks, coreSearchChecks, expectedSearchProvider, judgePlugins } from './core-live-helpers.mjs';
+import { api, cleanupAgents, createAgent, gatewayTool, inAgent, log, requireRoom, scenario, summary, workspaceOf } from './live-lib.mjs';
+import { CORE_PAGE, corePageChecks, coreSearchChecks, fleetSearchProvider, judgePlugins } from './core-live-helpers.mjs';
 
 const PREFIX = 'core-live';
 const keep = process.argv.includes('--keep');
 const nonce = randomBytes(4).toString('hex');
 const inShell = (agent, script, ms = 60_000) => inAgent(agent, ['sh', '-c', script], ms);
 
-export async function coreWebScenarios(agent, expected, gateway = gatewayTool) {
-  await scenario(`C1 its web search is answered by ${expected}`, async () => {
-    const out = await gateway(agent, 'web_search', { query: 'weather forecast', count: 3 });
-    return coreSearchChecks(out, expected);
-  });
+async function agentSearch(agent) {
+  const key = await inShell(agent, '[ -n "${BRAVE_API_KEY:-}" ] && echo yes || echo no');
+  const setting = await inAgent(agent, ['node', '-e', `
+    try {
+      const c = JSON.parse(require('fs').readFileSync('/home/node/.openclaw/openclaw.json', 'utf8'));
+      const p = c.tools?.web?.search?.provider;
+      if (p !== undefined && (typeof p !== 'string' || !/^[a-z0-9_-]{1,32}$/.test(p))) process.exit(1);
+      process.stdout.write(p ?? '');
+    } catch { process.exit(1); }
+  `], 60_000);
+  return { configured: setting.code === 0 ? setting.out.trim() : undefined, braveKey: key.code === 0 && key.out.trim() === 'yes' };
+}
 
+export async function coreWebScenarios(agent, expected, readFleet = () => fleetSearchProvider(api), readAgent = agentSearch, gateway = gatewayTool) {
+  let braveKey;
+  await scenario('C1 its web search uses the fleet provider', async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const settings = await readAgent(agent);
+      braveKey = settings.braveKey;
+      const configured = expected === 'brave' ? settings.configured === '' && braveKey : settings.configured === 'duckduckgo';
+      const checks = configured
+        ? coreSearchChecks(await gateway(agent, 'web_search', { query: 'weather forecast', count: 3 }), expected)
+        : [[`its config selects ${expected}`, false, 'the agent has a different or unreadable search setting']];
+      const current = await readFleet();
+      if (current === expected) return checks;
+      log(`Fleet search changed to ${current}; retrying C1.`);
+      expected = current;
+    }
+    throw new Error('The fleet search selection kept changing. Rerun core-features.');
+  });
   await scenario('C2 it reads a public web page', async () => {
     return corePageChecks(await gateway(agent, 'web_fetch', { url: CORE_PAGE }));
   });
+  return braveKey;
 }
 
-async function main() {
+export async function main() {
+  const expected = await fleetSearchProvider(api);
   await requireRoom(1);
   const agent = await createAgent(`${PREFIX} ${Date.now().toString(36)}`);
   log(`agent ${agent.name}`);
-  // Yes or no, never the key: whether it was built with one decides which provider must answer.
-  const braveKey = (await inShell(agent, '[ -n "${BRAVE_API_KEY:-}" ] && echo yes || echo no')).out.trim().endsWith('yes');
-  const named = (await inAgent(agent, ['node', '-e', 'try{const c=JSON.parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));const p=c.tools&&c.tools.web&&c.tools.web.search&&c.tools.web.search.provider;if(typeof p==="string"&&/^[a-z0-9_-]{1,32}$/.test(p))process.stdout.write(p)}catch{}'], 60_000)).out.trim();
-  const expected = expectedSearchProvider({ named, hasKey: braveKey });
-  log(`built ${braveKey ? 'with' : 'without'} a Brave key${named ? `; its config names ${named}` : ''}: its search should be ${expected}'s`);
-
-  await coreWebScenarios(agent, expected);
+  const braveKey = await coreWebScenarios(agent, expected);
 
   await scenario('C3 its memory search tool finds a note by meaning', async () => {
     const fact = `The household tortoise is called Bartholomew-${nonce} and eats dandelions.`;

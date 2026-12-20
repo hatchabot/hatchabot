@@ -1281,9 +1281,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     expect(w.store.agentHold(id, 'download-stop')).toBeUndefined();
     expect(w.store.listEvents([id]).map((e) => e.event)).toContain('export.cut_off');
 
-    // A keep download committed, then the process ended before any cleanup outside that transaction.
-    const kept = w.store.clearAgentHold.bind(w.store);
-    w.store.clearAgentHold = (agentId, kind, onlyIf) => kind === 'download-stop' && !w.store.rawDb().inTransaction ? false : kept(agentId, kind, onlyIf);
+    // A keep download that finished its HTTP response stays stopped on restart.
     const done = await send(w, 'GET', `/v1/agents/${id}/backup`);
     expect(done.statusCode).toBe(200);
     expect(w.store.getAgent(id)?.state).toBe('STOPPED');
@@ -1301,7 +1299,7 @@ describe('through the routes, as src/index.ts starts them', () => {
     closers.push(() => w.f.close());
     const id = await seedRunningAgent(w);
     const ref = w.store.getAgent(id)!.runtimeRef!;
-    // Process death after the hold clear, before committing agent.exported.
+    // Process death while recording the prepared file, before delivering it.
     vi.spyOn(w.f.log, 'info').mockImplementation((...args: unknown[]) => {
       if (args[1] === 'agent.exported') throw new SimulatedCrash();
     });

@@ -352,7 +352,7 @@ export async function sweepDockerHolds(
       }
     }
     // A first setup that failed purged its volume: neither counted nor held (its Retry is a first setup again).
-    const counted = agents.filter((a) => liveForHold(store, a));
+    const counted = agents.filter((a) => liveForHold(store, a, there.size > 0));
     if (!counted.length) continue;
     const context = dockerContext?.();
     if (there.size) {

@@ -29,7 +29,7 @@ export const ENV_GROUPS: Array<{ id: EnvGroup; title: string; intro?: string }> 
   { id: 'signin', title: 'Sign-in', intro: 'Modes: accounts (a login per person, kept here), password (one shared password), identity (Google sign-in; docs/identity.md).' },
   { id: 'public', title: 'Public access ("Reach it from anywhere")', intro: 'Off unless HATCHABOT_PUBLIC_ACCESS is set. Turn it on from Settings or `hatchabot reach on`, which checks every safeguard first (docs/public-access.md).' },
   { id: 'data', title: 'Data and backups' },
-  { id: 'limits', title: 'Limits', intro: '0 or unset = no limit. Archived agents never count.' },
+  { id: 'limits', title: 'Limits', intro: 'Archived agents do not count toward agent limits.' },
   { id: 'agents', title: 'Agents' },
   { id: 'usage', title: 'Usage and spike warnings' },
   { id: 'memory', title: 'Memory search service', intro: 'One engine for every agent\'s memory search (Settings → Hosts → Memory search service).' },
@@ -119,8 +119,14 @@ export const envSettings = {
     (value) => (value ?? '').split(/[\s,]+/).filter(Boolean),
   ),
   maxAgentsPerAccount: readable(
-    s('limits', 'HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '0', 'Most agents one account may have (the host owner included).'),
-    positiveNumber,
+    s('limits', 'HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '10', 'Most live agents per member account. The machine owner is exempt. Set 0 for no per-account cap.'),
+    (value, dflt) => {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) return n;
+      // Number also returns zero for a nonzero significand that underflows.
+      const zero = /^[+-]?(?:0+(?:\.0*)?|\.0+)(?:e[+-]?\d+)?$|^0[xob]0+$/i;
+      return zero.test(value?.trim() ?? '') ? 0 : Number(dflt);
+    },
   ),
   agentDiskWarnGB: readable(
     s('limits', 'HATCHABOT_AGENT_DISK_WARN_GB', '10', 'Warn when an agent\'s storage passes this size.'),
@@ -350,20 +356,21 @@ export const ENV_SETTINGS: EnvSetting[] = [
   envSettings.moveUploadKiBPerSecond,
   s('data', 'HATCHABOT_BACKUP_DIR', null, 'Where nightly backups go (absolute path; may be a NAS mount). Unset: ~/hatchabot-backups.'),
   s('data', 'HATCHABOT_BACKUP_KEEP_DAYS', '14', 'How many days of nightly backups to keep: a whole number above 0, anything else means 14.'),
-  s('data', 'HATCHABOT_DRILL_EVERY', 'off', 'Automatic restore drills: off, weekly or daily. A drill restores each agent\'s newest backup into a throwaway volume with no network, between 05:00 and 07:00 after that night\'s backup (Settings → Backups).'),
+  s('data', 'HATCHABOT_DRILL_EVERY', 'off', 'Automatic restore drills: off, weekly or daily. Between 05:00 and 07:00 after the nightly backup, the drill selects this install\'s newest set marked complete or without a status record. It checks that set\'s database, saved key and volume archives and tries restoring its volumes without network access within its time limit (Settings → Backups).'),
 
   // Limits
   envSettings.maxAgentsPerAccount,
   envSettings.maxAgentsPerMember,
   envSettings.maxAgentsTotal,
   envSettings.timeZone,
+  s('limits', 'HATCHABOT_AGENT_CPUS', null, 'CPU limit per agent, in CPUs (decimals allowed). Defaults to half the destination daemon’s CPUs (minimum one). No limit if its CPU count or quota support is unknown, quotas are off, or the setting is 0. Larger overrides are clamped to the host count. Existing agents take it at their next rebuild.'),
   s('limits', 'HATCHABOT_AGENT_MEMORY', '3g', 'Each agent\'s memory limit (also Settings → Hosts → Defaults).'),
   s('limits', 'HATCHABOT_AGENT_MEMORY_MAX', '8g', 'The most a member may give one agent; the machine owner is not bound by it.'),
   s('limits', 'HATCHABOT_AGENT_SWAP', 'off', 'Compressed swap each agent may use on top of its memory limit, like 2g (docker gets memory + swap as --memory-swap). Given only where this machine compresses swap (zswap or zram: scripts/enable-compressed-swap.sh); never plain disk swap. Also Settings → Hosts → Defaults.'),
   s('limits', 'HATCHABOT_AGENT_PIDS', '512', 'Each agent\'s process limit.'),
   envSettings.agentDiskWarnGB,
   s('limits', 'HATCHABOT_IMPORT_MAX_GB', '8', 'How big an imported .hatchabot file may expand to.'),
-  s('limits', 'HATCHABOT_FILE_MAX_MB', '512', 'Largest single download from an agent\'s Files tab.'),
+  s('limits', 'HATCHABOT_FILE_MAX_MB', '512', 'Largest single Files download or framed Import/Restore request.'),
   s('limits', 'HATCHABOT_FILES_MB_TELEGRAM', '50', 'Largest file an agent sends or receives on Telegram (Telegram\'s own limit is 50).'),
   s('limits', 'HATCHABOT_FILES_MB_DISCORD', '10', 'Largest file an agent sends on Discord (up to 500 on a boosted server).'),
   s('limits', 'HATCHABOT_FILES_MB_SLACK', '100', 'Largest file an agent sends or receives on Slack (up to 1000).'),

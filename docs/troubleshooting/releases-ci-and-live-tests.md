@@ -11,7 +11,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The pilot reports that it requires a local Unix socket or must share the fixture loopback network namespace. Check the selected Docker context with `docker context inspect --format '{{.Endpoints.docker.Host}}'` and check whether `DOCKER_HOST` overrides it.
 - **Cause:** The test server listens on the runner’s loopback. A remote daemon or a separate network namespace gives Chromium a different loopback.
 - **Fix:** Run the gate on Linux with a local Docker socket and host networking that shares the runner’s namespace, or use local Podman with `CONTAINER_CLI=podman`.
-- **Fixed in:** — pending release (HB-1697).
+- **Fixed in:** `v2.205.0` (HB-1697).
 - **Code:** `scripts/ui-chrome-pipe.mjs` — `openChrome`, `listenerInode`.
 
 ### The secrets job says a generated test fixture was not reported
@@ -19,7 +19,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** the failing step names `scripts/gitleaks-regression.sh` and prints `✗ not reported` for one of its three generated assignments. Check which base commit CI used for the regression script in the same job's log.
 - **Cause:** the old generator sampled characters with replacement. Enough repeats could put a fixture below the scanner's entropy threshold.
 - **Fix:** the corrected generator takes effect on a run whose selected base commit contains the fix. It shuffles sixteen distinct letters and pairs them with eight digits used twice each. Rerunning the same workflow event is a workaround. It keeps the same base and draws fresh values, so the old generator can fail again. If the updated script fails, check the scanner version and configuration.
-- **Fixed in:** — pending release (HB-1828).
+- **Fixed in:** `v2.205.0` (HB-1828).
 - **Code:** `scripts/gitleaks-regression.sh` — `rnd`, `WANT_FOUND`; `test/gitleaksConfig.test.ts`.
 
 ### Typecheck reports TS7006 in the live-test register assertion
@@ -54,22 +54,33 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Check the PR number and head SHA on each Actions run. Open the newest run of each workflow for that PR and SHA. Look for successful `test`, `ui`, `secrets` and `upgrade` jobs in CI, and `kit-checks` in its own workflow. A skipped `privacy` job is expected in the private repo.
 - **Cause:** A workflow or job can be absent even when every visible check is green. A skipped or neutral result also leaves a required job without a pass.
 - **Fix:** If the job is queued, let it finish. If it never started, check that the workflow is enabled for pull requests and the job's condition includes this repo. Correct the trigger or condition and land the corrected commit.
-- **Fixed in:** — pending release (HB-1683).
+- **Fixed in:** `v2.204.0` (HB-1683).
 - **Code:** `scripts/land.sh` — `checks`, `WAITING`
 
 ### Landing stops because the PR head or base changed
 - **Check:** Inspect the PR's head commit, base branch and merge state. For a merged PR, fetch `origin/main` and check whether it contains the merge commit GitHub reports.
 - **Cause:** A push or a change of base during landing can leave green checks for an earlier head or a merge on a different branch.
 - **Fix:** Review the newer commits and run the checks for the intended PR against `main`. If GitHub reports a merge onto a different base, open the intended PR against `main`. Cleanup preserves a branch that has moved beyond the checked commit.
-- **Fixed in:** — pending release (HB-1683).
+- **Fixed in:** `v2.204.0` (HB-1683).
 - **Code:** `scripts/land.sh` — `require_main_head`, `delete_checked_branch`
 
 ### The release check cannot verify GitHub's CI answer
 - **Check:** Run `gh run list --repo <owner/repo> --workflow ci.yml --commit <full-sha> --event push --branch main --limit 1 --json headSha,status,conclusion` for the release commit. Check the returned SHA, status and conclusion.
 - **Cause:** A missing run, an unreadable answer, a pending run and a completed failure each stop the CI check. A pass for another commit also leaves this release unverified. A slow first lookup counts toward the appearance deadline, and a stalled poll can exhaust the time allowed for completion.
 - **Fix:** For a missing run, check that the commit reached main and triggered CI. For a queued or running job, use `--wait-ci`. For a failed run, inspect its log and fix the failure. If the lookup is unavailable, restore access with the existing Actions read permission and retry.
-- **Fixed in:** — pending release (HB-1683).
+- **Fixed in:** `v2.204.0` (HB-1683).
 - **Code:** `scripts/release-check.sh` — `ci_passed`, `read_ci`
+
+### A tag reaches the public repo but its release is never published, and the Release run stops at public CI
+- **Check:** Open the public repo's **Release** run for the tag and read the **check** or **publish** job. Set `TAG` to that tag and get the full public commit SHA with `sha=$(git ls-remote public "refs/tags/$TAG^{}" | cut -f1)`. Look up its run with `gh run list -R hatchabot/hatchabot --workflow ci.yml --commit "${sha:?public tag commit missing}" --event push --branch main --limit 1`.
+- **Cause:** The workflow requires public CI to pass on the tagged commit before it builds and again each time it tries to publish. CI in the dev repo ran on a different machine and commit.
+- **Fix:** Use the message from the job to choose the next step.
+  - `No CI run for the push to main`: if the tagged commit was not the tip of a push to public `main`, it has no run of its own. Release a new version, or push nothing and ask the repository owner.
+  - `No CI completion`: the run was still pending after 45 minutes. Once CI on that SHA is green, rerun the **Release** run.
+  - `does not read as passed now` (the **publish** job): the CI run for that commit was rerun since the check passed, and has failed or is still going. Once it is green, rerun the **Release** run; if it failed, treat it as `CI failed on`.
+  - `CI failed on`: read that CI run's log. For a transient failure or cancellation, rerun that CI run, wait for green, then rerun the **Release** run. Otherwise fix the failure in the dev repo and release a new version.
+- **Fixed in:** `v2.208.0` (HB-1640).
+- **Code:** `.github/workflows/release.yml` (`check` and `publish`); `scripts/release-check.sh` — `ci_passed`
 
 ### `scripts/land.sh` says "Still waiting" though every check passed, and the waiting list names "unreadable"
 - **Check:** `gh api repos/cksci/hatchabot-dev/commits/<sha>/status` or `gh api 'repos/cksci/hatchabot-dev/actions/runs?head_sha=<sha>'` fails with the token `land.sh` uses (403, or no network).
@@ -206,4 +217,36 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the provider split moved process execution out of the file the browser scenario watched.
 - **Fix:** use the updated register and run the browser scenario before promotion.
 - **Fixed in:** — (HB-1666 pilot, unreleased).
+- **Code:** `scripts/live.mjs` — `dueFor`, `LIVE_TESTS`; `test/liveTests.test.ts`
+
+### A checkout-based live test passed on a promotion tag and is still due
+
+- **Check:** Compare the release in the ledger row with the release under test. Older runners could record a `channels-…` tag, which the gate cannot count.
+- **Cause:** The runner accepted any tag at the checkout and could also infer a release from the package version between tags.
+- **Fix:** From dev main, fetch the release tags, run the due checks and commit the ledger there. Source checks use a clean temporary worktree for the deployed release, or the release named with `--tag`. A clean install records the release it installed. If that differs from the target, the target stays due until it passes. An upgrade check with no older tags prints `SKIP`.
+- **Fixed in:** — (HB-1896, unreleased)
+- **Code:** `scripts/live.mjs` — `inReleaseWorktree`, `readRuns`
+
+### Core-features passed or skipped search with a different provider from the fleet
+
+- **Check:** Compare the active provider and key status in the machine’s web search settings with the provider in the C1 output. A fleet that has switched to DuckDuckGo after exhausting Brave quota still shows a Brave key.
+- **Cause:** C1 used the agent’s generated setting to decide which gateway reply to accept.
+- **Fix:** Run core-features with a machine-owner token. C1 requires automatic Brave (unset provider and a container key) or explicit DuckDuckGo. It retries if the fleet changes selection during provisioning or C1. The candidate gate also checks the gateway reply against the fleet.
+- **Fixed in:** — (HB-1910, unreleased)
+- **Code:** `scripts/core-scenarios.mjs` — `coreWebScenarios`, `scripts/core-live-helpers.mjs` — `expectedSearchProvider`
+
+### The candidate gate reports a failed doctor command or no valid findings report
+
+- **Check:** Read the doctor step in the candidate gate output. It names the lint or post-upgrade command that failed or returned unreadable output.
+- **Cause:** Older gates treated a command failure, invalid JSON (including NUL-padded output) or a missing findings list as a clean check.
+- **Fix:** Run the named doctor command with its JSON option inside the candidate agent. Resolve any reported findings or restore a working doctor command that returns a findings array, then rerun the gate.
+- **Fixed in:** — (HB-1878, unreleased)
+- **Code:** `scripts/candidate-gate.sh` — `doctor_findings`
+
+### A release changes service startup or an installed unit but clean-install is still marked current
+
+- **Check:** Compare the target release with the last passing clean install. A change confined to the service entry point, account store, runtime pin reader, account bootstrap, an installed systemd unit or the CLI launcher should make all three Linux install tests due.
+- **Cause:** The register followed installer shell scripts but omitted files the installer deploys and the service runs.
+- **Fix:** Use the corrected register to check what is due, then run and record the listed install tests for the target release.
+- **Fixed in:** — (HB-1682, unreleased)
 - **Code:** `scripts/live.mjs` — `dueFor`, `LIVE_TESTS`; `test/liveTests.test.ts`

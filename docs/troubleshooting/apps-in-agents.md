@@ -9,7 +9,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### `hatchabot app install` or `update` stops: "Its tests failed, so … was not switched on"
 - **Check:** the output printed with the error (the last lines of the app's own tests), and `app.test_failed` in the agent's Setup log.
 - **Cause:** the app's `test` command (in its `hatchabot.json`) failed inside the agent on the new commit. The running version is untouched: nothing switches until the tests pass.
-- **Fix:** fix the app (run its tests where you develop it), commit, and run `hatchabot app update <agent>` again; `hatchabot app status <agent>` shows what is running.
+- **Fix:** fix the failing tests and commit the fix. Check `hatchabot app status <agent>`. If the first install failed and no app is installed, keep the original source and settings. Run `hatchabot app install <agent> <dir|url> --ref <fixed-ref> [key=value …]` and choose the branch, tag or commit containing the fix. For an installed app, retry `hatchabot app update <agent>`.
 - **Fixed in:** —
 - **Code:** `src/orchestrator/apps/apps.ts` — `installRelease`
 
@@ -62,6 +62,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.170.0`
 - **Code:** `web/app/sheet.js` — `appGo`, `appAttachProblem`
 
+### The App updated or rolled back, but the agent still suggests an old command
+
+- **Check:** On the agent’s Overview, check the commit in the App row. Compare its instructions with the App notes in SOUL.md. **Update** reoffers the installed text only if the configured ref still resolves to that SHA. After a rollback it may reinstall the release you just left. To request the installed commit explicitly, run `hatchabot app update <agent> --ref <installed-sha>` and read the notice in **Overview → App**.
+- **Cause:** Creating an agent seeds its persona from the App. A later release can change commands or the values filled into them while the agent keeps its original notes.
+- **Fix:** At the public address, choose **Show instructions** and confirm your second factor if prompted. Use **Copy** in the App row and replace the old App notes in SOUL.md, keeping the rest of the file. If the release has no guidance and the row asks you to remove the old notes, delete just those notes. Choose **Dismiss** when finished.
+- **Fixed in:** — (unreleased, HB-0269).
+- **Code:** `src/orchestrator/apps/apps.ts` — `appChat`. `src/orchestrator/apps/appOperations.ts` — `guidanceAfterChange`. `web/app/sheet.js` — `v2LoadApp`.
+
 ### A new agent made from an app repo is on the wrong AI source
 - **Check:** "New agent from a repo" was used without touching its AI source box, and the ⭐ default source is not first in ⚙ Settings → AI sources.
 - **Cause:** before v2.170.0 the app form preselected nothing, so the first source in the list was used (perhaps a paid API key), where regular creation and the CLI use the ⭐ default.
@@ -72,7 +80,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A new agent made from an app repo has "{app_dir}" or "{env}" in its instructions (SOUL.md)
 - **Check:** the app's `hatchabot.json` has a `chat` with placeholders, and the agent's SOUL.md (its settings → Files) shows them as written.
 - **Cause:** before v2.170.0 the page and `hatchabot app create` copied `chat` into the new agent as it was; only the app's tests and tasks had their placeholders filled in.
-- **Fix:** upgrade: a new agent's chat has `{app_dir}`, `{data_dir}`, `{agent}`, `{name}` and `{env}` filled in, as its tasks do. The text is written once, when the agent is made: an app update does not change it. For an agent made before, edit its SOUL.md.
+- **Fix:** upgrade: a new agent's chat has `{app_dir}`, `{data_dir}`, `{agent}`, `{name}` and `{env}` filled in, as its tasks do. The text is written once, when the agent is made: an app update does not change it. For an agent made before, press **Update** on the current release to get the filled-in notes to copy into SOUL.md.
 - **Fixed in:** `v2.170.0`
 - **Code:** `src/orchestrator/apps/apps.ts` — `appChat`, `appVars`; `src/cli.ts` — `app create`; `web/app/sheet.js` — `appGo`
 
@@ -226,9 +234,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### After Stop app, the app and its scheduled tasks came back at the next start
 - **Check:** the agent was made "from a repo" and its app was then installed by hand (Run an app from a repo, or `hatchabot app install`); after Stop app and a restart of Hatchabot, the App row names the app again and its Setup log shows `app.installed` with no install of yours.
 - **Cause:** before v2.170.0 the install that had waited for the new agent stayed recorded after a direct install replaced it, and Stop app did not remove it, so the start installed it again.
-- **Fix:** upgrade, then press Stop app again: a direct install now retires the waiting install, and Stop app removes one still recorded.
-- **Fixed in:** `v2.170.0`
+- **Fix:** press **Stop app** for an installed app or **Cancel install** for a waiting install. Cancelling a waiting replacement keeps the installed App. Both discard the waiting request and its saved secrets. After upgrading, a request saved before v2.170.0 stays paused until you choose **Try again** or **Cancel install**.
+- **Fixed in:** `v2.170.0` for installed apps. Pending-only cancellation and pausing older requests are unreleased (HB-0270).
 - **Code:** `src/api/data/appRoutes.ts` — `/v1/agents/:id/app`; `src/orchestrator/apps/agentApps.ts` — `installNow`, `runPendingApp`; `src/orchestrator/apps/appPending.ts` — `dropAppPending`
+
+### Discarding a waiting install stopped the installed App after rollback
+- **Check:** The App sheet was open during rollback to v2.207.0. After **Discard**, the installed App and its scheduled commands disappeared.
+- **Cause:** The old server interpreted the cancellation as a request to remove the installed App.
+- **Fix:** Reload the sheet after rollback. If the App was removed, reinstall it from its original source and settings. The fixed sheet uses a cancellation route the old server refuses.
+- **Fixed in:** `v2.208.0` (HB-0270).
+- **Code:** `web/app/sheet.js` — `v2AppRemove`; `src/api/data/appRoutes.ts` — `/v1/agents/:id/app/pending`.
 
 ### A new agent's app never goes in: its page keeps saying "Installing its app from … once it is running…"
 - **Check:** the agent is running, its App row still says it is waiting, and its Setup log has no `app.installed` or `app.install_failed`; either setup finished while the app's repo was being read, or a second request to install was made while the first was still running.
@@ -492,8 +507,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** Update on an App says there is nothing new, but the App still uses an old bot or owner value; or an install fails "The install did not finish: Cannot convert undefined or null to object", or a `[]` config comes back as the defaults. After upgrading: "Could not read …/config.json in the agent (…)", "…is not valid JSON; fix or remove it." or "…is not a JSON object of settings; fix or remove it."
 - **Check:** read the App's `data/config.json` in the agent.
 - **Cause:** a config that could not be read, or was not an object of settings, was taken for an up-to-date one, or crashed the install.
-- **Fix:** before upgrading, install the App again from its source. After upgrading, fix or remove the file, then Update.
-- **Fixed in:** `v2.191.0` (HB-1016).
+- **Fix:** On the running agent’s Overview, the App row shows **Update needed** when its saved settings differ from what Hatchabot fills now. Press Update to refresh them. If Hatchabot could not check the settings, Update gives the reason. Before upgrading, install the App again from its source. After upgrading, fix or remove the file, then Update.
+- **Fixed in:** `v2.191.0` for checks during Update (HB-1016). The App row prompt is unreleased (HB-0462).
 - **Code:** `src/orchestrator/apps/apps.ts` — `staleFilledFields`, `configFileValues`, `installRelease`; `src/orchestrator/apps/agentApps.ts` — `update`
 
 ### An App install says it is running as before, but the new release's tasks run

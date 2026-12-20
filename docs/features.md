@@ -1271,6 +1271,24 @@ context survives a reset. The same checkpoint is offered as a checkbox when
 switching an agent's AI source (and on the bulk switch-and-rebuild), because
 a backend switch resets the live Telegram thread.
 
+On stable OpenClaw 2026.9.7 or newer, typing `/new` or `/reset` saves up to
+15 recent user and assistant messages in the agent's workspace as
+`memory/YYYY-MM-DD-HHMM.md`. A bare `/new` or `/reset` loads today's and
+yesterday's dated notes. The same hook saves an excerpt on an automatic
+rollover. It runs in the background without a model call and skips incognito
+chats. Existing agents get this default on their next rebuild. Hatchabot
+preserves any settings you already chose for the hook and leaves disabled
+internal hooks off.
+
+These notes are workspace memory. A search that includes `memory` can find
+their excerpts even when you exclude `sessions`. To stop saving new excerpts
+for one agent, set `hooks.internal.entries.session-memory.enabled` to `false`
+in that agent’s OpenClaw config. Rebuilds preserve that choice. An agent whose
+config turns `hooks.internal.enabled` on with no named entries (open discovery,
+or hook packs you installed) is left as it is, because a first named entry
+would narrow that selection to a list; enable the hook there yourself, naming
+the other hooks you want to keep.
+
 **Rebuild** (the agent's Overview) replaces the container but keeps the volume —
 containers are cattle, volumes are not. Only **Delete** purges, and it makes
 you type the agent's name.
@@ -2757,8 +2775,7 @@ ARCHIVING.
 
 One caveat that is **not** specific to archiving: an agent's Telegram thread can
 end for reasons outside Hatchabot's control (a `/new` or `/reset` in the chat,
-and possibly other triggers — see `docs/pre-production.md` §9, which is honest
-about what is still unexplained). Archiving itself never deletes a transcript;
+and other triggers described in `docs/pre-production.md` §9). Archiving itself never deletes a transcript;
 the previous one is kept beside the new one as `<session>.jsonl.reset.<timestamp>`
 in the agent's session store.
 

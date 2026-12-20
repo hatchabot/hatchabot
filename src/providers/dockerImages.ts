@@ -83,11 +83,14 @@ export class DockerImages implements ImageBuilds {
   async currentImageInfo(image?: string): Promise<RuntimeInfo> {
     const { result: res } = await this.#inspectRuntimeTag(image ?? this.image, [
       '-f',
-      `{{.Id}}|{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "org.hatchabot.channels" }}|{{ index .Config.Labels "org.hatchabot.embed-engine" }}|{{ index .Config.Labels "org.hatchabot.plugins" }}|{{ index .Config.Labels "org.hatchabot.plugin-install" }}|{{ index .Config.Labels "org.hatchabot.build-inputs" }}`,
+      `{{.Id}}|{{ index .Config.Labels "org.agentclaw.openclaw-version" }}|{{ index .Config.Labels "org.hatchabot.channels" }}|{{ index .Config.Labels "org.hatchabot.embed-engine" }}|{{ index .Config.Labels "org.hatchabot.plugins" }}|{{ index .Config.Labels "org.hatchabot.plugin-install" }}|{{ index .Config.Labels "org.hatchabot.build-inputs" }}|{{.Os}}/{{.Architecture}}`,
     ]);
     if (res.code !== 0) return {};
-    const [imageId, openclawVersion, channels, engine, plugins, install, buildInputs] = res.stdout.trim().split('|');
-    return { imageId, buildInputs: buildInputs || undefined, openclawVersion: openclawVersion || undefined, channels: parseChannelsLabel(channels), embedEngine: parseEmbedEngineLabel(engine), plugins: parsePluginsLabel(plugins), pluginInstall: parsePluginInstallLabel(install) };
+    const fields = res.stdout.trim().split('|');
+    const [imageId, openclawVersion, channels, engine, plugins, install, buildInputs] = fields;
+    // A separator inside a label makes the reading ambiguous for promotion.
+    const platform = fields.length === 8 ? fields[7] : undefined;
+    return { imageId, platform, buildInputs: buildInputs || undefined, openclawVersion: openclawVersion || undefined, channels: parseChannelsLabel(channels), embedEngine: parseEmbedEngineLabel(engine), plugins: parsePluginsLabel(plugins), pluginInstall: parsePluginInstallLabel(install) };
   }
 
   async listImageTags(): Promise<ImageTagInfo[]> {
@@ -118,12 +121,12 @@ export class DockerImages implements ImageBuilds {
       const engines = new Map<string, EmbedEngine>();
       const plugs = new Map<string, string[]>();
       const built = new Map<string, { buildInputs?: string; derived?: string; recipe?: string; layers?: string[]; config?: string }>();
-      const printed = new Set<string>();
+      const printed = new Map<string, string>();
       for (const l of ins.stdout.split('\n')) {
         const [id, v, c, x, e, pl] = l.split('|');
         if (!id) continue;
         const key = id.replace(/^sha256:/, '').slice(0, 12);
-        printed.add(key);
+        printed.set(key, id);
         if (v) ver.set(key, v);
         chans.set(key, parseChannelsLabel(c));
         extras.set(key, String(x ?? '').split(/[\s,]+/).filter((p) => /^[a-z0-9][a-z0-9+.-]*$/.test(p)));
@@ -132,7 +135,7 @@ export class DockerImages implements ImageBuilds {
         plugs.set(key, parsePluginsLabel(pl));
         built.set(key, builtFrom(l));
       }
-      for (const t of tags) { t.openclawVersion = ver.get(t.imageId); t.channels = chans.get(t.imageId); t.extraPackages = extras.get(t.imageId); t.embedEngine = engines.get(t.imageId); t.plugins = plugs.get(t.imageId); Object.assign(t, built.get(t.imageId)); }
+      for (const t of tags) { t.fullImageId = printed.get(t.imageId); t.openclawVersion = ver.get(t.imageId); t.channels = chans.get(t.imageId); t.extraPackages = extras.get(t.imageId); t.embedEngine = engines.get(t.imageId); t.plugins = plugs.get(t.imageId); Object.assign(t, built.get(t.imageId)); }
       // An image removed since the listing is not listed: kept, with nothing
       // read of it, it read as an image with no packages, plugins or engine
       // (HB-1161).

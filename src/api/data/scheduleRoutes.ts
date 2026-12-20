@@ -19,6 +19,7 @@ const NewTask = z
     tz: z.string().trim().max(64).optional(),
     announce: z.boolean().optional(),
     notify: z.boolean().optional(),
+    destination: z.enum(['slack', 'telegram']).optional(),
   })
   .refine((b) => !!b.cron !== !!b.everyMinutes, { message: 'give exactly one of cron / everyMinutes' });
 
@@ -130,8 +131,12 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
         const jobId = req.params.jobId;
         if (!jobId || jobId.length > 200 || /[\u0000-\u001f]/.test(jobId)) return reply.code(400).send({ error: 'That is not a task id.' });
       }
-      if (typeof notify === 'boolean' && !['enabled', 'name', 'message', 'cron', 'everyMinutes', 'tz'].some((k) => body[k] !== undefined)) {
-        tasks.setNote(agent, req.params.jobId, notify);
+      if (body.destination !== undefined && (typeof notify !== 'boolean' || (body.destination !== 'slack' && body.destination !== 'telegram'))) {
+        return reply.code(400).send({ error: 'Choose Telegram or Slack when setting a task note.' });
+      }
+      const note = notify === true && body.destination === 'slack' ? 'slack' : notify;
+      if (note !== undefined && !['enabled', 'name', 'message', 'cron', 'everyMinutes', 'tz'].some((k) => body[k] !== undefined)) {
+        tasks.setNote(agent, req.params.jobId, note);
         return { ok: true, notify };
       }
       if (['name', 'message', 'cron', 'everyMinutes', 'tz'].some((k) => body[k] !== undefined)) {
@@ -142,7 +147,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
         const turn = body.enabled as boolean | undefined;
         if (refuseAgentWork(agent, reply)) return reply;
         try {
-          const out = await tasks.edit(agent, req.params.jobId, parsed.data, turn, notify);
+          const out = await tasks.edit(agent, req.params.jobId, parsed.data, turn, note);
           if ('refused' in out) return refuse(reply, out);
           return out;
         } catch (err) {
@@ -157,7 +162,7 @@ export function registerScheduleRoutes(app: FastifyInstance, ctx: RouteContext):
       }
       if (refuseAgentWork(agent, reply)) return reply;
       try {
-        const ok = await tasks.setEnabled(agent, req.params.jobId, enabled, notify);
+        const ok = await tasks.setEnabled(agent, req.params.jobId, enabled, note);
         if (!ok) {
           return reply.code(502).send({ error: `Couldn't ${enabled ? 'enable' : 'disable'} that task — it may no longer exist.` });
         }

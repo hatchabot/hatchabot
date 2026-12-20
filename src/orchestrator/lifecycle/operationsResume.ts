@@ -246,7 +246,7 @@ type ResumeRule = (ctx: ResumeContext, op: Operation, action?: string, askAttemp
 const resumeApp: ResumeRule = (ctx, op, action) => {
   const install = op.agentId ? ctx.appDeps?.(op.agentId) : undefined;
   if (!install) throw new Error('its agent cannot be reached to compare its app with the record');
-  const adeps = { store: ctx.store, operations: ctx.operations, install };
+  const adeps = { store: ctx.store, secrets: ctx.secrets, operations: ctx.operations, install };
   return action ? recoverAppOperation(adeps, op.id, action) : resumeAppOperation(adeps, op.id);
 };
 
@@ -355,6 +355,7 @@ export const RECOVERY_AT_START = {
     'pending-joins': { beforeOperations: 'resumePendingJoins', error: 'pending joins could not be taken up' },
     'first-contact': { beforeOperations: 'resumeContacts', error: 'first-contact watches could not be taken up' },
     'download-stop': { resume: startCutOffDownloads },
+    'app-stop': { leave: 'A new submission reads the last App cancellation before fetching its source.' },
     'model-apply': { resume: 'resumeSettings' },
     'docs-sync': { resume: 'resumeDocs' },
     'knock-door': { resume: 'resumeKnockDoors' },

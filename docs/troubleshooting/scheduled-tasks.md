@@ -7,9 +7,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ## Scheduled tasks
 
 ### No note on your phone when a scheduled task has run
-- **Check:** on the agent's Schedule tab, the task has **📱 Tell me on Telegram when it runs** ticked, and the tab says nothing above the tasks about your Hatchabot agent's bot (it does while no bot can reach you). The agent's activity log says "told you on your phone that "…" ran" or "could not tell you on your phone …" for each run it looked at.
-- **Cause:** the note comes from your Hatchabot agent's own Telegram bot (or its Discord bot), not from the agent that ran the task: with no bot there, or one you have never messaged (it does not know where you are), there is nowhere to send it. Runs are looked at every 5 minutes while the agent is running, so a run made just before it went to sleep is told when it next runs, saying how long ago. A skipped run is not told. At most 10 notes an hour reach you; the tenth says it is the last for the hour. The run is read from OpenClaw's task store, which needs OpenClaw 2026.9 or later in the agent.
-- **Fix:** give the Hatchabot agent a Telegram bot (its Telegram tab, **Connect**) and send it a message, then tick the box on each task to be told about, or tick it in the form when adding one. The note holds the task's name, the agent's and a link that opens the agent's console; the result stays in Hatchabot.
+- **Check:** on the agent's Schedule tab, check the destination selected for that task. An existing **Tell me on Telegram when it runs** subscription uses Telegram. **Tell me on Slack** appears when your manager can DM your linked Slack account, or when the task already uses Slack. The agent's activity log says "told you on your phone that "…" ran" or "could not tell you on your phone …" for each run it looked at.
+- **Cause:** the note comes through the manager on the selected app. A missing or unlinked bot on that app prevents delivery. Runs are looked at every 5 minutes while the agent is running, so a run made just before it went to sleep is told when it next runs, saying how long ago. A skipped run is not told. At most 10 notes an hour reach you; the tenth says it is the last for the hour. The run is read from OpenClaw's task store, which needs OpenClaw 2026.9 or later in the agent.
+- **Fix:** give the Hatchabot agent a Telegram bot (its Telegram tab, **Connect**) and send it a message, then choose Telegram for each task you want to hear about. To send a task note to Slack, choose **Tell me on Slack** on that task and check that the confirmation names Slack. The note holds the task's name, the agent's and a link that opens the agent's console; the result stays in Hatchabot.
 - **Fixed in:** `v2.177.0` (new: before it, only an agent's own bot brought a task's result to a phone)
 - **Code:** `src/orchestrator/schedules/taskNotes.ts` — `dueTaskNotes`, `taskNoteText`, `TASK_NOTES_PER_HOUR`; `src/orchestrator/schedules/crons.ts` — `readCronStore`, `cronStoreReadShell`; `src/orchestrator/schedules/sweeps.ts` — `noteFinishedTasks`, `quickCronRetarget`; `src/orchestrator/ops/ownerNotes.ts` — `ownerNoteReach`, `taskNotePush`; `src/store/cronMarkStore.ts` — `cronNotes`, `setCronNote`, `markCronNoted`; `web/app/panels.js` — `cronNoteBox`, `setCronNote`, `cronNoteHint`
 
@@ -411,7 +411,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** a Run or Delete question was open while the sheet closed or changed agents. Check Schedule on both agents for the task and its last run.
 - **Cause:** the confirmation handler looked up the agent after receiving the answer. A change of sheet could send the request to the newly selected agent.
 - **Fix:** reopen Schedule for the intended agent and check the task before trying again. In the fixed build, leaving Schedule cancels its pending confirmation, and a late reply to a save cannot start another list read. A request already sent may still finish on the original agent. Run, Delete and file replacement now share one question at a time. Tapping outside a task question cancels it. Removing Schedule cancels both its active and waiting questions.
-- **Fixed in:** — pending release (HB-1671).
+- **Fixed in:** `v2.205.0` (HB-1671).
 - **Code:** `web/app/panels.js` — `runCron`, `deleteCron`, `addCronJob`. `web/app/sheetstate.js` — `AgentSheetSession`.
 
 ### A task’s Telegram notification checkbox changes back after Refresh
@@ -419,5 +419,13 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** change the checkbox, then refresh Schedule before the change finishes. The replacement checkbox may accept another click while the save is pending, or revert when an earlier list request finishes after the save.
 - **Cause:** the save disabled the checkbox in the original list row. Refresh drew a new row without the pending state and could apply a snapshot taken before the save.
 - **Fix:** refresh to read the saved choice. The fixed build keeps the replacement checkbox disabled until the save finishes and preserves the confirmed choice when an earlier Refresh finishes.
-- **Fixed in:** — pending release (HB-1671).
+- **Fixed in:** `v2.205.0` (HB-1671).
 - **Code:** `web/app/panels.js` — `cronNoteBox`, `setCronNote`, `loadCrons`.
+
+### Task notes stop reaching Discord after an upgrade
+
+- **Check:** A task with notes enabled has finished, and the owner is linked to the manager on Discord only.
+- **Cause:** The upgrade labelled existing subscriptions as Telegram and delivery skipped their Discord fallback.
+- **Fix:** Upgrade to the fixed release. The next eligible run uses the manager’s Telegram bot first, then Discord. A Slack subscription sends only to Slack.
+- **Fixed in:** — unreleased.
+- **Code:** `src/ops/push.ts` — `createOpsPush`; `src/orchestrator/ops/ownerNotes.ts` — `createOwnerNotes`.

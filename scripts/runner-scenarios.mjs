@@ -32,8 +32,9 @@
  * the end unless --keep. Reads HATCHABOT_URL / HATCHABOT_TOKEN from the
  * environment (as `hatchabot` does: ~/.config/hatchabot/env).
  */
+import { BASE, requireRoom } from './live-lib.mjs';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -41,14 +42,6 @@ const args = process.argv.slice(2);
 const flag = (n) => args.includes(`--${n}`);
 const opt = (n) => { const i = args.indexOf(`--${n}`); return i >= 0 ? args[i + 1] : undefined; };
 
-const envFile = join(homedir(), '.config', 'hatchabot', 'env');
-if (existsSync(envFile)) {
-  for (const line of readFileSync(envFile, 'utf8').split('\n')) {
-    const m = /^\s*([A-Z_][A-Z0-9_]*)=(.*)$/.exec(line);
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
-  }
-}
-const BASE = (process.env.HATCHABOT_URL || 'http://localhost:8080').replace(/\/$/, '');
 const TOKEN = process.env.HATCHABOT_TOKEN || '';
 const PREFIX = 'zz runner test';
 
@@ -205,11 +198,7 @@ async function main() {
   if (existing.length) throw new Error(`Test agents from an earlier run are still there: ${existing.map((a) => a.name).join(', ')} — delete them first.`);
   // Phase A makes 3 agents at once: say so before making any, not half-way
   // through (its later checks then failed for that reason only, 2026-10-09).
-  {
-    const max = Number((await api('/v1/config')).json?.maxAgentsPerAccount || 0);
-    const mine = ((await api('/v1/agents')).json ?? []).filter((a) => (a.role ? a.role === 'owner' : true) && a.state !== 'ARCHIVED' && a.state !== 'DELETED').length;
-    if (max && max - mine < 3) throw new Error(`This test makes 3 agents at once; this account has ${mine} of its ${max} (HATCHABOT_MAX_AGENTS_PER_ACCOUNT). Archive or delete ${3 - (max - mine)}, or raise the limit, then run it again.`);
-  }
+  await requireRoom(3);
   let ping = (await api(`/v1/hosts/${runner.id}/ping`)).json;
   if (!ping.reachable) throw new Error(`${runner.name} is not answering: ${ping.error ?? ''}`);
   const old = opt('old-image');

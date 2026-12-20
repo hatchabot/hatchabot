@@ -111,7 +111,7 @@
       const ready = { agentId: 'a1', name: 'Homework Helper', hostId: 'h1', status: 'ready', line: 'Recoverable from 2026-10-08 · last drill 2026-10-05 passed',
         latestUsable: { date: '2026-10-08', ageDays: 1, sizeBytes: 2048, complete: true }, leftOut: { count: 0, of: 3, asleep: 0, failed: 0, missing: 0, other: 0 },
         drill: { at: '2026-10-05T05:20:00Z', set: '2026-10-05', passed: true, restored: true, checks: ['archive read whole'] },
-        restorable: [{ date: '2026-10-08', sizeBytes: 2048, complete: true, drill: 'passed' }, { date: '2026-10-07', sizeBytes: 1024, complete: false, otherKey: true }] };
+        restorable: [{ date: '2026-10-08', sizeBytes: 2048, complete: true, drill: 'passed' }, { date: '2026-10-07', sizeBytes: 1024, complete: false, hasDb: false, otherKey: true }] };
       const answer = (over, rest = {}) => ({ agents: [{ ...ready, ...over }], newestSet: '2026-10-08', newestFresh: true, staleDays: 2, canRestore: true, drill: { every: 'off', hours: { from: 5, to: 7 } }, ...rest });
       window.__override['/v1/backups/readiness'] = answer({});
       // It counts restore POSTs: the restore scenarios before it leave theirs in the log.
@@ -132,6 +132,7 @@
         ok('what will be undone', pick.textContent.includes('What is undone: everything it learned or changed since 2026-10-08') && pick.textContent.includes('stay as they are now'));
         // A set made by another install, or under an earlier key, says so beside its date, and only that one (sixth review of HB-0540).
         const labelOf = (date) => [...pick.querySelectorAll('label')].find((l) => l.querySelector('input[value="' + date + '"]'))?.textContent.replace(/\s+/g, ' ') || '';
+        ok('the archive-only restore choice names the missing registry', labelOf('2026-10-07').includes('no registry'));
         ok('the other key\'s set is labelled: ' + labelOf('2026-10-07'), labelOf('2026-10-07').includes('made by another install, or under an earlier key'));
         ok('this install\'s own set is not', !labelOf('2026-10-08').includes('another install'));
         const other = [...document.querySelectorAll('#v2RecoveryPick input[name="v2RecDate"]')].find((i) => i.value === '2026-10-07');

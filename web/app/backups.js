@@ -25,8 +25,10 @@ async function loadBackups() {
     $('bkDir').textContent = r.dir;
     $('bkKeep').textContent = r.keepDays;
     renderBackupRun(r.run);
+    const unreadable = r.unreadable?.length
+      ? html`<div class="sub" style="color:var(--warn)">Could not read backup folders: ${r.unreadable.join(', ')}. Check their permissions.</div>` : '';
     if (!r.backups.length) {
-      el.innerHTML = `<div class="sub">No backups yet. The nightly job runs at 03:30, or use <b>Back up now</b>.</div>`;
+      el.innerHTML = html`${unreadable || html`<div class="sub">No backups yet. The nightly job runs at 03:30, or use <b>Back up now</b>.</div>`}`;
       return;
     }
     // Agents the newest set does not hold (one on a runner is never in it), and
@@ -34,7 +36,7 @@ async function loadBackups() {
     const missing = (r.missing ?? []).length
       ? html`<div class="sub" style="color:var(--warn);padding:4px 0 8px">⚠ Not in the newest backup: ${r.missing.map(m => `${m.name}${m.host ? ` (${m.host})` : ''}`).join(', ')}.
           Nightly backups cover the agents on this machine only; use <b>Download copy</b> for an agent that lives elsewhere.</div>` : '';
-    el.innerHTML = html`${missing}${r.backups.map(b => {
+    el.innerHTML = html`${unreadable}${missing}${r.backups.map(b => {
       // Left out while their files were replaced (a restore, an import, a move) is no failure: the next backup
       // takes them (HB-1205). Such a volume is in failedVolumes too, for a reader from before the list.
       const replacing = b.replacing ?? [];
@@ -46,8 +48,8 @@ async function loadBackups() {
         ? [failedN ? `${failedN} agent${failedN === 1 ? '' : 's'} failed` : '', replacing.length ? `${replacing.length} left out while their files were replaced` : ''].filter(Boolean).join(', ')
         : skippedN ? `${skippedN} left out: ${skippedN === 1 ? 'its runner' : 'their runners'} did not answer`
         : b.finishedAt ? 'the run ended with a problem' : 'the run did not finish';
-      const warn = !b.hasDb ? html`<span style="color:var(--warn)"> · ⚠ no registry</span>`
-        : b.complete === false ? html`<span style="color:var(--warn)"> · ⚠ incomplete (${why})</span>`
+      const registry = b.hasDb === false ? html`<span style="color:var(--warn)"> · ⚠ no registry</span>` : '';
+      const warn = b.complete === false ? html`<span style="color:var(--warn)"> · ⚠ incomplete (${why})</span>`
         : !b.hasKey ? html`<span style="color:var(--warn)"> · ⚠ no key (can't decrypt)</span>`
         : b.running ? html`<span class="sub"> · still running</span>` : '';
       // Made by another install, or under an earlier key: listed, never deleted from here; a restore asks first.
@@ -68,7 +70,7 @@ async function loadBackups() {
       });
       return html`<div style="padding:8px 0;border-top:1px solid var(--line)">
         <div class="phone-wrap" style="display:flex;align-items:baseline;justify-content:space-between;gap:10px">
-          <div><b>${b.date}</b> · ${fmtBytes(b.sizeBytes)} · ${b.volumes.length} agent${b.volumes.length === 1 ? '' : 's'}${warn}</div>
+          <div><b>${b.date}</b> · ${fmtBytes(b.sizeBytes)} · ${b.volumes.length} agent${b.volumes.length === 1 ? '' : 's'}${registry}${warn}</div>
           ${b.foreign ? '' : html`<button class="hbtn" ${onAction('click', 'pruneBackup', [`${b.date ?? ''}`])}>Delete set</button>`}
         </div>
         ${other}
@@ -215,7 +217,7 @@ async function v2PaintRecovery(id) {
     return html`<div id="v2RecoveryPick" style="flex-basis:100%;margin-top:6px">
       <fieldset style="border:0;padding:0;margin:0"><legend class="sub">Restore it from the backup of</legend>
       ${sets.map(x => html`<label style="display:block;margin:2px 0"><input type="radio" name="v2RecDate" value="${x.date}"${x.date === s.date ? html` checked` : ''} ${onAction('change', 'v2RecoveryChoose', [`${id ?? ''}`, { $: 'value' }])}>
-        ${x.date} <span class="sub">· ${fmtBytes(x.sizeBytes)}${x.complete === false ? ' · a set that was not complete; its own copy is whole' : ''}${x.otherKey ? ' · made by another install, or under an earlier key' : ''}${x.drill ? ` · drill ${x.drill === 'passed' ? 'passed' : 'failed'}` : ''}</span></label>`)}
+        ${x.date} <span class="sub">· ${fmtBytes(x.sizeBytes)}${x.hasDb === false ? ' · no registry' : ''}${x.complete === false ? ' · a set that was not complete; its own copy is whole' : ''}${x.otherKey ? ' · made by another install, or under an earlier key' : ''}${x.drill ? ` · drill ${x.drill === 'passed' ? 'passed' : 'failed'}` : ''}</span></label>`)}
       </fieldset>
       <div class="sub" style="margin:6px 0">What it holds: its whole memory, files and OpenClaw settings as they were that night.
         What is undone: everything it learned or changed since ${s.date}. Its current Telegram bot, the people who may use it and its model stay as they are now.

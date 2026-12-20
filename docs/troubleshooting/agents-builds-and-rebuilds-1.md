@@ -6,6 +6,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Agents, builds and rebuilds
 
+### An agent’s heavy job is slower than before
+- **Symptom:** after a rebuild, a CPU-heavy task takes longer even when the host has idle cores.
+- **Check:** on the Docker host running the agent, run `docker inspect --format '{{.HostConfig.NanoCpus}}' <container>`. Divide by one billion to get its CPU ceiling. Zero means unlimited. Compare with `docker info --format '{{.NCPU}}'` on that same host.
+- **Cause:** by default each new or rebuilt agent can use half that daemon’s CPUs, with a minimum of one. A six-CPU runner gets a ceiling of three. A one-CPU daemon gets one. If Docker cannot report its count or enforce quotas, Hatchabot omits the limit and logs the reason under `runtime.cpu_limit`. A requested ceiling above the host count is clamped and logged there.
+- **Fix:** set `HATCHABOT_AGENT_CPUS` in the Hatchabot installation settings to a larger CPU count (for example, `4.5` on the six-CPU runner), or `0` to remove the limit. Restart Hatchabot and rebuild the affected agent when ready. Other agents take the setting at their next rebuild.
+- **Fixed in:** — (unreleased, HB-0081).
+- **Code:** `src/providers/localDockerProvider.ts` — `provision`, `agentCpuLimit`.
+
+### Ping reports “Operation not permitted” when launched in a rebuilt agent
+- **Check:** on the agent’s Docker host, inspect its image with `docker image inspect --format '{{ index .Config.Labels "org.hatchabot.caps-free" }}' <image>`. An older image has no label. Check whether `docker exec <container> ping -c1 127.0.0.1` exits 126.
+- **Cause:** an older runtime ships ping with a file capability. The kernel refuses to execute that file when Docker drops the capability from the container’s bounding set.
+- **Fix:** upgrade Hatchabot and rebuild the agent. Older and pinned images get the bounding-set entry needed to execute ping. To drop every capability, rebuild or update the runtime image on the agent’s host, select the updated image if the agent is pinned, then rebuild the agent.
+- **Fixed in:** — (unreleased, HB-0081).
+- **Code:** `docker/Dockerfile.runtime`; `src/providers/localDockerProvider.ts` — `provision`.
+
 ### An agent I had stopped, or one asleep, came back up after I moved it to another source or changed a setting
 - **Check:** its Setup log shows `rebuild` steps right after the change, and the agent was stopped or asleep (💤) before it. The changes that did this: Bulk actions → Move to source, Settings → AI → Switch & rebuild, Migrate all (other accounts' agents too), its browser, connecting or removing a chat app, swapping a bot, and where a Discord or Slack bot answers.
 - **Cause:** those paths rebuilt a stopped agent to apply the change, and a rebuild ends with the agent running: answering on its chat apps and able to spend on its source. Nothing warned about it.
@@ -144,7 +159,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** The hook normally takes between one and five minutes. Look in the agent’s Setup log for a hook error reporting that the runtime lost the outcome.
 - **Cause:** The Docker client stopped waiting after 60 seconds. The hook’s own deadline was five minutes.
 - **Fix:** Upgrade so the client waits for the hook’s result. If Docker confirms the hook never started, the tracked rebuild retries once the runner is reachable. If it loses the result of an attempt, recovery skips that hook and records the interruption in Activity. Check which changes the hook made before requesting another rebuild.
-- **Fixed in:** — pending release (HB-1838).
+- **Fixed in:** `v2.205.0` (HB-1838).
 - **Code:** `src/orchestrator/provisioning/readiness.ts` — `runRebuildHook`. `src/orchestrator/provisioning/rebuild.ts` — `finishRebuild`.
 
 ### A rebuild hook’s outcome is unknown after losing a runner connection or restarting Hatchabot
@@ -152,7 +167,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Activity records a hook interruption or a budget stop warning that the hook may have taken effect. A completed hook that exits 255 appears as a failure with that exit code.
 - **Cause:** The runner connection or service stopped before Hatchabot saved the result. The hook may already have changed the agent’s files.
 - **Fix:** Inspect the changes the hook normally makes before asking for another rebuild. A hook owed after moving a stopped agent is recorded against its verified container before it runs. On restart, Hatchabot reports the interruption and skips that attempt. If Activity could not be written, the periodic recovery pass retries the warning once storage is writable. If Docker refuses exec because the container is stopped or restarting, the next Start retries it, including a Start already waiting on that reply. A running move claims its destination hook before dispatch. A later rebuild can replace the container while the reply is in transit. Activity records a confirmed reply against the original attempt. If a budget pause stopped the replacement and the operation says the next Start rebuilds it, inspect the files before that Start. The five-minute deadline includes the output pipe, even when a helper keeps it open. Activity and the journal omit the unfinished last line at the deadline and mask completed lines. Processes that ignore TERM get ten more seconds before KILL.
-- **Fixed in:** — pending release (HB-1848).
+- **Fixed in:** `v2.206.0` (HB-1848).
 - **Code:** `src/orchestrator/provisioning/readiness.ts` — `runOwedRebuildHook`, `recoverOwedHookAttempts`. `src/orchestrator/provisioning/rebuild.ts` — `deferBudgetRebuild`.
 
 ### A rebuild finishes, then a restart asks for another rebuild or reports a budget stop
@@ -160,7 +175,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** Open the agent’s **Alerts**. A held result write shows its outcome and **Try again**. The service journal shows the operation’s result-write error. A runtime.rebuilt event in the setup log says the runtime steps finished.
 - **Cause:** Recovery could queue the same rebuild again after the healthy state was saved. A late runtime reply could describe a later Stop as a budget pause. A rebuild could also clear work owed for a change accepted during its render.
 - **Fix:** For a held rebuild, resolve the reported write problem and choose **Try again**. Hatchabot keeps a recorded hook completion even if the final result write failed. If the hook's reply was lost, its client was signalled or its completion could not be saved, recovery skips the attempted hook. The agent's Activity records the unknown outcome. Check the hook’s effects before choosing **Rebuild** to run it again. A reinstated budget pause stops the replacement and leaves a rebuild owed for its next Start. If the container matches neither the predecessor nor the replacement, Activity records a failed rebuild. **Try again** rebuilds the agent on its saved volume. A release with this fix keeps the verified result, preserves a later Stop and applies settings accepted after the render on the next Start. For an agent built on an older release that missed a setting, use **Rebuild** when you want it running.
-- **Fixed in:** — pending release (HB-1665).
+- **Fixed in:** `v2.205.0` (HB-1665).
 - **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `resumeBackground`. `src/orchestrator/provisioning/rebuild.ts` — `markRebuilt`. `src/orchestrator/provisioning/runtimeSpec.ts` — `recordApplied`.
 
 ### An agent restarts on its own: "its OpenClaw process quit on its own — killed for memory (exit 137)"
@@ -436,7 +451,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** look for a rebuild hook event at the time the hook printed its diagnostics. The same output went to the service log. Keep any exposed value private.
 - **Cause:** Hatchabot recorded the tail of the hook's output verbatim.
 - **Fix:** remove the credential dump from the hook and rotate the exposed credential. Upgrade to mask credentials in hook output and provider errors, including when an interrupted rebuild resumes. Long progress output can retain its final diagnostic. The service omits oversized records and hides older hook details in Activity.
-- **Fixed in:** — pending release (HB-1834).
+- **Fixed in:** `v2.205.0` (HB-1834).
 - **Code:** `src/orchestrator/provisioning/readiness.ts` — `runRebuildHook`; `src/orchestrator/provisioning/hookDiagnostics.ts` — `redactHookDetail`.
 
 ### A rebuild or browser approval exposed a console identity
@@ -444,7 +459,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** On an older install, a hook that printed the gateway’s allow-list or a failed browser approval could put an owner or guest identity in Activity and the service journal. An interrupted setup could also leave a private `hatchabot-seed-*` directory containing `seed.sh` in the service account’s temporary directory.
 - **Cause:** The diagnostics kept identity-shaped text, and the service staged the seed on disk before starting Docker. A service kill could prevent cleanup.
 - **Fix:** Upgrade to mask identities and overlapping credential values before shortening new diagnostics and to stream the seed to the one-shot container. A device approval whose Docker output was cut short records “OpenClaw output was incomplete.” If the runner loses its connection during setup, a retry waits for Docker to confirm the earlier writer stopped. Restore the runner connection and retry. Once the old setup has stopped, remove its leftover staging directory. If someone could read an exposed identity, stop the affected agent and follow the [console identity disclosure steps](console-and-web-chat.md#console-membership-sync-exposes-owner-and-guest-identities-in-process-arguments). Existing journal entries and copies may still contain the old value.
-- **Fixed in:** — pending release (HB-1840).
+- **Fixed in:** `v2.205.0` (HB-1840).
 - **Code:** `src/orchestrator/provisioning/hookDiagnostics.ts` — `redactHookDetail`. `src/api/console/consoleRoutes.ts` — `registerConsoleRoutes`. `src/providers/localDockerProvider.ts` — `LocalDockerProvider`.
 
 ### The gateway refuses its credential after a build
@@ -452,5 +467,5 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** on an agent using gateway token authentication, check the type of `gateway.auth.token` in its OpenClaw config without displaying the value. An affected config holds a JSON number. If initial setup failed before writing the config, look in the service log at the `error` field of `provision.failed` for the validator saying `gateway.auth.token` expected a string and received a number. The Setup log shows “Setting up the agent workspace failed.”
 - **Cause:** batching parsed a digits-only token as a number. Long values could also lose digits to rounding.
 - **Fix:** upgrade, then choose **Retry** in the agent’s settings if initial setup failed. For an existing agent, choose **Rebuild**. Both rerun the seed and write the credential as a string.
-- **Fixed in:** — pending release (HB-1835).
+- **Fixed in:** `v2.205.0` (HB-1835).
 - **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`, `batchConfigCommands`.

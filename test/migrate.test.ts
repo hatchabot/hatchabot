@@ -281,13 +281,14 @@ describe('migrateAgent', () => {
     expect(list.json()).toEqual([expect.objectContaining({ ownerId: 'another-owner', slug: 'kitchen', state: 'RUNNING' })]);
     let move = '';
     let status = 0;
-    vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', '1');
     try {
       const deps = { ...src.deps, opsDoor: NO_OPS_DOOR, channel, peerFetch: async (url: string, init?: RequestInit) => {
         const path = new URL(url).pathname;
         const h = new Headers(init?.headers);
         const restore = path.endsWith('/restore');
-        if (restore) move = h.get('x-hatchabot-move')!;
+        // The destination fills between the preflight (which now checks capacity)
+        // and the import, which keeps its own check for that race.
+        if (restore) { move = h.get('x-hatchabot-move')!; vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', '1'); }
         const r = await dst.f.inject({ method: init?.method === 'POST' ? 'POST' : 'GET', url: path,
           headers: { ...Object.fromEntries(h), ...headers },
           payload: restore ? Buffer.from(init!.body as Uint8Array) : init?.body as string | undefined });

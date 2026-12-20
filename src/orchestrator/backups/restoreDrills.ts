@@ -1,9 +1,10 @@
+import { join } from 'node:path';
 import { envFilePath } from '../../config/envFile.js';
 import { setLiveSetting } from '../../config/liveSettings.js';
 import { writeEnvVar } from '../../ops/tailnet.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { backupRunState, backupsDir, listBackups } from './backupFiles.js';
+import { backupDate, backupRunning, backupsDir, foreignSet, listBackups, readSetStatus } from './backupFiles.js';
 import { DRILL_HOURS, drillDue, drillEvery, drillRunState, listDrills, startDrill, type DrillEvery, type DrillRecord, type DrillRunState } from './drills.js';
 import { beginOperation, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import { computeReadiness, type HostView } from './recoveryReadiness.js';
@@ -139,10 +140,11 @@ export function createRestoreDrills(deps: RestoreDrillsDeps): RestoreDrills {
   const drillSweep = (now = new Date()): boolean => {
     const every = drillEvery();
     if (every === 'off') return false;
-    const sets = listBackups(backupsDir(), { limit: 1 }); // only the newest is asked about
+    const base = backupsDir(), date = backupDate(now), dir = join(base, date);
+    const today = foreignSet(dir) ? undefined : { date, ...readSetStatus(dir, now.getTime()) };
     const last = listDrills()[0];
     const d = drillDue({
-      every, now, newestSet: sets[0], backupRunning: backupRunState().status === 'running', drillRunning: drillRunState().status === 'running',
+      every, now, newestSet: today, backupRunning: backupRunning(base, now.getTime()), drillRunning: drillRunState().status === 'running',
       lastDrillAt: last?.startedAt, lastDrillPassed: last?.passed,
     });
     if (!d.due) return false;

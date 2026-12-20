@@ -11,7 +11,7 @@ function openCreateDialog(plannedName) {
   $('createErr').textContent = '';
   // Show usage against the per-account cap up front, so hitting it isn't a
   // surprise 429. Archived agents don't count (server-side rule).
-  const cap = appConfig?.maxAgentsPerAccount || 0;
+  const cap = myAccount?.hostOwner ? 0 : appConfig?.maxAgentsPerAccount || 0;
   const live = agents.filter(a => (a.role ? a.role === 'owner' : true) && a.state !== 'ARCHIVED').length;
   $('agentCountNote').innerHTML = cap
     ? html`${live} of ${cap} agents used${live >= cap ? html` — <span style="color:var(--warn)">at the limit; delete or archive one first</span>` : ''}`

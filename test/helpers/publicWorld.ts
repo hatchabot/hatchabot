@@ -94,7 +94,7 @@ export async function turnOn(w: Pick<World, 'h' | 'call'>, { portNamed = false }
 }
 export const envNow = (envFile: string) => activeValues(readFileSync(envFile, 'utf8'));
 export const changing = (shim: Shim) => shim.calls().filter((c) => c[0] === 'funnel' && c[1] !== 'status').map((c) => c.join(' '));
-/** The owner's agent with a Telegram bot, and `userId` known to it under this Telegram id: what a reset link needs to be sent. */
+/** The account holder linked this Telegram id. The machine owner's agent has a bot that can reach it. */
 export const withTelegram = (w: World, userId: string, tgId: string): void => {
   if (!w.h.store.getAgent('tg-agent')) {
     w.h.store.insertAgent(agentRow('tg-agent', w.owner.id));
@@ -102,6 +102,7 @@ export const withTelegram = (w: World, userId: string, tgId: string): void => {
   }
   w.h.store.insertMembership({ id: `tg-${userId}`, agentId: 'tg-agent', userId, role: userId === w.owner.id ? 'owner' : 'member', status: 'active' } as never);
   w.h.store.bindMembershipChannelUser('tg-agent', userId, tgId);
+  w.h.store.setAccountTelegram(userId, tgId);
 };
 export const resetRecoveryLimits = (app: PublicApp): void => app.routes!.services.accounts.recovery.resetLimits();
 

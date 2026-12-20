@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AppShutdown } from '../src/util/appShutdown.js';
+import { testWorld } from './helpers/testWorld.js';
+import { createOwnerNotes } from '../src/orchestrator/ops/ownerNotes.js';
+import { slackConnector } from '../src/channels/slack.js';
 import { gate } from './support/patchWorld.js';
 import { createOpsPush, PushBudget, pushText } from '../src/ops/push.js';
 
@@ -53,6 +56,62 @@ describe('pushing "something is waiting" to the owner', () => {
     expect(String(calls[0]!.body.text)).toContain('https://box.example.ts.net');
     // No markup parsing: an agent's summary is not trusted as formatting.
     expect(calls[0]!.body.parse_mode).toBeUndefined();
+  });
+
+  it('delivers the card only to the linked Slack owner, after rechecking the pending note', async () => {
+    const { store, secrets, db } = testWorld();
+    try {
+      const owner = 'fixture-owner', id = 'manager', secretRef = 'manager/slack';
+      store.insertAgent({ id, ownerId: owner, name: 'Manager', slug: id, ops: true, state: 'RUNNING',
+        aiProfileId: 'profile', hostId: 'host', persona: '', sharedMemory: true, createdAt: 'now', updatedAt: 'now' });
+      store.insertChannel({ id: 'slack', agentId: id, kind: 'slack', accountId: 'app', secretRef, deepLink: 'x', createdAt: 'now' });
+      await secrets.put(secretRef, JSON.stringify({ botToken: 'fixture' }));
+      let opening = gate();
+      const posts: Array<{ channel: string; text: string }> = [];
+      const slack = slackConnector(async (url, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (url.endsWith('/conversations.open')) {
+          expect(body.users).toBe('U0OWNER');
+          opening.reach(); await opening.held;
+          return Response.json({ ok: true, channel: { id: 'fixture-dm' } });
+        }
+        expect(url).toMatch(/chat\.postMessage$/);
+        posts.push(body);
+        return Response.json({ ok: true });
+      });
+      const notes = createOwnerNotes({ store, secrets, connectorFor: kind => kind === 'slack' ? slack : undefined,
+        appUrl: () => 'https://box.example.org', log: () => {} });
+      store.insertMembership({ id: 'guest', agentId: id, userId: 'guest', role: 'user', status: 'active' });
+      store.bindMemberIdentity(id, 'guest', 'slack', 'U0GUEST');
+      expect(notes.ownerNoteReach(owner)).toBe(false);
+      expect(await notes.opsPush.waiting(owner, 'Waiting')).toBe(false);
+      store.insertMembership({ id: 'seat', agentId: id, userId: owner, role: 'owner', status: 'active' });
+      store.bindMemberIdentity(id, owner, 'slack', 'U0OWNER');
+      expect(notes.ownerNoteReach(owner, 'slack')).toBe(true);
+      expect(notes.ownerNoteReach(owner)).toBe(false);
+      expect(await notes.taskNotePush.waiting(owner, 'Existing Telegram subscription')).toBe(false);
+      for (const change of ['cancel', 'unlink']) {
+        opening = gate();
+        let pending = true;
+        const delivery = notes.opsPush.waiting(owner, 'Private card', undefined, { beforeSend: () => pending });
+        await opening.reached;
+        if (change === 'cancel') pending = false;
+        else store.unbindMemberIdentity(id, owner, 'slack');
+        opening.open();
+        expect(await delivery).toBe(false);
+        expect(posts).toEqual([]);
+      }
+      store.bindMemberIdentity(id, owner, 'slack', 'U0OWNER');
+      expect(await notes.opsPush.waiting(owner, 'Waiting', 'Card details')).toBe(true);
+      expect(posts).toEqual([{ channel: 'fixture-dm', text: 'Waiting\n\nCard details\n\nConfirm it in Hatchabot: https://box.example.org' }]);
+      opening = gate();
+      const spike = notes.tellUsageSpike(owner, store.getAgent(id)!, 'Private usage');
+      await opening.reached;
+      store.unbindMemberIdentity(id, owner, 'slack');
+      opening.open();
+      expect(await spike).toBe(false);
+      expect(posts).toHaveLength(1);
+    } finally { db.close(); }
   });
 
   it('a long headline and a long detail together still fit one Telegram message, the link kept', async () => {
@@ -216,6 +275,20 @@ describe('a push budget, and Discord when Telegram cannot carry it (2026-09-25)'
     const nothing = createOpsPush({ botToken: async () => undefined, chatId: () => undefined, fetchImpl: stubFetch(calls) });
     expect(await nothing.waiting('o3', 'x')).toBe(false);
   });
+  it('a definitive refusal tries the next verified route within the same hourly reservation', async () => {
+    const calls: Parameters<typeof stubFetch>[0] = [];
+    const discord = vi.fn(async () => false), slack = vi.fn(async () => true);
+    const push = createOpsPush({ botToken: async () => 'fixture', chatId: () => '99', fetchImpl: stubFetch(calls, false),
+      sendDiscord: discord, discordLinked: () => true, sendSlack: slack, slackLinked: () => true, perHour: 2 });
+    expect(await push.waiting('owner', 'First')).toBe(true);
+    discord.mockResolvedValueOnce(true);
+    expect(await push.waiting('owner', 'Second')).toBe(true);
+    expect(await push.waiting('owner', 'Third')).toBe(false);
+    expect(calls.map(c => c.body.text)).toEqual([expect.stringContaining('First'), expect.stringContaining('last of these')]);
+    expect(discord).toHaveBeenCalledTimes(2);
+    expect(slack.mock.calls).toEqual([['owner', expect.stringContaining('First'), undefined]]);
+  });
+
   it('an owner with nowhere to push to is not charged: once linked, the full hour is still theirs (HB-0037)', async () => {
     let linked = false;
     const dms: string[] = [];

@@ -39,6 +39,8 @@ export const MODEL_CATALOG: ModelOption[] = [
   { id: 'claude-fable-5-2', label: 'Fable 5.2', input: 8, output: 40, cacheRead: 0.025, tier: 4, note: 'The largest model: long, hard, multi-step work and the most reliable tool use. Rarely worth its price for a routine agent.' },
   { id: 'claude-fable-5-1', label: 'Fable 5.1', input: 10, output: 50, cacheRead: 0.025, tier: 4, note: 'Largest-class model; Fable 5.2 is newer and costs less.' },
   { id: 'claude-fable-5', label: 'Fable 5', input: 10, output: 50, cacheRead: 0.1, tier: 4, note: 'Largest-class model; Fable 5.2 is newer, costs less and reads cache for a fortieth of the input price.' },
+  { id: 'claude-mythos-5-2', label: 'Mythos 5.2', input: 8, output: 40, cacheRead: 0.025, tier: 4, limited: true, note: 'Limited availability.' },
+  { id: 'claude-mythos-5-1', label: 'Mythos 5.1', input: 10, output: 50, cacheRead: 0.025, tier: 4, limited: true, note: 'Limited availability.' },
   { id: 'claude-mythos-5', label: 'Mythos 5', input: 10, output: 50, cacheRead: 0.1, tier: 4, limited: true, note: 'Invitation only (Project Glasswing). Priced like Fable.' },
   { id: 'claude-opus-5-5', label: 'Opus 5.5', input: 4, output: 20, cacheRead: 0.05, tier: 3, note: 'Frontier capability at the lowest Opus price; strong, reliable tool use over long conversations. Cheaper than every older Opus.' },
   { id: 'claude-opus-5', label: 'Opus 5', input: 5, output: 25, cacheRead: 0.1, tier: 3, note: 'Strong reasoning and tool use; Opus 5.5 is cheaper.' },
@@ -50,7 +52,8 @@ export const MODEL_CATALOG: ModelOption[] = [
   { id: 'claude-sonnet-5', label: 'Sonnet 5', input: 2, output: 10, cacheRead: 0.1, tier: 2, note: 'Good reasoning and reliable tool use; Sonnet 5.5 costs the same.' },
   { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', input: 3, output: 15, cacheRead: 0.1, tier: 2, legacy: true, note: 'Older Sonnet; costs more than Sonnet 5 and 5.5.' },
   { id: 'claude-sonnet-4-5', label: 'Sonnet 4.5', input: 3, output: 15, cacheRead: 0.1, tier: 2, legacy: true, note: 'Older Sonnet; costs more than Sonnet 5 and 5.5.' },
-  { id: 'claude-haiku-4-5', label: 'Haiku 4.5', input: 1, output: 5, cacheRead: 0.1, tier: 1, note: `The smallest and cheapest. ${TOOLS_SMALL}` },
+  { id: 'claude-haiku-5-5', label: 'Haiku 5.5', input: 0.1, output: 0.5, cacheRead: 0.1, tier: 1, note: 'Estimates use the base rate. Calls over 100,000 prompt tokens, including cached input, cost five times as much and are estimated low.' },
+  { id: 'claude-haiku-4-5', label: 'Haiku 4.5', input: 1, output: 5, cacheRead: 0.1, tier: 1, note: `Small model. ${TOOLS_SMALL}` },
 ];
 
 const BY_ID = new Map(MODEL_CATALOG.map((m) => [m.id, m]));
