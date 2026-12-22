@@ -104,13 +104,15 @@ export async function byName(name) {
 }
 
 /** A web-only agent on the default AI source, settled RUNNING. */
-export async function createAgent(name, hostId) {
+const createdIds = new Set();
+export async function createAgent(name, hostId, owned = createdIds) {
   const profiles = (await api('/v1/ai-profiles')).json;
   const profile = profiles.find((p) => p.defaultSource) ?? profiles[0];
   hosts ??= (await api('/v1/hosts')).json;
   const host = hostId ?? hosts.find((h) => h.kind === 'local')?.id;
   const r = await api('/v1/agents', { method: 'POST', body: { name, aiProfileId: profile.id, hostId: host, telegram: false } });
   if (r.status >= 300) throw new Error(`create ${name}: ${r.status} ${JSON.stringify(r.json)}`);
+  owned.add(r.json.id);
   return settle(r.json.id, 'RUNNING', 25);
 }
 
@@ -172,7 +174,7 @@ export async function recalls(agent, file, query) {
 /** The `hatchabot` CLI, as a person runs it. */
 export function hbt(args, timeoutMs = 20 * 60_000) {
   const r = spawnSync(process.env.HATCHABOT_CLI || 'hbt', args, { encoding: 'utf8', timeout: timeoutMs, input: '' });
-  return { code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+  return { code: r.status ?? -1, stdout: r.stdout ?? '', out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
 
 // ---- the report ---------------------------------------------------------------
@@ -204,11 +206,29 @@ export function summary() {
   }
   return results.some(r => r.ok) && results.every(r => r.ok || r.skipped);
 }
-/** Delete every agent whose name starts with `prefix` (the test's own). */
-export async function cleanupAgents(prefix) {
-  const all = (await api('/v1/agents')).json;
-  for (const a of (Array.isArray(all) ? all : []).filter((x) => x.name?.startsWith(prefix))) {
-    const r = await api(`/v1/agents/${a.id}`, { method: 'DELETE' }).catch((e) => ({ status: String(e) }));
-    log(`cleanup: deleted ${a.name} (${r.status})`);
+/** Created IDs are registered before waiting for provisioning or transfer. */
+export async function cleanupAgents(ids = createdIds, request = api, pause = sleep) {
+  const errors = [];
+  for (const id of ids) {
+    const path = '/v1/agents/' + encodeURIComponent(id);
+    try {
+      for (let i = 0; ; i++) {
+        const r = await request(path, { method: 'DELETE' });
+        if (r.status === 404 || r.status === 200 || r.status === 204) break;
+        if (r.status === 202) {
+          for (let j = 0; j < 120; j++) {
+            const current = await request(path);
+            if (current.status === 404 || (current.status === 200 && current.json.state === 'DELETED')) break;
+            if (j === 119) throw new Error('still listed after deletion');
+            await pause(2000);
+          }
+          break;
+        }
+        if (r.status !== 409 || i >= 119) throw new Error('HTTP ' + r.status);
+        await pause(2000);
+      }
+      ids.delete(id);
+    } catch (err) { errors.push(id + ': ' + err.message); }
   }
+  if (errors.length) throw new Error('Could not delete test agents: ' + errors.join(', '));
 }

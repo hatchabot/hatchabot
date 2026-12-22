@@ -18,11 +18,12 @@
  *   C3 its memory search tool finds a note by meaning
  *   C4 every plugin its working depends on is on it
  *   C5 one model turn reads and writes a file with its tools
+ *   C6 resetting that conversation saves an excerpt from the turn
  */
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { RELIED_PLUGINS } from '../src/openclaw/configWriter.ts';
+import { checkpointEligible, releaseModules } from './live.mjs';
 import { api, cleanupAgents, createAgent, gatewayTool, inAgent, log, requireRoom, scenario, summary, workspaceOf } from './live-lib.mjs';
 import { CORE_PAGE, corePageChecks, coreSearchChecks, fleetSearchProvider, judgePlugins } from './core-live-helpers.mjs';
 
@@ -67,9 +68,65 @@ export async function coreWebScenarios(agent, expected, readFleet = () => fleetS
   return braveKey;
 }
 
-export async function main() {
+// OpenClaw's session-memory handler writes in the background. A second reset
+// within the minute gets a numeric suffix. Only return filenames from the agent.
+const memoryProbe = String.raw`
+  const fs = require('node:fs'), path = require('node:path');
+  const [dir, prior, phrase, sessionId] = process.argv.slice(1);
+  let files;
+  try { files = fs.readdirSync(dir); } catch (e) { if (e.code !== 'ENOENT') throw e; files = []; }
+  files = files.filter(f => /^\d{4}-\d{2}-\d{2}-\d{4}(?:-\d+)?\.md$/.test(f));
+  if (!prior) console.log(JSON.stringify(files));
+  else {
+    const before = new Set(JSON.parse(prior));
+    console.log(JSON.stringify(files.find(f => {
+      if (before.has(f)) return false;
+      const note = fs.readFileSync(path.join(dir, f), 'utf8');
+      const [header, excerpt] = note.split('\n## Conversation Summary\n');
+      return header.startsWith('# Session: ' + f.slice(0, 10) + ' ') &&
+        /^-[ ]\*\*Session Key\*\*: \S.+$/m.test(header) && header.split('\n').includes('- **Session ID**: ' + sessionId) && header.includes('\n- **Source**: ') && excerpt?.includes(phrase);
+    }) ?? null));
+  }`;
+
+export async function resetCheckpoint(agent, sessionArgs, phrase, run = inAgent, pause = ms => new Promise(r => setTimeout(r, ms)), request = api, sessionId) {
+  const version = await run(agent, ['openclaw', '--version']);
+  const label = /^(?:OpenClaw\s+)?(\d{4}\.[^\s]+)(?:\s|$)/m.exec(version.out)?.[1];
+  const eligible = checkpointEligible(label);
+  if (version.code !== 0 || eligible === undefined) throw new Error('Could not identify the running stable OpenClaw version for the checkpoint');
+  if (!eligible) return { skipped: `OpenClaw ${label} predates the session-memory hook` };
+  if (!sessionId) throw new Error('The model turn did not identify its outgoing session');
+  const policy = await run(agent, ['openclaw', 'config', 'get', 'hooks.internal', '--json']);
+  if (policy.code !== 0) throw new Error('Cannot verify the checkpoint slug policy');
+  const hooks = JSON.parse(policy.out);
+  if (!hooks || typeof hooks !== 'object' || hooks.entries?.['session-memory']?.llmSlug === true) throw new Error('Cannot reset with model-generated checkpoint slugs');
+  const usage = async () => {
+    const { status, json } = await request('/v1/agents/' + agent.id + '/usage');
+    if (status !== 200 || !Number.isSafeInteger(json.calls) || json.calls <= 0 || !Number.isSafeInteger(json.totalTokens) || json.totalTokens <= 0) throw new Error('Cannot verify model usage for the checkpoint');
+    return [json.calls, json.totalTokens].join('/');
+  };
+  const probe = async (...args) => {
+    const r = await run(agent, ['node', '-e', memoryProbe, workspaceOf(agent) + '/memory', ...args]);
+    if (r.code !== 0) throw new Error('Could not inspect the workspace memory for the reset checkpoint');
+    return JSON.parse(r.out);
+  };
+  const prior = JSON.stringify(await probe());
+  const before = await usage();
+  const reset = await run(agent, [...sessionArgs, '--message', '/reset', '--json', '--timeout', '60'], 90_000);
+  if (reset.code !== 0) throw new Error('The session reset command failed');
+  for (let attempt = 0; attempt < 30; attempt++) {
+    if (attempt) await pause(1000);
+    const file = await probe(prior, phrase, sessionId);
+    if (file) return [[`reset saved this turn in memory/${file}`, true], ['reset added no model usage', await usage() === before]];
+  }
+  return [['reset saved a new dated excerpt containing this turn', false, 'No matching conversation summary appeared in workspace memory']];
+}
+
+export async function main(load = releaseModules) {
   const expected = await fleetSearchProvider(api);
   await requireRoom(1);
+  const [{ RELIED_PLUGINS }, registryPlugins] = await load('src/openclaw/configWriter.ts', [
+    ['src/openclaw/capabilityProbe.cjs', 'registryPlugins'], ['scripts/core-live-helpers.mjs', 'pluginsById'],
+  ]);
   const agent = await createAgent(`${PREFIX} ${Date.now().toString(36)}`);
   log(`agent ${agent.name}`);
   const braveKey = await coreWebScenarios(agent, expected);
@@ -95,32 +152,43 @@ export async function main() {
       '{{ index .Config.Labels "org.hatchabot.channels" }}|{{ index .Config.Labels "org.hatchabot.plugins" }}|{{ index .Config.Labels "org.hatchabot.embed-engine" }}'], { encoding: 'utf8' });
     const [channels = '', plugins = '', engine = ''] = String(image.stdout ?? '').trim().split('|');
     const baked = [...channels.split(','), ...plugins.split(',').map((x) => x.split('=')[0])].filter(Boolean);
-    const wrong = listed ? judgePlugins(listed, RELIED_PLUGINS, { braveKey, engine: engine === 'none' ? 'none' : 'baked', baked }) : ['openclaw plugins list --json gave nothing to read'];
+    const wrong = listed ? judgePlugins(listed, RELIED_PLUGINS, { braveKey, engine: engine === 'none' ? 'none' : 'baked', baked }, registryPlugins) : ['openclaw plugins list --json gave nothing to read'];
     return [
       ['its image says what it carries', image.status === 0 && baked.length > 0, String(image.stderr ?? '').slice(0, 200) || 'no plugin labels on the image'],
       [`all ${RELIED_PLUGINS.length} are there, and the ones it needs are working`, wrong.length === 0, wrong.join(' · ')],
     ];
   });
 
+  const sessionArgs = ['openclaw', 'agent', '--agent', agent.slug, '--session-id', `core-${nonce}`];
+  let outgoingId;
+  const phrase = `This is the cedar ledger ${nonce}.`;
   await scenario('C5 one model turn reads and writes a file with its tools', async () => {
     const word = `quince${nonce}`;
     const dir = workspaceOf(agent);
     const put = await inShell(agent, `printf '%s\\n' '${word}' > ${dir}/core-live-note.txt && rm -f ${dir}/core-live-copy.txt`);
-    const turn = await inAgent(agent, ['openclaw', 'agent', '--agent', agent.slug, '--session-id', `core-${nonce}`,
-      '--message', `Read the file ${dir}/core-live-note.txt. It holds one word. Write that same word, and nothing else, to a new file ${dir}/core-live-copy.txt. Then reply with only that word.`,
+    const turn = await inAgent(agent, [...sessionArgs,
+      '--message', `${phrase} Read the file ${dir}/core-live-note.txt. It holds one word. Write that same word, and nothing else, to a new file ${dir}/core-live-copy.txt. Then reply with only that word.`,
       '--json', '--timeout', '300'], 360_000);
+    const output = JSON.parse(turn.out);
+    outgoingId = (output.result ?? output).meta?.agentMeta?.sessionId;
     const copy = await inShell(agent, `cat ${dir}/core-live-copy.txt 2>/dev/null || true`);
     return [
       ['the note is in its workspace', put.code === 0, put.out],
-      ['it answered with the word, which only the file holds', turn.out.includes(word), turn.out.slice(-600)],
+      ['it answered with the word, which only the file holds', turn.code === 0 && turn.out.includes(word), turn.out.slice(-600)],
       ['it wrote the copy', copy.out.includes(word), `the copy: ${copy.out.slice(0, 200) || 'not there'}; reply: ${turn.out.slice(-400)}`],
     ];
   });
+  await scenario('C6 reset saves the outgoing conversation to workspace memory', () =>
+    resetCheckpoint(agent, sessionArgs, phrase, inAgent, undefined, api, outgoingId));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main()
-  .catch((err) => log(`✗ ${err.message || err}`))
-  .finally(async () => {
-    if (!keep) await cleanupAgents(PREFIX);
-    process.exitCode = summary() ? 0 : 1;
-  });
+export async function run(load = releaseModules) {
+  try { await main(load); }
+  finally { if (!keep) await cleanupAgents(); }
+  return summary();
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { if (!await run()) process.exitCode = 1; }
+  catch (err) { log(`✗ ${err.message || err}`); process.exitCode = 1; }
+}

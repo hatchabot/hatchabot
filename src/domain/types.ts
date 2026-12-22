@@ -153,6 +153,8 @@ export interface Agent {
   allowKnocks?: boolean;
   /** Asleep since (hibernate.ts): stopped by the idle sweep, started again on a message, a console, an ask. */
   hibernatedAt?: string;
+  /** Identifies this sleep across delayed Telegram reads, even when the clock repeats. */
+  hibernateSleepId?: string;
   /** A copy may run elsewhere (including downloads from before the purpose choice); its bot is not parked on delete (transfer.ts). Cleared when it runs again. */
   exportedAt?: string;
   /** Moved while stopped, so its new container has not run its rebuild hook yet: run at its next start (moveHost.ts). */
@@ -424,6 +426,7 @@ export interface DerivedImage {
   basePackages?: string[];
   /** The owner's Dockerfile lines, appended verbatim after the FROM. */
   dockerfile: string;
+  buildId?: string;
   status: DerivedImageStatus;
   /** Last build error (FAILED), else null. */
   error: string | null;
@@ -439,6 +442,7 @@ export type ChannelKind = 'telegram' | 'slack' | 'discord';
 export interface CapabilitySettings {
   slug: string;
   search?: 'brave' | 'duckduckgo';
+  needsBrave?: boolean;
   searchPolicy?: { own: string[]; fleetOn: boolean; fleetKey?: string; awaitingFleetKey?: boolean };
   plugins: string[];
   memory: 'local' | 'openai-compatible';

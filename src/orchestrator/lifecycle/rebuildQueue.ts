@@ -2,6 +2,7 @@ import { envSettings } from '../../config/envCatalog.js';
 export { MAX_REBUILD_CONCURRENCY } from '../../config/envCatalog.js';
 import { trackedWork } from '../../util/appShutdown.js';
 import type { ChannelProvisioner } from '../../channels/channel.js';
+import type { RebuildTiming } from '../../domain/rebuildPolicy.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
@@ -87,7 +88,7 @@ export interface RebuildQueue {
   /** Keep a change for the agent's next start or wake, which is then a rebuild. Returns the stamp. */
   oweRebuild(agentId: string, log?: (event: string, detail: Record<string, unknown>) => void): string;
   /** A running agent is rebuilt now, a stopped one owes it at its next start. `was`: the agent before the change. */
-  rebuildOrOwe(was: Agent, opts?: { handover?: boolean }): 'rebuilding' | 'next-start' | 'not-started';
+  rebuildOrOwe(was: Agent, opts?: { handover?: boolean }): RebuildTiming;
   /** The setup or rebuild in flight for the agent (it settles when that ends), or undefined. */
   inFlight(agentId: string): Promise<void> | undefined;
   /** Is a setup or rebuild in flight for the agent, waiting its turn included? */
@@ -158,7 +159,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
   // whether a Delete or an Archive called it off while it waited its turn
   // (`callOff`): it skips itself at its turn rather than rebuild an agent
   // about to go.
-  const inflight = coalescer<void, { calledOff: boolean }>();
+  const inflight = coalescer<void, { calledOff: boolean; conditionalStart?: boolean; startsStopped?: boolean }>();
   /** `webOnlyIfNoBot`: a dry pool means web-only, not a parked token prompt (ProvisionDeps); kept on the agent for a Retry. */
   /** How long setup for an answered step waits for another holder of the agent to let go. */
   const SETUP_WAITS_FOR_BUSY_MS = 30 * 60_000;
@@ -374,7 +375,9 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     }
     // Its own place in the queue, let go of at its turn, or however it ends before.
     const queued = rebuildQueued.enter(agentId);
-    const run = { calledOff: false, checkpointSlot: opts.checkpoint ? checkpointGate : undefined };
+    const run = { calledOff: false, startsStopped: agent.state === 'STOPPED',
+      // Requeued operations also recheck budget pauses at their turn after a restart.
+      conditionalStart: !!(opts.atTurn || opts.resume), checkpointSlot: opts.checkpoint ? checkpointGate : undefined };
     const task = async () => {
       if (run.checkpointSlot) await checkpointGate.acquire();
       await rebuildGate.acquire();
@@ -503,7 +506,7 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
    * rule is about what its owner left it as. Only a Rebuild asked for by name
    * starts a stopped agent.
    */
-  const rebuildOrOwe = (was: Agent, opts: { handover?: boolean } = {}): 'rebuilding' | 'next-start' | 'not-started' => {
+  const rebuildOrOwe = (was: Agent, opts: { handover?: boolean } = {}): RebuildTiming => {
     if (!was.runtimeRef) return 'not-started';
     // The handover reached its end: a restart from here on cuts nothing off (chatBots.ts noteHandoverStop, HB-1481).
     if (opts.handover) store.clearAgentHold(was.id, 'bot-handover');
@@ -511,7 +514,12 @@ export function createRebuildQueue(deps: RebuildQueueDeps): RebuildQueue {
     // since they asked: stopped by it is not stopped by its owner, so no next
     // start is promised, and kickRebuild would refuse too.
     if (store.activeOperationFor(was.id)) return 'not-started';
-    if (was.state === 'STOPPED') { oweRebuild(was.id); return 'next-start'; }
+    if (was.state === 'STOPPED') {
+      oweRebuild(was.id);
+      const queued = inflight.about(was.id);
+      if (!rebuildQueued.has(was.id) || !queued?.startsStopped || queued.calledOff) return 'next-start';
+      return queued.conditionalStart ? 'conditional-start' : 'rebuilding';
+    }
     return (opts.handover ? rebuildAfterHandover(was.id) : kickRebuild(was.id)) ? 'rebuilding' : 'not-started';
   };
 

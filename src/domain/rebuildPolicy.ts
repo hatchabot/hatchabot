@@ -32,6 +32,17 @@ import { readSetting } from '../config/liveSettings.js';
 
 export type RebuildLevel = 'required' | 'recommended';
 
+export type RebuildTiming = 'rebuilding' | 'conditional-start' | 'next-start' | 'not-started';
+
+/** How a saved setting reaches a stopped agent, for channel changes and rebuild-after-save replies. */
+export function pendingRebuildReply(timing: RebuildTiming | undefined) {
+  if (timing === 'conditional-start') return {
+    atNextStart: true, conditionalStart: true,
+    rebuildMessage: 'If its budget allows the queued rebuild, the agent starts with this change. Otherwise the change applies at its next start.',
+  };
+  return timing === 'next-start' ? { atNextStart: true } : {};
+}
+
 export interface SetupChange {
   /** Stamped on every container made from this release on (label hatchabot.gen). */
   gen: number;

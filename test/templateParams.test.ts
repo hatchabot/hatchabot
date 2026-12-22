@@ -39,6 +39,7 @@ async function world(verifiedEmail?: string) {
   store.insertAIProfile({ id: 'p1', ownerId: OWNER, name: 'AI', vendor: 'anthropic', kind: 'api_key', model: 'claude-opus-4-8', secretRef: 'ai/p1', createdAt: 'now' });
   store.insertAgent({ id: 'a1', ownerId: OWNER, name: 'Mine', slug: 'mine', state: 'RUNNING', aiProfileId: 'p1', hostId: 'h1', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
   const routes = await register({
+    ...(verifiedEmail && { authMode: 'identity' as const }),
     channel: { pool: { availableCount: () => 0 }, release: async () => {} } as any,
   });
   return { store, f, provider, secrets, routes };
@@ -61,7 +62,7 @@ it.each(['accept', 'dismiss'] as const)('%s settles an unbound share with a Unic
  * a read answers as readCoreFile's script does (exit 3 for a file that is
  * there but cannot be read; the empty-file mark for one that is empty).
  */
-function fakeVolume(provider: MockProvider, files: Map<string, string>, opts: { unreadable?: Set<string>; failWrite?: Set<string>; throwWrite?: Set<string>; landThenThrow?: Set<string> } = {}) {
+function fakeVolume(provider: MockProvider, files: Map<string, string>, opts: { links?: Map<string, string>; unreadable?: Set<string>; failWrite?: Set<string>; throwWrite?: Set<string>; landThenThrow?: Set<string> } = {}) {
   provider.execShell = async (_ref: string, script: string) => {
     const w = /echo "([^"]*)" \| base64 -d > "([^"]*)"\.tmp/.exec(script);
     const name = /\/agent\/([A-Z]+\.md)/.exec(w ? w[2]! : script)?.[1];
@@ -73,15 +74,58 @@ function fakeVolume(provider: MockProvider, files: Map<string, string>, opts: { 
       if (opts.landThenThrow?.delete(name)) throw new Error('daemon disconnected');
       return { code: 0, stdout: '', stderr: '' };
     }
-    if (script.startsWith('head -c') && name) {
+    if ((script.startsWith('head -c') || script.startsWith('node - ')) && name) {
       if (opts.unreadable?.has(name)) return { code: 3, stdout: '', stderr: '' };
-      const text = files.get(name);
+      const target = opts.links?.get(name);
+      if (target && script.startsWith('node - ')) return { code: 4, stdout: target, stderr: '' };
+      const text = files.get(target ?? name);
       return { code: 0, stdout: text ?? '', stderr: text === '' ? 'hatchabot:empty-file\n' : '' };
     }
     return { code: 0, stdout: '', stderr: '' };
   };
 }
 const STYLE = { key: 'style', label: 'Style', required: true, type: 'text' as const, target: 'soul' as const };
+
+it.each([true, false])('Send reports an excluded instruction link present at first setup: %s (HB-1938)', async atSetup => {
+  const { store, f, provider, routes } = await world('garden@example.com');
+  try {
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'mine',
+      workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {} });
+    store.setAgentRuntimeRef('a1', runtimeRef);
+    store.setAgentParameters('a1', [STYLE]);
+    const links = new Map<string, string>();
+    if (atSetup) links.set('SOUL.md', 'draft.md');
+    fakeVolume(provider, new Map([['SOUL.md', 'Original instructions'], ['draft.md', 'Draft instructions'], ['AGENTS.md', 'Read {{style}}']]), { links });
+    const applied = await f.inject({ method: 'PUT', url: '/v1/agents/a1/params', headers: H, payload: { values: { style: 'Garden' } } });
+    expect(applied.statusCode, applied.body).toBe(200);
+    expect(store.getAgent('a1')!.paramFiles?.soul).toBe(atSetup ? undefined : 'Original instructions');
+    links.set('SOUL.md', 'draft.md');
+    const sent = await f.inject({ method: 'POST', url: '/v1/agents/a1/send', headers: H, payload: { toEmail: 'reader@example.com' } });
+    expect(sent.statusCode, sent.body).toBe(201);
+    expect(sent.json().filesNotCopied).toEqual(['SOUL.md (link target is outside the shared files)']);
+    const template = parseTemplate(store.rawDb().prepare('SELECT blob FROM agent_shares').pluck().get() as Buffer);
+    expect(template.files).toEqual({ 'AGENTS.md': 'Read {{style}}' });
+  } finally { await routes.stop(); await f.close(); }
+});
+
+it('shares the saved original and reports an oversized regular SOUL.md edit', async () => {
+  const { store, f, provider, routes } = await world();
+  try {
+    const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'mine',
+      workspace: { files: {}, configPatch: { agentId: 'mine', authMode: 'api-key' } }, env: {} });
+    store.setAgentRuntimeRef('a1', runtimeRef);
+    store.setAgentParameters('a1', [STYLE]);
+    const original = 'Read {{style}}';
+    const files = new Map([['SOUL.md', original]]);
+    fakeVolume(provider, files);
+    const applied = await f.inject({ method: 'PUT', url: '/v1/agents/a1/params', headers: H, payload: { values: { style: 'Garden' } } });
+    expect(applied.statusCode, applied.body).toBe(200);
+    files.set('SOUL.md', 'x'.repeat(MAX_FILE_BYTES + 1));
+    const share = await exportTemplate({ store, provider }, 'a1');
+    expect(parseTemplate(share.data).files['SOUL.md']).toBe(original);
+    expect(share.edited).toEqual(['SOUL.md']);
+  } finally { await routes.stop(); await f.close(); }
+});
 
 it('exports only original training after declarations or answers change', async () => {
   const { store, f, provider } = await world();
@@ -876,6 +920,16 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     return { ...w, child: w.store.getAgent(child.id)! };
   }
 
+  it('captures only eligible master files in the pushed definition (HB-1938)', async () => {
+    const { store, f, provider, child } = await withChild();
+    const before = store.getAgent(child.id)!.paramFiles?.soul;
+    fakeVolume(provider, new Map([['draft.md', 'Draft notes'], ['AGENTS.md', 'Read {{style}}']]), { links: new Map([['SOUL.md', 'draft.md']]) });
+    const push = await f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });
+    expect(push.json()).toMatchObject({ pushed: 1 });
+    expect(store.getAgent(child.id)!.paramFiles).toMatchObject({ agents: 'Read {{style}}' });
+    expect(store.getAgent(child.id)!.paramFiles?.soul).toBe(before);
+  });
+
   it("a pushed definition keeps each child's own Google accounts, and never carries the master's (HB-0394)", async () => {
     const master = 'Playbook.\n\n## Google accounts\n- master-account@example.org\n\n## After\nkeep\n';
     const run = async (childFile: string) => {
@@ -1001,7 +1055,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
     const gate = new Promise<void>((r) => { release = r; });
     let paused = false;
     provider.execShell = async (ref: string, script: string, opts?: any) => {
-      if (!paused && script.startsWith('head -c') && script.includes('/agents/mine/agent/SOUL.md')) { paused = true; enter(); await gate; }
+      if (!paused && (script.startsWith('head -c') || script.startsWith('node - ')) && script.includes('/agents/mine/agent/SOUL.md')) { paused = true; enter(); await gate; }
       return shell(ref, script, opts);
     };
     const pushed = f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });
@@ -1052,7 +1106,7 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
         writes.push({ path: w[2]!, text: Buffer.from(w[1]!, 'base64').toString('utf8') });
         return { code: 0, stdout: '', stderr: '' };
       }
-      if (script.startsWith('head -c') && script.includes(`/agents/${child.slug}/agent/SOUL.md`)) return { code: 0, stdout: 'A growth advisor at work.\n', stderr: '' };
+      if ((script.startsWith('head -c') || script.startsWith('node - ')) && script.includes(`/agents/${child.slug}/agent/SOUL.md`)) return { code: 0, stdout: 'A growth advisor at work.\n', stderr: '' };
       return shell(ref, script, opts);
     };
     const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });
@@ -1094,8 +1148,8 @@ describe('master ⇄ child lineage (condo-fleet pattern)', () => {
       const w = /echo "([^"]*)" \| base64 -d > "([^"]*)"\.tmp/.exec(script);
       if (w) { writes.push({ path: w[2]!, text: Buffer.from(w[1]!, 'base64').toString('utf8') }); return { code: 0, stdout: '', stderr: '' }; }
       // The master's SOUL.md is there and empty; its AGENTS.md has text.
-      if (script.startsWith('head -c') && script.includes('/agents/mine/agent/SOUL.md')) return { code: 0, stdout: '', stderr: 'hatchabot:empty-file\n' };
-      if (script.startsWith('head -c') && script.includes('AGENTS.md')) return { code: 0, stdout: '# Rules {{style}}\n', stderr: '' };
+      if ((script.startsWith('head -c') || script.startsWith('node - ')) && script.includes('/agents/mine/agent/SOUL.md')) return { code: 0, stdout: '', stderr: 'hatchabot:empty-file\n' };
+      if ((script.startsWith('head -c') || script.startsWith('node - ')) && script.includes('AGENTS.md')) return { code: 0, stdout: '# Rules {{style}}\n', stderr: '' };
       return shell(ref, script, opts);
     };
     const res = await f.inject({ method: 'POST', url: '/v1/agents/a1/push-definition', headers: H, payload: {} });

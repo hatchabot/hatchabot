@@ -96,11 +96,11 @@
       // HB-0295: a memory folder the agent could not read is named in the message, not left out unsaid.
       const p = window.prompt;
       window.prompt = () => 'Homework Copy';
-      window.__answer = { 'POST /v1/agents/a1/clone': [{ status: 201, body: { id: 'a-copy', name: 'Homework Copy', notCopied: [], envNotCopied: [], memoryNotCopied: ['memory/private/'] } }] };
+      window.__answer = { 'POST /v1/agents/a1/clone': [{ status: 201, body: { id: 'a-copy', name: 'Homework Copy', notCopied: [], envNotCopied: [], memoryNotCopied: ['memory/private/ (could not be read)'] } }] };
       try {
         await cloneAgent('a1', 'Homework Helper');
         const t = $('toastBox').textContent;
-        ok('names the folder left out: ' + t, t.includes('memory/private/') && t.includes('unreadable'));
+        ok('names the folder left out: ' + t, t.includes('memory/private/ (could not be read)'));
       } finally { window.prompt = p; window.__answer = {}; }
     },
     // Audit of v2.170.1 (2026-10-29). HB-0265: a delete a restart interrupted leaves the agent
@@ -328,15 +328,18 @@
       const toastText = () => $('toastBox').textContent;
       try {
         // Stopped after the page's last poll: an image pin.
-        openV2Agent(a.id, 'advanced');
-        const sel = $('editImage');
-        const o = document.createElement('option'); o.value = 'hatchabot/runtime:trial'; sel.replaceChildren(o); sel.value = o.value;
-        sel.dataset.agent = a.id; delete sel.dataset.loading; // its own list, loaded
-        window.__confirmAnswer = true;
-        window.__answer = { ['PATCH /v1/agents/' + a.id]: [{ body: { id: a.id, image: o.value, sameImage: false } }], [reb]: [{ status: 202, body: { rebuilding: false, atNextStart: true } }] };
-        await saveImagePin();
-        eq('Pin & rebuild', calls('POST', rebRe).at(-1).body, { stoppedWaits: true });
-        ok('and the toast is not "rebuilding": ' + toastText(), toastText().includes('it moves onto it when it next starts') && !/rebuilding/i.test(toastText()));
+        for (const rebuildMessage of [undefined, 'If its budget allows the queued rebuild, it starts with this change. Otherwise it applies at the next start.']) {
+          openV2Agent(a.id, 'advanced');
+          const sel = $('editImage');
+          const o = document.createElement('option'); o.value = 'hatchabot/runtime:trial'; sel.replaceChildren(o); sel.value = o.value;
+          sel.dataset.agent = a.id; delete sel.dataset.loading; // its own list, loaded
+          window.__confirmAnswer = true;
+          window.__answer = { ['PATCH /v1/agents/' + a.id]: [{ body: { id: a.id, image: o.value, sameImage: false } }], [reb]: [{ status: 202, body: { rebuilding: false, atNextStart: true, rebuildMessage } }] };
+          await saveImagePin();
+          eq('Pin & rebuild', calls('POST', rebRe).at(-1).body, { stoppedWaits: true });
+          if (rebuildMessage) ok('the pin reports the budget condition', toastText().includes(rebuildMessage));
+          else ok('the pin waits for the next start', toastText().includes('it moves onto it when it next starts') && !/rebuilding/i.test(toastText()));
+        }
         // Bulk: an image, and a rebuild.
         for (const action of ['image', 'rebuild']) {
           await openFleetActions();

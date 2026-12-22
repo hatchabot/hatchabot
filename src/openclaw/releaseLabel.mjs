@@ -58,6 +58,10 @@ export function compareReleaseNumbers(left, right) {
 // The seed reads a year and month; an engine decision needs a patch.
 const MEMORY_PORT = [2026, 8, 0];
 export const FIRST_ENGINELESS_OPENCLAW = [2026, 8, 0];
+/** The 2026.9.7 bundled-hook docs verify manual and automatic capture and the incognito exclusion. */
+export function supportsSessionMemoryHook(label) {
+  return atLeast(label, [2026, 9, 7], 'stable') === true;
+}
 export function needsSharedEmbedder(label) {
   return atLeast(label, FIRST_ENGINELESS_OPENCLAW, 'patch');
 }

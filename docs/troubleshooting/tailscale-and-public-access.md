@@ -240,7 +240,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 - **Symptom:** The saved settings say Funnel is on, although the service closed its public listener after an incomplete Off.
 - **Check:** Run `hatchabot doctor`. Check the database folder for an empty file named `hatchabot.sqlite.public-off-unkept.<pid>.<boot-id>`, or one ending at the PID from an earlier release. After startup, a recovered mark is also reported in Reach settings and the log (`public.off_held`).
-- **Cause:** The doctor reads the saved settings, database and mark. When creating even an empty mark fails, it cannot see the running process's Off. The service retries the mark at each cleanup attempt.
+- **Cause:** The doctor reads the saved settings, database and mark. An unwritable database folder or exhausted inodes can prevent even an empty mark. Without a saved Off or a cleanup record, the doctor then reports the saved On and a restart can reopen the listener. The service retries the mark at each cleanup attempt.
 - **Fix:** A PID in use may belong to another process. Check Reach at the private address. If cleanup is incomplete, free space and run `hatchabot reach off` to finish. If the holder stopped with a mark, start Hatchabot normally. It stays private until the owner chooses **Turn on public access** at the private address or runs `hatchabot reach on`. A Linux mark records the kernel boot ID. A Mac uses the boot session UUID. Both survive wall-clock adjustments. If the boot ID is unavailable, a new mark uses the PID for diagnostics. A legacy PID-only mark uses its modification time and estimated boot time. Startup honours every surviving mark independently of this diagnostic. If Reach says it cannot check the database folder, restore the service account’s read access and reopen Reach. Reach resumes saved public access once it can read the directory, find no mark and verify the forward to the public listener. If the forward is missing, choose **Retry cleanup** and then **Turn on public access** to publish it again. On a migrated install, check read access to the old checkout and the linked data folder. If startup says “Cannot verify held-Off startup”, run `tailscale funnel status`, remove any forward to a Hatchabot port and restart once status is readable. Other published services can stay at their own ports. Give a dynamically allocated private listener a fixed port if Funnel still publishes other services.
 - **Fixed in:** — (unreleased, HB-1726 and HB-1761).
 - **Code:** `src/ops/publicOffMark.ts` — `markUnkeptOff`, `unkeptOffMarks`, `unkeptOffHolders`, `clearUnkeptOffMarks`, `OFF_MARK`; `src/domain/processAlive.ts` — `writerAlive`; `src/api/machine/reachRoutes.ts` — `createPublicSwitch`, `syncMark`; `src/store/publicCleanupStore.ts` — `file`; `src/doctor.ts` — `publicAccessFacts`, `publicAccessLines`, `offUnkept`.
@@ -314,3 +314,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Replace bare carriage returns with ordinary line endings. Give each exported assignment its own export line, preserving each value. Save the switch again.
 - **Fixed in:** — (unreleased, HB-1650).
 - **Code:** `src/ops/tailnet.ts` — `settingsEditError`, `unsetEnvVar`, `writeEnvVar`. `src/api/machine/reachRoutes.ts` — `registerReachRoutes`.
+
+### A guest loses password-only access after a settings request
+
+- **Check:** Inspect the request to the guest switch. Its `on` field must be a JSON boolean.
+- **Cause:** Earlier versions treated a missing or malformed value as Off.
+- **Fix:** Send `true` or `false`. To restore an exemption, confirm the switch at the private address.
+- **Fixed in:** — (unreleased, HB-1874). Invalid values return HTTP 400 and preserve the saved and running settings.
+- **Code:** `src/api/machine/reachRoutes.ts`.

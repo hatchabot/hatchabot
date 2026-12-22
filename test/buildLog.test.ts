@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter, once } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
+import { PassThrough } from 'node:stream';
+import * as docker from '../src/providers/derivedBuild.js';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -175,7 +179,8 @@ describe("a build's log let go after its grace (review of HB-1026)", () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       let res: Awaited<ReturnType<typeof buildDerivedImage>> | undefined;
-      void buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker, dataDir: join(dir, 'data'), timeoutMs: 500, logGraceMs: 300 })
+      let writer: ReturnType<typeof openBuildLog>;
+      void buildDerivedImage({ onLogOpen(log) { writer = log; }, name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', docker, dataDir: join(dir, 'data'), timeoutMs: 500, logGraceMs: 300 })
         .then((r) => { res = r; }, (e: unknown) => { res = { ok: false, error: String(e) }; });
       await until("docker's first line to be held at the log's write", () => heldFd >= 0);
       await vi.advanceTimersByTimeAsync(500 + 299);
@@ -185,6 +190,10 @@ describe("a build's log let go after its grace (review of HB-1026)", () => {
       expect(res).toEqual({ ok: false, error: 'Build timed out.' });
       expect(heldFd).toBeGreaterThanOrEqual(0);
       expect(closed).not.toContain(heldFd);
+      const content = '# building hatchabot-runtime:derived-media\n# FROM hatchabot-runtime:latest\n\nthe first line\n\n[timed out]\n';
+      const page = writer!.readPage(0);
+      expect(page).toMatchObject({ done: true, log: content, end: Buffer.byteLength(content), missed: 0, more: false });
+      expect(writer!.readPage(page.end)).toMatchObject({ done: true, log: '', end: page.end });
       // The write ends, and only then the file closes.
       held!();
       await until('the log to close once its held write ends', () => closed.includes(heldFd));
@@ -437,4 +446,58 @@ describe("a derived build's stop and log leftovers (HB-1292)", () => {
     expect(asked).toEqual([23]);
     expect(readFileSync(p, 'utf8')).toBe('a lin');
   });
+});
+
+it('continues collecting both Docker streams after a disk write fails', async () => {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const child = Object.assign(new EventEmitter(), { stdout, stderr });
+  const writes: string[] = [];
+  let failWrite!: () => void;
+  const diskFailed = new Promise<void>(resolve => { failWrite = resolve; });
+  fsHooks.write = (real, args) => {
+    const chunk = (args[1] as Buffer).toString();
+    writes.push(chunk);
+    if (chunk !== 'disk full\n') return real(...args);
+    const callback = args.at(-1) as (err: Error, written: number) => void;
+    callback(Object.assign(new Error('disk full'), { code: 'ENOSPC' }), 0);
+    failWrite();
+  };
+  const step = { code: 0, out: JSON.stringify(['base', 'node', [LAYER('a')], {}]), err: '' };
+  const fake = vi.spyOn(docker, 'derivedBuildDocker').mockReturnValue({
+    inspectImage: async () => step, tagImage: async () => step, removeImageTag: async () => step, stopAll() {},
+    build: () => child as unknown as ChildProcess,
+  });
+  let writer: ReturnType<typeof openBuildLog>;
+  try {
+    const building = buildDerivedImage({ name: 'media', base: 'hatchabot-runtime:latest', dockerfile: 'RUN true', dataDir: dir,
+      onLogOpen(log) { writer = log; } });
+    stdout.write('disk full\n');
+    await diskFailed;
+    stdout.write('later stdout\n');
+    stderr.write('later stderr\n');
+    child.emit('close', 1);
+    await building;
+    const expected = '# building hatchabot-runtime:derived-media\n# FROM hatchabot-runtime:latest\n\ndisk full\nlater stdout\nlater stderr\n';
+    expect(writer!.readPage(0)).toMatchObject({ log: expected, end: Buffer.byteLength(expected), done: true, missed: 0 });
+    expect(writes.at(-1)).toBe('disk full\n');
+  } finally { fake.mockRestore(); }
+});
+
+it('returns a malformed continuation byte at the retention boundary', async () => {
+  const log = openBuildLog(join(dir, 'malformed'), { cap: 100, head: 0, keep: 2, kept: 1 });
+  const closed = once(log, 'close');
+  log.end(Buffer.from([0xe2, 0x82, 0x41]));
+  await closed;
+  expect(log.readPage(0)).toMatchObject({ raw: Buffer.from([0x82, 0x41]).toString('base64'), missed: 1, end: 3 });
+});
+
+it('releases even the backing storage of a large chunk after finish', async () => {
+  const log = openBuildLog(join(dir, 'large'));
+  const large = Buffer.alloc(2 ** 21);
+  const closed = once(log, 'close');
+  log.end(large);
+  await closed;
+  expect(log.heldStorageBytes).toBeLessThanOrEqual(256 * 1024 + 3);
+  expect(log.readPage(0).end).toBe(large.length);
 });

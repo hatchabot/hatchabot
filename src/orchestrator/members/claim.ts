@@ -1,10 +1,12 @@
 import { currentShutdown, ownerJob, servicePass, trackedWork } from '../../util/appShutdown.js';
 import type { ChannelKind } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
-import { expectedHandle, normalizeHandle, pairingSeat, type MemberStore } from '../../store/memberStore.js';
+import { expectedHandle, normalizeHandle, pairingSeat, type MemberStore, type SeatToken } from '../../store/memberStore.js';
 import type { Store } from '../../store/store.js';
 import type { MemberData } from './memberServiceTypes.js';
-import { ACCOUNT_SHAPE, ID_SHAPE } from '../../domain/channelIds.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
+import { AdmitError, applyAccess, watchChannel, grantRoomAccessInTurn, type AccessData } from './members.js';
+import { ID_SHAPE } from '../../domain/channelIds.js';
 import { forgetDmPolicy } from '../coordination/dmPolicyMemo.js';
 import { approvePairing, listPairingRequests, type PairingRequest } from './pairingRequests.js';
 
@@ -32,7 +34,7 @@ export type { PairingRequest } from './pairingRequests.js';
  */
 
 export interface ClaimDeps {
-  store: MemberData<'channelUserBoundAnywhere' | 'getMemberByIdentity' | 'openPairingWindow' | 'renewPairingWindow',
+  store: AccessData & MemberData<'redeemedFor' | 'channelUserBoundAnywhere' | 'getMemberByIdentity' | 'openPairingWindow' | 'renewPairingWindow',
     'adoption' | 'activeOperationFor' | 'agentHold' | 'bindMemberIdentity' | 'bindMembershipChannelUser' | 'clearAgentHold'
     | 'closePairingWindow' | 'getActiveMembershipByChannelUser' | 'getAgent' | 'getChannelForAgent' | 'getMembership'
     | 'listAllowedChannelUserIds' | 'listMemberships' | 'memberIdentities' | 'pairingWindows' | 'setAgentHold' | 'transact'>;
@@ -44,6 +46,11 @@ export interface ClaimDeps {
 }
 
 export interface ClaimOptions {
+  token?: SeatToken;
+  epoch?: number;
+  inviteId?: string;
+  onIntent?: (id: string | undefined) => void;
+  onJoinFailed?: (settling: boolean) => Promise<void>;
   agentId: string;
   runtimeRef: string;
   accountId: string;
@@ -104,32 +111,6 @@ export interface ClaimOptions {
   onKept?: (time: WatchTime) => void;
 }
 
-/**
- * Take back an approval nobody's membership holds: the same on-volume scrub a
- * member removal runs (credentials file, 2026.9 approval rows, config).
- */
-async function scrubApproval(
-  deps: ClaimDeps,
-  opts: ClaimOptions,
-  kind: ChannelKind,
-  id: string,
-  log: (event: string, detail: Record<string, unknown>) => void,
-): Promise<void> {
-  if (!ID_SHAPE[kind].test(id) || !ACCOUNT_SHAPE.test(opts.accountId)) return;
-  const { allowlistScrubScript, inChannelConfigTurn } = await import('./members.js');
-  const script = allowlistScrubScript([{
-    channel: kind, acct: opts.accountId, id,
-    cred: `/home/node/.openclaw/credentials/${kind}-${opts.accountId.toLowerCase()}-allowFrom.json`,
-  }]);
-  // In the agent's turn at its chat apps, as every other write of them: a
-  // door write landing in its middle wrote back what it took out (HB-1554).
-  const res = await inChannelConfigTurn(deps.store, opts.agentId, () => {
-    forgetDmPolicy(opts.agentId);
-    return deps.provider.execShellOnVolume(opts.runtimeRef, script);
-  }).catch(() => undefined);
-  log(res?.code === 0 ? 'claim.unbound_approval_scrubbed' : 'claim.unbound_approval_scrub_failed', { agentId: opts.agentId, kind });
-}
-
 /** How long a window waits for a stopped agent to start before it ends (HB-0468). */
 const MAX_DOWN_MS = 7 * 24 * 3_600_000;
 /**
@@ -166,6 +147,7 @@ const DOWN_SLACK_MS = 15_000;
  * then, that time was not running.
  */
 interface KeptWatch extends WatchTime {
+  channel?: string; token?: SeatToken; epoch?: number; intentId?: string;
   seat: string; forUserId: string; kind: ChannelKind; accountId: string;
   expect?: string; excludeIds: string[]; openedAt: number;
 }
@@ -194,6 +176,20 @@ const letWatchGo = (store: Pick<Store, 'agentHold' | 'setAgentHold' | 'clearAgen
   if (rest.length) store.setAgentHold(agentId, 'first-contact', JSON.stringify(rest));
   else store.clearAgentHold(agentId, 'first-contact');
 };
+
+/** Retire pre-upgrade watches while the caller holds the per-agent recovery transaction. */
+export function retireLegacyContacts(store: ClaimDeps['store'], agentId: string): string[] {
+  const retired: string[] = [];
+  for (const watch of keptWatches(store, agentId)) {
+    if (watch.token && watch.channel || watch.intentId) continue;
+    letWatchGo(store, agentId, watch.seat, watch.generation);
+    if (store.pairingWindows(agentId, new Date(0)).some(w => w.seat === watch.seat && w.generation === watch.generation)) {
+      store.closePairingWindow(agentId, watch.seat);
+    }
+    retired.push(watch.forUserId);
+  }
+  return retired;
+}
 
 /**
  * Watches for the owner's first contact and binds it. Resolves with the
@@ -241,9 +237,13 @@ export function resumeFirstContacts(deps: {
     for (const w of watches) {
       const ours = store.pairingWindows(agentId, new Date(0)).find((r) => r.seat === w.seat)?.generation === w.generation;
       const left = watchTimeLeft(w);
+      const channel = store.getChannelForAgent(agentId, w.kind);
       const live = !!agent?.runtimeRef && agent.state !== 'DELETING' && agent.state !== 'DELETED' && agent.state !== 'FAILED'
-        && !!store.getChannelForAgent(agentId, w.kind);
-      if (!agent || !ours || !live || left <= 0 || windowRanOut(w.openedAt, !!expectedHandle(w.expect))) {
+        && !!channel && w.channel === watchChannel(channel);
+      if (w.intentId && store.members.accessIntents(agentId).some(r => r.id === w.intentId)) continue;
+      const token = store.members.seatToken(agentId, w.forUserId);
+      const validSeat = !!w.token && token?.seat_id === w.token.seat_id && token.generation === w.token.generation;
+      if (w.intentId || !validSeat || !agent || !ours || !live || left <= 0 || windowRanOut(w.openedAt, !!expectedHandle(w.expect))) {
         letWatchGo(store, agentId, w.seat, w.generation);
         if (ours) {
           store.closePairingWindow(agentId, w.seat);
@@ -254,7 +254,7 @@ export function resumeFirstContacts(deps: {
       void claimFirstContact(
         { store, provider: deps.providerFor(agent.hostId), providerFor: deps.providerFor, log: deps.trace(agentId), ...(deps.sleep ? { sleep: deps.sleep } : {}) },
         {
-          agentId, runtimeRef: agent.runtimeRef!, accountId: w.accountId, forUserId: w.forUserId, kind: w.kind,
+          agentId, runtimeRef: agent.runtimeRef!, accountId: w.accountId, forUserId: w.forUserId, kind: w.kind, token: w.token, epoch: w.epoch,
           ...(w.expect ? { expect: w.expect } : {}), excludeIds: w.excludeIds, timeoutMs: left, openedAt: w.openedAt,
         },
       ).catch((err) => deps.logError({ err, agentId }, 'first-contact watch after a restart failed'));
@@ -293,9 +293,14 @@ async function watchFirstContact(
   // request that survived a rebuild, are both normal — refusing them would
   // strand the very person we are waiting for.
   const kindHere = opts.kind ?? 'telegram';
+  const token = opts.token ?? deps.store.members.seatToken(opts.agentId, opts.forUserId);
+  const epoch = opts.epoch ?? deps.store.members.discordEpoch(opts.forUserId);
+  let intentId: string | undefined;
   // This window is one seat's: the owner's first contact and an invitee's
   // run side by side, and closing one must not close the other (30th audit).
   const seat = pairingSeat(kindHere, opts.forUserId);
+  const openedForOwner = deps.store.getAgent(opts.agentId)?.ownerId;
+  const openedOn = watchChannel(deps.store.getChannelForAgent(opts.agentId, kindHere));
   /** The ids its row says it never takes as its knock: a join's only (excludeKnocks). */
   const rowExcludes = opts.excludeKnocks ? opts.excludeIds : undefined;
   /** This window's generation, written as it opens (below). */
@@ -306,7 +311,7 @@ async function watchFirstContact(
     const time: WatchTime = { generation, left: deadline - now, down, at: now };
     if (opts.kept) { opts.onKept?.(time); return; }
     keepWatch(deps.store, opts.agentId, {
-      seat, forUserId: opts.forUserId, kind: kindHere, accountId: opts.accountId,
+      seat, channel: openedOn, token, epoch, intentId, forUserId: opts.forUserId, kind: kindHere, accountId: opts.accountId,
       ...(opts.expect ? { expect: opts.expect } : {}), excludeIds: opts.excludeIds ?? [], openedAt: firstOpened, ...time,
     });
   };
@@ -470,6 +475,11 @@ async function watchFirstContact(
     // days. The window ends, and the door on the machine it is on now is put
     // back to rest; the owner opens a new window there (HB-0468, fifth review).
     const moved = (hostAtStart !== undefined && agent.hostId !== hostAtStart) || (!!agent.runtimeRef && agent.runtimeRef !== opts.runtimeRef);
+    if (watchChannel(deps.store.getChannelForAgent(opts.agentId, kindHere)) !== openedOn) {
+      deps.store.closePairingWindow(opts.agentId, seat);
+      await restoreDoor();
+      return null;
+    }
     if (moved && !moving && agent.state === 'RUNNING') {
       log('claim.window_abandoned', { agentId: opts.agentId, reason: 'moved' });
       deps.store.closePairingWindow(opts.agentId, seat);
@@ -568,131 +578,115 @@ async function watchFirstContact(
         return null;
       }
       if (first) {
-        const ok = await approvePairing(deps.provider, opts.runtimeRef, opts.accountId, first.code, kind).catch(() => false);
-        // What the claim was decided on, read again with its binding in one
-        // write transaction (HB-1708): the window still this watcher's, the
-        // seat still there, and, for a window that names nobody, the id still
-        // nobody's on this machine. Read only before the approval, two owners'
-        // windows on two agents, the same person knocking at both bots, each
-        // found the id unknown, and both bound it: one stranger the owner of
-        // two people's agents, recovery links and all. The binding asked only
-        // this agent's members again.
-        /** The approval taken back, unless the id is somebody's on this agent: nobody here to remove it by otherwise (A088). */
-        const takeBack = async (): Promise<void> => {
-          if (ok && !deps.store.listAllowedChannelUserIds(opts.agentId, kind).includes(first.id)) await scrubApproval(deps, opts, kind, first.id, log);
+        const valid = () => {
+          const current = deps.store.members.seatToken(opts.agentId, opts.forUserId);
+          const agent = deps.store.getAgent(opts.agentId);
+          return !!token && current?.seat_id === token.seat_id && current.generation === token.generation
+            && agent?.runtimeRef === opts.runtimeRef && agent.state === 'RUNNING' && agent.ownerId === openedForOwner
+            && agent.hostId === hostAtStart && watchChannel(deps.store.getChannelForAgent(opts.agentId, kind)) === openedOn && seatActive()
+            && storedWindow()?.generation === generation && (kind !== 'discord' || deps.store.members.epochOpen(opts.forUserId, epoch))
+            && (!opts.inviteId || deps.store.members.redeemedFor(opts.inviteId, opts.agentId, opts.forUserId, kind));
         };
-        /**
-         * An approval that failed has nothing to bind: what the round comes
-         * to is read, as before, never waiting for the writer lock (HB-1708
-         * review 2). Locked, a busy moment ended the watcher, its window and
-         * door left with nothing watching them until the next start.
-         */
-        const unbound = (): 'gone' | 'superseded' | 'failed' => {
-          const w = storedWindow();
-          return !w ? 'gone' : w.generation !== generation ? 'superseded' : 'failed';
-        };
-        let settled: 'gone' | 'superseded' | 'failed' | 'seat-gone' | 'taken' | 'bound';
+        let retryConfirmed = false;
         try {
-          settled = !ok ? unbound() : deps.store.transact((): typeof settled => {
-            const w = storedWindow();
-            if (!w) return 'gone';
-            if (w.generation !== generation) return 'superseded';
-            if (!seatActive()) return 'seat-gone';
-            // Bound to this very seat meanwhile (their "That's me" on this
-            // knock, or their link on another of their agents, which binds
-            // this seat too): it is theirs, as the binding would have found it.
-            const onSeat = kind === 'telegram'
-              ? deps.store.getMembership(opts.agentId, opts.forUserId)?.channelUserId === first.id
-              : deps.store.memberIdentities(opts.agentId, opts.forUserId)[kind] === first.id;
-            if (onSeat) { deps.store.closePairingWindow(opts.agentId, seat); return 'bound'; }
-            if (!expect && deps.store.members.channelUserBoundAnywhere(kind, first.id)) return 'taken';
-            const bound = kind === 'telegram'
-              ? deps.store.bindMembershipChannelUser(opts.agentId, opts.forUserId, first.id)
-              : deps.store.bindMemberIdentity(opts.agentId, opts.forUserId, kind, first.id);
-            if (!bound) return 'taken';
-            deps.store.closePairingWindow(opts.agentId, seat);
-            return 'bound';
-          }, 'immediate');
-        } catch (error) {
-          // The write that decides failed (a full disk, the writer lock not
-          // had in time): the approval it was to bind stays in the runtime,
-          // with no member row to remove it by, unless taken back here.
-          await takeBack().catch(() => undefined);
-          throw error;
-        }
-        if (settled === 'gone' || settled === 'superseded') {
-          if (settled === 'superseded') tookOver();
-          else log('claim.window_gone', { agentId: opts.agentId, kind: kindHere });
-          // The runtime accepted an obsolete invite while the approval was
-          // in flight. Remove it unless a current member legitimately owns it.
-          await takeBack();
-          return null;
-        }
-        if (settled === 'bound') {
-          log('claim.bound', {
-            agentId: opts.agentId,
-            kind,
-            channelUserId: first.id,
-            username: first.meta?.username,
+          await whileBusy(opts.agentId, 'member-grant', async () => {
+            const row = deps.store.transact(() => {
+              if (!valid() || !token) throw new AdmitError('This admission changed.');
+              const r = deps.store.members.reserveAccess(opts.inviteId ? 'join' : 'grant', { ...token, agent_id: opts.agentId,
+                kind, bot_account: opts.accountId, sender_id: first.id, user_id: opts.forUserId, source_user_id: null });
+              intentId = r.id;
+              if (opts.onIntent) opts.onIntent(r.id);
+              else keep(false);
+              return r;
+            }, 'immediate');
+            const onSeat = () => deps.store.memberIdentities(opts.agentId, opts.forUserId)[kind] === first.id;
+            const stillFree = () => {
+              if (!valid()) return false;
+              if (onSeat()) return true;
+              if (!expect) return !deps.store.members.channelUserBoundAnywhere(kind, first.id);
+              return kind === 'telegram' ? !deps.store.getActiveMembershipByChannelUser(opts.agentId, first.id)
+                : !deps.store.members.getMemberByIdentity(opts.agentId, kind, first.id);
+            };
+            await applyAccess(deps, row, stillFree, async () => {
+              if (!await approvePairing(deps.provider, opts.runtimeRef, opts.accountId, first.code, kind)) throw new AdmitError('The approval failed.');
+              if (kind !== 'telegram' && !await grantRoomAccessInTurn(deps, { agentId: opts.agentId, runtimeRef: opts.runtimeRef,
+                kind, channelUserId: first.id, onlyIf: () => deps.store.members.applying(row.id) && stillFree() })) throw new AdmitError('Adding access to the rooms failed.');
+            }, () => {
+              const bound = onSeat() || (kind === 'telegram'
+                ? deps.store.bindMembershipChannelUser(opts.agentId, opts.forUserId, first.id)
+                : deps.store.bindMemberIdentity(opts.agentId, opts.forUserId, kind, first.id));
+              if (!bound) throw new AdmitError('That chat account was linked on this machine at the same moment.');
+              deps.store.closePairingWindow(opts.agentId, seat);
+            }, 'That chat account was linked on this machine at the same moment, so it was not let in here.', opts.runtimeRef, undefined,
+            opts.inviteId ? {
+              pending: async () => {
+                if (!stillFree()) return false;
+                const requests = await listPairingRequests(deps.provider, opts.runtimeRef, opts.accountId, kind, { strict: true }).catch(() => []);
+                return requests.some(r => r.id === first.id && r.code === first.code);
+              },
+              keep: () => {
+                if (!stillFree() || Date.now() >= deadline) return false;
+                opts.onIntent?.(undefined);
+                retryConfirmed = true;
+                return true;
+              },
+            } : undefined);
           });
-          await restoreDoor();
-          // Slack/Discord rooms carry their own users list: let them in there
-          // now, not at the next rebuild (2026-09-30).
-          if (kind !== 'telegram') {
-            const { grantRoomAccess } = await import('./members.js');
-            // Their seat, and the id on it, looked at again in the grant's turn:
-            // asked for while their removal scrubbed, it waited for it, and put
-            // them back in the rooms after the flip (HB-1554); an id unlinked
-            // meanwhile is not let in either.
-            const stillTheirs = () => seatActive() && deps.store.memberIdentities(opts.agentId, opts.forUserId)[kind] === first.id;
-            await grantRoomAccess(policyDeps, { agentId: opts.agentId, runtimeRef: opts.runtimeRef, kind, channelUserId: first.id, onlyIf: stillTheirs });
-            // Removed while the grant was on its way: the removal's last scrub
-            // ran before it landed, and the id stayed in the rooms' users lists
-            // until the next build. Taken out again, rooms and all, unless the
-            // id is somebody else's here (HB-1522 review).
-            if (!seatActive()) {
-              if (!deps.store.listAllowedChannelUserIds(opts.agentId, kind).includes(first.id)) await scrubApproval(deps, opts, kind, first.id, log);
-              log('claim.seat_gone', { agentId: opts.agentId, kind });
-              return null;
-            }
+        } catch (err) {
+          if (err instanceof AgentBusyError) { await sleep(pollIntervalMs); continue; }
+          // No intent or outside write when a competing writer refused the reservation.
+          if (!intentId && (err as { code?: string })?.code === 'SQLITE_BUSY') {
+            log('claim.approve_failed', { agentId: opts.agentId, code: first.code });
+            await sleep(pollIntervalMs);
+            continue;
           }
-          // Say something. OpenClaw answered their first message with the
-          // pairing challenge rather than a reply, so an approval that lands
-          // in silence reads as "still broken" and the person types "hi"
-          // again — which is what it took on a Mac, 2026-09-21. One line from
-          // the agent, straight away, ends the exchange properly.
-          const agentNow = deps.store.getAgent(opts.agentId);
-          const first_name = first.meta?.firstName;
-          const hello = opts.forUserId === agentNow?.ownerId
-            ? `Connected${first_name ? `, ${first_name}` : ''} — that's you. Ask me anything.`
-            : `You're in${first_name ? `, ${first_name}` : ''}. Say what you need whenever you're ready.`;
-          await deps.provider
-            .exec(opts.runtimeRef, [
-              'message', 'send', '--channel', kind, '--account', opts.accountId,
-              '--target', `user:${first.id}`, '-m', hello,
-            ])
-            .catch(() => undefined);
-          return first.id;
-        }
-        if (ok) {
-          // Approved but not bound: the seat was removed, or the id became
-          // somebody's (another window here, or, for a window that names
-          // nobody, anywhere on this machine), while the approval was in
-          // flight. OpenClaw's pairing store now admits a person with no
-          // member row to remove them by, so take the approval back unless
-          // the id is somebody else's on this agent (A088).
-          await takeBack();
-          if (!seatActive()) {
-            log('claim.seat_gone', { agentId: opts.agentId, kind });
+          if (retryConfirmed && !deps.store.members.accessIntents(opts.agentId).some(r => r.id === intentId)) {
+            intentId = undefined;
+            await sleep(pollIntervalMs);
+            continue;
+          }
+          if (intentId && opts.inviteId && !superseded()) {
+            const settling = deps.store.members.accessIntents(opts.agentId).some(r => r.id === intentId);
+            if (storedWindow()?.generation === generation) deps.store.closePairingWindow(opts.agentId, seat);
+            await restoreDoor();
+            await opts.onJoinFailed?.(settling);
+            return null;
+          }
+          if (!(err instanceof AdmitError)) throw err;
+          if (windowLost()) return null;
+          if (intentId && deps.store.members.accessIntents(opts.agentId).some(r => r.id === intentId)) throw err;
+          if (!seatActive() || !valid()) {
+            if (!seatActive()) log('claim.seat_gone', { agentId: opts.agentId, kind });
             deps.store.closePairingWindow(opts.agentId, seat);
             await restoreDoor();
             return null;
           }
+          intentId = undefined;
+          keep(false);
+          log('claim.approve_failed', { agentId: opts.agentId, code: first.code, error: err.message });
+          await sleep(pollIntervalMs);
+          continue;
         }
-        log('claim.approve_failed', {
-          agentId: opts.agentId, code: first.code,
-          ...(settled === 'taken' ? { error: 'that chat account was linked on this machine at the same moment, so it was not let in here' } : {}),
-        });
+        log('claim.bound', { agentId: opts.agentId, kind, channelUserId: first.id, username: first.meta?.username });
+        await restoreDoor();
+        if (!seatActive() || deps.store.memberIdentities(opts.agentId, opts.forUserId)[kind] !== first.id) return null;
+        // Say something. OpenClaw answered their first message with the
+        // pairing challenge rather than a reply, so an approval that lands
+        // in silence reads as "still broken" and the person types "hi"
+        // again — which is what it took on a Mac, 2026-09-21. One line from
+        // the agent, straight away, ends the exchange properly.
+        const agentNow = deps.store.getAgent(opts.agentId);
+        const first_name = first.meta?.firstName;
+        const hello = opts.forUserId === agentNow?.ownerId
+          ? `Connected${first_name ? `, ${first_name}` : ''} — that's you. Ask me anything.`
+          : `You're in${first_name ? `, ${first_name}` : ''}. Say what you need whenever you're ready.`;
+        await deps.provider
+          .exec(opts.runtimeRef, [
+            'message', 'send', '--channel', kind, '--account', opts.accountId,
+            '--target', `user:${first.id}`, '-m', hello,
+          ])
+          .catch(() => undefined);
+        return first.id;
       }
     }
     // Down, there is nothing to read: a slower look, for what can be days.

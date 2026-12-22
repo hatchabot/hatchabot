@@ -1,6 +1,5 @@
 // The owner-only preview uses the same settings, lock and passive read as a
 // sweep. It neither records alerts nor sends a message or a search query.
-import { UNREPORTED_SEARCH_ACTIVATION_RELEASE } from '../src/openclaw/releaseLabel.mjs';
 import { pathToFileURL } from 'node:url';
 
 export async function liveCapabilityChecks(api, id) {
@@ -16,7 +15,7 @@ export async function liveCapabilityChecks(api, id) {
         !('search' in read.json.checks)) throw new Error('The owner-scoped capability preview did not answer.');
     const checks = Object.entries(read.json.checks).map(([key, value]) => {
       if (key === 'search' && value === null && read.json.search && read.json.checks.searchInstalled === true && read.json.searchActivationUnreported === true) {
-        return ['Search activation is unreported by OpenClaw ' + UNREPORTED_SEARCH_ACTIVATION_RELEASE, true, 'unknown'];
+        return ['Search activation is unreported by this OpenClaw', true, 'unknown'];
       }
       return [key.startsWith('tool.') ? 'added command on PATH' : key, value === true, value === false ? 'missing' : 'unknown'];
     });

@@ -185,8 +185,11 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
 
     const account = store.localAccountByUsername(username);
     if (!account || account.disabled || account.pwHash === '') return;
-    // Asked from the internet: a link that is still good stays as it is.
-    if (fromPublic && account.claimCode && account.claimExpires && Date.parse(account.claimExpires) > Date.now()) return;
+    // Owner and legacy codes have 22 untagged characters. Only the private retry
+    // may replace a link we can identify as coming from self-service delivery.
+    const privateRetry = !fromPublic && /^recovery-[A-Za-z0-9_-]{22}$/.test(account.claimCode ?? '');
+    if (!privateRetry && account.claimCode && account.claimExpires && Date.parse(account.claimExpires) > Date.now()) return;
+    const before = { code: account.claimCode ?? null, expires: account.claimExpires ?? null };
     // Owner rights are recovered at the private address only (accountsAuth.ts): no link is made from here.
     const ownerFromPublic = fromPublic && support.isMachineOwner(account.id);
     const tgId = support.adoptionRecovery.forDelivery(account.id, 'telegram', support.knownChannelUserId(account.id));
@@ -244,10 +247,9 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     if (!routes.length) return;
 
     const ownerRights = support.isMachineOwner(account.id);
-    const code = ownerFromPublic ? undefined : randomBytes(16).toString('base64url');
-    // The link they have now, if any: kept when this one reaches nobody.
-    const before = { code: account.claimCode ?? null, expires: account.claimExpires ?? null };
-    if (code) store.setLocalAccountClaim(account.id, code, new Date(Date.now() + RECOVERY_TTL_MS).toISOString());
+    const code = ownerFromPublic ? undefined : `recovery-${randomBytes(16).toString('base64url')}`;
+    // Delivery setup awaited secrets. The owner may have issued a link since the first read.
+    if (code && !store.setLocalAccountClaim(account.id, code, new Date(Date.now() + RECOVERY_TTL_MS).toISOString(), before.code)) return;
     // Never from the request's Host header: this route is unauthenticated, and
     // a stranger's Host would have put THEIR address, with the real code, in
     // the owner's own chat (use-case audit, 2026-09-27). With no known address
@@ -287,7 +289,7 @@ export function createTelegramRecovery(deps: TelegramRecoveryDeps): TelegramReco
     } else {
       // Surely reached nobody: the link made for it goes, and one they had
       // before stays. The asks are counted all the same (HB-0950).
-      if (code && store.localAccountByUsername(username)?.claimCode === code) store.setLocalAccountClaim(account.id, before.code, before.expires);
+      if (code) store.setLocalAccountClaim(account.id, before.code, before.expires, code);
       deps.warn({ ...where, ...tries }, 'account.recovery_not_delivered');
     }
   };

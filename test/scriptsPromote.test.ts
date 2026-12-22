@@ -312,6 +312,8 @@ describe('scripts/promote.sh asks for the live tests (docs/live-tests.md)', () =
     const w = world();
     mkdirSync(join(w.work, 'docs'), { recursive: true });
     writeFileSync(join(w.work, 'scripts', 'live.mjs'), readFileSync('scripts/live.mjs'));
+    mkdirSync(join(w.work, 'src', 'openclaw'), { recursive: true });
+    writeFileSync(join(w.work, 'src', 'openclaw', 'releaseLabel.mjs'), readFileSync('src/openclaw/releaseLabel.mjs'));
     writeFileSync(join(w.work, 'docs', 'live-test-runs.md'), record);
     w.git(w.work, 'add', '.'); w.git(w.work, 'commit', '-q', '-m', 'live');
     w.git(w.work, 'push', '-q', 'origin', 'main');

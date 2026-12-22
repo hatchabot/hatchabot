@@ -227,3 +227,26 @@ describe('through the routes, as src/index.ts starts them (HB-0838)', () => {
     } finally { await first.close(); await w.f.close(); }
   });
 });
+
+it('a status refresh keeps the Telegram window for the same bot', async () => {
+  const m = await machine();
+  const bound = claimFirstContact({ store: m.store, provider: m.provider, sleep: async () => {
+    m.store.setChannelSettings('a1', 'telegram', { checkedAt: 'later' });
+    m.knock({ id: GUEST_TG, code: 'FIRSTONE' });
+  } }, { agentId: 'a1', runtimeRef: m.runtimeRef, accountId: BOT, forUserId: GUEST });
+  expect(await bound).toBe(GUEST_TG);
+});
+
+it('a replaced bot closes the saved Telegram window at restart', async () => {
+  const m = await machine();
+  void claimFirstContact({ store: m.store, provider: m.provider, sleep: () => new Promise(() => {}) },
+    { agentId: 'a1', runtimeRef: m.runtimeRef, accountId: BOT, forUserId: GUEST });
+  await settle(() => m.looks() > 0);
+  m.db.prepare("UPDATE channels SET id = 'replacement' WHERE agent_id = 'a1'").run();
+  m.knock({ id: GUEST_TG, code: 'FIRSTONE' });
+  const next = nextProcess(m);
+  await settle(() => next.store.agentHold('a1', 'first-contact') === undefined);
+  expect(next.store.pairingWindows('a1')).toEqual([]);
+  expect(next.store.getMembership('a1', GUEST)?.channelUserId).toBeFalsy();
+  expect(m.provider.execLog.some(a => a[1] === 'approve')).toBe(false);
+});

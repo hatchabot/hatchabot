@@ -13,7 +13,7 @@ import { generateDeployKey } from '../apps/gitSource.js';
 import { receiveMove } from './migrate.js';
 import { beginOperation, rethrowIfCrash, type OperationRecorder, type OpHandle } from '../coordination/operations.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
-import { exportTemplate, importTemplate, LEGACY_TEMPLATE_FORMAT, readCloneMemory, readTemplate, TEMPLATE_FORMAT } from './template.js';
+import { CLONE_MEMORY_TOTAL_BYTES, exportTemplate, importTemplate, LEGACY_TEMPLATE_FORMAT, readCloneMemory, readTemplate, TEMPLATE_FORMAT } from './template.js';
 import { type CopyPurpose, type DownloadedCopy, type DeliverCopy, exportAgent, importAgent, readAgentUpload, ownersModel, peekFormat, undoShareImport, TemplateTaskRefused, TransferError } from './transfer.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
 
@@ -51,9 +51,9 @@ export interface Copies {
   /** The whole agent as a file, under its busy flag for the whole read (exportAgent). */
   download(agent: Agent, machineOwner?: boolean, purpose?: CopyPurpose, signal?: AbortSignal, deliverBackup?: DeliverCopy): Promise<DownloadedCopy>;
   /** Its template, with what it mentions (`personal`) and the files changed outside the editor (`edited`). */
-  template(agent: Agent, includeMemory: boolean): ReturnType<typeof exportTemplate>;
+  template(agent: Agent, includeMemory: boolean): Promise<Omit<Awaited<ReturnType<typeof exportTemplate>>, 'carried'>>;
   /** What a template would mention, without making it. */
-  scan(agent: Agent, includeMemory: boolean): Promise<{ personal: Awaited<ReturnType<typeof exportTemplate>>['personal']; edited: string[] }>;
+  scan(agent: Agent, includeMemory: boolean): Promise<{ personal: Awaited<ReturnType<typeof exportTemplate>>['personal']; edited: string[]; filesNotCopied?: string[] }>;
   /** A move from another Hatchabot names itself (its header's id): recorded now, before the import awaits anything (receiveMove). */
   receiveMove(moveHeader: unknown, ownerId: string): ReturnType<typeof receiveMove>;
   /** Is this file a template (else a full copy)? Read off the event loop where it must be read whole (peekFormat). */
@@ -86,7 +86,7 @@ export interface Copies {
     carried: Awaited<ReturnType<typeof readCloneMemory>>;
   }>;
   /** A child of a master: its template (no memory) with the child's own setup values, lineage recorded, set up in the background. */
-  derive(agent: Agent, o: { ownerId: string; name: string; values?: Record<string, string>; onRow?: () => void }): Promise<Agent>;
+  derive(agent: Agent, o: { ownerId: string; name: string; values?: Record<string, string>; onRow?: () => void }): Promise<Agent & { filesNotCopied?: string[] }>;
 }
 
 /** What the copies need from the process they run in. Functions only, so a test hands them fakes. */
@@ -132,8 +132,8 @@ export function createCopies(deps: CopiesDeps): Copies {
    * A turn that does not come in time rejects with the turn's AgentBusyError,
    * which the routes answer 409, as every other busy refusal (HB-1166).
    */
-  const exportInTurn = (agent: Agent, d: Parameters<typeof exportTemplate>[0], includeMemory: boolean, copyForOwner?: string): ReturnType<typeof exportTemplate> =>
-    deps.withCoreFilesTurn(agent.id, () => exportTemplate(d, agent.id, { includeMemory, copyForOwner }));
+  const exportInTurn = (agent: Agent, d: Parameters<typeof exportTemplate>[0], includeMemory: boolean, copyForOwner?: string, cloneNotes = false): ReturnType<typeof exportTemplate> =>
+    deps.withCoreFilesTurn(agent.id, () => exportTemplate(d, agent.id, { includeMemory, copyForOwner, cloneNotes }));
 
   /** An imported agent with nobody in the owner's seat on its bot: claim the importer's first message (HB-0076). */
   const watchImportedOwner = (agent: Agent, o: { accountId: string; excludeIds: string[] }): void => {
@@ -301,8 +301,8 @@ export function createCopies(deps: CopiesDeps): Copies {
     template: (agent, includeMemory) => exportInTurn(agent, { store, provider: providerFor(agent.hostId), log: trace(agent.id) }, includeMemory),
 
     scan: async (agent, includeMemory) => {
-      const { personal, edited } = await exportInTurn(agent, { store, provider: providerFor(agent.hostId) }, includeMemory);
-      return { personal, edited };
+      const { personal, edited, filesNotCopied } = await exportInTurn(agent, { store, provider: providerFor(agent.hostId) }, includeMemory);
+      return { personal, edited, ...(filesNotCopied && { filesNotCopied }) };
     },
 
     receiveMove: (moveHeader, ownerId) => receiveMove(store, moveHeader, ownerId),
@@ -346,7 +346,8 @@ export function createCopies(deps: CopiesDeps): Copies {
       };
       const release = markBusy(agent.id, 'clone-source');
       try {
-        const { data, originalHashes } = await exportInTurn(agent, deps, true, owner);
+        const { data, originalHashes, filesNotCopied, carried } = await exportInTurn(agent, deps, true, owner, true);
+        if (!carried) throw new TransferError('The source owner changed while copying. Refresh and try again.');
         // Read off the event loop, then made in one turn (HB-1162).
         const manifest = await readCopyOf(agent, data);
         assertCloneSourceCurrent();
@@ -375,7 +376,6 @@ export function createCopies(deps: CopiesDeps): Copies {
         // nobody told (review, 2026-10-22).
         const envNotCopied: string[] = [];
         let modelNotCopied: string | undefined;
-        let carried: Awaited<ReturnType<typeof readCloneMemory>>;
         // The draft appears in the roster while its private settings copy.
         // A concurrent lifecycle action must not provision it half-filled.
         const releaseClone = markBusy(clone.id, 'clone-draft');
@@ -422,8 +422,21 @@ export function createCopies(deps: CopiesDeps): Copies {
           // Its daily notes (memory/) and USER.md too: most of what an agent
           // saves lives there, not in MEMORY.md (2026-09-30). Seeded like the
           // rest, before the first build; what could not come is named.
-          carried = await readCloneMemory(deps.provider, agent.runtimeRef!, agent.slug);
-          assertCloneSourceCurrent();
+          if (carried.coreAliases) {
+            const seed = store.getAgentSeed(clone.id);
+            let bytes = Object.values(carried.files).reduce((sum, text) => sum + Buffer.byteLength(text), 0);
+            for (const [name, target] of Object.entries(carried.coreAliases)) {
+              const text = seed[target];
+              if (text === undefined) carried.skipped.push(name + ' (link target is outside the shared files)');
+              else if (name !== 'MEMORY.md' && bytes + Buffer.byteLength(text) > CLONE_MEMORY_TOTAL_BYTES)
+                carried.skipped.push(name + ' (clone memory size limit)');
+              else {
+                carried.files[name] = text;
+                if (name !== 'MEMORY.md') bytes += Buffer.byteLength(text);
+              }
+            }
+          }
+          if (filesNotCopied) carried.skipped.unshift(...filesNotCopied);
           if (Object.keys(carried.files).length) store.setAgentSeed(clone.id, carried.files);
           // `telegram: false`: web-only, as create — no pool bot taken (2026-10-08).
           if (asked?.telegram === false) store.setAgentWebOnly(clone.id, true);
@@ -454,7 +467,7 @@ export function createCopies(deps: CopiesDeps): Copies {
 
     derive: async (agent, { ownerId, name, values, onRow }) => {
       const deps2 = { store, provider: providerFor(agent.hostId), log: trace() };
-      const { data, originalHashes } = await exportInTurn(agent, deps2, false, ownerId);
+      const { data, originalHashes, filesNotCopied } = await exportInTurn(agent, deps2, false, ownerId);
       // Read off the event loop, then made in one turn (HB-1162).
       const { agent: child, envValues, dataSourceValues } = importTemplate(deps2, await readCopyOf(agent, data), {
         ownerId, name, values, originalHashes,
@@ -464,7 +477,7 @@ export function createCopies(deps: CopiesDeps): Copies {
       store.setAgentParent(child.id, agent.id);
       trace(child.id)('agent.derived', { parentAgentId: agent.id, parentName: agent.name });
       kickProvision(child.id, { webOnlyIfNoBot: true });
-      return child;
+      return filesNotCopied ? { ...child, filesNotCopied } : child;
     },
   };
 }

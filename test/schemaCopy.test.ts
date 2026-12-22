@@ -472,6 +472,7 @@ describe('safety copy planning for a restored SQL ledger (HB-1871)', () => {
     const dir = folder(), db = new Database(join(dir, 'hatchabot.sqlite'));
     try {
       new Store(db, SCHEMA_STEPS.slice(0, 123));
+      db.exec('DROP TABLE public_cleanup; DROP TABLE console_image_digests; DROP TABLE adoption_recovery; DROP TABLE move_cancellations; DROP TABLE move_offers; DROP TABLE move_request_leases; DROP TABLE adopt_task_routes; DROP TABLE member_access_intents; DROP TABLE member_unlink_epochs');
       db.pragma('user_version = 0');
       const before = db.serialize();
       expect(() => new Store(db, SCHEMA_STEPS, { statfs: noRoom })).toThrow(SchemaCopyError);

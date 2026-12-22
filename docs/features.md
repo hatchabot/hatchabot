@@ -2895,7 +2895,10 @@ run on is left as it was. The image is tagged
 reruns it against a promoted base after a fleet upgrade. Delete is refused while
 an agent still pins it. From the CLI:
 `echo 'RUN apt-get update && apt-get install -y ffmpeg' | hatchabot image derive media`,
-then `hatchabot image pin <agent> media`. Building runs a Dockerfile on the box,
+then `hatchabot image pin <agent> media`. Both `image derive` and `image rebuild`
+follow the build they started through its final output. If the CLI falls behind,
+it reports how many bytes it missed. Use `hatchabot image log media` to read
+the end of the saved log. Building runs a Dockerfile on the box,
 a privilege the local-host owner already has — so it, and the pin, are
 host-owner gated and never exposed to a co-tenant.
 

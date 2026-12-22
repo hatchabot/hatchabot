@@ -321,7 +321,10 @@ describe('Adopt into a stopped agent (review 2026-10-22, A39)', () => {
       vi.setSystemTime(Date.parse('2026-10-23T09:30:00.000Z'));   // a day of not answering
       await pass();
       expect(w.store.listAdoptPending()).toEqual([]);
-      expect(w.store.listEvents(['a1']).map((e) => e.event)).toContain('adopt.deferred_failed');
+      const terminal = w.store.listEvents(['a1']).filter((e) => ['adopt.deferred_done', 'adopt.deferred_failed'].includes(e.event));
+      expect(terminal.map((e) => eventLabel(e.event, e.detail))).toEqual([
+        expect.stringMatching(/1 of the 1 scheduled task.*gateway did not answer for a day.*Add them again in its Tasks page/),
+      ]);
     } finally { vi.useRealTimers(); }
   });
 
@@ -478,7 +481,7 @@ describe('an adopt\'s writes and reads in the files turn (HB-0629)', () => {
         }
         return ok;
       }
-      const read = /^head -c \d+ "[^"]*\/([A-Z]+\.md)"/.exec(script);
+      const read = /^(?:head -c \d+|node -) "[^"]*\/([A-Z]+\.md)"/.exec(script);
       if (read) {
         const name = read[1]!;
         if (readHold?.name === name) { const { g } = readHold; readHold = undefined; g.signal(); await g.held; }

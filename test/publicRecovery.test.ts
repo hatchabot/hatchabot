@@ -131,25 +131,37 @@ describe('"Forgot password?" at the public address is held tight', () => {
     expect(w.sent).toHaveLength(5);
   }, 60_000);
 
-  it('a pending link (the owner\'s reset link, good for two days) is not replaced from the internet; at the private address it is, as before', async () => {
+  it.each(['public', 'private'])('a pending link from the owner still redeems after a %s recovery request', async address => {
     const w = await world({}, { on: true });
     const m = await w.h.addAccount('member');
     withTelegram(w, m.id, '515151');
-    w.h.store.setLocalAccountClaim(m.id, 'the-owner-sent-this', new Date(Date.now() + 48 * 3_600_000).toISOString());
-    await ask(w, 'member');
+    const issued = await w.call('POST', `/v1/local-accounts/${m.id}/reset-link`);
+    expect(issued.statusCode).toBe(200);
+    const { claimPath, expiresAt } = issued.json();
+    const code = new URL(claimPath, 'https://fixture.example').searchParams.get('claim');
+    expect(code).toBeTruthy();
+    if (address === 'public') {
+      const response = await ask(w, 'member');
+      expect(response.status).toBe(200);
+      expect(response.json).toEqual({ ok: true });
+    } else {
+      const response = await w.h.app.inject({ method: 'POST', url: '/v1/local-accounts/recover', payload: { username: 'member' } });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ ok: true });
+    }
     expect(w.sent).toEqual([]);
-    expect(w.h.store.localAccount(m.id)!.claimCode).toBe('the-owner-sent-this');
+    expect(w.h.store.localAccount(m.id)?.claimExpires).toBe(expiresAt);
+    const claim = await w.h.app.inject({ method: 'POST', url: '/v1/local-accounts/claim', payload: {
+      code, password: 'the-member-chose-this',
+    } });
+    expect(claim.statusCode, claim.body).toBe(200);
+    expect(claim.json().id).toBe(m.id);
     // An expired one is not "pending".
     resetRecoveryLimits(w.h);
     w.h.store.setLocalAccountClaim(m.id, 'long-gone', new Date(Date.now() - 1000).toISOString());
     await ask(w, 'member');
     expect(w.sent).toHaveLength(1);
     expect(w.h.store.localAccount(m.id)!.claimCode).not.toBe('long-gone');
-    // At the private address a pending link is replaced, as it always was.
-    w.h.store.setLocalAccountClaim(m.id, 'the-owner-sent-this', new Date(Date.now() + 48 * 3_600_000).toISOString());
-    await w.h.app.inject({ method: 'POST', url: '/v1/local-accounts/recover', payload: { username: 'member' } });
-    expect(w.sent).toHaveLength(2);
-    expect(w.h.store.localAccount(m.id)!.claimCode).not.toBe('the-owner-sent-this');
   }, 60_000);
 
   it('an address: five asks an hour; everyone together: thirty; and the answer is the same whatever happened', async () => {

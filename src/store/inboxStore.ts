@@ -137,7 +137,7 @@ export class InboxStore {
         AND json_type(params, '$.shareId') = 'text' AND json_type(params, '$.claim') IS NULL
       ORDER BY finished_at DESC LIMIT @limit`).all({ recipient: ownerId, limit }) as
         Array<{ at: string; outcome: string | null; outcome_masked: number }>;
-    return rows.map(row => ({ at: row.at, label: redactOperationOutcome(row.outcome ?? '', !!row.outcome_masked) }));
+    return rows.map(row => ({ at: row.at, label: redactOperationOutcome(row.outcome ?? '', row.outcome_masked === 2) }));
   }
 
   /**

@@ -31,6 +31,7 @@ import { join } from 'node:path';
 import { api, cleanupAgents, inAgent, log, requireRoom, scenario, sleep, summary } from './live-lib.mjs';
 import { judgeSend, readBindings, telegramHealth, telegramTurn } from './telegram-live-helpers.mjs';
 
+const owned = new Set();
 const PREFIX = 'tg-live';
 const args = process.argv.slice(2);
 const keep = args.includes('--keep');
@@ -89,6 +90,7 @@ async function main() {
   const hosts = (await api('/v1/hosts')).json;
   const made = await api('/v1/agents', { method: 'POST', body: { name: `${PREFIX} ${Date.now().toString(36)}`, aiProfileId: (profiles.find((p) => p.defaultSource) ?? profiles[0]).id, hostId: hosts.find((h) => h.kind === 'local')?.id, telegram: false } });
   if (made.status >= 300) throw new Error(`create: ${made.status} ${JSON.stringify(made.json)}`);
+  owned.add(made.json.id);
   let agent = await settled(made.json.id);
   log(`agent ${agent.name}`);
 
@@ -169,7 +171,7 @@ main()
   .catch((err) => log(`✗ ${err.message || err}`))
   .finally(async () => {
     if (!keep) {
-      await cleanupAgents(PREFIX);
+      await cleanupAgents(owned);
       // The deleted agent's bot is parked among the spares: out again, so no real agent is handed it.
       if (botUsername) {
         let said = '';

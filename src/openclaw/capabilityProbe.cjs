@@ -54,9 +54,13 @@ function registryPlugins(inventory, requireComplete = true) {
   return new Map(named.map(p => [p.id, p]));
 }
 
-function searchFacts(config, keys, inventory, expected, health, unreportedRelease) {
+function pluginInstalled(inventory, expected) {
   const complete = registryPlugins(inventory);
-  const installed = complete ? complete.has(expected) : registryPlugins(inventory, false)?.has(expected) || undefined;
+  return complete ? complete.has(expected) : registryPlugins(inventory, false)?.has(expected) || undefined;
+}
+
+function searchFacts(config, keys, inventory, expected, health, unreportedRelease) {
+  const installed = loadedPlugin(health, expected) === true || pluginInstalled(inventory, expected);
   const facts = { searchInstalled: installed };
   const search = config?.tools?.web?.search;
   if (pluginError(health?.plugins?.errors, expected) || search?.enabled === false ||
@@ -65,8 +69,8 @@ function searchFacts(config, keys, inventory, expected, health, unreportedReleas
   const provider = search.provider ?? (keys.includes('BRAVE_API_KEY') ? 'brave' : undefined);
   const ambiguous = !search.provider && keys.some(key => key !== 'BRAVE_API_KEY');
   if (!name(provider) || ambiguous) return facts;
-  if (provider !== expected) return { ...facts, search: false };
-  if (loadedPlugin(health, provider) === true) return { ...facts, search: true };
+  if (loadedPlugin(health, expected) === true) return { ...facts, search: true };
+  if (provider !== expected) return installed === false ? { ...facts, search: false } : facts;
   // On the pinned release health omits search providers even after successful
   // searches. Distinguish that documented omission from an unread gateway.
   const { loaded, errors } = health?.plugins ?? {};
@@ -263,8 +267,9 @@ function run(input) {
     }
     input.search = expectedSearch;
   }
-  const inventory = input.search && config ? ask(['plugins', 'list', '--json']) : undefined;
+  const inventory = input.needsBrave || (input.search && config) ? ask(['plugins', 'list', '--json']) : undefined;
   const pieces = observe(input, health, config, inventory, keys, toolPaths(input.tools, home, agentPath));
+  if (input.needsBrave) pieces.braveInstalled = loadedPlugin(health, 'brave') === true || pluginInstalled(inventory, 'brave');
   const out = JSON.stringify({ ...pieces, expectedSearch, ambiguous, health: input.includeHealth ? normalizeHealth(health, [...input.plugins, 'brave', 'duckduckgo']) : undefined });
   console.log(Buffer.byteLength(out) <= maxResultBytes ? out : "{}");
 }

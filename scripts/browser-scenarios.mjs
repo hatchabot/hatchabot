@@ -175,7 +175,7 @@ const keptProfiles = (agent) => docker('volume', 'ls', '-q', '--filter', 'label=
 async function main() {
   panelSession = await browserSession();
   const existing = (await api('/v1/agents')).json.filter((a) => a.name?.startsWith(PREFIX));
-  if (existing.length) throw new Error(`Test agents from an earlier run are still there: ${existing.map((a) => a.name).join(', ')} — delete them first.`);
+  if (existing.length) throw new Error(`An existing agent uses this scenario’s name prefix: ${existing.map((a) => a.name).join(', ')}. Check its identity before running this scenario.`);
   await requireRoom(1); // it makes 1 agent at once — say so before making any
   let agent = await createAgent(`${PREFIX} agent`);
   await scenario('B0 off by default: no browser, and the tool is off', async () => {
@@ -358,7 +358,7 @@ async function main() {
 process.exitCode = await runBrowserScenarios({
   main, results, log, summary,
   cleanup: async () => {
-    try { if (!keep) await cleanupAgents(PREFIX); }
+    try { if (!keep) await cleanupAgents(); }
     finally {
       if (panelSession) {
         const ended = await panelSession.api('/v1/logout', { method: 'POST' });

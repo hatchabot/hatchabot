@@ -241,10 +241,10 @@ export const REST_TOOLS: RestTool[] = [
       if (list(r.notCopied).length) lines.push(`⚠ Its data sources (${list(r.notCopied).join(', ')}) did not come along: add them to the copy under Data.`);
       if (list(r.envNotCopied).length) lines.push(`⚠ Its variables ${list(r.envNotCopied).join(', ')} could not be read, so the copy does not have them: add them under Advanced → Extra credentials.`);
       if (typeof r.modelNotCopied === 'string') lines.push(`⚠ Its model ${r.modelNotCopied} is not one its AI source offers, so the copy runs on that source's default.`);
-      if (r.memoryCopyFailed === true) lines.push("⚠ Its daily notes (memory/) and USER.md couldn't be read, so only MEMORY.md came along.");
-      else if (list(r.memoryNotCopied).length) {
+      if (r.memoryCopyFailed === true) lines.push("⚠ Its daily notes (memory/) and USER.md couldn't be read.");
+      if (list(r.memoryNotCopied).length) {
         const m = list(r.memoryNotCopied);
-        lines.push(`⚠ Some memory files were too big, not text or unreadable and stayed behind: ${m.slice(0, 5).join(', ')}${m.length > 5 ? '…' : ''}.`);
+        lines.push(`⚠ Files left out: ${m.join(', ')}.`);
       }
       return lines.join('\n') || undefined;
     },

@@ -1,3 +1,5 @@
+// @ts-expect-error — plain mjs reference signer
+import { signinLink } from '../scripts/signin-link.mjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
@@ -71,7 +73,7 @@ describe('the browser live-test browser session (HB-1587)', () => {
   }
   it('skips only when neither a requested key nor a default key exists', async () => {
     const fetchImpl = vi.fn();
-    const session = await browserSession({ argv: [], home: home(), publicUrl: undefined, fetchImpl });
+    const session = await browserSession({ sign: signinLink, argv: [], home: home(), publicUrl: undefined, fetchImpl });
     expect(session).toBeUndefined();
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(resultOf(0, 'SKIP B2d — needs a sign-in key')).toBe('skip');
@@ -79,17 +81,17 @@ describe('the browser live-test browser session (HB-1587)', () => {
   it('fails malformed flags, explicitly missing keys, and invalid default keys without a network call', async () => {
     const dir = home(), fetchImpl = vi.fn();
     const opts = { home: dir, publicUrl, fetchImpl };
-    await expect(browserSession({ ...opts, argv: ['--signin-key'] })).rejects.toThrow('needs a private-key file');
-    await expect(browserSession({ ...opts, argv: ['--signin-key', '--keep'] })).rejects.toThrow('needs a private-key file');
-    await expect(browserSession({ ...opts, argv: ['--signin-key', join(dir, 'missing.key')] })).rejects.toThrow('Could not read or use');
+    await expect(browserSession({ sign: signinLink, ...opts, argv: ['--signin-key'] })).rejects.toThrow('needs a private-key file');
+    await expect(browserSession({ sign: signinLink, ...opts, argv: ['--signin-key', '--keep'] })).rejects.toThrow('needs a private-key file');
+    await expect(browserSession({ sign: signinLink, ...opts, argv: ['--signin-key', join(dir, 'missing.key')] })).rejects.toThrow('Could not read or use');
     const key = keyFile(dir, true); writeFileSync(key, 'not a private key');
-    await expect(browserSession({ ...opts, argv: [] })).rejects.toThrow('Could not read or use');
+    await expect(browserSession({ sign: signinLink, ...opts, argv: [] })).rejects.toThrow('Could not read or use');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
   it.each([undefined, 'http://household.example.test', `https://person:word${'@'}household.example.test`])
     ('requires a configured HTTPS origin without URL credentials: %s', async (address) => {
       const dir = home(), key = keyFile(dir), fetchImpl = vi.fn();
-      await expect(browserSession({ argv: ['--signin-key', key], home: dir, publicUrl: address, fetchImpl })).rejects.toThrow('HTTPS address');
+      await expect(browserSession({ sign: signinLink, argv: ['--signin-key', key], home: dir, publicUrl: address, fetchImpl })).rejects.toThrow('HTTPS address');
       expect(fetchImpl).not.toHaveBeenCalled();
     });
   it('redeems the default key once and uses the session for panel open, stream, input and close', async () => {
@@ -100,7 +102,7 @@ describe('the browser live-test browser session (HB-1587)', () => {
       .mockResolvedValueOnce(new Response('data: {"t":"frame"}\n\n', { headers: { 'content-type': 'text/event-stream' } }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
-    const session = await browserSession({ argv: [], home: dir, publicUrl, fetchImpl });
+    const session = await browserSession({ sign: signinLink, argv: [], home: dir, publicUrl, fetchImpl });
     const [link, redemption] = fetchImpl.mock.calls[0]!;
     const url = new URL(link);
     expect(url.origin).toBe(publicUrl); expect(url.pathname).toBe('/signin/link');
@@ -136,13 +138,13 @@ describe('the browser live-test browser session (HB-1587)', () => {
     () => new Response(null, { status: 303, headers: { location: 'https://elsewhere.example.test/', 'set-cookie': 'hatchabot_session=made-up-session' } }),
   ])('rejects failed, cookieless, claim and external sign-in responses', async (response) => {
     const dir = home(), key = keyFile(dir), fetchImpl = vi.fn().mockResolvedValueOnce(response());
-    await expect(browserSession({ argv: ['--signin-key', key], home: dir, publicUrl, fetchImpl })).rejects.toThrow('did not create a session');
+    await expect(browserSession({ sign: signinLink, argv: ['--signin-key', key], home: dir, publicUrl, fetchImpl })).rejects.toThrow('did not create a session');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
   it('does not report a signing link or cookie from a fetch error', async () => {
     const dir = home(), key = keyFile(dir);
     const fetchImpl = vi.fn().mockImplementationOnce(async (url: string) => { throw new Error(`failed ${url} Cookie: made-up-session`); });
-    await expect(browserSession({ argv: ['--signin-key', key], home: dir, publicUrl, fetchImpl })).rejects.toThrow(/^Could not redeem the browser live-test sign-in link\.$/);
+    await expect(browserSession({ sign: signinLink, argv: ['--signin-key', key], home: dir, publicUrl, fetchImpl })).rejects.toThrow(/^Could not redeem the browser live-test sign-in link\.$/);
   });
 });
 

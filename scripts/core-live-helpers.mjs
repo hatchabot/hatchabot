@@ -1,4 +1,4 @@
-import { registryPlugins } from '../src/openclaw/capabilityProbe.cjs';
+import { createRequire } from 'node:module';
 /**
  * What the core-features live test (scripts/core-scenarios.mjs) and the
  * candidate gate (scripts/candidate-gate.sh) decide from what a running agent
@@ -102,8 +102,8 @@ export function corePageChecks(out) {
 }
 
 /** The plugins of `openclaw plugins list --json`, by id. */
-export function pluginsById(listed) {
-  return registryPlugins(listed, false) ?? new Map();
+export function pluginsById(listed, parse = createRequire(import.meta.url)('../src/openclaw/capabilityProbe.cjs').registryPlugins) {
+  return parse(listed, false) ?? new Map();
 }
 
 /**
@@ -116,8 +116,8 @@ export function pluginsById(listed) {
  *                  a baked plugin the image does not claim is not held against it,
  *                  unless this agent needs it
  */
-export function judgePlugins(listed, relied, opts = {}) {
-  const have = pluginsById(listed);
+export function judgePlugins(listed, relied, opts = {}, parse) {
+  const have = pluginsById(listed, parse);
   const baked = new Set(opts.baked ?? []);
   const wrong = [];
   const working = (p) => p.enabled === true && !/^(error|failed|disabled|missing|incomplete)/i.test(String(p.status ?? ''));

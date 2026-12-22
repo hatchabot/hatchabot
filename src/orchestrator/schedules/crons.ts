@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { supportsConversationDelivery } from '../../openclaw/compatibility.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
@@ -60,6 +61,14 @@ export interface Cron {
   deliveryTo?: string;
   /** The bot it announces from (the gateway's delivery.accountId). */
   deliveryAccountId?: string;
+}
+
+/** Identity of a legacy copy before a sweep changes its delivery. Excludes run state and gateway ids. */
+export function legacyTaskFingerprint(job: Omit<Cron, 'id' | 'enabled'>): string {
+  const fields = [job.name, job.description, job.scheduleKind, job.scheduleExpr, job.scheduleTz, job.everyMs, job.atMs,
+    job.payloadKind || 'agentTurn', job.message, job.announce, job.deliveryChannel, job.deliveryTo?.replace(/^telegram:/i, ''),
+    job.deliveryAccountId, job.sessionTarget, job.sessionKey];
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
 /** One past run of a task: what the agent produced, and whether it arrived. */
@@ -422,11 +431,14 @@ export async function retargetImplicitCrons(
   provider: RuntimeProvider, runtimeRef: string, slug: string, target: CronTarget | undefined,
   held: readonly string[] = [], attached?: readonly string[], stillCurrent: () => boolean = () => true,
   willQuiet: (jobId: string) => void = () => {},
+  beforeRemovedApp: (job: Cron) => void = () => {},
+  listed?: (jobs: Cron[]) => void,
 ): Promise<{ changed: number; failed: number; held: string[] }> {
   const cancelled = () => ({ changed: 0, failed: 0, held: [...held] });
   if (!stillCurrent()) return cancelled();
   const jobs = await listCrons(provider, runtimeRef, slug);
   if (!stillCurrent()) return cancelled();
+  listed?.(jobs);
   const wasHeld = new Set(held);
   // Still quiet: a held task someone has since given a recipient (or removed) is theirs again.
   const waiting = jobs.filter((j) => !j.system && wasHeld.has(j.id) && j.announce === false);
@@ -440,15 +452,18 @@ export async function retargetImplicitCrons(
   // One that throws (a runner gone mid-pass) is a failure, not the end of the
   // pass: a throw lost the ids of the tasks already made quiet, which then
   // stayed quiet for good (HB-0289). Undefined = threw: it may have changed.
-  const point = (id: string, t: CronTarget | undefined, j?: Cron) => stillCurrent()
-    ? retargetCron(provider, runtimeRef, id, t, j).catch(() => undefined) : Promise.resolve(false);
+  const point = (j: Cron, t: CronTarget | undefined) => {
+    if (!stillCurrent()) return Promise.resolve(false);
+    if (removed(j) && j.deliveryTo) beforeRemovedApp(j);
+    return retargetCron(provider, runtimeRef, j.id, t, j).catch(() => undefined);
+  };
   if (!to) {
     // Nowhere to post: quiet, and remembered so a later pass can undo it
     // (one that may have gone quiet too: still announcing, it is not held).
     for (const j of waiting) stillHeld.add(j.id);
     for (const j of todo) {
       if (stillCurrent()) willQuiet(j.id);
-      const done = await point(j.id, undefined);
+      const done = await point(j, undefined);
       if (done) changed++; else failed++;
       if (done !== false) stillHeld.add(j.id);
     }
@@ -457,17 +472,17 @@ export async function retargetImplicitCrons(
   const change = isConversation(to) ? todo.filter((j) => !bound(j)) : todo;
   if (isConversation(to) && (change.length || waiting.some((j) => !bound(j)))) await ensureConversation(provider, runtimeRef, slug, to.session, stillCurrent);
   for (const j of change) {
-    if (await point(j.id, to, j)) changed++; else failed++;
+    if (await point(j, to)) changed++; else failed++;
   }
   if (isConversation(to)) {
     for (const j of todo.filter((x) => bound(x) && removed(x))) {
-      if (await point(j.id, { session: j.sessionKey! }, j)) changed++; else failed++;
+      if (await point(j, { session: j.sessionKey! })) changed++; else failed++;
     }
   }
   for (const j of waiting) {
     // A task bound to a conversation of its own goes back to announcing there.
     const its = isConversation(to) && bound(j) ? { session: j.sessionKey! } : to;
-    if (await point(j.id, its, j)) changed++; else { failed++; stillHeld.add(j.id); }
+    if (await point(j, its)) changed++; else { failed++; stillHeld.add(j.id); }
   }
   return { changed, failed, held: [...stillHeld] };
 }

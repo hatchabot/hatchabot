@@ -7,11 +7,11 @@ export { versionBehind } from '../../openclaw/compatibility.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
 import { isOfferedMoveId, MOVE_RETENTION_MS, type MoveReceiptStore, type MoveState } from '../../store/moveReceiptStore.js';
-import { exportAgent, exportImage, type ExportManifest, importProfile, retryBusyWrite, TransferError } from './transfer.js';
+import { requireSettledMemberAccess, exportAgent, exportImage, type ExportManifest, importProfile, retryBusyWrite, TransferError } from './transfer.js';
 import { existsSync } from 'node:fs';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { stopAndConfirm, UnconfirmedStop } from '../coordination/quiesce.js';
-import { whileBusy } from '../coordination/busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { beginOperation, currentBootId, handleFor, recordUnexpectedOperationError, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
 import { randomUUID } from 'node:crypto';
 import { pinnedPeerFetch, type PeerFetch, type PeerRequestInit } from '../../util/peerAddress.js';
@@ -742,6 +742,7 @@ async function migrateAgentInner(
   const { store } = deps;
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new MigrateError('This agent has no runtime to move.');
+  requireSettledMemberAccess(store, agentId);
   requireSettledClass(store, agent);
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
     throw new MigrateError(`Can't move an agent while it is ${agent.state}.`);
@@ -775,7 +776,8 @@ async function migrateAgentInner(
   } catch (err) {
     rethrowIfCrash(err);
     const row = op.get();
-    if (row.status === 'running') recordUnexpectedOperationError(deps.operations, row, err);
+    if (row.status === 'running' && err instanceof AgentBusyError) op.rolledBack(err.userMessage);
+    else if (row.status === 'running') recordUnexpectedOperationError(deps.operations, row, err);
     throw err;
   }
 }
@@ -903,14 +905,26 @@ async function migrateSteps(
 
   // 3. Import on the destination.
   let reply: Awaited<ReturnType<typeof postRestore>>;
+  let sent = false;
+  const sendCopy: PeerFetch = (url, init) => {
+    requireSettledMemberAccess(deps.store, agentId);
+    sent = true;
+    return (deps.peerFetch ?? pinnedPeerFetch)(url, init);
+  };
   try {
     const query = new URLSearchParams({ ...(imageChoice ? { image: imageChoice } : {}), ...(aiProfileId ? { aiProfileId } : {}) }).toString();
-    reply = await postRestore(deps, peer, `/v1/agents/restore${query ? `?${query}` : ''}`, {
+    reply = await postRestore({ ...deps, peerFetch: sendCopy }, peer, `/v1/agents/restore${query ? `?${query}` : ''}`, {
       'content-type': 'application/octet-stream', ...(p.moveId ? { [MOVE_HEADER]: p.moveId } : {}),
       ...(p.destinationOwnerId ? { [MOVE_OWNER_HEADER]: p.destinationOwnerId } : {}),
     }, new Uint8Array(data));
   } catch (err) {
     rethrowIfCrash(err);
+    if (!sent && err instanceof AgentBusyError) {
+      const back = await undoSource(deps, agentId, p, err.userMessage, op);
+      if (back === true) op.rolledBack(err.userMessage);
+      if (back === false) op.fail('The unsent copy was discarded, but the source did not restart.');
+      throw err;
+    }
     // NO answer from the destination — which is not the same as "it failed".
     return settleUnanswered(String(err));
   }

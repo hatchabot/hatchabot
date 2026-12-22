@@ -155,7 +155,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### A clone is missing some of its source's daily notes, and the message did not say so
 - **Check:** in the source agent's Files, a folder under `memory/` (or a note) cannot be opened by the agent (its permissions were changed by hand or by a tool).
 - **Cause:** the memory reader passed over a folder it could not open without listing it, and a note it could not read stopped the whole copy of the daily notes.
-- **Fix:** upgrade: such a folder or note is named in the clone's message ("unreadable and stayed behind"). Fix its permissions in the source and copy the notes across, or clone again.
+- **Fix:** upgrade: such a folder or note is named in the clone's message with the reason it stayed behind. Fix its permissions in the source and copy the notes across, or clone again.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/orchestrator/transfer/template.ts` — `readCloneMemory`; `web/app/templates.js` — `cloneAgent`
 
@@ -865,12 +865,21 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.193.0` (HB-1300).
 - **Code:** `web/app/create.js` — `adoptBotName`, `renderAdoptBot`; `src/cli.ts` — `adoptBotName`; `src/orchestrator/agentSecrets/botTokenStep.ts` — `createBotTokenStep`
 
+### Two bot hand-overs restart the gateway at the same time
+- **Symptom:** the gateway restarts twice during overlapping takeovers.
+- **Check:** compare the times of both hand-overs with the gateway's restart log.
+- **Cause:** each request restarted the gateway independently.
+- **Fix:** upgrade, or finish one takeover before starting another. Each hand-over waits through the preceding quiet check before changing the config. It skips a restart when the last successful restart already loaded that revision with its bots disabled.
+- **Fixed in:** — pending release (HB-1503).
+- **Code:** `src/orchestrator/transfer/openclawImport.ts` — `quiesceOpenclawBots`
+
 ### The adopt's hand-over steps restart the wrong gateway unit
 - **Symptom:** adopting a hand-built agent whose bot is still live, the steps say `systemctl --user restart openclaw-gateway`, but this machine's OpenClaw gateway runs under another unit (set in `HATCHABOT_OPENCLAW_GATEWAY_UNIT`), so the restart fails or restarts nothing; or `hatchabot adopt --url` to another machine printed this computer's command, not that machine's.
 - **Check:** `HATCHABOT_OPENCLAW_GATEWAY_UNIT` is set in the server's `.env`, or the CLI was run against another machine.
 - **Cause:** the web app and the CLI built the command themselves, from the default unit name and from the CLI's own shell and platform, though the server's own hand-over uses its setting and its machine.
 - **Fix:** restart the unit the setting names (`systemctl --user restart <that unit>`). After upgrading, the inspect answer carries the command the server's hand-over runs, and both print it.
-- **Fixed in:** `v2.193.0` (HB-1282).
+- A pasted command from an older server can also lose a backslash or split a custom unit at a space. Check the name printed by systemctl against the configured unit. Upgrade and copy the command again to keep the unit name intact. An updated CLI also quotes its local fallback when an older server omits the command.
+- **Fixed in:** `v2.193.0` (HB-1282), with shell quoting in the next release (HB-1537).
 - **Code:** `src/orchestrator/transfer/openclawImport.ts` — `restartByHand`; `src/orchestrator/transfer/adopts.ts` — `inspect`; `web/app/create.js` — `gatewayRestartCmd`; `src/cli.ts` — `gatewayRestartCommand`
 
 ### An import's reason for rolling back ends in the middle of a word
@@ -886,7 +895,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Check:** in the agent's container, `readlink -f` on the link names a path outside `/home/node/.openclaw/agents/<agent>/agent`.
 - **Cause:** the adopt's re-point of the workspace's own paths wrote through every link in the workspace to a file, wherever that file was. The adopt never copies a link, so the link was the agent's own, and the file outside was not the workspace's.
 - **Fix:** put the file's old paths back by hand (or from its own backup). Since v2.193.0 a link is written through only when its real path is inside the workspace; one to a file outside it is left as it is. A hard link is still written in place, wherever the file's other names are: if a file in the workspace is a hard link to one outside it, make it a copy, or a link, before adopting.
-- **Fixed in:** `v2.193.0`
+- If the link changed during an adopt, upgrade before retrying. The rewrite now resolves the link once and replaces that checked file by rename. A target with several hard links is updated through a checked file descriptor so every name keeps the change. The rewrite first saves a recovery copy beside a hard-linked file. If restoring also fails, Activity names that copy. If the rewrite skips a file, Activity names it and gives the reason. Check the file there, correct the problem and adopt again.
+- **Fixed in:** `v2.193.0` for stationary links, next release for links changed during the rewrite (HB-1467).
 - **Code:** `src/orchestrator/transfer/cronImport.ts` — `REWRITE_SCRIPT`, `rewriteWorkspaceFiles`
 
 ### Downloading a full copy fails while packing and leaves the source stopped
@@ -962,3 +972,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** upgrade. From this release Hatchabot's start, and its pass every ten minutes, run such an import again as **Try again** would: its restart rule needs no runner now, so the draft's credentials are removed and the import is undone. Activity then tells the recipient which copy it was, who sent it, and what to do: "Your accepted copy of Garden from <the sender's address> could not be set up after the machine it was going onto was removed, and was undone. Ask <the sender's address> to share it again." (with no address kept: "Ask the sender …"). The delivery does not come back to the inbox: an import from an older release cannot prove which acceptance to reopen, so the sender shares it again. If removing the credentials fails, it stays held and is tried again ten minutes later; Hatchabot's log says `op.resume_failed` when the reason changes, not at every try. A held import whose draft is still there (setting up, or archived) is left for the recipient's own **Try again** on that draft.
 - **Fixed in:** — (unreleased, HB-1714).
 - **Code:** `src/orchestrator/lifecycle/operationsResume.ts` — `heldShareImportsOutOfSight`, `startResumeOperations`, `retryHeldOperations`, `resumeOne`. `src/orchestrator/transfer/transfer.ts` — `resumeShareImport`, `undoShareImport`, `heldShareWords`. `src/store/inboxStore.ts` — `legacyImportOutcomes`, `shareOrigin`.
+
+### A shared copy leaves out a linked instruction file or daily note
+- **Check:** Look for the file name and reason in the Send dialog, Share confirmation, CLI export, or the message after creating a clone or child. Check whether its target was selected for this copy.
+- **Cause:** A workspace link can point to a file or directory outside the selected instructions and notes. Earlier releases could follow that link when storing setup originals or making the copy.
+- **Fix:** Upgrade before sharing. Use a regular file containing the text meant to travel, or link to a file included by the same copy.
+- A configured agent can share its bounded original even when its regular live file has grown too large. The share reports that the live edit was left out.
+- **Fixed in:** — unreleased (HB-1938).
+- **Code:** `src/orchestrator/files/snapshots.ts` — `sharedCoreRead`; `src/orchestrator/transfer/template.ts` — `exportTemplate`, `readCloneMemory`

@@ -65,6 +65,18 @@ export class AccountStore {
     assertAccountsModeSupported(this.db);
   }
 
+  /** Each live compact sign-in lock occupies one row, indexed by bucket. */
+  liveTypedNameLocks(now: number): number {
+    return (this.db.prepare("SELECT COUNT(*) AS n FROM rate_hits WHERE bucket GLOB 'signin:name-lock:*' AND at >= ?").get(now) as { n: number }).n;
+  }
+
+  /** Latest live expiry across a name's regular and compact lock, using the bucket index. */
+  nameLockUntil(regular: string, compact: string, now: number): number | null {
+    const row = this.db.prepare('SELECT MAX(at) AS until FROM rate_hits WHERE bucket IN (?, ?) AND at >= ?')
+      .get(regular, compact, now) as { until: number | null };
+    return row.until;
+  }
+
   countLocalAccounts(): number {
     return (this.db.prepare(`SELECT COUNT(*) AS n FROM local_accounts`).get() as { n: number }).n;
   }
@@ -105,8 +117,11 @@ export class AccountStore {
    * and the current password keeps working until the link is used, so asking
    * for a reset never locks anybody out on its own.
    */
-  setLocalAccountClaim(id: string, code: string | null, expires: string | null): void {
-    this.db.prepare(`UPDATE local_accounts SET claim_code = ?, claim_expires = ? WHERE id = ?`).run(code, expires, id);
+  setLocalAccountClaim(id: string, code: string | null, expires: string | null, expectedCode?: string | null): boolean {
+    const sql = 'UPDATE local_accounts SET claim_code = ?, claim_expires = ? WHERE id = ?';
+    const result = expectedCode === undefined ? this.db.prepare(sql).run(code, expires, id)
+      : this.db.prepare(sql + ' AND claim_code IS ?').run(code, expires, id, expectedCode);
+    return result.changes === 1;
   }
 
   /**

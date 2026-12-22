@@ -1,3 +1,4 @@
+import { putPath, readerHome, readerOptions, shellWord } from './helpers/scriptEnv.js';
 import { provisionRunning } from './helpers/provisionRunning.js';
 import { afterAll, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
@@ -20,6 +21,7 @@ import {
 import { WORKSPACE_DIR_TEMPLATE } from '../src/openclaw/configWriter.js';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
+import { createTaskSweeps } from '../src/orchestrator/schedules/sweeps.js';
 import { retargetImplicitCrons } from '../src/orchestrator/schedules/crons.js';
 
 /** A carried record's fingerprint, for the copy it names (HB-1200). */
@@ -154,11 +156,12 @@ describe('self-path rewriting', () => {
     expect((await rewriteWorkspaceFiles({ provider }, runtimeRef, 'agent-2', pairs)).rewrote).toBe(true);
     const shell = provider.execLog.map((a) => a.join(' ')).find((s) => s.includes('node -e'))!;
     // The command as the container's shell runs it, with WSDIR pointed at a temp folder.
-    const dir = mkdtempSync(join(tmpdir(), 'acl-rw-'));
+    const dir = readerHome("acl-rw-owner's ");
     try {
       writeFileSync(join(dir, 'MEMORY.md'), "Notes in /data/owner's workspace/notes.md.");
       const wsdir = WORKSPACE_DIR_TEMPLATE.replace('{slug}', 'agent-2');
-      execFileSync('sh', ['-c', shell.replace(`WSDIR='${wsdir}'`, `WSDIR='${dir}'`).replace(/^.*?PAIRS=/, 'PAIRS=')]);
+      const cmd = putPath(shell.replace(/^.*?PAIRS=/, 'PAIRS='), `WSDIR='${wsdir}'`, 'WSDIR=' + shellWord(dir));
+      execFileSync('/bin/sh', ['-c', putPath(cmd, ' node -e ', ' ' + shellWord(process.execPath) + ' -e ')], readerOptions(dir));
       expect(readFileSync(join(dir, 'MEMORY.md'), 'utf8')).toBe(`Notes in ${wsdir}/notes.md.`);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -231,7 +234,7 @@ describe('self-path rewriting', () => {
       // A link stays a link, and what it points at, in the workspace, is written as before.
       expect(lstatSync(join(dir, 'TOOLS.md')).isSymbolicLink()).toBe(true);
       expect(readFileSync(join(dir, 'shared', 'tools.notes'), 'utf8')).toBe(`Shared from ${to}/shared.`);
-      expect(ino(join(dir, 'shared', 'tools.notes'))).toBe(before.shared);
+      expect(ino(join(dir, 'shared', 'tools.notes'))).not.toBe(before.shared);
       // Nothing of its own is left behind.
       expect(readdirSync(dir).sort()).toEqual(['AGENTS.md', 'SOUL.md', 'TOOLS.md', 'USER.md', 'memory', 'shared']);
       expect(readdirSync(join(dir, 'memory'))).toEqual(['day.md']);
@@ -274,11 +277,140 @@ describe('self-path rewriting', () => {
       expect(ino(join(outside, 'shared.md'))).toBe(before.shared);
       for (const link of ['TOOLS.md', join('memory', 'notes.txt'), join('memory', 'chain.json'), 'BACK.md']) expect(lstatSync(join(dir, link)).isSymbolicLink(), link).toBe(true);
       expect(readFileSync(join(dir, 'kept.notes'), 'utf8')).toBe(`Shared from ${to}/shared.`);
-      expect(ino(join(dir, 'kept.notes'))).toBe(before.kept);
+      expect(ino(join(dir, 'kept.notes'))).not.toBe(before.kept);
       expect(readdirSync(dir).sort()).toEqual(['BACK.md', 'TOOLS.md', 'kept.notes', 'memory']);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  it('uses the checked target when the leaf now names an outside file (HB-1467)', async () => {
+    const { json, script, to } = await rewritePass();
+    const box = readerHome('acl-rw-');
+    const workspace = join(box, 'workspace');
+    try {
+      mkdirSync(workspace);
+      const target = join(workspace, 'original.notes'), outside = join(box, 'outside.notes');
+      const link = join(workspace, 'TOOLS.md');
+      writeFileSync(target, 'Read /source/agent/notes.md.');
+      writeFileSync(outside, 'Keep /source/agent/outside.');
+      symlinkSync(outside, link);
+      const original = statSync(target).ino, externalInode = statSync(outside).ino;
+      // Model the two instants without timing a filesystem race. The first
+      // resolution supplies the earlier inside path. The fixture already has
+      // the later leaf, and refuses any attempt to write through that alias.
+      const hook = join(box, 'resolution.cjs');
+      writeFileSync(hook, [
+        'const fs = require("node:fs");',
+        'const realpath = fs.realpathSync;',
+        'let first = true;',
+        'fs.realpathSync = (file, ...args) => {',
+        '  if (file === process.env.ALIAS && first) { first = false; return process.env.CHECKED; }',
+        '  return realpath(file, ...args);',
+        '};',
+        'for (const method of ["openSync", "writeFileSync", "renameSync"]) {',
+        '  const original = fs[method];',
+        '  fs[method] = (...args) => {',
+        '    const dest = args[method === "renameSync" ? 1 : 0];',
+        '    if (dest === process.env.ALIAS || dest === process.env.OUTSIDE) throw new Error("fixture refused outside access");',
+        '    return original(...args);',
+        '  };',
+        '}',
+      ].join('\n'));
+      const stdout = execFileSync(process.execPath, ['-r', hook, '-e', script],
+        readerOptions(box, { PAIRS: json, WSDIR: workspace, ALIAS: link, CHECKED: target, OUTSIDE: outside }));
+      expect(stdout).toBe('');
+      expect(readFileSync(target, 'utf8')).toBe(`Read ${to}/notes.md.`);
+      expect(statSync(target).ino).not.toBe(original);
+      expect(readFileSync(outside, 'utf8')).toBe('Keep /source/agent/outside.');
+      expect(statSync(outside).ino).toBe(externalInode);
+      expect(statSync(link).ino).toBe(externalInode);
+    } finally { rmSync(box, { recursive: true, force: true }); }
+  });
+
+  it('keeps all hard links together when a workspace alias reaches their inode (HB-1467)', async () => {
+    const { json, script, to } = await rewritePass();
+    const dir = readerHome('acl-rw-links-');
+    try {
+      const target = join(dir, 'tools.notes'), backup = join(dir, 'tools.bak');
+      writeFileSync(target, 'Read /source/agent/tools.');
+      linkSync(target, backup);
+      symlinkSync(target, join(dir, 'TOOLS.md'));
+      const opts = readerOptions(dir, { PAIRS: json, WSDIR: dir });
+      const hook = join(dir, 'changed-inode.cjs');
+      writeFileSync(hook, [
+        'const fs = require("fs"), stat = fs.fstatSync;',
+        'fs.fstatSync = (fd, opts) => {',
+        '  const st = stat(fd, opts);',
+        '  if (opts?.bigint) st.ino += 1n;',
+        '  return st;',
+        '};',
+      ].join('\n'));
+      const skipped = execFileSync(process.execPath, ['-r', hook, '-e', script], opts);
+      expect(JSON.parse(skipped)).toEqual([{ path: 'TOOLS.md', reason: 'target changed' }]);
+      expect(readFileSync(backup, 'utf8')).toBe('Read /source/agent/tools.');
+      execFileSync(process.execPath, ['-e', script], opts);
+      expect(statSync(target).ino).toBe(statSync(backup).ino);
+      expect(readFileSync(backup, 'utf8')).toBe(`Read ${to}/tools.`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each(['partial write', 'backup full'])('keeps the original through both hard links after %s', async failure => {
+    const { json, script } = await rewritePass();
+    const dir = readerHome('hard-link-restore-');
+    try {
+      const file = join(dir, 'TOOLS.md'), alias = join(dir, 'tools.bak');
+      const original = 'Read /source/agent/tools.';
+      writeFileSync(file, original);
+      linkSync(file, alias);
+      const hook = join(dir, 'write-failure.cjs');
+      writeFileSync(hook, `
+        const fs = require("fs"), open = fs.openSync, write = fs.writeSync;
+        let target;
+        fs.openSync = (path, ...args) => {
+          if (process.env.FAIL === "backup full" && String(path).includes(".hb-original-")) throw Object.assign(new Error(), { code: "ENOSPC" });
+          const fd = open(path, ...args);
+          if (path === process.env.TARGET && typeof args[0] === "number") target = fd;
+          return fd;
+        };
+        fs.writeSync = (fd, buffer, offset, length, position) => {
+          if (fd !== target || process.env.FAIL !== "partial write") return write(fd, buffer, offset, length, position);
+          target = undefined;
+          write(fd, Buffer.from("broken"), 0, 6, 0);
+          throw Object.assign(new Error(), { code: "EIO" });
+        };
+      `);
+      const result = execFileSync(process.execPath, ['-r', hook, '-e', script],
+        readerOptions(dir, { PAIRS: json, WSDIR: dir, TARGET: file, FAIL: failure }));
+      expect(JSON.parse(result)).toEqual([{ path: 'TOOLS.md', reason: failure === 'partial write' ? 'EIO' : 'ENOSPC' }]);
+      expect(readFileSync(file, 'utf8')).toBe(original);
+      expect(readFileSync(alias, 'utf8')).toBe(original);
+      expect(statSync(alias).ino).toBe(statSync(file).ino);
+      expect(readdirSync(dir).filter(name => name.startsWith('.hb-original-'))).toEqual([]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('reports a refused linked-file rename by name and continues the rewrite (HB-1467)', async () => {
+    const { json, script, to } = await rewritePass();
+    const dir = readerHome('acl-rw-refused-');
+    try {
+      const target = join(dir, 'tools.notes');
+      writeFileSync(target, 'Read /source/agent/tools.');
+      symlinkSync(target, join(dir, 'TOOLS.md'));
+      writeFileSync(join(dir, 'SOUL.md'), 'Read /source/agent/soul.');
+      const hook = join(dir, 'refused.cjs');
+      writeFileSync(hook, 'const fs=require("fs"),rename=fs.renameSync; fs.renameSync=(a,b)=>{if(b===process.env.TARGET)throw Object.assign(new Error("refused"),{code:"EACCES"});rename(a,b)}');
+      const stdout = execFileSync(process.execPath, ['-r', hook, '-e', script], readerOptions(dir, { PAIRS: json, WSDIR: dir, TARGET: target }));
+      const provider = new MockProvider();
+      const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'agent-2', workspace: { files: {}, configPatch: { agentId: 'agent-2', authMode: 'api-key' } }, env: {} });
+      provider.shellAnswers.set('rewriteImportedPaths', { code: 0, stderr: '', stdout });
+      const events: unknown[] = [];
+      expect(await rewriteWorkspaceFiles({ provider, log: (name, detail) => events.push([name, detail]) }, runtimeRef, 'agent-2', [['/source/agent', to]]))
+        .toEqual({ rewrote: false, skipped: [{ path: 'TOOLS.md', reason: 'EACCES' }] });
+      expect(events).toContainEqual(['adopt.path_rewrite_skipped', { path: 'TOOLS.md', reason: 'EACCES' }]);
+      expect(readFileSync(target, 'utf8')).toBe('Read /source/agent/tools.');
+      expect(readFileSync(join(dir, 'SOUL.md'), 'utf8')).toBe(`Read ${to}/soul.`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('removes the new file a killed pass left behind, and only that (HB-1467)', async () => {
@@ -620,18 +752,18 @@ describe('readOpenclawCrons + workspace resolution', () => {
   it('a task there already for another recipient is another task, and is added (HB-0287)', async () => {
     const OTHER = '504';
     const brief = { name: 'Daily brief', schedule: { kind: 'every', everyMs: 3_600_000 }, payload: { kind: 'agentTurn', message: 'Write the brief' } };
-    const { provider, adopt, adds } = await adoptWorld('recipients.sqlite', [{ ...brief, sessionTarget: 'isolated', delivery: { mode: 'announce', channel: 'telegram', to: CHAT } }]);
-    provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [
+    const { list, adopt, adds } = await adoptWorld('recipients.sqlite', [{ ...brief, sessionTarget: 'isolated', delivery: { mode: 'announce', channel: 'telegram', to: CHAT } }]);
+    list([
       { id: 'j1', enabled: false, ...brief, delivery: { mode: 'announce', channel: 'telegram', to: OTHER } },
-    ] }) });
+    ]);
     expect(await adopt()).toEqual({ total: 1, carried: 1, failed: 0 });
     expect(adds()).toHaveLength(1);
     expect(adds()[0]).toEqual(expect.arrayContaining(['--channel', 'telegram', '--to', CHAT]));
     // The one brought over (its recipient written channel-qualified) is not added twice.
-    provider.execResponses.set('cron list', { code: 0, stderr: '', stdout: JSON.stringify({ jobs: [
+    list([
       { id: 'j1', enabled: false, ...brief, delivery: { mode: 'announce', channel: 'telegram', to: OTHER } },
       { id: 'j2', enabled: false, ...brief, delivery: { mode: 'announce', channel: 'telegram', to: `telegram:${CHAT}` } },
-    ] }) });
+    ]);
     expect(await adopt()).toEqual({ total: 1, carried: 1, failed: 0 });
     expect(adds()).toHaveLength(1);
   });
@@ -707,6 +839,39 @@ describe('readOpenclawCrons + workspace resolution', () => {
       expect(await adopt()).toEqual({ total: 1, carried: 1, failed: 0 });
       return { first, again: adds().length - first, swept };
     }
+
+    it('recognizes a legacy copy after the sweep removes its recipient (HB-1169)', async () => {
+      const task = { name: 'Daily brief', ...brief, sessionTarget: 'isolated', delivery: { mode: 'announce', channel: 'telegram', to: CHAT } };
+      const other = { ...task, payload: { kind: 'agentTurn', message: 'Different brief' } };
+      const { store, db, provider, runtimeRef, list, adopt, adds } = await adoptWorld('legacy-retarget.sqlite', [other, task], { before: true });
+      const copy = { id: 'old-copy', enabled: false, ...task };
+      list([copy, { ...copy, id: 'removed' }]);
+      expect(store.carriedTasks('a1')).toEqual([]);
+      // The owner has no chat app. The sweep moves the result to the console.
+      provider.infoOverride.set(runtimeRef, { openclawVersion: '2026.9.8' });
+      const sweeps = createTaskSweeps({
+        store, providerFor: () => provider, trace: () => () => {}, taskNotePush: { waiting: async () => false },
+        appUrl: () => undefined, applyFilesCap: async () => ({ applied: 0 }), finishDeferredAdopts: async () => {},
+        warn: () => {}, sweepsOn: false,
+      });
+      await sweeps.retargetCronSweep();
+      const edit = provider.execLog.find((a) => a[0] === 'cron' && a[1] === 'edit' && a[2] === copy.id);
+      expect(edit).toEqual(expect.arrayContaining(['--clear-channel', '--clear-to']));
+      const swept = edited(copy, edit!);
+      expect(swept.delivery).toEqual({ mode: 'announce' });
+      const marks = () => db.prepare('SELECT job_id, route FROM adopt_task_routes ORDER BY job_id').all();
+      expect(marks()).toEqual(['old-copy', 'removed'].map((job_id) => ({ job_id, route: expect.stringMatching(/^[a-f0-9]{64}$/) })));
+      list([{ ...swept, payload: other.payload }]);
+      await sweeps.retargetCronSweep();
+      expect(marks()).toEqual([{ job_id: 'old-copy', route: expect.any(String) }]);
+      expect(await adopt()).toEqual({ total: 2, carried: 2, failed: 0 });
+      expect(adds().map((args) => args[args.indexOf('--message') + 1])).toEqual(['Different brief']);
+      expect(store.carriedTasks('a1')).toEqual([
+        expect.objectContaining({ sourceId: 's0', copyId: 'c1' }),
+        expect.objectContaining({ sourceId: 's1', copyId: 'old-copy' }),
+      ]);
+      expect(marks()).toEqual([]);
+    });
 
     it('reads each task\'s id in its source store', () => {
       const p = join(root, 'ids.sqlite');

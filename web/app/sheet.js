@@ -1562,7 +1562,7 @@ async function v2AddTelegram(id, withToken) {
     // The token is used: out of the box, which then holds nothing unsaved, so the tab is
     // drawn again for the agent's new state (HB-0475).
     if (withToken && $('v2Chans')?.dataset.agent === id && $('v2TgTokenIn')) $('v2TgTokenIn').value = '';
-    toast(r.atNextStart ? `Connected @${r.username}. It stays down, and answers there once it next starts (memory kept).` : `Connected @${r.username} — rebuilding so it answers there (memory kept).`, 6000);
+    toast(r.rebuildMessage ? `Connected @${r.username}. ${r.rebuildMessage}` : r.atNextStart ? `Connected @${r.username}. It stays down, and answers there once it next starts (memory kept).` : `Connected @${r.username} — rebuilding so it answers there (memory kept).`, 6000);
     await refresh(false);
   } catch (e) { if (session.lifetime.signal.aborted) return;
     // No spare to take: the box for a token of their own. Read from the answer, not its words: a spare that
@@ -1580,7 +1580,7 @@ async function v2RemoveTelegram(id, name, bot) {
     const released = r.released ?? bot;
     const outcome = r.parked === true ? `@${released} is back in its pool.`
       : r.parked === false ? `@${released} detached. Its token could not be saved in its pool.` : `@${released} detached.`;
-    toast(`${outcome}${r.atNextStart ? ' It stays down; this applies when it next starts.' : ''}`, 6000);
+    toast(`${outcome}${r.rebuildMessage ? ' ' + r.rebuildMessage : r.atNextStart ? ' It stays down; this applies when it next starts.' : ''}`, 6000);
     await refresh(false);
   } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }

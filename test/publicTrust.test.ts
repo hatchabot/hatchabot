@@ -525,27 +525,32 @@ describe('sign-in lockouts for made-up names (HB-1240)', () => {
     const victim = await app.addAccount('victim', { totp: false });
     const kiosk = await app.addAccount('kiosk', { totp: false });
     const rows = () => ((app.store as unknown as { db: import('better-sqlite3').Database }).db
-      .prepare(`SELECT COUNT(*) AS n FROM rate_hits WHERE bucket LIKE 'signin:fail:%user:%'`).get() as { n: number }).n;
+      .prepare(`SELECT COUNT(*) AS n FROM rate_hits WHERE bucket LIKE 'signin:%user:%'`).get() as { n: number }).n;
     /** A typed name missed to its limit (2), as /v1/login counts one, each miss from an address of its own. */
     let n = 0;
     const lockOut = (name: string) => { for (let j = 0; j < 2; j++) noteFailure(peer(`203.0.113.${n++ % 250}`), name, undefined, { typed: true }); };
-    // A flood of made-up names: the first 500 kept, as many misses as each took, and no more.
+    // Six hundred names crossed the former bound. Each lock occupies one expiry row.
     for (let i = 0; i < 600; i++) lockOut(`made-up-${i}`);
-    expect(rows()).toBe(500 * 2);
-    // An account locked out after the flood is kept all the same, under any spelling that is its count…
+    expect(rows()).toBe(600);
+    // The route stores one expiry row for a newly locked typed name too.
+    for (const from of ['198.51.100.21', '198.51.100.22']) expect((await login(app, 'route-made-up', 'wrong-one', from)).statusCode).toBe(401);
+    expect(rows()).toBe(601);
+    const until = Date.now() + 15 * 60_000;
+    app.store.transact(() => {
+      const insert = app.store.rawDb().prepare('INSERT INTO rate_hits (bucket, at) VALUES (?, ?)');
+      for (let i = 601; i < 5000; i++) insert.run(`signin:name-lock:user:fixture-${i}`, until);
+    });
+    // Real accounts keep their locks even when every compact slot is occupied.
     lockOut('victim');
     lockOut('\u212Aiosk'); // a Kelvin sign: lower-cased, its count is kiosk's
-    expect(rows()).toBe(500 * 2 + 2 * 2);
-    // …and so through the route, where a made-up name past the bound is not.
-    for (const from of ['198.51.100.21', '198.51.100.22']) expect((await login(app, 'route-made-up', 'wrong-one', from)).statusCode).toBe(401);
-    expect(rows()).toBe(500 * 2 + 2 * 2);
+    expect(rows()).toBe(5000 + 2 * 2);
     app = await restart(app);
-    const after = async (name: string, pw: string) => (await login(app, name, pw, `198.51.100.${30 + n++ % 50}`)).statusCode;
-    expect(await after('victim', victim.password)).toBe(429);
-    expect(await after('kiosk', kiosk.password)).toBe(429);
-    expect(await after('made-up-0', 'x')).toBe(429); // below the bound: as an account's would be
-    expect(await after('made-up-599', 'x')).toBe(401); // past it: this process's only, so gone with the restart
-    expect(await after('route-made-up', 'x')).toBe(401);
+    for (const [name, pw] of [['victim', victim.password], ['kiosk', kiosk.password],
+      ['made-up-0', 'x'], ['made-up-599', 'x'], ['route-made-up', 'x']] as const) {
+      const reply = await login(app, name, pw, `198.51.100.${30 + n++ % 50}`);
+      expect(reply.statusCode).toBe(429);
+      expect(reply.json()).toEqual({ error: 'Too many failed attempts — try again later.' });
+    }
   }, 60_000);
 });
 

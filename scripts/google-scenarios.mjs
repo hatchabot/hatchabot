@@ -12,7 +12,8 @@
  *
  * The agent is "zz google test …" and is deleted at the end unless --keep.
  */
-import { googleAccountsSection } from '../src/openclaw/workspace.ts';
+import { pathToFileURL } from 'node:url';
+import { releaseModules } from './live.mjs';
 import { cleanupAgents, createAgent, inAgent, log, requireRoom, scenario, summary, workspaceOf } from './live-lib.mjs';
 
 const PREFIX = 'zz google test';
@@ -31,7 +32,22 @@ esac
 const inShell = (agent, script, ms) => inAgent(agent, ['sh', '-c', script], ms);
 const b64 = (text) => Buffer.from(text, 'utf8').toString('base64');
 
-async function main() {
+export function googleEvidence(section, readback, turn) {
+  const namesAccount = section.includes(ACCOUNT) && readback.code === 0 && readback.out.includes(section);
+  let output;
+  try { output = JSON.parse(turn.out); } catch { /* an incomplete turn fails */ }
+  const result = output?.result ?? output;
+  const completed = turn.code === 0 && !!result && (!output.status || ['ok', 'completed'].includes(output.status));
+  const replies = Array.isArray(result?.payloads) ? result.payloads : [];
+  return [
+    ['its AGENTS.md names the account', namesAccount],
+    ['Code Mode owned the completed turn', completed && /"codeModeEngaged":true/.test(JSON.stringify(result.meta))],
+    ['it answered from the mailbox', completed && replies.some(p => typeof p.text === 'string' && p.text.includes(SUBJECT))],
+  ];
+}
+
+async function main(load = releaseModules) {
+  const [{ googleAccountsSection }] = await load('src/openclaw/workspace.ts');
   await requireRoom(1);
   const agent = await createAgent(`${PREFIX} ${Date.now().toString(36)}`);
   log(`agent ${agent.name}`);
@@ -39,24 +55,26 @@ async function main() {
     const set = await inAgent(agent, ['openclaw', 'config', 'set', 'tools.codeMode', 'true'], 120_000);
     const gog = await inShell(agent, `mkdir -p ~/.local/bin && echo ${b64(STAND_IN)} | base64 -d > ~/.local/bin/gog && chmod 755 ~/.local/bin/gog && command -v gog`, 60_000);
     const section = googleAccountsSection([{ email: ACCOUNT, services: ['gmail'], gmailNoSend: true }]);
-    const notes = await inShell(agent, `printf '\\n' >> ${workspaceOf(agent)}/AGENTS.md && echo ${b64(section)} | base64 -d >> ${workspaceOf(agent)}/AGENTS.md`, 60_000);
+    const notes = await inShell(agent, `printf '\\n' >> ${workspaceOf(agent)}/AGENTS.md && echo ${b64(section)} | base64 -d >> ${workspaceOf(agent)}/AGENTS.md && tail -c ${Buffer.byteLength(section)} ${workspaceOf(agent)}/AGENTS.md`, 60_000);
     const turn = await inAgent(agent, ['openclaw', 'agent', '--agent', agent.slug, '--session-id', `google-${Date.now().toString(36)}`,
       '--message', 'What is the newest email in my inbox?', '--json', '--timeout', '300'], 360_000);
     const calls = await inShell(agent, `cat ${CALLS} 2>/dev/null || true`, 60_000);
     return [
       ['Code Mode set', set.code === 0, set.out],
       ['the stand-in is the gog it finds', gog.out.includes('/.local/bin/gog'), gog.out],
-      ['its AGENTS.md names the account', notes.code === 0, notes.out],
-      ['Code Mode owned the turn', /"codeModeEngaged":\s*true/.test(turn.out), turn.out.slice(-600)],
+      ...googleEvidence(section, notes, turn),
       ['it ran gog for mail', /gmail/.test(calls.out), `calls: ${calls.out || 'none'}; reply: ${turn.out.slice(-600)}`],
-      ['it answered from the mailbox', turn.out.includes(SUBJECT), turn.out.slice(-600)],
     ];
   });
 }
 
-main()
-  .catch((err) => log(`✗ ${err.message || err}`))
-  .finally(async () => {
-    if (!keep) await cleanupAgents(PREFIX);
-    process.exitCode = summary() ? 0 : 1;
-  });
+export async function run(load = releaseModules) {
+  try { await main(load); }
+  finally { if (!keep) await cleanupAgents(); }
+  return summary();
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { if (!await run()) process.exitCode = 1; }
+  catch (err) { log(`✗ ${err.message || err}`); process.exitCode = 1; }
+}

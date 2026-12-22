@@ -462,7 +462,15 @@ it.each(['lowered again', 'replaced'] as const)('a rebuild a budget resume queue
     await routes.services.usage.budgets.runPass({ record: false });
     expect(queue.isQueued(id)).toBe(true);
     if (change === 'lowered again') other.setBudget(id, owner, 20, 'pause', '2026-10-12T12:00:01Z');
-    else other.addBudgetPause(id, month, id, '2026-10-12T12:00:01Z');
+    const headers = { 'x-hatchabot-owner': owner };
+    const saved = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers, payload: { browser: true } });
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect(saved.json().browserPending).toMatch(/if.*budget.*next start/i);
+    const owed = store.getAgent(id)!.rebuildOnStart;
+    expect(Date.parse(owed!)).toBeGreaterThan(Date.parse(at));
+    if (change === 'replaced') other.addBudgetPause(id, month, id, '2026-10-12T12:00:01Z');
+    const applying = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers, payload: { stoppedWaits: true } });
+    expect(applying.json()).toMatchObject({ rebuilding: false, atNextStart: true, conditionalStart: true });
     queue.setAtOnce(atOnce);
     await queue.inFlight(id);
     expect(start).not.toHaveBeenCalled();

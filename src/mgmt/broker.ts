@@ -811,7 +811,9 @@ export class Broker {
   /** `afterChange`: to apply a change just made, so a stopped or sleeping agent stays so and has it when it next starts (HB-0420). */
   async #rebuild(agentId: string, opts: { afterChange?: boolean } = {}): Promise<string | void> {
     const out = await this.api.rebuildAgent(agentId, opts.afterChange ? { stoppedWaits: true } : undefined);
-    if ((out as { atNextStart?: boolean } | null)?.atNextStart) return 'It is not running, so it stays that way: this applies when it next starts.';
+    const saved = out as { atNextStart?: boolean; rebuildMessage?: string } | null;
+    if (saved?.rebuildMessage) return saved.rebuildMessage;
+    if (saved?.atNextStart) return 'It is not running, so it stays that way: this applies when it next starts.';
     const raw = this.api.raw;
     if (!raw) return 'The rebuild has started.';
     return (await followOperation(out, (path) => raw.call(this.api, 'GET', path))) ?? undefined;

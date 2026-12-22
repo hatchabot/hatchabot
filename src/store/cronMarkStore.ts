@@ -14,11 +14,42 @@ export interface CronNoteRow { jobId: string; sinceMs: number; seenRunMs?: numbe
  * runs in. A pass's settle is one transaction, and changes only the marks the
  * pass started from; a note's run is claimed by one conditional statement,
  * and a note is forgotten only if it was on before the read that missed its
- * task began. It holds those two tables; what an agent leaves when it
+ * task began. It also keeps the pre-sweep fingerprint of an unrecorded adopted task (HB-1169); what an agent leaves when it
  * goes (Store's scrubAgentResidue) stays on Store.
  */
 export class CronMarkStore {
   constructor(private readonly db: Database.Database) {}
+
+  /**
+   * An adopt gave this agent that source task, as `copyId` (undefined: the
+   * gateway did not say), holding what `fingerprint` says. The newest copy
+   * replaces an older one, its fingerprint with it.
+   */
+  recordCarriedTask(agentId: string, sourceAgent: string, sourceId: string, copyId: string | undefined, fingerprint?: string): void {
+    this.db.transaction(() => {
+      this.db.prepare(`INSERT INTO adopt_carried_tasks (agent_id, source_agent, source_id, copy_id, at, fingerprint) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id, source_agent, source_id) DO UPDATE SET copy_id = excluded.copy_id, at = excluded.at, fingerprint = excluded.fingerprint`)
+        .run(agentId, sourceAgent, sourceId, copyId ?? null, new Date().toISOString(), fingerprint ?? null);
+      if (copyId) this.forgetAdoptFingerprint(agentId, copyId);
+    })();
+  }
+
+  /** Keep the fingerprint the legacy adopt matcher needs before the sweep clears it. */
+  rememberAdoptFingerprint(agentId: string, jobId: string, fingerprint: string): void {
+    this.db.prepare(`INSERT OR IGNORE INTO adopt_task_routes (agent_id, job_id, route)
+      SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM adopt_carried_tasks WHERE agent_id = ? AND source_agent = '*' AND source_id = '*')
+        AND NOT EXISTS (SELECT 1 FROM adopt_carried_tasks WHERE agent_id = ? AND copy_id = ?)`)
+      .run(agentId, jobId, fingerprint, agentId, agentId, jobId);
+  }
+
+  adoptFingerprints(agentId: string): Map<string, string> {
+    const rows = this.db.prepare('SELECT job_id, route FROM adopt_task_routes WHERE agent_id = ?').all(agentId) as Array<{ job_id: string; route: string }>;
+    return new Map(rows.map((r) => [r.job_id, r.route]));
+  }
+
+  forgetAdoptFingerprint(agentId: string, jobId: string): void {
+    this.db.prepare('DELETE FROM adopt_task_routes WHERE agent_id = ? AND job_id = ?').run(agentId, jobId);
+  }
 
   /** The agent's tasks made quiet for want of a recipient (crons.ts retargetImplicitCrons). */
   quietedCrons(agentId: string): string[] {

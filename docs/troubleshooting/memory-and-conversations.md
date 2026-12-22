@@ -10,8 +10,8 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 - **Check:** After resetting an ordinary chat containing user and assistant messages, look in the agent's workspace for `memory/YYYY-MM-DD-HHMM.md`. The write finishes in the background. Look for `Session context saved to` in the gateway log. Incognito chats skip this write.
 - **Cause:** Earlier builds did not enable OpenClaw's bundled `session-memory` hook. The seed also skips older or prerelease images, an explicit opt-out, and hook settings it cannot read directly.
-- **Fix:** Upgrade Hatchabot and rebuild the agent with stable OpenClaw 2026.9.7 or newer. Check the agent’s OpenClaw config, including any file referenced by `$include`. If you want the checkpoint, allow internal hooks and enable the `session-memory` entry. For a chat that ended before the rebuild, use **Recover context**.
-- **Fixed in:** `v2.208.0` (HB-0090).
+- **Fix:** Upgrade Hatchabot and rebuild the agent with stable OpenClaw 2026.9.7 or newer. Check the agent’s OpenClaw config, including any file referenced by `$include`. Follow the rebuild log’s “checkpoint in included hooks” advice. If internal hooks are disabled, review the hook selection before turning them on. With open discovery, check `openclaw hooks list` and keep discovery open. With an existing list, add `hooks.internal.entries.session-memory.enabled` as `true` alongside the other entries. If OpenClaw cannot read the policy, repair the config or its include paths first. For a chat that ended before the rebuild, use **Recover context**.
+- **Fixed in:** `v2.208.0` enabled the hook by default. The included-hooks setup warning is pending release (HB-0090).
 - **Code:** `src/openclaw/configWriter.ts` — `buildConfigCommands`. `src/openclaw/compatibility.ts` — `supportsSessionMemoryHook`.
 
 ### A restart during a source switch loses the requested conversation recovery

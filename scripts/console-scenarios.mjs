@@ -27,6 +27,7 @@
  * always removed at the end, and the agent ("zz console test") too unless
  * --keep.
  */
+import { releaseModules } from './live.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -67,7 +68,7 @@ const keyArg = (() => {
 async function main() {
   if (!PUBLIC.startsWith('https://')) throw new Error(`HATCHABOT_PUBLIC_URL must be the HTTPS address other devices use (got "${PUBLIC || 'nothing'}").`);
   const existing = (await api('/v1/agents')).json.filter((a) => a.name?.startsWith(PREFIX));
-  if (existing.length) throw new Error(`Test agents from an earlier run are still there: ${existing.map((a) => a.name).join(', ')} — delete them first.`);
+  if (existing.length) throw new Error(`An existing agent uses this scenario’s name prefix: ${existing.map((a) => a.name).join(', ')}. Check its identity before running this scenario.`);
   await requireRoom(1); // it makes 1 agent at once — say so before making any
   const agent = await createAgent(`${PREFIX} agent`);
   const run = spawnSync('docker', ['run', '-d', '--rm', '--name', CHROME, '--network', 'host', '--shm-size=1g', 'zenika/alpine-chrome',
@@ -114,7 +115,7 @@ async function main() {
     // Signed in as the owner: with a one-time link when a key is given (a real
     // browser session, as on a phone), else the CLI token on its requests.
     if (keyArg) {
-      const { signinLink } = await import('./signin-link.mjs');
+      const [{ signinLink }] = await releaseModules('scripts/signin-link.mjs');
       const { readFileSync } = await import('node:fs');
       const link = signinLink({ privateKey: readFileSync(keyArg, 'utf8'), url: PUBLIC, owner: true, ttl: 300 });
       await c.send('Page.navigate', { url: link });
@@ -173,6 +174,6 @@ main()
     // Chrome goes even with --keep: it may be signed in as the owner, with its
     // debugging port open on this machine's loopback (review, 2026-10-09).
     spawnSync('docker', ['rm', '-f', CHROME]);
-    if (!keep) await cleanupAgents(PREFIX);
+    if (!keep) await cleanupAgents();
     process.exitCode = summary() ? 0 : 1;
   });

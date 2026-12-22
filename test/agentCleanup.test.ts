@@ -73,6 +73,7 @@ function insertRow(db: Database.Database, table: string, column: string, value: 
   const values: Record<string, unknown> = {};
   for (const c of cols) {
     if (c.name === column) values[c.name] = value;
+    else if (table === 'adopt_task_routes' && c.name === 'route') values[c.name] = 'a'.repeat(64);
     else if (c.pk && rowid) continue;
     else if (c.pk || (c.notnull && c.dflt_value === null)) {
       made += 1;

@@ -1,3 +1,4 @@
+import { onShell } from './helpers/modelCommands.js';
 import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
@@ -49,6 +50,22 @@ describe('template export retains its authorized source (HB-0720)', () => {
     await expect(exportTemplate({ store, provider }, 'a1')).rejects.toThrow('changed while');
     expect(provider.execLog.filter((a) => a[0] === 'sh')).toHaveLength(1);
     expect(provider.execLog.some((a) => a[0] === 'cron')).toBe(false);
+  });
+
+  it('uses the shared version of a link target, including its managed-section filter (HB-1938)', async () => {
+    const { store, provider } = await world();
+    onShell(provider, async (_ref, script) => {
+      if (script.includes('/SOUL.md"')) return { code: 4, stdout: 'AGENTS.md', stderr: '' };
+      if (script.includes('/AGENTS.md"')) return { code: 0, stdout: 'Garden rules\n\n## Installing tools (managed by AgentClaw)\nLocal notes\n', stderr: '' };
+      return { code: 4, stdout: 'draft.md', stderr: '' };
+    });
+    const made = await exportTemplate({ store, provider }, 'a1');
+    const copy = parseTemplate(made.data);
+    expect(copy.files['SOUL.md']).toBe(copy.files['AGENTS.md']);
+    expect(copy.files['SOUL.md']).toContain('Garden rules');
+    expect(copy.files['SOUL.md']).not.toContain('Local notes');
+    expect(copy.files).not.toHaveProperty('MEMORY.md');
+    expect(copy.filesNotCopied).toEqual(['MEMORY.md (link target is outside the shared files)']);
   });
 
   it('checks again after the final scheduled-task read before returning a template', async () => {
@@ -456,7 +473,7 @@ describe('an export says what it cannot carry (workflow audit, 2026-10-10)', () 
     const shell = provider.execShell.bind(provider);
     provider.execShell = async (ref: string, script: string, opts?: any) => {
       const name = /\/agent\/([A-Z]+\.md)/.exec(script)?.[1];
-      if (script.startsWith('head -c') && name) return { code: 0, stdout: live[name] ?? '', stderr: '' };
+      if ((script.startsWith('head -c') || script.startsWith('node - ')) && name) return { code: 0, stdout: live[name] ?? '', stderr: '' };
       return shell(ref, script, opts);
     };
     expect((await exportTemplate({ store, provider }, 'a1', { includeMemory: false })).edited).toEqual([]);

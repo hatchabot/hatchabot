@@ -14,7 +14,7 @@ import { bounded } from './helpers/scriptRun.js';
  * reached. `lxc` here answers as a VM would at each step (HB-0381). It does not
  * prove how a real VM or a real firewall behaves; the `clean-install` live tests do.
  */
-const TOOLS = ['bash', 'sh', 'date', 'mkdir', 'chmod', 'grep', 'sed', 'tail', 'seq', 'uname', 'tr', 'cat', 'dirname', 'cut', 'nproc', 'timeout', 'rm', 'awk', 'getconf', 'touch'];
+const TOOLS = ['bash', 'sh', 'date', 'mkdir', 'chmod', 'grep', 'sed', 'tail', 'seq', 'uname', 'tr', 'cat', 'dirname', 'cut', 'nproc', 'timeout', 'rm', 'awk', 'getconf', 'touch', 'node', 'sort', 'mktemp', 'cp'];
 /** Where each of TOOLS is on this machine, looked up once for the file: one shell, not twenty a run (HB-1631). */
 const TOOL_PATHS = spawnSync('bash', ['-c', 'for t; do command -v "$t" || echo; done', '_', ...TOOLS], { encoding: 'utf8' }).stdout.split('\n');
 /**
@@ -36,10 +36,11 @@ type World = {
   /** The step during which the VM stops. */
   stopAt?: 'install' | 'firstrun';
   /** The version doctor reports before and after the upgrade. */
-  before?: string; after?: string;
+  before?: string; after?: string; staleListener?: boolean; brokenInstaller?: boolean;
+  brokenBackup?: boolean; noBackup?: boolean; stuckVm?: boolean; badCookie?: boolean; singlePass?: boolean;
   /** What doctor's release line says after the upgrade, when not `Release <after>`. */
   afterDoctor?: string;
-  installOk?: boolean;
+  installOk?: boolean; brokenTargetOwner?: boolean; brokenUpgradeRecovery?: boolean;
   /** `lxc info` gets no answer, as from a busy LXD. */
   infoFails?: boolean;
 };
@@ -69,12 +70,56 @@ ${fw === null ? 'exit 1' : `case "$*" in
   *"-S DOCKER-USER"*) ${fw.dockerUser === null ? 'exit 1' : `printf '%s\\n' ${JSON.stringify(fw.dockerUser)}`} ;;
   *) exit 1 ;;
 esac`}`);
+  shim('curl', `R='${root}'
+url="\${!#}"; args=" $* "
+case "$url" in
+  https://hatchabot.com/install.sh) echo 'echo stable-installer; exit 0';;
+  https://raw.githubusercontent.com/hatchabot/hatchabot/v9.1.0/install.sh) echo 'echo target-installer; exit ${w.brokenInstaller ? 4 : 0}';;
+  */v1/config) echo '{"authMode":"accounts","needsSetup":true}';;
+  */v1/local-accounts/bootstrap)
+    if [[ "$args" == *another-password* ]]; then echo 403; exit; fi
+    ${w.brokenTargetOwner ? 'if [[ "$(cat "$R/channel")" == v* ]]; then echo "{}"; exit; fi' : ''}
+    echo owner-session >"$HOME/.hb-cookies"
+    echo '{"hostOwner":true,"id":"fixture-owner","recoveryCode":"ABCDE-ABCDE-ABCDE-ABCDE"}';;
+  */v1/login)
+    if [[ -f "$HOME/reset" && "$args" == *first-password* ]]; then echo 401; exit; fi
+    if [[ ! -f "$HOME/reset" && "$args" == *second-password* ]]; then echo 401; exit; fi
+    [[ "$args" != *' -c '* ]] || echo owner-session >"$HOME/.hb-cookies"
+    echo 200;;
+  */v1/local-accounts/me)
+    [[ "$args" == *' -b '* && -f "$HOME/.hb-cookies" ]] || exit 1
+    ${w.badCookie ? `[ ! -e "$R/upgraded" ] || { echo '{"hostOwner":true,"id":"other"}'; exit; }` : ''}
+    echo '{"hostOwner":true,"id":"fixture-owner"}';;
+  */v1/local-accounts/recover-with-code)
+    [[ "$args" == *ABCDE-ABCDE-ABCDE-ABCDE* ]] || exit 1
+    if [[ -f "$HOME/reset" ]]; then echo 401; exit; fi
+    ${w.brokenUpgradeRecovery ? '[ ! -f "$R/upgraded" ] || { echo "{}"; exit; }' : ''}
+    touch "$HOME/reset"; echo '{"ok":true,"recoveryCode":"changed"}';;
+  http://localhost:8080/) echo 'Use a recovery code';;
+  *) exit 1;;
+esac`);
+  shim('systemctl', `case "$*" in
+    *'start hatchabot-backup.service')
+      ${w.brokenBackup ? 'exit 1' : ''}
+      ${w.noBackup ? 'exit 0' : ''}
+      d="$HOME/hatchabot-backups/$(date +%F)"; mkdir -p "$d"
+      echo db >"$d/hatchabot.sqlite"; echo '{"state":"complete"}' >"$d/backup-status.json";;
+    *'Result --value') echo success;;
+    *is-enabled*|*is-active*) exit 0;;
+    *) exit 1;;
+  esac`);
   shim('lxc', `R='${root}'
 echo "$*" >>"$R/lxc.log"
 n() { local f="$R/count.$1" c; c=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$c" >"$f"; echo "$c"; }
 stopped() { [ -e "$R/stopped" ]; }
 case "$1" in
-  launch) echo "$3" >"$R/vmname"; exit 0 ;;
+  file) if [[ "$3" == */install.exp ]]; then
+      sed -n 's/.*HATCHABOT_CHANNEL=\\([^ ]*\\) .*/\\1/p' "$3" >"$R/channel"
+      sed -n 's/.*curl -fsSL \\(https:[^ )]*\\)).*/\\1/p' "$3" >"$R/installer"
+    elif [[ "$3" == */firstrun.sh ]]; then cp "$3" "$HOME/firstrun.sh"; fi; exit 0 ;;
+  launch) rm -f "$R/upgraded" "$HOME/reset" "$HOME/.hb-owner" "$HOME/.hb-cookies" "$HOME/.hb-recovery"
+    echo "$3" >"$R/vmname"; exit 0 ;;
+  delete|stop) exit ${w.stuckVm ? 1 : 0};;
   info)
     ${w.infoFails ? 'exit 1' : ''}
     case "$*" in *--show-log*) echo "the instance log" ;;
@@ -94,21 +139,30 @@ case "$*" in
   *"GNU_LIBC_VERSION"*) echo "glibc 2.39"; exit 0 ;;
   *"expect ~/install.exp"*)
     ${w.stopAt === 'install' ? 'touch "$R/stopped"; exit 1' : ''}
+    installer=$(curl "$(cat "$R/installer")") && bash -c "$installer" || exit 1
     echo "Install this? [y/N] y"; echo "Open Hatchabot: http://localhost:8080/#setup=made-up"
     exit 0 ;;
   *"is-active hatchabot"*) ${w.installOk === false ? 'echo inactive' : 'echo active'}; exit 0 ;;
   *BUNDLE.json*) exit 1 ;;
-  *doctor*) echo "All good"; [ -e "$R/upgraded" ] && echo "${w.afterDoctor ?? `Release ${w.after ?? 'v9.1.0'}`}" || echo "Release ${w.before ?? 'v9.0.0'}"; exit 0 ;;
+  *doctor*) echo "All good"
+    v="$(cat "$R/channel")"
+    if [[ "$v" == v* ]]; then echo "Release $v"
+    elif [ -e "$R/upgraded" ]; then v="${w.after ?? 'v9.1.0'}"; echo "${w.afterDoctor ?? `Release ${w.after ?? 'v9.1.0'}`}"
+    else v="${w.before ?? 'v9.0.0'}"; echo "Release $v"; fi
+    ${w.staleListener ? '[ ! -f "$R/upgraded" ] || v=v9.0.0' : ''}
+    echo "✓ Control plane answering at http://localhost:8080 ($v)"; exit 0 ;;
+  *"systemctl --user start hatchabot-backup.service"*) bash -c "\${!#}"; exit $? ;;
   *help*) echo "hbt is the same command as hatchabot"; exit 0 ;;
-  *upgrade*) touch "$R/upgraded"; echo "Now on ${w.after ?? 'v9.1.0'}"; exit 0 ;;
+  *"hbt"*upgrade*) touch "$R/upgraded"; echo "Now on ${w.after ?? 'v9.1.0'}"; exit 0 ;;
   *firstrun.sh*)
     ${w.stopAt === 'firstrun' ? 'touch "$R/stopped"; exit 1' : ''}
-    echo "PASS the first account is the host owner"; exit 0 ;;
+    ${w.singlePass ? 'echo "PASS the first account is the host owner"; exit' : ''}
+    phase="\${!#}"; bash "$HOME/firstrun.sh" "\${phase##* }"; exit $? ;;
 esac
 exit 0`);
   const r = bounded(script, RUN_MS, spawnSync(join(bin, 'bash'), [resolve(script), ...args], {
     cwd: root, encoding: 'utf8', timeout: RUN_MS,
-    env: { HOME: home, PATH: bin },
+    env: { HOME: home, PATH: bin, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' },
   }));
   const read = (f: string) => (existsSync(join(root, f)) ? readFileSync(join(root, f), 'utf8') : '');
   const lxc = read('lxc.log').split('\n').filter(Boolean);
@@ -317,6 +371,45 @@ describe('a VM that stops by itself (HB-0381)', () => {
 describe('the whole run with no VM (HB-0378)', () => {
   /** The run as it would read had step 4 run: its SKIP line is tested on its own below. */
   const withStep4 = (out: string) => out.replace(/^SKIP: step 4 .*$/m, '');
+  it('fresh setup must succeed on the target even when stable upgrades successfully', () => {
+    const r = run({ brokenTargetOwner: true }, ['--target', 'v9.1.0']);
+    expect(r.out).toContain('✓ the recovery code sets a new password');
+    expect(r.out).toContain('✗ the first account is the host owner');
+    expect(r.code).toBe(1);
+  });
+
+  it.each([
+    [{ brokenInstaller: true }, 'install from https://raw.githubusercontent.com/hatchabot/hatchabot/v9.1.0/install.sh'],
+    [{ staleListener: true }, 'listener does not report upgraded release'],
+    [{ before: 'v9.2.0' }, 'cannot verify a version change'],
+    [{ brokenBackup: true }, 'installed units or their backup output failed'],
+    [{ noBackup: true }, 'installed units or their backup output failed'],
+    [{ stuckVm: true }, 'Cannot delete or confirm a stop for hb-clean-'],
+    [{ badCookie: true }, 'the session belongs to the original host owner'],
+    [{ singlePass: true }, 'missing first-owner phase'],
+  ] as const)('rejects incomplete install evidence (%j)', (world, message) => {
+    const r = run(world, ['--target', 'v9.1.0']);
+    expect(r.code, r.out).toBe(1);
+    expect(r.out).toContain(message);
+    expect(r.out).not.toMatch(/^Install paths:/m);
+    if ('stuckVm' in world) expect(r.lxc.filter(line => line.startsWith('launch '))).toHaveLength(1);
+  });
+  it('a stable VM already on the target cannot prove a version upgrade', () => {
+    const r = run({ before: 'v9.1.0' }, ['--target', 'v9.1.0']);
+    expect(r.out).toContain('cannot verify a version change to v9.1.0');
+    expect(r.code).toBe(1);
+  });
+
+  it('requires recovery of the stable account on the default image only', () => {
+    const r = run({ brokenUpgradeRecovery: true }, ['--target', 'v9.1.0']);
+    expect(r.out).toContain('✗ the recovery code sets a new password');
+    expect(r.code).toBe(1);
+    const other = run({ brokenUpgradeRecovery: true }, ['--target', 'v9.1.0', '--image', 'hb-debian-12']);
+    expect(other.code, other.out).toBe(0);
+    expect(other.out).toMatch(/^Install paths: fresh v9.1.0 on hb-debian-12$/m);
+    expect(other.lxc.some(l => l.includes('after-upgrade'))).toBe(false);
+  });
+
   it('with no AI source it says step 4 did not run, so live.mjs does not record a pass', () => {
     const r = run({ before: 'v9.0.0', after: 'v9.1.0' });
     expect(r.code, r.out).toBe(0);

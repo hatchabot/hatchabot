@@ -120,6 +120,21 @@ function world(opts: { drillSweepEveryMs?: number } = {}): World {
 }
 
 describe('snapshots', () => {
+  it.each([['é', 2], ['🌱', 4]] as const)('lists the UTF-8 size of %s (HB-1873)', (content, bytes) => {
+    const w = world();
+    const agentId = w.agent('a1').id;
+    w.store.insertSnapshot({ agentId, id: 'snap', label: 'one file', reason: 'manual', createdAt: 'now', files: { 'SOUL.md': content } });
+    expect(w.store.listSnapshots(agentId)[0]?.bytes).toBe(bytes);
+  });
+
+  it('sums UTF-8 bytes across files with different character widths (HB-1873)', () => {
+    const w = world();
+    const agentId = w.agent('a1').id;
+    w.store.insertSnapshot({ agentId, id: 'snap', label: 'two files', reason: 'manual', createdAt: 'now',
+      files: { 'SOUL.md': 'A€', 'AGENTS.md': '🌱' } });
+    expect(w.store.listSnapshots(agentId)[0]?.bytes).toBe(8);
+  });
+
   it('takes one by hand in its files turn, with its label', async () => {
     const w = world();
     const a = w.agent('a1');

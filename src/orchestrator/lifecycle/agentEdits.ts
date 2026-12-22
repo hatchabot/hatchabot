@@ -19,6 +19,7 @@ import { OPS_NO_LOCAL } from '../ops/hatchabotAgent.js';
 import { sharePathProblem } from '../../domain/sharePaths.js';
 import type { ClassChanges, Detach } from './classChanges.js';
 import { keptSaid, memoryCapProblem, swapAllowanceProblem, type Kept, type MemoryLimits } from './memoryLimits.js';
+import { pendingRebuildReply } from '../../domain/rebuildPolicy.js';
 import type { RebuildQueue } from './rebuildQueue.js';
 import type { SourceHolds } from './sourceHolds.js';
 import type { ModelRuntime } from './modelRuntime.js';
@@ -718,6 +719,10 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       const applied = settled ? rebuildOrOwe(was) : undefined;
       if (applied === 'next-start') {
         browserPending = `Saved. It stays ${was.hibernatedAt ? 'asleep' : 'stopped'}, and ${data.browser ? 'has its browser' : 'loses its browser'} when it next starts.`;
+      } else if (applied === 'conditional-start') {
+        browserPending = pendingRebuildReply(applied).rebuildMessage;
+      } else if (applied === 'rebuilding' && was.state === 'STOPPED') {
+        browserPending = 'Saved. The queued rebuild will apply the browser setting and start the agent.';
       } else if (was.runtimeRef && (was.state === 'REBUILDING' || applied === 'not-started')) {
         browserPending = 'Saved. A rebuild was already under way and may have begun before this change: if its browser is not as you set it once that rebuild ends, rebuild the agent.';
         trace(agent.id)('browser.rebuild_pending', {});

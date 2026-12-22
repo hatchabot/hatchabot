@@ -611,6 +611,7 @@ export function registerReachRoutes(app: FastifyInstance, deps: ReachDeps, publi
     const no = ownerOnly(req);
     if (no) return reply.code(403).send({ error: no });
     const on = req.body?.on === true;
+    if (typeof req.body?.on !== 'boolean') return reply.code(400).send({ error: 'on must be true or false.' });
     if (on && isPublic(req)) return reply.code(403).send({ error: 'This is turned on from the private address.' });
     if (on && req.body?.confirm !== true) return reply.code(400).send({ error: `${GUESTS_CONFIRM_TEXT} Confirm to go on.`, needsConfirm: true, confirmText: GUESTS_CONFIRM_TEXT });
     const wrote = on

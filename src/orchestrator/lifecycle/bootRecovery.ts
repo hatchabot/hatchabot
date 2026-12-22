@@ -14,6 +14,7 @@ interface BootRecoveryDeps {
   recordCutOffPauses(): void;
   resumePendingJoins(): void;
   resumeContacts(): void;
+  resumeMemberAccess?(settledFor: ResumingOperations['settledFor']): Promise<void>;
   startOperations(): ResumingOperations;
   resumeSettings(settledFor?: ResumingOperations['settledFor']): Promise<void>;
   resumeKnockDoors(settledFor: ResumingOperations['settledFor'] | undefined, wait: UpWait): void;
@@ -149,6 +150,8 @@ export async function resumeBootOperations(
     throw err;
   } finally { settingsResumed = deps[holds['model-apply'].resume](pass?.settledFor); }
   const { settledFor } = pass;
+  const memberAccess = deps.resumeMemberAccess?.(settledFor)
+    .catch(err => logError({ err: String(err) }, 'Member access cleanup is still pending'));
   // A door to open once its agent is free ("Anyone can knock" turned on
   // while a change held it), whose wait the restart cut off: opened once
   // the agent's own operations are settled and its container is up (HB-1264).
@@ -213,4 +216,5 @@ export async function resumeBootOperations(
   await settingsResumed;
   await afterStartOwed;
   await docsSynced;
+  await memberAccess;
 }

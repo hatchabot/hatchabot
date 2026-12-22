@@ -632,7 +632,8 @@ describe('every write of the door to rest looks again once it lands (HB-1521)', 
     expect(off.json()).toEqual({ allowKnocks: false });
     // On again, while off's rest still waits behind the slow change.
     const on = w.f.inject({ method: 'POST', url: '/v1/agents/a1/allow-knocks', headers: H, payload: { on: true } });
-    await new Promise((r) => setTimeout(r, 20));
+    // Saved on before the slow change lets go (a fixed 20 ms was too short on a loaded CI runner).
+    await waitUntil('Allow knocks saved on', () => w.store.getAgent('a1')?.allowKnocks === true);
     letSlowGo();
     await slow;
     expect((await on).json()).toEqual({ allowKnocks: true });

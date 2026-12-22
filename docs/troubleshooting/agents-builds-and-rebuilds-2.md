@@ -823,3 +823,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** put the value on one line (a JSON key compacted, a PEM base64-encoded), or give it a name that does not start with `DOCKER_`, `GO` or `SSH_` (and is not one of the names above), under Advanced → Extra credentials; then rebuild the agent. For an imported agent, add the variable again that way.
 - **Fixed in:** — (HB-1727, pending release)
 - **Code:** `src/domain/envPolicy.ts` — `CLIENT_READ_ENV`, `clientEnvProblem`, `keptFromClient`; `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`; `src/orchestrator/transfer/transfer.ts` — `importAgent`; `src/providers/localDockerProvider.ts` — `#withEnvFile`; `web/app/templates.js` — `importAgentFile`
+
+### Telegram wakes an agent on the wrong message after two sleeps
+
+- **Check:** Look for a wake and another sleep while Telegram was still answering the first sleep.
+- **Cause:** When the clock repeated, a delayed read could complete or wake the next sleep. Moving the second bedtime forward could also hide a Telegram message at a second boundary.
+- **Fix:** Wake the agent by hand if it missed a message. Upgrade to keep the mark with the sleep that requested it.
+- **Fixed in:** — (unreleased).
+- **Code:** `src/orchestrator/lifecycle/hibernate.ts` (`hibernateAgent`), `src/store/hibernateMark.ts` (`finishHibernateMark`).
+
+### A browser change promises the next start but the agent starts on its own
+
+- **Check:** Check whether someone queued Rebuild while the agent was stopped.
+- **Cause:** The setting ignored a rebuild waiting for a slot.
+- **Fix:** A named Rebuild applies the saved setting and starts the agent. Image trials, peer changes and bulk actions name a queued budget resume in their results. A budget resume checks the budget again at its turn. If the pause is back, the agent stays stopped with the setting owed at its next start.
+- **Fixed in:** — (unreleased).
+- **Code:** `src/orchestrator/lifecycle/rebuildQueue.ts` (`rebuildOrOwe`), `src/orchestrator/lifecycle/agentEdits.ts`.

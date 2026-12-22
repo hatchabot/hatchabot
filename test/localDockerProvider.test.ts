@@ -446,13 +446,12 @@ describe('HB-1603: optional setup failures are visible and chat routes are requi
     } finally { rmSync(box.root, { recursive: true, force: true }); }
   });
 
-  it('silently skips the checkpoint write for unreadable or included hooks and for owner settings', async () => {
+  it('silently skips the checkpoint write for unreadable hooks and for owner settings', async () => {
     await provider.provision(spec({ workspace: { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key', openclawVersion: '2026.9.8' } } }) as any);
     const box = stepSandbox(seed(), s => s.includes('hooks.internal.entries.session-memory'));
     try {
       const dir = join(box.root, '.openclaw');
-      writeFileSync(join(dir, 'hooks.json'), JSON.stringify({ internal: { entries: { 'session-memory': { messages: 40 } } } }));
-      for (const config of [undefined, '{hooks: {},}', '{"hooks":{"$include":"hooks.json"}}',
+      for (const config of [undefined, '{hooks: {},}',
         ...[{ enabled: false }, { enabled: true }, { enabled: true, messages: 40 }, { messages: 7 }, {}]
           .map(entry => JSON.stringify({ hooks: { internal: { entries: { 'session-memory': entry } } } })),
         '{"hooks":{"internal":{"enabled":true}}}', '{"hooks":{"internal":{"enabled":false}}}']) {
@@ -461,6 +460,36 @@ describe('HB-1603: optional setup failures are visible and chat routes are requi
         expect(result.status, config).toBe(0);
         expect(result.stderr, config).toBe('');
         expect(result.stdout, config).toBe('continued\n');
+      }
+    } finally { rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+  it('reports the resolved included hook policy without changing either file', async () => {
+    const workspace = { files: {}, configPatch: { agentId: 'kitchen-helper', authMode: 'api-key' as const, openclawVersion: '2026.9.8' } };
+    await provider.provision(spec({ workspace }) as any);
+    const box = stepSandbox(seed(), s => s.includes('hb_checkpoint_policy') || s.includes('hooks.internal.entries.session-memory'));
+    try {
+      const config = join(box.root, '.openclaw/openclaw.json'), include = join(box.root, '.openclaw/hooks.json');
+      const labels = renderSeedScript(workspace, '/seed').optionalWarnings;
+      for (const raw of ['{"hooks":{"$include":"hooks.json"}}', "{hooks: {$include: 'hooks.json'},}"]) {
+        writeFileSync(config, raw);
+        for (const [hooks, warning] of [
+          [{ internal: { enabled: false } }, 'internal hooks are disabled'],
+          [{ internal: { enabled: true, entries: {} } }, 'keep discovery open'],
+          [{ internal: { entries: { other: {} } } }, 'alongside the existing entries'],
+          [null, 'could not read the hook policy'],
+          [{ internal: { entries: { 'session-memory': { enabled: false } } } }, ''],
+        ] as const) {
+          const data = JSON.stringify(hooks);
+          writeFileSync(include, data);
+          const r = box.run(`[ "$*" = "config get hooks --json" ] || { echo write >> "$HOME/writes"; return 1; }
+            ${hooks === null ? 'return 1' : 'cat "$HOME/.openclaw/hooks.json"'}`);
+          expect(r.status, r.stderr).toBe(0);
+          const warnings = [...r.stderr.matchAll(/__hb_seed_optional_failed__: (\d+)/g)].map(m => labels[Number(m[1])]);
+          expect(warnings).toEqual(warning ? [expect.stringContaining(warning)] : []);
+          expect(existsSync(join(box.root, 'writes'))).toBe(false);
+          expect(readFileSync(config, 'utf8')).toBe(raw); expect(readFileSync(include, 'utf8')).toBe(data);
+        }
       }
     } finally { rmSync(box.root, { recursive: true, force: true }); }
   });

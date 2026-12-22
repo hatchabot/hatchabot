@@ -10,7 +10,7 @@ import { refused, said, type Answer } from '../consult/answers.js';
 import { workspacePath } from '../files/coreFiles.js';
 import { TurnRefused } from '../files/coreFileTurns.js';
 import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
-import { applyParamValues, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
+import { applyParamValues, readTemplateOriginal, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
 import { TransferError } from '../transfer/transfer.js';
 
 /** The AGENTS.md sections Hatchabot keeps (files/agentsMd.ts, syncDataSourceDocs), but its install section. */
@@ -165,7 +165,7 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
           const unseen = Object.fromEntries(Object.entries(fresh.paramValues ?? {}).filter(([key]) => !editableParams.some((p) => p.key === key)));
           resolved = resolveParamValues(fields, body.reset ? unseen : { ...unseen, ...(vals.data ?? {}) });
           let paramFiles = fresh.paramFiles;
-          const read = (name: string) => readCoreFile(providerFor(fresh.hostId), fresh.runtimeRef!, fresh.slug, name).catch((err: unknown) => {
+          const read = (name: string, original = false) => (original ? readTemplateOriginal : readCoreFile)(providerFor(fresh.hostId), fresh.runtimeRef!, fresh.slug, name).catch((err: unknown) => {
             if (err instanceof CoreFileTooBigError) throw new TransferError(`${name} is over ${MAX_FILE_BYTES / 1024}KB — trim it before changing its setup values.`);
             throw err;
           });
@@ -179,8 +179,8 @@ export function createSetupValues(deps: SetupValuesDeps): SetupValues {
             // A read that failed refuses the edit: `cat … || true` read an
             // unreadable SOUL.md as missing, and the layer stored without it
             // never configured that file again (audit #014).
-            const soul = await read('SOUL.md');
-            const agentsMd = liveAgents = await read('AGENTS.md');
+            const soul = await read('SOUL.md', true);
+            const agentsMd = liveAgents = await read('AGENTS.md', true);
             paramFiles = {
               soul: soul || undefined,
               agents: agentsMd || undefined,

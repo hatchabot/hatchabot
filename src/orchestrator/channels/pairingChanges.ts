@@ -2,10 +2,10 @@ import type { Agent } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import { normalizeHandle, type Store } from '../../store/store.js';
-import { markBusy } from '../coordination/busy.js';
+import { whileBusy } from '../coordination/busy.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { isKnockWindow } from '../members/claim.js';
-import { admitMember, AdmitError, PRESS_WAIT_MS } from '../members/members.js';
+import { admitMember, AdmitError, pairingEpochs, PRESS_WAIT_MS } from '../members/members.js';
 import type { ChangeAnswer } from './botChanges.js';
 import type { Knocks } from './knocks.js';
 
@@ -85,63 +85,65 @@ async function approve(p: Pairing, agent: Agent & { runtimeRef: string }, ask: A
   if (!code) return refuse(400, 'code required');
   // Hold through channel discovery, runtime approval and the seat commit.
   // A removal, move or stop must not finish underneath a late approval.
-  const release = markBusy(agent.id, 'pairing-approve');
-  try {
-    const kind = await kindForCode(agent, ask.kind, code);
-    const fresh = ownedNow();
-    if (!fresh || fresh.runtimeRef !== agent.runtimeRef || fresh.hostId !== agent.hostId || fresh.state !== agent.state) {
-      return refuse(409, 'The agent changed while reading requests. Refresh and try again.');
+  return whileBusy(agent.id, 'pairing-approve', async reservation => {
+    try {
+      const epochs = ask.kind === 'telegram' || ask.kind === 'slack' ? undefined
+        : pairingEpochs(store, agent, ask.asSelf ? agent.ownerId : ask.asMember);
+      const kind = await kindForCode(agent, ask.kind, code);
+      const fresh = ownedNow();
+      if (!fresh || fresh.runtimeRef !== agent.runtimeRef || fresh.hostId !== agent.hostId || fresh.state !== agent.state) {
+        return refuse(409, 'The agent changed while reading requests. Refresh and try again.');
+      }
+      if (!kind) return refuse(400, 'Unknown channel.');
+      const channel = store.getChannelForAgent(agent.id, kind);
+      // "That's me — link & approve" (owner-only by construction: the route
+      // asks whose agent it is). Binds the owner seat + links the account's Telegram.
+      const asSelf = ask.asSelf === true;
+      const asMember = ask.asMember;
+      if (asSelf && asMember) return refuse(400, 'Either this is you, or the person invited: not both.');
+      if (!channel) return refuse(404, 'Not found');
+      // Linking yourself is fine; letting anyone else into it is not (2026-09-30).
+      if (agent.ops && !asSelf) return refuse(400, OPS_ALONE);
+      const admitted = await admitMember(
+        { store, provider: providerFor(agent.hostId), log: trace(agent.id) },
+        {
+          agentId: agent.id,
+          runtimeRef: agent.runtimeRef,
+          accountId: kind === 'telegram' ? channel.accountId : CHANNEL_ACCOUNT,
+          code,
+          kind,
+          agentName: agent.name,
+          sharedMemory: agent.sharedMemory,
+          asSelf, epochs, reservation,
+          ...(asMember ? { asMember, generation: ask.generation } : {}),
+        },
+      );
+      // The Telegram invite's knock window has done its job once its person
+      // is in: the one that named them, or else one that named nobody —
+      // left open, it kept showing strangers for the rest of the half hour
+      // (2026-09-30).
+      if (kind === 'telegram' && !asSelf && !admitted.linkedInvitee) {
+        const knockWins = store.pairingWindows(agent.id).filter((w) => w.seat.startsWith('telegram:') && isKnockWindow(w));
+        const handle = normalizeHandle(admitted.username);
+        const answered = knockWins.find((w) => w.expect && (w.expect === handle || w.expect === normalizeHandle(admitted.channelUserId)))
+          ?? knockWins.find((w) => !w.expect);
+        if (answered) store.closePairingWindow(agent.id, answered.seat);
+      }
+      // They are on the list now, so the door goes back to silence (unless
+      // a window is still open for someone else, or the agent is open).
+      await restDoor(agent);
+      return answer(200, { approved: true, member: admitted });
+    } catch (err) {
+      if (err instanceof AdmitError) return refuse(err.status, err.userMessage);
+      throw err;
+    } finally {
+      // Forgotten however it ends, as deny does: one refused after the
+      // approval had taken the request from the store (the agent changed,
+      // the seat could not be linked) left the knocks read before it for
+      // half a minute, the request shown as waiting still (HB-1309).
+      forgetKnocks(agent.id);
     }
-    if (!kind) return refuse(400, 'Unknown channel.');
-    const channel = store.getChannelForAgent(agent.id, kind);
-    // "That's me — link & approve" (owner-only by construction: the route
-    // asks whose agent it is). Binds the owner seat + links the account's Telegram.
-    const asSelf = ask.asSelf === true;
-    const asMember = ask.asMember;
-    if (asSelf && asMember) return refuse(400, 'Either this is you, or the person invited: not both.');
-    if (!channel) return refuse(404, 'Not found');
-    // Linking yourself is fine; letting anyone else into it is not (2026-09-30).
-    if (agent.ops && !asSelf) return refuse(400, OPS_ALONE);
-    const admitted = await admitMember(
-      { store, provider: providerFor(agent.hostId), log: trace(agent.id) },
-      {
-        agentId: agent.id,
-        runtimeRef: agent.runtimeRef,
-        accountId: kind === 'telegram' ? channel.accountId : CHANNEL_ACCOUNT,
-        code,
-        kind,
-        agentName: agent.name,
-        sharedMemory: agent.sharedMemory,
-        asSelf,
-        ...(asMember ? { asMember, generation: ask.generation } : {}),
-      },
-    );
-    // The Telegram invite's knock window has done its job once its person
-    // is in: the one that named them, or else one that named nobody —
-    // left open, it kept showing strangers for the rest of the half hour
-    // (2026-09-30).
-    if (kind === 'telegram' && !asSelf && !admitted.linkedInvitee) {
-      const knockWins = store.pairingWindows(agent.id).filter((w) => w.seat.startsWith('telegram:') && isKnockWindow(w));
-      const handle = normalizeHandle(admitted.username);
-      const answered = knockWins.find((w) => w.expect && (w.expect === handle || w.expect === normalizeHandle(admitted.channelUserId)))
-        ?? knockWins.find((w) => !w.expect);
-      if (answered) store.closePairingWindow(agent.id, answered.seat);
-    }
-    // They are on the list now, so the door goes back to silence (unless
-    // a window is still open for someone else, or the agent is open).
-    await restDoor(agent);
-    return answer(200, { approved: true, member: admitted });
-  } catch (err) {
-    if (err instanceof AdmitError) return refuse(err.status, err.userMessage);
-    throw err;
-  } finally {
-    // Forgotten however it ends, as deny does: one refused after the
-    // approval had taken the request from the store (the agent changed,
-    // the seat could not be linked) left the knocks read before it for
-    // half a minute, the request shown as waiting still (HB-1309).
-    forgetKnocks(agent.id);
-    release();
-  }
+  });
 }
 
 /**

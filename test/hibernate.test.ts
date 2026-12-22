@@ -157,6 +157,70 @@ describe('one sweep of each kind at a time (HB-1622)', () => {
     expect(listed).toHaveBeenCalledTimes(4);
   });
 
+  it.each(['older', 'newer'])('keeps the later sleep’s time and mark when the %s read finishes first (HB-1643)', async order => {
+    const w = await makeWorld();
+    const id = await seedRunningAgent(w, { botToken: 'fake-token-Q' });
+    let finishA!: (answer: Response) => void, finishB!: (answer: Response) => void;
+    const firstRead = new Promise<Response>(resolve => { finishA = resolve; });
+    const secondRead = new Promise<Response>(resolve => { finishB = resolve; });
+    const secondBoundary = 1_800_000_000;
+    const answer = (mark: number) => Response.json({ ok: true, result: [
+      { update_id: mark, message: { date: secondBoundary - 1 } },
+      { update_id: mark + 1, message: { date: secondBoundary } },
+    ] });
+    const fetchImpl = vi.fn().mockReturnValueOnce(firstRead).mockReturnValueOnce(secondRead);
+    const deps = depsFor(w, { fetchImpl });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(secondBoundary * 1000 + 999);
+    try {
+      const first = hibernateAgent(deps, w.store.getAgent(id)!, 'first');
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
+      const asleep = w.store.getAgent(id)!;
+      const awake = await wakeAgent(deps, asleep, 'opened console');
+      const second = hibernateAgent(deps, awake, 'second');
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
+      const secondAt = w.store.getAgent(id)!.hibernatedAt;
+      expect(secondAt).toBe(asleep.hibernatedAt);
+      if (order === 'older') {
+        finishA(answer(17));
+        await first;
+        expect(w.store.getAgent(id)).toMatchObject({ hibernatedAt: secondAt, hibernateMark: Number.MAX_SAFE_INTEGER });
+      }
+      finishB(answer(42));
+      await second;
+      if (order === 'newer') { finishA(answer(17)); await first; }
+      expect(w.store.getAgent(id)).toMatchObject({ hibernatedAt: secondAt, hibernateMark: 42 });
+      fetchImpl.mockResolvedValueOnce(answer(42));
+      expect(await wakeSweep(deps)).toEqual([id]);
+    } finally { clock.mockRestore(); finishA(answer(17)); finishB(answer(42)); }
+  });
+
+  it.each([17, Number.MAX_SAFE_INTEGER])('a delayed poll for mark %s cannot complete or wake a later sleep (HB-1643)', async mark => {
+    const w = await makeWorld();
+    const id = await seedRunningAgent(w, { botToken: 'fixture' });
+    const t = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(t);
+    w.store.setAgentState(id, 'STOPPED');
+    w.store.setHibernated(id, new Date(t).toISOString(), mark);
+    let finishPoll!: (answer: Response) => void, finishSleep!: (answer: Response) => void;
+    const fetchImpl = vi.fn().mockReturnValueOnce(new Promise(resolve => { finishPoll = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishSleep = resolve; }));
+    const deps = depsFor(w, { fetchImpl });
+    const reply = (id: number, date: number) => Response.json({ ok: true, result: [{ update_id: id, message: { date } }] });
+    const sec = Math.floor(t / 1000);
+    const poll = wakeSweep(deps);
+    try {
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
+      const awake = await wakeAgent(deps, w.store.getAgent(id)!, 'opened console');
+      const sleeping = hibernateAgent(deps, awake, 'second');
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2));
+      finishPoll(reply(35, sec));
+      expect(await poll).toEqual([]);
+      expect(w.store.getAgent(id)).toMatchObject({ state: 'STOPPED', hibernateMark: Number.MAX_SAFE_INTEGER });
+      finishSleep(reply(48, sec - 1));
+      expect(await sleeping).toMatchObject({ state: 'STOPPED', hibernateMark: 48 });
+    } finally { clock.mockRestore(); finishPoll(reply(35, sec)); finishSleep(reply(48, sec - 1)); }
+  });
+
   it('while its bedtime mark is read, a wake poll finds no mail; once read, it asks Telegram again', async () => {
     const w = await makeWorld();
     const id = await seedRunningAgent(w, { id: 'a1', slug: 'quiet', accountId: 'quietbot', botToken: 'fake-token-Q' });
@@ -507,6 +571,8 @@ describe('the 2026-10-11 workflow audit', () => {
       w.store.setAgentState(x, 'STOPPED');
       w.store.setHibernated(x, new Date(sleptAt).toISOString(), Number.MAX_SAFE_INTEGER);
     }
+    // A placeholder made by a release before the sleep ID column still recovers by its recorded time.
+    w.store.rawDb().prepare('UPDATE agents SET hibernate_sleep_id = NULL WHERE id = ?').run(id);
     const byToken: Record<string, unknown[]> = {
       // The gateway's last, unconfirmed message and the first one sent after bedtime.
       'fake-token-R': [

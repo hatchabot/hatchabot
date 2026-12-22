@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { applySchemaSteps, Store } from '../src/store/store.js';
 import { APP_VERSION } from '../src/domain/appVersion.js';
 import {
-  SCHEMA_STEPS, SCHEMA_VERSION, SchemaTooNewError, migrateRecordedSteps, checkSchemaVersion, schemaStanding, stepFingerprints,
+  SCHEMA_STEPS, SCHEMA_VERSION, TABLE_FIRST_STEP, SchemaTooNewError, migrateRecordedSteps, checkSchemaVersion, schemaStanding, stepFingerprints,
   type SchemaStanding, type SchemaStep,
 } from '../src/store/schemaVersion.js';
 import { doctorReport, schemaFacts, schemaLine, type DoctorFacts } from '../src/doctor.js';
@@ -182,6 +182,12 @@ const RECORDED = `
 147 9c54b9c755ac
 148 364f7d6c3581
 149 df54f6af0812
+150 55a55801bf7f
+151 b96c12c677b0
+152 fa429cd6133e
+153 1f274171315f
+154 f3b98778c47e
+155 b8afce5af8da
 `;
 
 type Db = Database.Database;
@@ -205,7 +211,7 @@ const rowsOf = (db: Db, table: string, cols = '*'): unknown[] => db.prepare(`SEL
  *     backup restored from before then (HB-1085).
  *   - practice_usage: what each skill Practice spent, per model (HB-0933).
  */
-const TABLES_SINCE_2_190 = ['adopt_carried_tasks', 'adoption_recovery', 'agent_holds', 'ai_profile_tombstones', 'connection_cleanups', 'connection_removed', 'console_image_digests', 'move_cancellations', 'move_offers', 'move_request_leases', 'practice_usage', 'public_cleanup'];
+const TABLES_SINCE_2_190 = Object.keys(TABLE_FIRST_STEP);
 /**
  * The steps since v2.190.0 (its schema was step 112): a column or an index
  * each, added to a table v2.190.0 had. Where a database is held to the v2.190.0 schema,
@@ -289,6 +295,10 @@ describe('a database from before the schema had a number', () => {
       expect(db.prepare('SELECT DISTINCT pool_export_uncertain FROM agents').pluck().all()).toEqual([1]);
       expect(schemaOf(db)).toEqual(before.schema);
       expect(tablesOf(db).filter((t) => !before.rows.has(t))).toEqual([...TABLES_SINCE_2_190, 'schema_steps'].sort());
+      for (const [table, first] of Object.entries(TABLE_FIRST_STEP)) {
+        expect(first, table).toBeGreaterThan(112);
+        expect(SCHEMA_STEPS[first - 1]?.n, table).toBe(first);
+      }
       for (const [table, rows] of before.rows) expect(rowsAsTheyWere(table), table).toEqual(rows);
       // Every step is recorded, by the release that numbered it.
       const records = recordsOf(db);
@@ -335,6 +345,24 @@ describe('a database from before the schema had a number', () => {
     } finally { db.close(); }
   });
 
+  it.each([false, true])('recovers the v2.208.0 dump only when complete (missing practice_usage = %s)', missing => {
+    const db = new Database(':memory:');
+    try {
+      db.exec(readFileSync('test/fixtures/schema-v2.208.0.sql', 'utf8'));
+      expect(version(db)).toBe(0);
+      expect(recordsOf(db).at(-1)?.step).toBe(149);
+      if (missing) {
+        db.exec('DROP TABLE practice_usage');
+        expect(() => new Store(db)).toThrow(/missing .*practice_usage/);
+        expect(version(db)).toBe(0);
+      } else {
+        new Store(db);
+        expect(version(db)).toBe(N);
+        expect(tablesOf(db)).toEqual(expect.arrayContaining(['adopt_task_routes', 'member_access_intents', 'member_unlink_epochs']));
+      }
+    } finally { db.close(); }
+  });
+
   it.each([false, true])('recovers a SQL dump without replaying backfills (v2.207.0 with case-conflicting bots = %s, HB-1871)', conflicting => {
     const dir = mkdtempSync(join(tmpdir(), 'schema-dump-'));
     const source = join(dir, 'source.sqlite');
@@ -346,6 +374,7 @@ describe('a database from before the schema had a number', () => {
         db.exec(`INSERT INTO agents (id, name, slug, owner_id, state, persona, ai_profile_id, host_id, created_at, updated_at)
           VALUES ('garden','Garden','garden','dev-owner','STOPPED','','profile','machine','today','today')`);
         if (conflicting) {
+          db.exec('DROP TABLE adopt_task_routes; DROP TABLE member_access_intents; DROP TABLE member_unlink_epochs');
           db.exec(`INSERT INTO agents (id, name, slug, owner_id, state, persona, ai_profile_id, host_id, created_at, updated_at)
             VALUES ('herbs','Herbs','herbs','dev-owner','STOPPED','','profile','machine','today','today');
             DROP INDEX channels_kind_account_ci;

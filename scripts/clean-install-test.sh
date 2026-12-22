@@ -5,6 +5,7 @@
 # nothing (it found five first-run bugs the day it was written).
 #
 #   scripts/clean-install-test.sh                      # stable, then upgrade to latest
+#   scripts/clean-install-test.sh --target vX.Y.Z      # fresh target; also upgrade from stable on Ubuntu 24.04
 #   scripts/clean-install-test.sh --ai-source "Claude Max Setup Token"
 #                                                      # …plus the full agent regression
 #   scripts/clean-install-test.sh --channel latest --no-upgrade --keep
@@ -30,10 +31,12 @@
 # firewall lets LXD's bridge through; when the VM has none, the script looks for
 # why and says how to fix what it found.
 set -uo pipefail
-CHANNEL=stable; UPGRADE=1; KEEP=0; AI_SOURCE=""; IMAGE=ubuntu:24.04; BUNDLE_BASE=""; UPGRADE_TO=latest
+TARGET=""; ACCOUNT_ONLY=0; CHANNEL=stable; UPGRADE=1; KEEP=0; AI_SOURCE=""; IMAGE=ubuntu:24.04; BUNDLE_BASE=""; UPGRADE_TO=latest
 INSTALLER_URL="https://hatchabot.com/install.sh"
 while [ $# -gt 0 ]; do
   case "$1" in
+    --target) TARGET="$2"; shift 2 ;;
+    --upgrade-account-only) ACCOUNT_ONLY=1; shift ;;
     --channel) CHANNEL="$2"; shift 2 ;;
     --no-upgrade) UPGRADE=0; shift ;;
     --keep) KEEP=1; shift ;;
@@ -47,6 +50,21 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option $1 (see --help)"; exit 2 ;;
   esac
 done
+
+PATHS=""
+if [ -n "$TARGET" ]; then
+  [[ "$TARGET" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.-]+)?$ ]] || { echo "Expected a release tag"; exit 2; }
+  [ "${KEEP_RUNNING:-0}" != 1 ] || { echo "A target run must verify VM cleanup"; exit 2; }
+  PATHS="fresh $TARGET on $IMAGE"
+  if [ "$IMAGE" = ubuntu:24.04 ]; then
+    # Finish and remove the upgrade VM before starting the fresh-target VM.
+    bash "$0" --channel stable --upgrade-to "$TARGET" --upgrade-account-only --image "$IMAGE" \
+      --installer-url "$INSTALLER_URL" --bundle-base "$BUNDLE_BASE" || exit 1
+    PATHS="$PATHS, stable to $TARGET on $IMAGE"
+  fi
+  INSTALLER_URL="https://raw.githubusercontent.com/hatchabot/hatchabot/$TARGET/install.sh"
+  CHANNEL="$TARGET"; UPGRADE=0
+fi
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 # Several run side by side (one per image, started in the same second by
@@ -141,16 +159,23 @@ net_why() {
 
 command -v lxc >/dev/null || { echo "LXD is not installed. sudo snap install lxd && sudo lxd init --auto && sudo usermod -aG lxd \$USER"; exit 2; }
 cleanup() {
-  # Kept VMs are stopped unless asked otherwise, so no qemu process is left
-  # holding memory after a run (2026-09-29).
-  if [ "${KEEP_RUNNING:-0}" = 1 ]; then echo "kept RUNNING: $VM   (lxc exec $VM -- su - ubuntu · stop it with: lxc stop $VM)"; return; fi
-  if [ "$KEEP" = 1 ]; then L stop "$VM" --force >/dev/null 2>&1; echo "kept, stopped: $VM   (lxc start $VM · lxc delete $VM --force)"; return; fi
-  # A VM that stopped by itself (it happened mid-test on Ubuntu 22.04,
-  # 2026-10-08): keep LXD's record of it before it goes.
+  [ "$VM_STARTED" = 1 ] || return 0
+  if [ "${KEEP_RUNNING:-0}" = 1 ]; then echo "kept RUNNING: $VM"; return 0; fi
   if [ "$VM_LOG_SAVED" = 0 ] && vm_stopped; then save_vm_log; echo "the VM had stopped by itself: $OUT/vm-stopped.log"; fi
-  L delete "$VM" --force >/dev/null 2>&1 && echo "deleted $VM"
+  local listing
+  if [ "$KEEP" = 0 ] && Lt 120 delete "$VM" --force &&
+     listing=$(Lt 30 list "$VM" --format csv -c n) && ! grep -Fxq "$VM" <<<"$listing"; then
+    echo "deleted $VM"
+  elif Lt 120 stop "$VM" --force || vm_stopped; then
+    if ! Lt 30 info "$VM" | grep -qiE '^Status: *STOPPED$'; then echo "Cannot confirm $VM stopped" >&2; return 1; fi
+    echo "kept, stopped: $VM"
+  else
+    echo "Cannot delete or confirm a stop for $VM" >&2
+    return 1
+  fi
+  VM_STARTED=0
 }
-trap cleanup EXIT
+trap 'rc=$?; cleanup || rc=1; exit "$rc"' EXIT
 
 echo "Clean install test — $VM, channel $CHANNEL, logs in $OUT"
 echo
@@ -232,8 +257,7 @@ L file push "$OUT/install.exp" "$VM/home/ubuntu/install.exp" --uid 1000 --gid 10
 INSTALLED=0
 # A person re-runs after "log out and back in"; each run here is a fresh login.
 for run in 1 2 3; do
-  vm 'expect ~/install.exp' >"$OUT/install-$run.log" 2>&1
-  if vm 'systemctl --user is-active hatchabot' 2>/dev/null | grep -q '^active'; then INSTALLED=$run; break; fi
+  if vm 'expect ~/install.exp' >"$OUT/install-$run.log" 2>&1 && vm 'systemctl --user is-active hatchabot' 2>/dev/null | grep -q '^active'; then INSTALLED=$run; break; fi
   grep -q "Log out and back in" "$OUT/install-$run.log" || break
 done
 if [ "$INSTALLED" = 0 ]; then
@@ -271,6 +295,40 @@ ver() {
     -e 's/.*(Release|Running) (v[0-9][0-9A-Za-z.+-]*).*/\2/p' | sed -n 1p
 }
 REL=$(ver <"$OUT/doctor.log")
+# Stable is a published three-component release. At equal core versions a
+# stable release cannot upgrade to its own prerelease or build metadata.
+older_stable() {
+  [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  local core=${2%%[-+]*}
+  [ "$1" != "$core" ] && [ "$(printf '%s\n' "$1" "$core" | sort -V | sed -n 1p)" = "$1" ]
+}
+if [ "$ACCOUNT_ONLY" = 1 ] && ! older_stable "$REL" "$UPGRADE_TO"; then
+  bad "stable reports ${REL:-no version}; cannot verify a version change to $UPGRADE_TO"
+  exit 1
+fi
+if [ -n "$TARGET" ] && [ "$REL" != "$TARGET" ]; then bad "expected fresh $TARGET, doctor reports ${REL:-unknown}"; exit 1; fi
+serving() {
+  [ -n "$1" ] && [ "$(sed -nE 's/^✓ Control plane answering at [^ ]+ \((v[^ )]+)\)$/\1/p' "$2")" = "$1" ]
+}
+serving "$REL" "$OUT/doctor.log" || { bad "listener does not report installed release ${REL:-unknown}"; exit 1; }
+
+installed_units() {
+  vm 'set -e
+    for unit in hatchabot.service hatchabot-backup.timer; do
+      systemctl --user is-enabled --quiet "$unit"
+      systemctl --user is-active --quiet "$unit"
+    done
+    mark=$(mktemp)
+    trap "rm -f $mark" EXIT
+    systemctl --user start hatchabot-backup.service
+    test "$(systemctl --user show hatchabot-backup.service -p Result --value)" = success
+    setdir="$HOME/hatchabot-backups/$(date +%F)"
+    test -s "$setdir/hatchabot.sqlite" && test "$setdir/hatchabot.sqlite" -nt "$mark" &&
+      test "$setdir/backup-status.json" -nt "$mark" && grep -Eq "\"state\"[[:space:]]*:[[:space:]]*\"complete\"" "$setdir/backup-status.json"' &&
+    ok "installed service and timer active, backup unit produced a fresh complete registry backup" ||
+    bad "installed units or their backup output failed"
+}
+installed_units
 
 cat >"$OUT/firstrun.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -280,34 +338,78 @@ command -v node >/dev/null || PATH="$HOME/hatchabot/.node/bin:$PATH"
 j() { node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const v=JSON.parse(s);console.log(String(($1)(v)??''))}catch(e){console.log('')}})"; }
 # The owner's session cookie: in the home folder, readable by no one else (HB-0042).
 umask 077; CK="$HOME/.hb-cookies"
-t() { [ "$2" = "$3" ] && echo "PASS $1" || echo "FAIL $1 (got '$2', want '$3')"; }
-t "sign-in defaults to per-person accounts, first account not made yet" "$(curl -s $B/v1/config | j 'v=>v.authMode+"/"+v.needsSetup')" "accounts/true"
-R=$(curl -s -c "$CK" -H 'content-type: application/json' -d '{"username":"owner","password":"first-password-here"}' $B/v1/local-accounts/bootstrap)
-CODE=$(echo "$R" | j 'v=>v.recoveryCode')
-t "the first account is the host owner" "$(echo "$R" | j 'v=>v.hostOwner')" "true"
-t "and comes with a recovery code" "$(echo "$CODE" | grep -cE '^[A-Z2-9]{5}(-[A-Z2-9]{5}){3}$')" "1"
-t "a second first-account is refused" "$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"username":"x","password":"another-password"}' $B/v1/local-accounts/bootstrap)" "403"
+t() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1"; exit 1; fi; }
+owner_session() {
+  local who
+  who=$(curl -fsS -b "$CK" "$B/v1/local-accounts/me" | j 'v=>v.hostOwner===true && v.id') || exit 1
+  t "the session belongs to the original host owner" "$who" "$OWNER"
+}
+login() {
+  rm -f "$CK"
+  curl -s -c "$CK" -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"owner\",\"password\":\"$1\"}" "$B/v1/login"
+}
+if [ "$1" = after-upgrade ]; then
+  CODE=$(cat "$HOME/.hb-recovery") || exit 1
+  rm -f "$HOME/.hb-recovery"
+  OWNER=$(cat "$HOME/.hb-owner") && [ -n "$OWNER" ] || exit 1
+  t "the stable owner can sign in after upgrading" "$(login first-password-here)" "200"
+  owner_session
+  echo 'DONE migrated-login'
+
+else
+  t "sign-in defaults to per-person accounts, first account not made yet" "$(curl -s $B/v1/config | j 'v=>v.authMode+"/"+v.needsSetup')" "accounts/true"
+  R=$(curl -s -c "$CK" -H 'content-type: application/json' -d '{"username":"owner","password":"first-password-here"}' $B/v1/local-accounts/bootstrap)
+  CODE=$(echo "$R" | j 'v=>v.recoveryCode')
+  t "the first account is the host owner" "$(echo "$R" | j 'v=>v.hostOwner')" "true"
+  t "and comes with a recovery code" "$(echo "$CODE" | grep -cE '^[A-Z2-9]{5}(-[A-Z2-9]{5}){3}$')" "1"
+  t "a second first-account is refused" "$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"username":"x","password":"another-password"}' $B/v1/local-accounts/bootstrap)" "403"
+  OWNER=$(echo "$R" | j 'v=>v.id')
+  [ -n "$OWNER" ] || exit 1
+  owner_session
+  printf '%s' "$OWNER" > "$HOME/.hb-owner"
+  echo 'DONE bootstrap'
+  if [ "$1" = before-upgrade ]; then printf '%s' "$CODE" > "$HOME/.hb-recovery"; exit $?; fi
+fi
 t "the recovery code sets a new password" "$(curl -s -H 'content-type: application/json' -d "{\"username\":\"owner\",\"code\":\"$CODE\",\"password\":\"second-password-here\"}" $B/v1/local-accounts/recover-with-code | j 'v=>v.ok&&!!v.recoveryCode')" "true"
 t "the old password stops working" "$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"username":"owner","password":"first-password-here"}' $B/v1/login)" "401"
-t "the new one works" "$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d '{"username":"owner","password":"second-password-here"}' $B/v1/login)" "200"
+t "the new one works" "$(login second-password-here)" "200"
+owner_session
 t "a used code is spent" "$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -d "{\"username\":\"owner\",\"code\":\"$CODE\",\"password\":\"third-password-here\"}" $B/v1/local-accounts/recover-with-code)" "401"
 t "the sign-in page offers the recovery code" "$(curl -s $B/ | grep -q 'Use a recovery code' && echo yes)" "yes"
+echo 'DONE recovery'
 EOF
 L file push "$OUT/firstrun.sh" "$VM/home/ubuntu/firstrun.sh" --uid 1000 --gid 1000 --mode 0755 >/dev/null
-while IFS= read -r line; do
-  case "$line" in PASS*) ok "${line#PASS }" ;; FAIL*) bad "${line#FAIL }" ;; esac
-done < <(vm ./firstrun.sh 2>&1)
+owner_checks() {
+  local report line
+  local rc=0 phases
+  report=$(vm "./firstrun.sh $1") || rc=$?
+  case "$1" in fresh) phases="bootstrap recovery" ;; before-upgrade) phases=bootstrap ;; after-upgrade) phases="migrated-login recovery" ;; esac
+  for phase in $phases; do
+    grep -Fxq "DONE $phase" <<<"$report" || bad "missing first-owner phase $phase ($1)"
+  done
+  [ "$rc" = 0 ] || bad "could not complete first-owner checks ($1)"
+  if ! grep -qE '^(PASS|FAIL) ' <<<"$report"; then bad "no first-owner results ($1)"; return; fi
+  while IFS= read -r line; do
+    case "$line" in PASS*) ok "${line#PASS }" ;; FAIL*) bad "${line#FAIL }" ;; esac
+  done <<<"$report"
+}
+if [ "$UPGRADE" = 1 ]; then owner_checks before-upgrade; else owner_checks fresh; fi
 
 # ---- 3. the upgrade every user will run -----------------------------------------
 if [ "$UPGRADE" = 1 ]; then
   vmi "${BUNDLE_BASE:+HATCHABOT_BUNDLE_BASE=$BUNDLE_BASE }hbt upgrade $UPGRADE_TO" >"$OUT/upgrade.log"
-  NOW=$(vmi 'hatchabot doctor' | ver)
   # The service restarts at the end of the upgrade: asked at once it can still
   # be "activating" (Debian 12, the v2.160.3 run). Give it a minute.
   STATE=""
   for _ in $(seq 1 30); do STATE="$(vm 'systemctl --user is-active hatchabot' | tr -d '\r')"; [ "$STATE" = active ] && break; sleep 2; done
+  vmi 'hatchabot doctor' >"$OUT/upgraded-doctor.log"
+  NOW=$(ver <"$OUT/upgraded-doctor.log")
+  if ! serving "$NOW" "$OUT/upgraded-doctor.log"; then bad "listener does not report upgraded release ${NOW:-unknown}"; exit 1; fi
   if grep -qE "Now on|Already on" "$OUT/upgrade.log" && [ "$STATE" = active ]; then
     ok "hbt upgrade $UPGRADE_TO: $REL → $NOW"; REL="$NOW"
+    if [[ "$UPGRADE_TO" == v* ]] && [ "$REL" != "$UPGRADE_TO" ]; then bad "expected upgraded $UPGRADE_TO, doctor reports ${REL:-unknown}"; exit 1; fi
+    installed_units
+    owner_checks after-upgrade
   else
     bad "hbt upgrade $UPGRADE_TO — service ${STATE:-not answering}; $(grep -v '^\s*$' "$OUT/upgrade.log" | tail -2 | tr '\n' ' ')"
   fi
@@ -350,7 +452,7 @@ EOF
       || { bad "autonomous-agent regression: ${SUM:-did not finish} — $(grep -E '^(✗|▸.*FAILED)' "$OUT/regression.log" | sed -n 1,2p | tr '\n' ' ')"
            vm 'journalctl --user -u hatchabot -n 200 --no-pager' >"$OUT/service.log" 2>&1; }
   fi
-else
+elif [ "$ACCOUNT_ONLY" = 0 ]; then
   # live.mjs records a run that says this as a skip: no agent answered on this machine.
   echo "SKIP: step 4 did not run (no --ai-source), so no agent was made on this install. Not a pass."
 fi
@@ -358,8 +460,11 @@ fi
 # A step that prints nothing when the VM has gone counts nothing either.
 vm_stopped && vm_failed "the VM stopped by itself"
 
+trap - EXIT
+cleanup || exit 1
 # live.mjs reads this line: the version here is the one the run ended on (HB-0378).
 echo
+[ "$FAIL" != 0 ] || [ -z "$PATHS" ] || echo "Install paths: $PATHS"
 machine_load >>"$OUT/load.log"; tail -1 "$OUT/load.log"
 echo "── $PASS passed, $FAIL failed · ${REL:-release unknown} · logs: $OUT ──"
 printf '%s\n' "${RESULTS[@]}" >"$OUT/summary.txt"

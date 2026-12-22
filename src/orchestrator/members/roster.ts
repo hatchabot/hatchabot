@@ -5,12 +5,12 @@ import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import type { ConsoleAccess } from '../console/consoleAccess.js';
 import { AgentBusyError, markBusy, whileBusy } from '../coordination/busy.js';
 import { claimFirstContact, knockSeatFor, type ClaimDeps } from './claim.js';
-import { AdmitError, allowlistScrubScript, grantChannelAccess, inChannelConfigTurn, removeUnboundChannelAccess, revokeMember, type RevokeDeps } from './members.js';
+import { watchChannel, AdmitError, grantChannelAccessInTurn, settleAccessInTurn, removeUnboundInTurn, validAccessTarget, inChannelConfigTurn, revokeMember, type RevokeDeps } from './members.js';
 import type { MemberData, MemberRefusal, MemberServiceDeps } from './memberServiceTypes.js';
 
 export interface RosterDeps extends MemberServiceDeps {
   store: ClaimDeps['store'] & RevokeDeps['store'] & MemberData<
-    'agentsWithIdentity' | 'inviteIdsRedeemedBy' | 'inviteJoinFor' | 'knownPeopleFor' | 'reactivateMembership'
+    'suppliesDiscord' | 'beginUnlink' | 'finishUnlink' | 'discordWork' | 'inviteIdsRedeemedBy' | 'inviteJoinFor' | 'knownPeopleFor' | 'reactivateMembership'
     | 'setMembershipWebChat' | 'unbindMemberIdentity',
     'emailForOwner' | 'insertMembership' | 'listAgents' | 'listChannelsForAgent' | 'listRelatedAccounts'
     | 'listSignInAccounts' | 'localAccount' | 'machineOwners'>;
@@ -342,68 +342,111 @@ export function createRoster(deps: RosterDeps): Roster {
     }
     if (agent.state !== 'RUNNING') return conflict('Start the agent first — its allowlist lives in the container.');
     const admissionProvider = providerFor(agent.hostId);
-    const channelsBefore = JSON.stringify(store.listChannelsForAgent(agent.id));
-    const attempted: typeof grants = [];
-    let committed = false;
+    const channelsNow = () => JSON.stringify(store.listChannelsForAgent(agent.id).map(watchChannel).sort());
+    const channelsBefore = channelsNow();
+    const source = person.discordSource ?? person.userId;
+    const discord = grants.find(g => g.ch.kind === 'discord');
+    const sourceEpoch = store.members.discordEpoch(source);
+    const epoch = store.members.discordEpoch(person.userId);
+    const token = store.members.seatToken(agent.id, userId);
+    const active = store.getMembership(agent.id, userId)?.status;
+    const seatId = token?.seat_id ?? randomUUID();
+    const generation = (token?.generation ?? 0) + (active === 'revoked' ? 1 : 0);
+    const currentSource = () => {
+      if (!discord) return true;
+      if (!store.members.suppliesDiscord(agent.ownerId, source, discord.id)) return false;
+      if (!store.members.epochOpen(userId, epoch) || !store.members.epochOpen(source, sourceEpoch)) return false;
+      const now = store.members.knownPeopleFor(agent.ownerId, agent.id).find(p => p.userId === userId);
+      return now?.identities.discord === discord.id && (now.discordSource ?? userId) === source;
+    };
     const release = markBusy(agent.id, 'member-grant');
     try {
-      for (const g of grants) {
-        attempted.push(g);
-        await grantChannelAccess(
-          { store, provider: admissionProvider, log: trace(agent.id) },
-          { agentId: agent.id, runtimeRef: agent.runtimeRef, kind: g.ch.kind, accountId: g.ch.kind === 'telegram' ? g.ch.accountId : CHANNEL_ACCOUNT, channelUserId: g.id },
-        );
-      }
-      const fresh = ownedNow();
-      if (!fresh || fresh.state !== 'RUNNING' || fresh.runtimeRef !== agent.runtimeRef || fresh.hostId !== agent.hostId
-          || providerFor(fresh.hostId) !== admissionProvider || JSON.stringify(store.listChannelsForAgent(agent.id)) !== channelsBefore) {
-        throw new AdmitError('The agent changed while granting access. Refresh and try again.');
-      }
-      // Someone removed from this agent before keeps their old seat: it is
-      // taken up again, as an invite does. A second row hit UNIQUE(agent_id,
-      // user_id) after the allowlist was written — a 500, a seat left revoked
-      // and a runtime that let them in anyway (audit #071).
-      store.transact(() => {
-        const current = store.getMembership(agent.id, person.userId);
-        if (person.identities.telegram) {
-          const holder = store.getActiveMembershipByChannelUser(agent.id, person.identities.telegram);
-          if (holder && holder.userId !== person.userId) throw new AdmitError('That Telegram identity now belongs to another member. Refresh and try again.');
+      await inChannelConfigTurn(store, agent.id, async () => {
+        const targets = grants.map(({ ch, id }) => ({ agent_id: agent.id, kind: ch.kind,
+          bot_account: ch.kind === 'telegram' ? ch.accountId : CHANNEL_ACCOUNT, sender_id: id,
+          user_id: userId, seat_id: seatId, generation,
+          source_user_id: ch.kind === 'discord' && source !== userId ? source : null }));
+        if (targets.some(t => !validAccessTarget(t.kind, t.sender_id, t.bot_account))) {
+          throw new AdmitError('A stored chat identity or bot account is invalid.');
         }
-        if (current) {
-          if (current.status !== 'active') store.members.reactivateMembership(agent.id, person.userId, person.name);
-          if (person.identities.telegram && !store.bindMembershipChannelUser(agent.id, person.userId, person.identities.telegram)) {
-            throw new AdmitError('Their Telegram identity changed while granting access. Refresh and try again.');
+        const rows = discord ? store.transact(() => {
+          if (!currentSource()) throw new AdmitError('Their Discord identity changed. Refresh and try again.');
+          return targets.map(t => store.members.reserveAccess('grant', t));
+        }, 'immediate') : [];
+        let dispatched = 0;
+        const check = () => {
+          const fresh = ownedNow();
+          if (!fresh || fresh.state !== 'RUNNING' || fresh.runtimeRef !== agent.runtimeRef || fresh.hostId !== agent.hostId
+              || providerFor(fresh.hostId) !== admissionProvider || channelsNow() !== channelsBefore) {
+            throw new AdmitError('The agent changed while granting access. Refresh and try again.');
           }
-        } else {
-          store.insertMembership({
-            id: randomUUID(),
-            agentId: agent.id,
-            userId: person.userId,
-            role: 'user',
-            displayName: person.name,
-            channelUserId: person.identities.telegram,
-            status: 'active',
-            joinedAt: new Date().toISOString(),
-          });
-        }
-        for (const g of grants) if (g.ch.kind !== 'telegram' && !store.bindMemberIdentity(agent.id, person.userId, g.ch.kind, g.id)) {
-          throw new AdmitError('Their chat identity changed while granting access. Refresh and try again.');
+          const now = store.members.seatToken(agent.id, userId);
+          if (!currentSource() || rows.some(r => !store.members.applying(r.id)) || now?.seat_id !== token?.seat_id
+              || now?.generation !== token?.generation || store.getMembership(agent.id, userId)?.status !== active) {
+            throw new AdmitError('Their membership changed while granting access. Refresh and try again.');
+          }
+        };
+        try {
+          for (const r of targets) {
+            check();
+            dispatched++;
+            await grantChannelAccessInTurn({ store, provider: admissionProvider, log: trace(agent.id) },
+              { agentId: agent.id, runtimeRef: agent.runtimeRef, kind: r.kind, accountId: r.bot_account, channelUserId: r.sender_id });
+          }
+          // Someone removed from this agent before keeps their old seat: it is
+          // taken up again, as an invite does. A second row hit UNIQUE(agent_id,
+          // user_id) after the allowlist was written — a 500, a seat left revoked
+          // and a runtime that let them in anyway (audit #071).
+          store.transact(() => {
+            check();
+            const current = store.getMembership(agent.id, person.userId);
+            if (person.identities.telegram) {
+              const holder = store.getActiveMembershipByChannelUser(agent.id, person.identities.telegram);
+              if (holder && holder.userId !== person.userId) throw new AdmitError('That Telegram identity now belongs to another member. Refresh and try again.');
+            }
+            if (current) {
+              if (current.status !== 'active') store.members.reactivateMembership(agent.id, person.userId, person.name);
+              if (person.identities.telegram && !store.bindMembershipChannelUser(agent.id, person.userId, person.identities.telegram)) {
+                throw new AdmitError('Their Telegram identity changed while granting access. Refresh and try again.');
+              }
+            } else {
+              store.insertMembership({
+                id: seatId,
+                agentId: agent.id,
+                userId: person.userId,
+                role: 'user',
+                displayName: person.name,
+                channelUserId: person.identities.telegram,
+                status: 'active',
+                joinedAt: new Date().toISOString(),
+              });
+            }
+            for (const g of grants) if (g.ch.kind !== 'telegram' && !store.bindMemberIdentity(agent.id, person.userId, g.ch.kind, g.id, g.ch.kind === 'discord' ? person.discordSource : undefined)) {
+              throw new AdmitError('Their chat identity changed while granting access. Refresh and try again.');
+            }
+            for (const row of rows) store.members.forgetAccess(row.id);
+          }, 'immediate');
+        } catch (err) {
+          // Drop every unused reservation before a failed scrub can interrupt cleanup.
+          let clean = true;
+          try { for (const row of rows.slice(dispatched)) store.members.forgetAccess(row.id); }
+          catch { clean = false; } // An unwritable store still owes these reservations on restart.
+          for (const [i, target] of targets.slice(0, dispatched).entries()) {
+            const deps = { store, provider: admissionProvider, log: trace(agent.id) };
+            const row = rows[i];
+            const done = row ? await settleAccessInTurn(deps, row, agent.runtimeRef).catch(() => 'failed') === 'done'
+              : await removeUnboundInTurn(deps, { agentId: agent.id, runtimeRef: agent.runtimeRef,
+                kind: target.kind, accountId: target.bot_account }, target.sender_id);
+            if (!done) clean = false;
+          }
+          if (!clean) throw new AdmitError('Adding the person failed and the chat approval could not be removed. Check their access before trying again.');
+          throw err;
         }
       });
-      committed = true;
       trace(agent.id)('member.added_known', { userId: person.userId, on: grants.map((g) => g.ch.kind) });
       await restDoor(agent);
       return { added: true, name: person.name };
     } catch (err) {
-      if (!committed) {
-        let removed = true;
-        for (const g of attempted) {
-          const done = await removeUnboundChannelAccess({ store, provider: admissionProvider, log: trace(agent.id) },
-            { agentId: agent.id, runtimeRef: agent.runtimeRef, kind: g.ch.kind, accountId: g.ch.kind === 'telegram' ? g.ch.accountId : CHANNEL_ACCOUNT }, g.id);
-          removed = done && removed;
-        }
-        if (!removed) return invalid('Adding the person failed and the chat approval could not be removed. Check the agent\'s channel access before trying again.');
-      }
       if (err instanceof AdmitError) return invalid(err.userMessage);
       throw err;
     } finally {
@@ -418,55 +461,33 @@ export function createRoster(deps: RosterDeps): Roster {
    * left the handed-on account able to DM every agent (night review).
    */
   const forgetDiscord: Roster['forgetDiscord'] = async (me) => {
-    // Only THIS id comes out of each agent's allowlists, on its volume, in any
-    // state: wiping the whole approval store locked out everyone admitted since
-    // the last rebuild, and a stopped agent kept the id until then (regression review).
-    // Per agent, with the id THAT agent knows (a person's id can differ between
-    // agents), and the binding goes only once its scrub is done: one id was
-    // scrubbed from every agent and every binding dropped first, so a failed
-    // scrub (the runner asleep) left the id admitted by an agent that no longer
-    // knew it, and a second unlink had nothing to find (review 2026-10-23).
     const failed: string[] = [], volumeGone: string[] = [], busy: string[] = [];
+    const epoch = store.members.beginUnlink(me, CHANNEL_ACCOUNT);
     let n = 0;
-    // These are the agents the caller's own Discord identity was bound to
-    // when they asked. A rename after a handover belongs to the new account.
-    const bound = store.members.agentsWithIdentity(me, 'discord').map(id => ({ id, name: store.getAgent(id)?.name ?? id }));
-    for (const { id, name } of bound) {
-      // Each agent's scrub and its binding's removal under its lifecycle
-      // lock, read once the lock is held, as a member's removal is
-      // (`remove`): a move that exported the volume while the scrub
-      // waited kept the approval on the new machine, and the binding went
-      // anyway, leaving a second unlink nothing to find (HB-1090).
-      let outcome: 'done' | 'failed' | 'volume-gone';
+    const agents = new Set(store.members.discordWork(me).map(r => r.agent_id));
+    for (const id of agents) {
+      const agent = store.getAgent(id);
+      const name = agent?.name ?? id;
       try {
-        // The scrub and the binding's removal in one turn at the agent's
-        // chat-app access, as a member's removal is (HB-1554): a door rest
-        // asked for meanwhile read the id as still theirs, and its write,
-        // landing after the scrub, put it back on the agent's allowFrom.
-        outcome = await whileBusy(id, 'discord-unlink', () => inChannelConfigTurn(store, id, async () => {
-          const ownId = store.memberIdentities(id, me).discord;
-          const agent = store.getAgent(id);
-          if (ownId && /^\d{5,32}$/.test(ownId) && agent?.runtimeRef && agent.state !== 'DELETED' && store.getChannelForAgent(id, 'discord')) {
-            const script = allowlistScrubScript([{ channel: 'discord', acct: CHANNEL_ACCOUNT, id: ownId, cred: `/home/node/.openclaw/credentials/discord-${CHANNEL_ACCOUNT.toLowerCase()}-allowFrom.json` }]);
-            const res = await providerFor(agent.hostId).execShellOnVolume(agent.runtimeRef, script).catch(() => undefined);
-            if (res?.code !== 0) {
-              trace(id)('channel.unlink_scrub_failed', { kind: 'discord', ...(res?.volumeMissing ? { volumeGone: true } : {}) });
-              // Kept, as a member's removal is: another machine may still hold the
-              // allowlist. But no machine waking up brings it back (HB-0373).
-              return res?.volumeMissing ? 'volume-gone' as const : 'failed' as const;
+        await whileBusy(id, 'discord-unlink', () => inChannelConfigTurn(store, id, async () => {
+          for (const row of store.members.discordWork(me).filter(r => r.agent_id === id)) {
+            if (!agent) { failed.push(name); break; }
+            const result = await settleAccessInTurn({ store, provider: providerFor(agent.hostId), log: trace(id) }, row);
+            if (result !== 'done') {
+              trace(id)('channel.unlink_scrub_failed', { kind: 'discord', ...(result === 'volume-gone' ? { volumeGone: true } : {}) });
+              (result === 'volume-gone' ? volumeGone : failed).push(name);
+              break;
             }
+            if (row.id.startsWith('unlink/')) n++;
           }
-          n += store.members.unbindMemberIdentity(id, me, 'discord');
-          return 'done' as const;
         }));
       } catch (err) {
-        if (!(err instanceof AgentBusyError)) throw err;
-        // Mid-move or mid-rebuild: kept for a retry, as a failed scrub is.
-        busy.push(name);
-        continue;
+        if (err instanceof AgentBusyError) busy.push(name);
+        else failed.push(name);
       }
-      if (outcome === 'failed') failed.push(name);
-      if (outcome === 'volume-gone') volumeGone.push(name);
+    }
+    if (!store.members.finishUnlink(me, epoch, CHANNEL_ACCOUNT) && !failed.length && !busy.length && !volumeGone.length) {
+      for (const row of store.members.discordWork(me)) busy.push(store.getAgent(row.agent_id)?.name ?? row.agent_id);
     }
     return { agents: n, failed, volumeGone, busy };
   };

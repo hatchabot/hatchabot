@@ -16,7 +16,7 @@ import { openclawConfigPath } from './openclawImport.js';
 import { sq } from '../apps/apps.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { addedCronId, ensureConversation, listCrons, type Cron } from '../schedules/crons.js';
+import { addedCronId, ensureConversation, legacyTaskFingerprint, listCrons, type Cron } from '../schedules/crons.js';
 import { regexpEscape } from '../../domain/regexpEscape.js';
 
 function stateDbPath(): string {
@@ -71,7 +71,7 @@ export function openclawAgentEntryForWorkspace(
   }
   const want = resolve(workspaceDir);
   const a = openclawConfigAgents(cfg).find(
-    (x) => (x.workspace && openclawUserPath(x.workspace) === want) || (x.agentDir && openclawUserPath(x.agentDir) === want),
+    (x) => (typeof x.workspace === 'string' && openclawUserPath(x.workspace) === want) || (typeof x.agentDir === 'string' && openclawUserPath(x.agentDir) === want),
   );
   return a?.id ? { id: a.id, workspace: a.workspace, agentDir: a.agentDir } : undefined;
 }
@@ -153,12 +153,11 @@ export function applyReplacements(text: string | undefined, pairs: Array<[string
 // removed (HB-1467). A name taken already is tried again with another, five
 // times: it left the file as it was, with nothing said (HB-1467). A
 // file that is read-only is replaced too, its mode kept: the folder
-// decides, as for any rename (written in place, it was refused). Written
-// through or in
-// place, as it always was: a link (to a regular file only: one to a fifo
-// would hang the read), a file with other hard links (a rename would part
-// them), one in a folder it cannot add a file to (EACCES, EPERM, EROFS), and
-// one whose owner the new file cannot take. Any other failure (ENOSPC,
+// decides, as for any rename (written in place, it was refused). A link
+// is read and replaced at its checked real path (HB-1467). A multiply linked
+// target is updated through a descriptor verified against the checked inode.
+// For regular directory entries the in-place fallbacks preserve hard links,
+// and support a folder it cannot create in or an owner it cannot take. Any other failure (ENOSPC,
 // EDQUOT, EIO in the write, the sync or the rename) removes the new file and
 // leaves the old one as it was. Only regular files and links to them are read,
 // and a link only when its real path is inside the workspace (`top`, the
@@ -167,21 +166,115 @@ export function applyReplacements(text: string | undefined, pairs: Array<[string
 // it points at is not the workspace's. A file with other hard links is still
 // written in place, wherever they are: which are inside cannot be told
 // without a pass of its own, and it is the same user's file either way.
-const REWRITE_SCRIPT =
-  'const fs=require("fs"),path=require("path"),crypto=require("crypto");const pairs=JSON.parse(process.env.PAIRS);const root=process.env.WSDIR;let top;' +
-  'function fileAt(p){try{const r=fs.realpathSync(p);return r.startsWith(top)&&fs.statSync(r).isFile()}catch(_){return false}}' +
-  'function put(p,o,link){if(link){fs.writeFileSync(p,o);return}' +
-  'const st=fs.lstatSync(p);if(!st.isFile())return;if(st.nlink>1){fs.writeFileSync(p,o);return}' +
-  'let t,fd,own=true;for(let i=0;fd===undefined;i++){t=path.join(path.dirname(p),".hb-"+crypto.randomBytes(6).toString("hex"));' +
-  'try{fd=fs.openSync(t,"wx",st.mode&4095)}catch(e){if(e.code==="EEXIST"&&i<4)continue;if(e.code==="EACCES"||e.code==="EPERM"||e.code==="EROFS")fs.writeFileSync(p,o);return}}' +
-  'try{try{fs.fchownSync(fd,st.uid,st.gid)}catch(e){if(st.uid!==process.getuid()||st.gid!==process.getgid()){own=false;throw e}}' +
-  'fs.writeFileSync(fd,o);fs.fchmodSync(fd,st.mode&4095);fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;fs.renameSync(t,p)}' +
-  'catch(_){if(fd!==undefined)try{fs.closeSync(fd)}catch(_){}try{fs.unlinkSync(t)}catch(_){}if(!own)fs.writeFileSync(p,o)}}' +
-  'function walk(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);' +
-  'if(e.isDirectory())walk(p);else if(e.isFile()&&/^\\.hb-[0-9a-f]{12}$/.test(e.name)){try{fs.unlinkSync(p)}catch(_){}}else if(/\\.(md|txt|json)$/i.test(e.name)&&(e.isFile()||e.isSymbolicLink()&&fileAt(p))){' +
-  'let t;try{t=fs.readFileSync(p,"utf8")}catch(_){continue}let o=t;for(const x of pairs){if(!x[0])continue;o=o.replace(new RegExp(x[0],"gu"),function(){return x[1]})}' +
-  'if(o!==t)try{put(p,o,e.isSymbolicLink())}catch(_){}}}}' +
-  'try{top=fs.realpathSync(root)+path.sep;walk(root)}catch(e){process.exit(2)}';
+const REWRITE_SCRIPT = String.raw`const fs = require("fs"), path = require("path"), crypto = require("crypto");
+const pairs = JSON.parse(process.env.PAIRS);
+const root = process.env.WSDIR, top = fs.realpathSync(root) + path.sep;
+const skipped = [];
+
+function writeAtStart(fd, bytes) {
+  for (let pos = 0; pos < bytes.length;) {
+    const written = fs.writeSync(fd, bytes, pos, bytes.length - pos, pos);
+    if (!written) throw new Error("incomplete write");
+    pos += written;
+  }
+  fs.ftruncateSync(fd, bytes.length);
+  fs.fsyncSync(fd);
+}
+
+function putHardLinked(fd, target, text) {
+  const backup = path.join(path.dirname(target), ".hb-original-" + crypto.randomBytes(6).toString("hex"));
+  const original = fs.readFileSync(fd);
+  const copy = fs.openSync(backup, "wx", 384);
+  let keep = false;
+  try {
+    try {
+      fs.writeFileSync(copy, original);
+      fs.fsyncSync(copy);
+    } finally { fs.closeSync(copy); }
+    try { writeAtStart(fd, Buffer.from(text)); } catch (writeError) {
+      try { writeAtStart(fd, original); } catch (restoreError) {
+        keep = true;
+        throw new Error("restore failed (" + restoreError.message + "); original saved at " + path.basename(backup));
+      }
+      throw writeError;
+    }
+  } finally { if (!keep) fs.unlinkSync(backup); }
+}
+
+function inPlace(target, st, text) {
+  const flags = fs.constants;
+  const fd = fs.openSync(target, (st.nlink > 1n ? flags.O_RDWR : flags.O_WRONLY) | flags.O_NOFOLLOW | flags.O_NONBLOCK);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino) throw new Error("target changed");
+    if (opened.nlink > 1n) return putHardLinked(fd, target, text);
+    fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, text);
+  } finally { fs.closeSync(fd); }
+}
+
+function put(target, st, text, link) {
+  if (st.nlink > 1n) return inPlace(target, st, text);
+  const mode = Number(st.mode & 4095n);
+  let tmp, fd;
+  for (let attempt = 0; fd === undefined; attempt++) {
+    tmp = path.join(path.dirname(target), ".hb-" + crypto.randomBytes(6).toString("hex"));
+    try { fd = fs.openSync(tmp, "wx", mode); } catch (err) {
+      if (err.code === "EEXIST" && attempt < 4) continue;
+      if (!link && ["EACCES", "EPERM", "EROFS"].includes(err.code)) return inPlace(target, st, text);
+      throw err;
+    }
+  }
+  try {
+    try { fs.fchownSync(fd, Number(st.uid), Number(st.gid)); } catch (err) {
+      if (Number(st.uid) !== process.getuid() || Number(st.gid) !== process.getgid()) {
+        if (link) throw err;
+        return inPlace(target, st, text);
+      }
+    }
+    fs.writeFileSync(fd, text);
+    fs.fchmodSync(fd, mode);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp, target);
+    tmp = undefined;
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+    if (tmp !== undefined) try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+
+function rewrite(file, link) {
+  const target = link ? fs.realpathSync(file) : file;
+  if (link && !target.startsWith(top)) throw new Error("outside the workspace");
+  const st = fs.lstatSync(target, { bigint: true });
+  if (!st.isFile()) throw new Error("not a regular file");
+  const original = fs.readFileSync(target, "utf8");
+  let text = original;
+  for (const [pattern, replacement] of pairs) {
+    if (pattern) text = text.replace(new RegExp(pattern, "gu"), () => replacement);
+  }
+  if (text !== original) put(target, st, text, link);
+}
+
+function walk(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(file);
+    else if (entry.isFile() && /^\.hb-[0-9a-f]{12}$/.test(entry.name)) {
+      try { fs.unlinkSync(file); } catch {}
+    } else if (/\.(md|txt|json)$/i.test(entry.name) && (entry.isFile() || entry.isSymbolicLink())) {
+      try { rewrite(file, entry.isSymbolicLink()); } catch (err) {
+        skipped.push({ path: path.relative(root, file), reason: err.code || err.message });
+      }
+    }
+  }
+}
+walk(root);
+if (skipped.length) process.stdout.write(JSON.stringify(skipped));`;
+
+export interface SkippedWorkspaceFile { path: string; reason: string }
 
 /**
  * Repoint the adopted workspace's OWN files (SOUL/AGENTS/MEMORY, memory/*.md, …)
@@ -195,7 +288,7 @@ export async function rewriteWorkspaceFiles(
   runtimeRef: string,
   slug: string,
   pairs: Array<[string, string]>,
-): Promise<{ rewrote: boolean }> {
+): Promise<{ rewrote: boolean; skipped?: SkippedWorkspaceFile[] }> {
   const log = deps.log ?? (() => {});
   if (!pairs.length) return { rewrote: false };
   const wsdir = WORKSPACE_DIR_TEMPLATE.replace('{slug}', slug);
@@ -203,8 +296,13 @@ export async function rewriteWorkspaceFiles(
   const cmd = `PAIRS=${sq(json)} WSDIR=${sq(wsdir)} node -e ${sq(REWRITE_SCRIPT)}`;
   try {
     const res = await deps.provider.execShell(runtimeRef, cmd);
-    if (res.code !== 0) log('adopt.path_rewrite_failed', { stderr: (res.stderr ?? '').slice(0, 200) });
-    return { rewrote: res.code === 0 };
+    if (res.code !== 0) {
+      log('adopt.path_rewrite_failed', { stderr: (res.stderr ?? '').slice(0, 200) });
+      return { rewrote: false };
+    }
+    const skipped: SkippedWorkspaceFile[] = JSON.parse(res.stdout || '[]');
+    for (const { path, reason } of skipped) log('adopt.path_rewrite_skipped', { path: path.slice(-400), reason: reason.slice(0, 160) });
+    return skipped.length ? { rewrote: false, skipped } : { rewrote: true };
   } catch (err) {
     log('adopt.path_rewrite_error', { error: String(err).slice(0, 200) });
     return { rewrote: false };
@@ -518,13 +616,13 @@ export async function migrateCrons(
   deps: { store: Store; provider: RuntimeProvider; log?: (e: string, d: Record<string, unknown>) => void },
   agentId: string,
   workspaceDir: string,
-  opts: { configPath?: string; dbPath?: string; readyTries?: number; readyGapMs?: number } = {},
+  opts: { configPath?: string; dbPath?: string; readyTries?: number; readyGapMs?: number; entry?: OpenclawAgentEntry; onFailedTask?: (name: string) => void } = {},
 ): Promise<CronMigrateResult> {
   const log = deps.log ?? (() => {});
   const agent = deps.store.getAgent(agentId);
   if (!agent?.runtimeRef) return { total: 0, carried: 0, failed: 0 };
 
-  const entry = openclawAgentEntryForWorkspace(workspaceDir, opts.configPath);
+  const entry = opts.entry ?? openclawAgentEntryForWorkspace(workspaceDir, opts.configPath);
   if (!entry) return { total: 0, carried: 0, failed: 0 };
 
   const read = readOpenclawCronStore(entry.id, opts.dbPath, opts.configPath);
@@ -554,6 +652,7 @@ export async function migrateCrons(
     await sleep(opts.readyGapMs ?? 2000);
   }
   if (!there) {
+    if (opts.onFailedTask) for (const c of crons) opts.onFailedTask(c.name || c.sourceId || '(unnamed)');
     log('cron.migrate_gateway_not_ready', { agentId });
     return { total: crons.length, carried: 0, failed: crons.length, notReady: true, ...unread };
   }
@@ -571,6 +670,8 @@ export async function migrateCrons(
   // given tasks from a store with no task ids: that store, upgraded, gives
   // them ids, and a later adopt must not add them again.
   const unrecorded = deps.store.mayHoldUnrecordedCarriedTasks(agentId);
+  const fingerprints = deps.store.cronMarks.adoptFingerprints(agentId);
+  for (const id of fingerprints.keys()) if (!thereIds.has(id)) deps.store.cronMarks.forgetAdoptFingerprint(agentId, id);
   const carriedOne = (c: SourceCron, copyId: string | undefined) => {
     if (c.sourceId) deps.store.recordCarriedTask(agentId, entry.id, c.sourceId, copyId, carriedFingerprint(c, copyId));
     else deps.store.markUnrecordedCarriedTasks(agentId);
@@ -591,7 +692,12 @@ export async function migrateCrons(
       description: applyReplacements(c.description, pairs),
     } : undefined;
     const record = c.sourceId ? keptHere.get(c.sourceId) : undefined;
-    return { c, rewritten, record, copyThere: record?.copyId !== undefined && thereIds.has(record.copyId) };
+    const fingerprint = rewritten && fingerprints.size ? legacyTaskFingerprint({
+      ...rewritten, message: rewritten.payloadMessage, payloadKind: rewritten.payloadKind === 'message' ? 'agentTurn' : rewritten.payloadKind,
+      atMs: rewritten.at ? (/^\d+$/.test(rewritten.at) ? Number(rewritten.at) : Date.parse(rewritten.at)) : undefined,
+      announce: rewritten.deliveryMode ? rewritten.deliveryMode !== 'none' : undefined,
+    }) : undefined;
+    return { c, rewritten, fingerprint, record, copyThere: record?.copyId !== undefined && thereIds.has(record.copyId) };
   });
   // The look-alike match, only where a copy may be there unrecorded: a source
   // with no task ids, an agent marked as one that may hold such copies, or a
@@ -612,7 +718,8 @@ export async function migrateCrons(
     for (const i of which) {
       if (found.has(i)) continue;
       const { c, rewritten } = plans[i]!;
-      const j = there!.find((x) => !x.system && !taken.has(x.id) && !othersCopy(c, x) && looksLike(c, rewritten!, x) && fits(c, rewritten!, x));
+      const j = there!.find((x) => !x.system && !taken.has(x.id) && !othersCopy(c, x) &&
+        (fingerprints.has(x.id) ? fingerprints.get(x.id) === plans[i]!.fingerprint : looksLike(c, rewritten!, x) && fits(c, rewritten!, x)));
       if (j) { if (!shared) taken.add(j.id); found.set(i, j); }
     }
   };
@@ -622,11 +729,12 @@ export async function migrateCrons(
 
   let carried = 0;
   let failed = 0;
+  const fail = (c: SourceCron) => { failed++; opts.onFailedTask?.(c.name || c.sourceId || '(unnamed)'); };
   let changed = 0;
   for (const [i, { c, rewritten, record, copyThere }] of plans.entries()) {
     if (!rewritten) {
       // Reported, not carried unbound: it would have run somewhere else.
-      failed++;
+      fail(c);
       log('cron.migrate_unmappable_session', { name: c.name ?? '(unnamed)', sessionTarget: c.sessionTarget });
       continue;
     }
@@ -648,7 +756,7 @@ export async function migrateCrons(
     }
     const args = cronAddArgs(rewritten, agent.slug);
     if (!args) {
-      failed++;
+      fail(c);
       log('cron.migrate_unmappable', { name: c.name ?? '(unnamed)', kind: c.scheduleKind });
       continue;
     }
@@ -663,11 +771,11 @@ export async function migrateCrons(
         carried++;
         carriedOne(c, addedCronId(res.stdout));
       } else {
-        failed++;
+        fail(c);
         log('cron.migrate_failed', { name: c.name ?? '(unnamed)', stderr: (res.stderr ?? '').slice(0, 200) });
       }
     } catch (err) {
-      failed++;
+      fail(c);
       log('cron.migrate_error', { name: c.name ?? '(unnamed)', error: String(err).slice(0, 200) });
     }
   }

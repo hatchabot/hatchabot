@@ -83,7 +83,7 @@ export function redactStoredEventDetail(event: string, detail: Record<string, un
   if (event.startsWith('op.') && typeof detail?.outcome === 'string') {
     const { outcomeMasked, labelMasked, ...rest } = detail;
     const outcome = detail.kind === 'restore-snapshot' && labelMasked !== true ? redactSnapshotOutcome(detail.outcome) : detail.outcome;
-    return { ...rest, outcome: redactOperationOutcome(outcome, outcomeMasked === true) };
+    return { ...rest, outcome: redactOperationOutcome(outcome, outcomeMasked === 2) };
   }
   return detail;
 }

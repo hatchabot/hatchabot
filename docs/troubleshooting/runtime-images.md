@@ -698,3 +698,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Promote retags an existing copy only when its ID and platform match. For a missing copy, choose Install image on its Hosts row once the runner is reachable. A runner on another CPU can use a different published image ID. Check its install result for differences.
 - **Fixed in:** `v2.208.0` (HB-0107).
 - **Code:** `src/orchestrator/machines/runtimeImages.ts` — `runnerDefaults`; `src/api/machine/imageRoutes.ts` — `registerImageRoutes`
+
+### The CLI stops printing during a long derived image build
+
+- **Check:** Run `hatchabot image log <name>` twice while derive or rebuild is quiet. If the last line advances and `hatchabot image list` still says BUILDING, the build is producing output.
+- **Cause:** Older CLIs used the length of the last 20,000 characters to decide what to print. Once that window filled, its length stayed the same.
+- **Fix:** Upgrade the CLI and server. Derive and rebuild follow the accepted build by byte position. Rebuild can reconnect even if the service restarts immediately after accepting it. A reader that falls behind sees the exact number of missed bytes. If a build fails before opening its log, read the reason printed by the command. After a restart, use `hatchabot image list` for the outcome. `hatchabot image log <name>` shows the latest saved tail, which can belong to an earlier build.
+- **Fixed in:** — (HB-1348, unreleased).
+- **Code:** `src/cli.ts` — `streamImageBuild`. `src/orchestrator/machines/derivedImage.ts` — `BuildLog`.
+
+### Deleting an image interrupts an import or a move that builds it
+
+- **Check:** Look for a build failing to check or name its image while someone deleted the same tag.
+- **Cause:** Delete could remove the temporary tag before the build inspected it.
+- **Fix:** Retry the move or import. On the same provider, Delete reports a conflict through cleanup of the temporary tag. If two installations share a Docker daemon, wait for builds on both to finish before deleting.
+- **Fixed in:** — (unreleased).
+- **Code:** `src/orchestrator/machines/imageRecipe.ts` (`imageTagTurn`), `src/api/machine/imageRoutes.ts`.

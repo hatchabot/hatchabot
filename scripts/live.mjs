@@ -20,7 +20,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { atLeast } from '../src/openclaw/releaseLabel.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const RECORD = join(ROOT, 'docs', 'live-test-runs.md');
@@ -50,6 +51,7 @@ const LIB = 'scripts/live-lib.mjs';
  * build (provisioning/) and the parts features took. A test whose area named
  * provision.ts names all of it, so a change to any part still makes it due.
  */
+const PRODUCT_INPUTS = { path: 'scripts/live.mjs', near: /releaseModules|inReleaseWorktree|HB_LIVE_TEST_RELEASE/ };
 const PROVISION = ['src/orchestrator/provisioning', 'src/orchestrator/files/agentsMd.ts', 'src/orchestrator/apps/gitDataSources.ts',
   'src/orchestrator/schedules/templateTasks.ts', 'src/orchestrator/members/commandOwners.ts', 'src/orchestrator/memory/checkpoint.ts',
   'src/orchestrator/coordination/renderRefusals.ts', 'src/domain/modelRefs.ts', 'src/domain/sharePaths.ts', 'src/domain/slug.ts',
@@ -181,9 +183,9 @@ export const LIVE_TESTS = [
       { path: 'src/api/agents/lifecycleRoutes.ts', near: /'\/v1\/agents\/:id\/rebuild'/ }, { path: STORE, near: /host|embed/i }],
   },
   {
-    name: 'transfer', cmd: ['node', 'scripts/transfer-scenarios.mjs'], against: 'install', minutes: '10–15', aiTurns: false,
-    needs: 'room for 3 agents under the account\'s agent limit; Hatchabot 2.150.0+ (web-only clones)',
-    proves: 'clone, a template shared with its memory and imported, and download → delete → restore: each copy runs web-only and still finds its notes by meaning',
+    name: 'transfer', cmd: ['node', 'scripts/transfer-scenarios.mjs'], against: 'install', minutes: '15–30', aiTurns: false,
+    needs: 'room for 3 agents under the account\'s agent limit; Hatchabot 2.208.0+; the local systemd listener and its pinned Docker daemon with a running agent on a standard volume; 824 MiB for simultaneous copies and framing plus a 1 GiB reserve on each filesystem at the default size; file upload limit above the copy size',
+    proves: 'clone, a template shared with its memory and imported, and download → delete → restore: each copy runs web-only and still finds its notes by meaning; after a large download the owner starts the source again and imports identical payload bytes',
     // Clone, export, download, import and restore are the moves, import and export service's (HB-0808 step 12).
     area: [
       { path: 'src/api/ops/problemReportRoutes.ts', near: /reportVersion|reportFacts|\/v1\/diagnostics/ },
@@ -193,8 +195,9 @@ export const LIVE_TESTS = [
       'src/orchestrator/transfer/transfers.ts', 'src/domain/personalData.ts', 'src/domain/regexpEscape.ts',
       'src/orchestrator/machines/buildInputs.ts', 'src/orchestrator/machines/derivedImage.ts',
       'src/orchestrator/machines/imageRecipe.ts', 'src/orchestrator/homeScreen/agentIcons.ts',
-      'src/orchestrator/files/snapshots.ts',
-      'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/downloadFile.ts', 'src/orchestrator/transfer/template.ts', 'src/orchestrator/transfer/templateLimits.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', LIB,
+      'src/orchestrator/files/snapshots.ts', 'src/providers/localDockerProvider.ts',
+      { path: 'src/api/agents/lifecycleRoutes.ts', near: /start/ },
+      'src/orchestrator/transfer/transfer.ts', 'src/orchestrator/transfer/downloadFile.ts', 'src/orchestrator/transfer/template.ts', 'src/orchestrator/transfer/templateLimits.ts', ...PROVISION, 'src/orchestrator/transfer/copies.ts', 'src/domain/sourceRules.ts', 'scripts/transfer-scenarios.mjs', 'scripts/transfer-space.mjs', 'src/providers/portableArchive.cjs', 'src/providers/portableConfig.ts', LIB,
       { path: 'src/api/data/transferRoutes.ts', near: /'\/v1\/agents\/(:id\/)?(clone|export|backup|import|restore)'/ }, { path: CLI, near: /case '(clone|share|export|import|download|backup|restore)'/ }],
   },
   {
@@ -209,9 +212,9 @@ export const LIVE_TESTS = [
   },
   {
     name: 'console', cmd: ['node', 'scripts/console-scenarios.mjs'], against: 'install', minutes: '2–5', aiTurns: false,
-    needs: 'HATCHABOT_PUBLIC_URL (the HTTPS address other devices use); room for 1 agent',
+    needs: 'the local release tag; HATCHABOT_PUBLIC_URL (the HTTPS address other devices use); room for 1 agent',
     proves: 'the app\'s own page at the public address runs whole under its policy, which runs no inline script (signed out, with Google\'s sign-in in identity mode, and signed in; HB-0812); a real browser opens an agent\'s console there: a secure context, its app starts, its live connection to the agent opens and carries messages',
-    area: [
+    area: [PRODUCT_INPUTS,
       'src/api/proxyListener.ts', 'src/api/requestOrigin.ts', 'src/api/trust.ts', 'src/api/publicRoutes.ts',
       'src/api/console/consoleHandshake.ts', 'src/api/console/consoleRelay.ts', 'src/api/console/consoleResponseBytes.ts',
       'src/api/console/consoleSessionEvents.ts', 'src/api/console/consoleWorkerStub.ts', 'src/api/console/controlUiAsset.ts',
@@ -220,22 +223,22 @@ export const LIVE_TESTS = [
       'src/orchestrator/console/controlUiCopies.ts', 'src/orchestrator/console/pairing.ts',
       'src/orchestrator/reach/appAddress.ts', 'src/util/escapeHtml.ts', 'src/util/peerAddress.ts', 'src/util/safeEqual.ts',
       'src/domain/trailingSlashes.ts',
-      'src/api/publicAccess.ts', 'src/api/machine/pageRoutes.ts', 'web/sw.js', 'src/api/console/consoleProxy.ts', 'src/api/console/controlUiRebase.ts', 'src/api/console/controlUiMath.ts', 'web/control-ui-math.js', 'web/control-ui-math-source.js', 'web/control-ui-math.css', 'src/api/console/consoleRoutes.ts', 'src/orchestrator/console/consoleGate.ts', 'src/orchestrator/console/consoleSockets.ts', 'src/orchestrator/console/consoleAccess.ts', 'src/orchestrator/voice/voice.ts', 'src/orchestrator/voice/agentVoice.ts', 'src/api/console/voiceRoutes.ts', 'src/openclaw/configWriter.ts', 'scripts/console-scenarios.mjs', LIB,
+      'src/api/publicAccess.ts', 'src/api/machine/pageRoutes.ts', 'web/sw.js', 'src/api/console/consoleProxy.ts', 'src/api/console/controlUiRebase.ts', 'src/api/console/controlUiMath.ts', 'web/control-ui-math.js', 'web/control-ui-math-source.js', 'web/control-ui-math.css', 'src/api/console/consoleRoutes.ts', 'src/orchestrator/console/consoleGate.ts', 'src/orchestrator/console/consoleSockets.ts', 'src/orchestrator/console/consoleAccess.ts', 'src/orchestrator/voice/voice.ts', 'src/orchestrator/voice/agentVoice.ts', 'src/api/console/voiceRoutes.ts', 'src/openclaw/configWriter.ts', 'scripts/console-scenarios.mjs', 'scripts/signin-link.mjs', LIB,
       { path: ROUTES, near: /\/voice|readVoiceStatus/ }, { path: 'web/index.html', near: /voice|Voice|openGateway|pageSessionEnded|<script|<meta/ }, { path: 'web/app/', near: /voice|Voice|openGateway|pageSessionEnded|HATCHABOT_VERSION|hatchabot-version|accounts\.google/ }],
   },
   {
     name: 'browser', cmd: ['node', 'scripts/browser-scenarios.mjs'], against: 'install', minutes: '11–16', aiTurns: false,
-    needs: 'room for 1 agent; internet from the agents; HATCHABOT_PUBLIC_URL (HTTPS) and --signin-key <file>.key or ~/.config/hatchabot/signin-live-test.key for the sign-in panel and kept-logins checks (otherwise SKIP)',
+    needs: 'the local release tag; room for 1 agent; internet from the agents; HATCHABOT_PUBLIC_URL (HTTPS) and --signin-key <file>.key or ~/.config/hatchabot/signin-live-test.key for the sign-in panel and kept-logins checks (otherwise SKIP)',
     proves: 'an agent\'s own browser: off by default, switched on it opens and reads a real page, holds none of the agent\'s files, refuses scripts and private addresses, can be signed in to a site through the sign-in panel (the agent then carries on signed in), keeps that sign-in through a restart with Keep its logins on and loses it after Forget logins, follows an agent restart, and is removed when switched off, its kept logins with it',
-    area: ['src/api/agents/rebuildServices.ts', 'src/orchestrator/console/browser.ts', 'src/orchestrator/console/agentBrowsers.ts', 'src/orchestrator/console/signInPanels.ts', 'src/orchestrator/console/browserPanel.ts', 'src/orchestrator/console/browserLogins.ts', 'docker/Dockerfile.browser', 'src/providers/browserContainer.ts', 'src/providers/localDockerProvider.ts', 'src/providers/dockerClient.ts', 'src/openclaw/seedScript.ts', 'src/domain/seedOutput.ts', 'src/openclaw/configWriter.ts', 'scripts/browser-scenarios.mjs', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs', LIB,
+    area: [PRODUCT_INPUTS, 'src/api/agents/rebuildServices.ts', 'src/orchestrator/console/browser.ts', 'src/orchestrator/console/agentBrowsers.ts', 'src/orchestrator/console/signInPanels.ts', 'src/orchestrator/console/browserPanel.ts', 'src/orchestrator/console/browserLogins.ts', 'docker/Dockerfile.browser', 'src/providers/browserContainer.ts', 'src/providers/localDockerProvider.ts', 'src/providers/dockerClient.ts', 'src/openclaw/seedScript.ts', 'src/domain/seedOutput.ts', 'src/openclaw/configWriter.ts', 'scripts/browser-scenarios.mjs', 'scripts/browser-live-helpers.mjs', 'scripts/signin-link.mjs', LIB,
       'src/orchestrator/lifecycle/sourceHolds.ts',
       { path: ROUTES, near: /browser/i }, { path: 'src/orchestrator/lifecycle/agentEdits.ts', near: /browser/i }, { path: 'src/api/console/browserRoutes.ts', near: /browser/i }, { path: 'src/orchestrator/lifecycle/rebuildQueue.ts', near: /browser/i }, { path: 'src/orchestrator/provisioning/', near: /browser/i }, { path: CLI, near: /case '(start|stop)'/ }],
   },
   {
     name: 'google-plain-request', cmd: ['node_modules/.bin/tsx', 'scripts/google-scenarios.mjs'], against: 'install', minutes: '3–5', aiTurns: 'one',
-    needs: 'room for 1 agent; no Google account (a stand-in gog over a made-up mailbox)',
+    needs: 'the local release tag and its locked npm dependencies in the offline cache; room for 1 agent; no Google account (a stand-in gog over a made-up mailbox)',
     proves: 'under Code Mode, an agent told of an attached account runs gog for a plain request that names no command, and answers from the result',
-    area: ['docker', 'src/openclaw/workspace.ts', 'src/openclaw/skills.ts', 'scripts/google-scenarios.mjs', LIB, { path: 'src/orchestrator/provisioning/', near: /google/i }, { path: 'src/orchestrator/files/agentsMd.ts', near: /google/i }],
+    area: [PRODUCT_INPUTS, 'docker', 'src/openclaw/workspace.ts', 'src/openclaw/skills.ts', 'scripts/google-scenarios.mjs', LIB, { path: 'src/orchestrator/provisioning/', near: /google/i }, { path: 'src/orchestrator/files/agentsMd.ts', near: /google/i }],
   },
   {
     name: 'skills', cmd: ['node_modules/.bin/tsx', 'scripts/skills-scenarios.mjs'], against: 'install', minutes: '10–18', aiTurns: 'two',
@@ -254,9 +257,9 @@ export const LIVE_TESTS = [
     // change anywhere in the build can take away without a failing test
     // (HB-1597 went unseen for weeks; HB-1600).
     name: 'core-features', cmd: ['node_modules/.bin/tsx', 'scripts/core-scenarios.mjs'], against: 'install', minutes: '4–8', aiTurns: 'one', everyRelease: true,
-    needs: 'a machine-owner token; room for 1 agent; internet from the agents; one search query (Brave\'s when the fleet has a key)',
-    proves: 'a new agent, through its running gateway: its web search is answered by the provider selected by the fleet and its available key, it reads a web page, its memory search tool finds a note by meaning, every plugin Hatchabot relies on is on it, and one model turn reads and writes a file',
-    area: [
+    needs: 'the local release tag and its locked npm dependencies in the offline cache; a machine-owner token; room for 1 agent; internet from the agents; one search query (Brave\'s when the fleet has a key)',
+    proves: 'a new agent, through its running gateway: its web search is answered by the provider selected by the fleet and its available key, it reads a web page, its memory search tool finds a note by meaning, every plugin Hatchabot relies on is on it, and one model turn reads and writes a file; on OpenClaw 2026.9.7+ resetting it saves a dated excerpt',
+    area: [PRODUCT_INPUTS,
       'src/config/claudePlan.ts', 'src/api/machine/machineSettingsRoutes.ts', 'src/orchestrator/settings/fleetSearch.ts',
       'src/orchestrator/settings/machineSettings.ts', 'src/orchestrator/channels/channelTimeout.ts',
       'src/domain/searchAdvice.ts',
@@ -360,9 +363,9 @@ export const LIVE_TESTS = [
       'src/orchestrator/transfer/adopt.ts', 'src/orchestrator/transfer/botPollState.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/orchestrator/transfer/adopts.ts', 'src/api/data/adoptRoutes.ts', 'scripts/smoke.sh', 'scripts/smoke-adopt-full.ts', 'scripts/smoke-adopt-scenario.ts', 'scripts/smoke-service.ts', 'scripts/service-loader.mjs', 'src/util/appShutdown.ts'],
   },
   {
-    name: 'clean-install', cmd: ['bash', 'scripts/clean-install-test.sh'], against: 'published', endsOnRelease: true, minutes: '20–40', aiTurns: 'about eight',
+    name: 'clean-install', cmd: ['bash', 'scripts/clean-install-test.sh'], against: 'published', endsOnRelease: true, minutes: '30–60', aiTurns: 'about eight',
     needs: 'LXD on this machine; pass -- --ai-source "<an AI source name>"; stop the VM afterwards',
-    proves: 'a stranger\'s install on a brand-new Linux machine, and the first things a new owner does',
+    proves: 'fresh target setup, installed units, doctor and recovery, plus a stable owner signing in and recovering after upgrade',
     area: INSTALL,
   },
   {
@@ -593,6 +596,7 @@ async function installVersion() {
   const base = (process.env.HATCHABOT_URL || 'http://localhost:8080').replace(/\/$/, '');
   try {
     const r = await fetch(`${base}/v1/diagnostics`, { headers: { authorization: `Bearer ${process.env.HATCHABOT_TOKEN || ''}` }, signal: AbortSignal.timeout(10_000) });
+    if (r.ok === false) return {};
     const j = await r.json();
     return { version: j.version, openclaw: j.openclaw };
   } catch { return {}; }
@@ -624,30 +628,82 @@ export function installFolderProblem(t, dir, version) {
   }
   return undefined;
 }
+/**
+ * The harness owns this cutoff, including for releases that lack a comparator:
+ * it asks this checkout's OpenClaw boundary, never the release under test's.
+ */
+export function checkpointEligible(label) {
+  // A label the boundary cannot place is unknown, never a silent skip.
+  return atLeast(label, [2026, 9, 7], 'stable');
+}
+
+export function completedCheckpoint(report) {
+  if (/^  PASS  C6 /m.test(report)) return true;
+  const skipped = /^  Skipped  C6 [^\n]*  — OpenClaw (\S+) predates the session-memory hook$/m.exec(report);
+  return !!skipped && checkpointEligible(skipped[1]) === false;
+}
+
+/** Load product inputs from the install's tag, including its dependency versions for TypeScript modules. */
+export async function releaseModules(...files) {
+  const tag = process.env.HB_LIVE_TEST_RELEASE || (await installVersion()).version;
+  if (!/^v\d+\.\d+\.\d+$/.test(tag ?? '') || !tagExists(tag)) throw new Error(`No release tag for the live install (${tag ?? 'unknown'}). Fetch its tag before running this test.`);
+  return inReleaseWorktree(tag, dir => Promise.all(files.map(input => {
+    if (typeof input === 'string') return import(pathToFileURL(join(dir, input)).href);
+    // Select by file presence. A broken export in the newer layout must fail.
+    const choice = input.find(([file]) => existsSync(join(dir, file)));
+    if (!choice) throw new Error('Missing tagged input in ' + tag);
+    const [file, symbol] = choice;
+    return import(pathToFileURL(join(dir, file)).href).then(module => {
+      if (typeof module[symbol] !== 'function') throw new Error(tag + ' lacks callable ' + symbol + ' in ' + file);
+      return module[symbol];
+    });
+  })), files.some(file => typeof file === 'string' && file.endsWith('.ts')), true);
+}
 /** Build dependencies from the tag's lockfile, using npm's cache for unchanged packages. */
-async function inReleaseWorktree(tag, run) {
+async function inReleaseWorktree(tag, run, installDeps = true, readOnly = false) {
   // smoke-adopt shares a folder under its cwd; the discovery scan excludes /tmp and hidden folders.
   const temp = mkdtempSync(join(homedir(), 'hb-release-'));
   const cwd = join(temp, 'checkout');
   const worktree = (...args) => {
-    const r = git('worktree', ...args);
+    const r = git('-c', 'core.hooksPath=/dev/null', 'worktree', ...args);
     if (r.status !== 0) throw new Error(r.stderr || 'git worktree failed');
+    return r.stdout;
   };
+  let registered = false, interrupted = false, child;
+  const stop = () => { interrupted = true; child?.kill('SIGTERM'); };
+  if (readOnly) { process.on('SIGTERM', stop); process.on('SIGINT', stop); }
   try {
     worktree('add', '--quiet', '--detach', cwd, `refs/tags/${tag}`);
-    try {
-      // Both checks run through tsx. Older tags may keep it with their development tools.
-      const pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
-      if (`v${pkg.version}` !== tag) throw new Error(`Release tag ${tag} contains package version ${pkg.version}.`);
+    registered = true;
+    // Both checks run through tsx. Older tags may keep it with their development tools.
+    const pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
+    if (`v${pkg.version}` !== tag) throw new Error(`Release tag ${tag} contains package version ${pkg.version}.`);
+    if (installDeps) {
       const depSet = pkg.dependencies?.tsx ? '--omit=dev' : '--include=dev';
-      const deps = spawnSync('npm', ['ci', '--prefer-offline', depSet, '--no-audit', '--no-fund'], { cwd, stdio: 'inherit' });
-      if (deps.status !== 0) throw new Error(`Could not install dependencies for ${tag}`);
-      return await run(cwd);
-    } finally {
-      worktree('remove', '--force', cwd);
+      const mode = readOnly ? ['--offline', '--ignore-scripts'] : ['--prefer-offline'];
+      const status = await new Promise((resolve, reject) => {
+        child = spawn('npm', ['ci', ...mode, depSet, '--no-audit', '--no-fund'], { cwd, stdio: 'inherit' });
+        child.once('error', reject);
+        child.once('close', resolve);
+      });
+      child = undefined;
+      if (interrupted) throw new Error('Release preparation interrupted');
+      if (status !== 0) throw new Error(readOnly ? `Could not prepare ${tag} offline. Check the npm cache for its locked dependencies.` : `Could not install dependencies for ${tag}`);
     }
+    const result = await run(cwd);
+    if (readOnly) await new Promise(resolve => setImmediate(resolve));
+    if (interrupted) throw new Error('Release preparation interrupted');
+    return result;
   } finally {
-    rmSync(temp, { recursive: true, force: true });
+    try {
+      // git add can be interrupted after registering a partial checkout.
+      if (registered || worktree('list', '--porcelain', '-z').split('\0').includes('worktree ' + cwd)) {
+        worktree('remove', '--force', cwd);
+      }
+      rmSync(temp, { recursive: true, force: true });
+    } finally {
+      if (readOnly) { process.off('SIGTERM', stop); process.off('SIGINT', stop); }
+    }
   }
 }
 
@@ -734,7 +790,7 @@ async function main() {
     const one = (name) => new Promise((resolve) => {
       const out = createWriteStream(join(logs, `${name}.log`));
       const args = [...(extra.get(name) ?? []), ...(aiSource && LIVE_TESTS.find((t) => t.name === name)?.endsOnRelease ? ['--ai-source', aiSource] : [])];
-      const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'run', name, ...(args.length ? ['--', ...args] : [])], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'run', name, '--tag', tag, ...(args.length ? ['--', ...args] : [])], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
       child.stdout.pipe(out, { end: false }); child.stderr.pipe(out, { end: false });
       const t0 = Date.now();
       console.log(`▶ ${name}`);
@@ -764,8 +820,11 @@ async function main() {
     if (t.against !== 'install' && (!/^v\d+\.\d+\.\d+$/.test(release.version) || !tagExists(release.version))) {
       console.error(`No release tag ${release.version} here (git fetch --tags).`); process.exit(2);
     }
-    const upgrade = t.endsOnRelease && named && !own.includes('--upgrade-to') ? ['--upgrade-to', named] : [];
-    const argv = [...t.cmd, ...(t.args ?? []), ...upgrade, ...own];
+    const target = t.endsOnRelease ? ['--target', release.version] : [];
+    if (t.endsOnRelease && own.some(a => ['--image', '--channel', '--target', '--upgrade-to', '--no-upgrade', '--upgrade-account-only', '--installer-url', '--bundle-base', '--keep-running'].includes(a))) {
+      throw new Error('The live registry selects the image and install paths. Use --tag before -- to select the release.');
+    }
+    const argv = [...t.cmd, ...(t.args ?? []), ...own, ...target];
     // The install's own copy, from its folder, as its service runs there (HB-1759).
     const cwd = t.fromInstall ? installFolder() : ROOT;
     const wrong = t.fromInstall ? installFolderProblem(t, cwd, release.version) : undefined;
@@ -774,7 +833,7 @@ async function main() {
     const t0 = Date.now();
     let tail = '';
     const run = (cwd) => new Promise((resolve) => {
-      const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ['inherit', 'pipe', 'pipe'] });
+      const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, HB_LIVE_TEST_RELEASE: release.version }, stdio: ['inherit', 'pipe', 'pipe'] });
       const keep = (c) => { tail = (tail + c).slice(-20_000); };
       child.stdout.on('data', (c) => { process.stdout.write(c); keep(String(c)); });
       child.stderr.on('data', (c) => { process.stderr.write(c); keep(String(c)); });
@@ -784,11 +843,30 @@ async function main() {
     const code = t.against === 'checkout' ? await inReleaseWorktree(release.version, run) : await run(cwd);
     const minutes = Math.max(1, Math.round((Date.now() - t0) / 60_000));
     // A test that had nothing to test (no token, no runner) says SKIP: that is not a pass.
-    const result = resultOf(code, tail, t.endsOnRelease ? release.version : undefined);
+    const verdict = resultOf(code, tail, t.endsOnRelease ? release.version : undefined);
+    const reports = [...tail.matchAll(/^Install paths: (.+)$/gm)];
+    const paths = t.endsOnRelease && reports[0]?.[1];
+    const image = t.args?.[1] ?? 'ubuntu:24.04';
+    const expectedPaths = `fresh ${release.version} on ${image}` + (image === 'ubuntu:24.04' ? `, stable to ${release.version} on ${image}` : '');
+    let problem;
+    if (verdict === 'pass') {
+      if (t.endsOnRelease && (reports.length !== 1 || paths !== expectedPaths)) problem = paths ? 'wrong install paths: ' + paths : 'no completed install paths reported';
+      if (t.name === 'transfer' && !/^Large transfer verified \(HATCHABOT\/2, source restart, imported SHA-256\): [a-f0-9]{64}$/m.test(tail)) {
+        problem = 'no verified large transfer reported';
+      }
+      if (t.name === 'core-features' && !completedCheckpoint(tail)) problem = 'no reset checkpoint result';
+      if (t.against === 'install') {
+        const current = (await installVersion()).version;
+        if (current !== release.version) problem = 'serving release changed or unavailable: ' + (current ?? 'unknown');
+      }
+    }
+    const result = problem ? 'fail' : verdict;
     const installed = t.endsOnRelease ? endedOn(tail) : null;
     const ended = t.endsOnRelease && installed !== release.version && result !== 'skip' ? installed ?? 'an unknown version' : null;
     const rowNote = [
       t.name === 'core-features' ? coreSearchNote(tail) : '',
+      t.name === 'core-features' ? tail.match(/^  Skipped  C6 [^\n]*?  — (.+)$/m)?.[1] : '',
+      problem || paths,
       release.openclaw ? `OpenClaw ${release.openclaw}` : '',
       note,
       ended ? `ended on ${ended}, not ${release.version}` : '',
@@ -796,7 +874,7 @@ async function main() {
     const row = `| ${new Date().toISOString().slice(0, 10)} | ${t.name} | ${result} | ${installed ?? release.version} | ${minutes} | ${rowNote} |\n`;
     appendFileSync(RECORD, row);
     console.log(`\n${result === 'pass' ? '✓' : result === 'skip' ? '–' : '✗'} ${t.name}: ${result} (${minutes} min). Recorded in docs/live-test-runs.md — commit it.`);
-    if (ended) console.log(`Not a pass: this run ended on ${ended}, and the release under test is ${release.version}. It installs the public stable and upgrades to the public latest, so it says nothing about ${release.version} until that is published. Publish it and run this again (published but not the latest: pass -- --upgrade-to ${release.version}).`);
+    if (ended) console.log(`Not a pass: this run ended on ${ended}, and the release under test is ${release.version}. Check that the target bundle is published before rerunning.`);
     process.exit(result === 'fail' ? 1 : 0);
   }
   console.error('usage: live.mjs list | due [<tag>] | run <name> [--tag <release>] [--note <text>] [-- args] | run-due [<tag>] [--ai-source <name>] [--args <name>="<args>"]… | gate <tag>');

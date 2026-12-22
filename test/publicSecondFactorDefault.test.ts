@@ -383,6 +383,14 @@ describe('the guest switch', () => {
     expect(w.h.store.listSecurityLog().find((e) => e.kind === 'public.guests_without_second_factor')).toMatchObject({ ownerId: w.owner.id, detail: { on: true } });
     expect(w.h.sessions.publicAccess.secondFactorNeed(guest.id)).toBe('guest');
     expect(w.h.sessions.publicAccess.secondFactorNeed(member.id)).toBe('missing');
+    const switchRecords = () => w.h.store.listSecurityLog().filter(e => e.kind === 'public.guests_without_second_factor');
+    const recorded = switchRecords();
+    for (const body of [{ on: 'yes', confirm: true }, { on: 1 }, { on: null }, {}]) {
+      expect((await w.call('POST', '/v1/public-access/guests', body)).statusCode).toBe(400);
+      expect(envNow(w.envFile).get('HATCHABOT_PUBLIC_GUESTS_WITHOUT_SECOND_FACTOR')).toBe('1');
+      expect(w.h.sessions.publicAccess.secondFactorNeed(guest.id)).toBe('guest');
+      expect(switchRecords()).toEqual(recorded);
+    }
     const gj = await w.h.signIn('guest', guest.password);
     expect((await w.h.pub('/v1/agents', { jar: gj })).status).toBe(200);
     // The safeguard report says so too.

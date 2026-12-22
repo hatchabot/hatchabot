@@ -434,6 +434,41 @@ describe('a Google outage is not a failed sign-in (HB-0424)', () => {
     return f;
   };
 
+  it('reserves identity sign-ins while the verification keys are loading (HB-1242)', async () => {
+    let now = NOW;
+    let releaseKeys!: (keys: Record<string, string>) => void;
+    let keys: Promise<Record<string, string>>;
+    const fetchCerts = vi.fn(() => keys);
+    const v = new IdentityVerifier({ projectId: PROJECT, fetchCerts, now: () => now });
+    const verify = vi.spyOn(v, 'verify');
+    const f = await appWith(v);
+    let received = 0;
+    f.addHook('preHandler', async () => {
+      if (++received === LIMIT + 3) setImmediate(() => releaseKeys(certs()));
+    });
+    const heldBurst = async () => {
+      received = 0;
+      keys = new Promise(resolve => { releaseKeys = resolve; });
+      const token = makeToken({ exp: Math.floor(now / 1000) + 3600 });
+      verify.mockClear();
+      const replies = await Promise.all(Array.from({ length: LIMIT + 3 }, () => session(f, token)));
+      expect(verify).toHaveBeenCalledTimes(LIMIT);
+      expect(replies.filter(r => r.statusCode === 429)).toHaveLength(3);
+      expect(replies.filter(r => r.statusCode === 200)).toHaveLength(LIMIT);
+    };
+    try {
+      process.env.HATCHABOT_ALLOWED_EMAILS = 'owner@example.com';
+      await heldBurst();
+      const denied = await session(f, makeToken({ email: 'other@example.com' }));
+      expect(denied.statusCode).toBe(403);
+      now += 3_600_001; // Expire the cached verification keys and hold the next fetch.
+      await heldBurst();
+      expect(fetchCerts).toHaveBeenCalledTimes(2);
+    } finally {
+      await f.close();
+    }
+  });
+
   it('retries during an outage are told so, are not counted, and a good token works when Google is back', async () => {
     const { v, outage } = flaky();
     const f = await appWith(v);

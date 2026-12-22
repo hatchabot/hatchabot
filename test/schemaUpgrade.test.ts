@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
 
 /**
@@ -15,8 +18,8 @@ import { Store } from '../src/store/store.js';
  * This builds each table in its older shape FIRST, then opens the Store, and
  * exercises the paths that read the newer columns.
  */
-function olderDb(): Database.Database {
-  const db = new Database(':memory:');
+function olderDb(path = ':memory:'): Database.Database {
+  const db = new Database(path);
   db.exec(`
     CREATE TABLE pairing_window (agent_id TEXT PRIMARY KEY, until TEXT NOT NULL, opened_for TEXT);
   `);
@@ -99,13 +102,45 @@ describe('the row moves an upgrade does (night review, 2026-09-27)', () => {
     expect(moved).toEqual({ seat: 'telegram:user-guest', until, opened_for: 'user-guest', expect: 'maria_k' });
     expect(store.pairingWindowOpen('a1')).toBe(true);
   });
-  it('a database from before the expect column moves its rows on the next opening, not never', () => {
-    const db = new Database(':memory:');
-    db.exec(`CREATE TABLE pairing_window (agent_id TEXT PRIMARY KEY, until TEXT NOT NULL, opened_for TEXT);`);
-    db.prepare(`INSERT INTO pairing_window VALUES ('a1', ?, NULL)`).run(new Date(Date.now() + 60_000).toISOString());
-    new Store(db); // adds the column; the move waits
-    new Store(db); // the next boot moves it
-    expect((db.prepare(`SELECT seat FROM pairing_windows WHERE agent_id = 'a1'`).get() as { seat: string }).seat).toBe('telegram:owner');
+  it('opens a pre-handle invitation on the first upgraded start (HB-1872)', () => {
+    const db = olderDb();
+    try {
+      const until = new Date(Date.now() + 60_000).toISOString();
+      db.prepare("INSERT INTO pairing_window VALUES ('a1', ?, 'guest')").run(until);
+      const store = new Store(db);
+      expect(store.pairingWindows('a1')).toEqual([
+        { seat: 'telegram:guest', until, openedFor: 'guest', expect: undefined, generation: undefined },
+      ]);
+      expect(db.prepare('SELECT * FROM pairing_window').all()).toEqual([]);
+    } finally { db.close(); }
+  });
+  it('retries an interrupted migration without replacing a newer invitation (HB-1872)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-pairing-migration-'));
+    const path = join(dir, 'store.sqlite');
+    let db = olderDb(path);
+    try {
+      const until = new Date(Date.now() + 60_000).toISOString();
+      const newUntil = new Date(Date.now() + 120_000).toISOString();
+      const insert = db.prepare('INSERT INTO pairing_window VALUES (?, ?, ?)');
+      insert.run('garden', until, null);
+      insert.run('kitchen', until, 'guest');
+      db.exec(`CREATE TABLE pairing_windows (agent_id TEXT NOT NULL, seat TEXT NOT NULL, until TEXT NOT NULL,
+        opened_for TEXT, expect TEXT, PRIMARY KEY (agent_id, seat));
+        CREATE TRIGGER interrupt_move BEFORE DELETE ON pairing_window BEGIN SELECT RAISE(ABORT, 'interrupted move'); END`);
+      db.prepare('INSERT INTO pairing_windows VALUES (?, ?, ?, ?, ?)').run('kitchen', 'telegram:guest', newUntil, 'guest', 'garden');
+      expect(() => new Store(db)).toThrow('interrupted move');
+      expect(db.prepare('SELECT agent_id FROM pairing_windows').pluck().all()).toEqual(['kitchen']);
+      expect(db.prepare('SELECT agent_id FROM pairing_window ORDER BY agent_id').pluck().all()).toEqual(['garden', 'kitchen']);
+      db.exec('DROP TRIGGER interrupt_move');
+      for (let start = 0; start < 2; start++) {
+        db.close();
+        db = new Database(path);
+        const store = new Store(db);
+        expect(store.pairingWindows('garden')).toEqual([expect.objectContaining({ seat: 'telegram:owner', until })]);
+        expect(store.pairingWindows('kitchen')).toEqual([expect.objectContaining({ seat: 'telegram:guest', until: newUntil, expect: 'garden' })]);
+        expect(db.prepare('SELECT * FROM pairing_window').all()).toEqual([]);
+      }
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
   });
   it('model_call_hours under the old two-column key is rebuilt under three, keeping every count', () => {
     const db = new Database(':memory:');

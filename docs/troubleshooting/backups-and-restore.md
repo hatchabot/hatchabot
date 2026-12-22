@@ -696,3 +696,24 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Check the permissions on the dates named in Settings → Backups or by doctor. A registry, run record or volume archive identifies a set. A missing registry prevents a database restore, but the agent’s whole archive is still a restore choice.
 - **Fixed in:** `v2.208.0` (HB-1351).
 - **Code:** `src/orchestrator/backups/backupFiles.ts` — `backupDirectories`; `src/doctor.ts` — `backupFacts`; `web/app/backups.js` — `loadBackups`
+
+### Snapshot history shows too few bytes
+- **Check:** Compare the listed size with the UTF-8 size of the saved file contents. Accented letters and emoji can show the difference.
+- **Cause:** The history added JavaScript string lengths.
+- **Fix:** Upgrade to see the corrected sizes for existing snapshots.
+- **Fixed in:** — unreleased (HB-1873).
+- **Code:** `src/store/store.ts` — `listSnapshots`
+
+### Restore asks to retry while checking a Telegram bot
+- **Check:** Look at the restore response. “Telegram did not answer” indicates the token could not be checked.
+- **Cause:** Older releases returned HTTP 400 for both an outage and a rejected token.
+- **Fix:** Retry the same archive after Telegram recovers. Updated releases return 503 during the outage and 400 when Telegram rejects the token.
+- **Fixed in:** — unreleased (HB-1876).
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `importAgent`; `src/api/data/transferRoutes.ts`
+
+### A complete older SQL dump is refused for a missing table
+- **Check:** The dump has a complete ledger through step 149, but startup asks for a member access or adopt route table introduced later.
+- **Cause:** Recovery compared the dump with the current list of bootstrap tables.
+- **Fix:** Start the original complete dump with the fixed release.
+- **Fixed in:** — unreleased (HB-1871).
+- **Code:** `src/store/schemaVersion.ts` — `effectiveSchemaVersion`.

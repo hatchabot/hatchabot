@@ -33,7 +33,7 @@ async function setup(sharedMemory = true, db = new Database(':memory:')) {
     env: {},
   });
   store.insertAgent({
-    id: 'a1', ownerId: 'u1', name: 'Fam', slug: 'a1', state: 'RUNNING',
+    id: 'a1', ownerId: 'u1', name: 'Fam', slug: 'a1', state: 'RUNNING', runtimeRef,
     aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory,
     createdAt: 'now', updatedAt: 'now',
   });

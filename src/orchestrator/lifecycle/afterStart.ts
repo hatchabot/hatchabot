@@ -1,3 +1,4 @@
+import { recoverMemberAccess } from '../members/members.js';
 import { checkCapabilities } from '../health/capabilities.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -204,6 +205,11 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
   const clearPinsWhenUp = (a: Agent): Promise<void> => {
     if (!a.runtimeRef) return Promise.resolve();
     const jobs: Array<Promise<unknown>> = [];
+    if (store.members.accessIntents(a.id).length) {
+      jobs.push(busyDone(a.id, deps.stopped).then(() => {
+        if (!deps.stopped.aborted) return recoverMemberAccess(store, providerFor, a.id);
+      }));
+    }
     if (a.browser) jobs.push(browsersNow(a.id)); // started or woken: its browser joins its new network
     forgetDmPolicy(a.id); // started or woken: the door is asserted afresh at the next rest
     // Its memory and swap limits as the kernel holds them, now that it has a fresh cgroup (limitsCheck).

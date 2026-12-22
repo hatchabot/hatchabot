@@ -502,12 +502,13 @@ async function peerRebuilds(f, page, r, saved) {
     f.say(`${saved} Rebuild ${and(names)} for it to take effect.${later ? ` ${later}` : ''}${note}`, 9000);
     return;
   }
-  const now = [], asleep = [], refused = [];
+  const now = [], asleep = [], conditional = [], refused = [];
   for (const a of due) {
     if (!page()) return; // the page another person's meanwhile: nothing more sent
     try {
       const b = await f.request(`/v1/agents/${a.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
-      (b?.atNextStart ? asleep : now).push(a.name);
+      if (b?.conditionalStart) conditional.push(a.name + ': ' + conditionalRebuildMessage(b));
+      else (b?.atNextStart ? asleep : now).push(a.name);
     } catch (e) {
       // Busy: a change on another agent's sheet may have started its rebuild just now (rare: a quick switch of sheets).
       // Its card says "peer changes need a rebuild" while its peers are not the ones put in (peersPending).
@@ -519,7 +520,7 @@ async function peerRebuilds(f, page, r, saved) {
   if (!page()) return; // the page another person's while it answered: nothing said, nothing closed
   f.say([now.length ? `Rebuilding ${and(now)}…` : '',
     asleep.length ? `${and(asleep)} ${asleep.length > 1 ? 'are' : 'is'} not running, so ${asleep.length > 1 ? 'they stay' : 'it stays'} that way and ${asleep.length > 1 ? 'take' : 'takes'} the change at ${asleep.length > 1 ? 'their' : 'its'} next start.` : '',
-    ...refused, later]
+    ...conditional, ...refused, later]
     .filter(Boolean).join(' '), refused.length ? 15000 : 9000);
 }
 
@@ -1090,9 +1091,9 @@ async function switchProfile() {
       const r = await f.request(`/v1/agents/${f.id}/rebuild`, {
         method: 'POST', body: { checkpoint, stoppedWaits: true },
       });
-      f.say(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it starts on the new AI source next time.'
+      f.say(r?.rebuildMessage ?? (r?.atNextStart ? 'Saved. It is not running, so it stays that way: it starts on the new AI source next time.'
         : checkpoint ? 'Saving conversation to memory, then rebuilding…'
-        : 'Rebuilding with the new AI source');
+        : 'Rebuilding with the new AI source'));
     } else {
       f.say('Saved — Rebuild to apply it');
     }

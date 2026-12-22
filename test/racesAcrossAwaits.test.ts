@@ -695,7 +695,8 @@ function fileShell(files: Record<string, string>, holdOn?: { name: string; g: Re
     const name = /\/(SOUL|AGENTS|MEMORY|USER|IDENTITY|TOOLS)\.md/.exec(script)?.[1];
     if (!name) return { code: 0, stdout: '', stderr: '' };
     const file = `${name}.md`;
-    if (script.startsWith('head ')) {
+    // `head` reads a core file; `node - … HB_SHARED_FILE` reads one through a checked descriptor (readTemplateOriginal).
+    if (script.startsWith('head ') || script.startsWith('node - ')) {
       if (holdOn && !held && file === holdOn.name) { held = true; holdOn.g.signal(); await holdOn.g.held; }
       return { code: 0, stdout: files[file] ?? '', stderr: '' };
     }

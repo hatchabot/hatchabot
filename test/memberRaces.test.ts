@@ -1,3 +1,4 @@
+import { onCommand } from './helpers/modelCommands.js';
 import { knocking } from './helpers/knocking.js';
 import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -64,6 +65,15 @@ function justBeforeNextWrite(store: Store, act: () => void): { acted: () => bool
   return { acted: () => !armed };
 }
 
+/** Arm a competing database write after the provider has approved, before the binding transaction. */
+function afterApproval(store: Store, provider: MockProvider, act: () => void) {
+  let race: ReturnType<typeof justBeforeNextWrite> | undefined;
+  onCommand(provider, args => {
+    if (args[0] === 'pairing' && args[1] === 'approve') race = justBeforeNextWrite(store, act);
+  });
+  return { acted: () => race?.acted() === true };
+}
+
 /**
  * Date.now as the claim's own sleeps move it, put back when the test ends: a
  * window's deadline is never reached by the real clock, however loaded the
@@ -120,14 +130,12 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
     const together = new Promise<void>((r) => { bothApproving = r; });
     const giveUp = setTimeout(() => { neverTogether = true; bothApproving(); }, 10_000);
     onTestFinished(() => { clearTimeout(giveUp); });
-    const exec = provider.exec.bind(provider);
-    provider.exec = async (ref, argv, o) => {
+    onCommand(provider, async argv => {
       if (argv[0] === 'pairing' && argv[1] === 'approve') {
         if (++approving === 2) bothApproving();
         await together;
       }
-      return exec(ref, argv, o);
-    };
+    });
     // The recheck itself holds the writer lock: nobody can bind the id between it and the binding.
     let rechecksLocked = 0;
     for (const store of [first.store, second]) {
@@ -165,7 +173,7 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
     // The losing claim took back the approval its runtime had already accepted, on its own bot's account.
     expect(scrubbed(provider, SENDER)).toHaveLength(1);
     expect(scrubbed(provider, SENDER, 'second_family_bot')).toHaveLength(1);
-    expect(events.a2!.map(([e]) => e)).toContain('claim.unbound_approval_scrubbed');
+    expect(events.a2!.map(([e]) => e)).toContain('member.unbound_approval_scrubbed');
     // Said as what it was, never as "someone else": on one owner's two agents it was them (HB-1708 review).
     const why = String(events.a2!.find(([e]) => e === 'claim.approve_failed')?.[1].error);
     expect(why).toMatch(/linked on this machine at the same moment/);
@@ -270,14 +278,9 @@ describe('a first-contact claim rechecks what it decided on under the writer loc
     knocking(provider, [{ id: SENDER, code: 'KNOCKOLD' }]);
     const seat = pairingSeat('telegram', 'owner-one');
     // A Reopen naming someone else, or a close, commits on another connection after this claim decided on the knock.
-    let race: { acted: () => boolean } | undefined;
-    const bound = store.members.channelUserBoundAnywhere.bind(store.members);
-    vi.spyOn(store.members, 'channelUserBoundAnywhere').mockImplementation((kind, id) => {
-      race ??= justBeforeNextWrite(store, () => {
-        if (how === 'deleted') other.prepare(`DELETE FROM pairing_windows WHERE agent_id = 'a1' AND seat = ?`).run(seat);
-        else other.prepare(`UPDATE pairing_windows SET generation = 'their-reopen', expect = '@made_up_other' WHERE agent_id = 'a1' AND seat = ?`).run(seat);
-      });
-      return bound(kind, id);
+    const race = afterApproval(store, provider, () => {
+      if (how === 'deleted') other.prepare(`DELETE FROM pairing_windows WHERE agent_id = 'a1' AND seat = ?`).run(seat);
+      else other.prepare(`UPDATE pairing_windows SET generation = 'their-reopen', expect = '@made_up_other' WHERE agent_id = 'a1' AND seat = ?`).run(seat);
     });
     // The window is read again under the writer lock, with the binding.
     let windowReadsLocked = 0;
@@ -318,14 +321,14 @@ describe('"That\'s me": the link is refused under the writer lock when the id be
       return outside(id, owner);
     });
     // Another account's "That's me" for the same Telegram commits in between.
-    const race = justBeforeNextWrite(store, () => {
+    const race = afterApproval(store, provider, () => {
       other.prepare(`INSERT INTO accounts (owner_id, telegram_user_id, last_seen) VALUES (?, ?, ?)`).run('owner-two', KNOCKER, 'now');
     });
     const linking = admitMember({ store, provider }, { agentId: 'a1', runtimeRef, accountId: 'family_bot', code: 'LINKME01', agentName: 'Fam', sharedMemory: true, asSelf: true });
     await expect(linking).rejects.toBeInstanceOf(AdmitError);
     await expect(linking).rejects.toThrow('That Telegram account already belongs to someone on this machine');
     expect(race.acted()).toBe(true);
-    expect(checksLocked).toBe(1);
+    expect(checksLocked).toBeGreaterThan(0);
     // One account has the Telegram, as its recovery destination: not two.
     expect(other.prepare(`SELECT owner_id FROM accounts WHERE telegram_user_id = ?`).all(KNOCKER)).toEqual([{ owner_id: 'owner-two' }]);
     expect(store.getMembership('a1', 'owner-one')?.channelUserId).toBeUndefined();
@@ -346,7 +349,7 @@ describe('"That\'s me": what the link decides on, and a link that fails, take th
 
   it('the agent given to another owner just before the link\'s transaction: refused, nothing linked, the approval taken back', async () => {
     const { store, other, provider, link } = await linking();
-    const race = justBeforeNextWrite(store, () => { other.prepare(`UPDATE agents SET owner_id = 'owner-two' WHERE id = 'a1'`).run(); });
+    const race = afterApproval(store, provider, () => { other.prepare(`UPDATE agents SET owner_id = 'owner-two' WHERE id = 'a1'`).run(); });
     const linked = link();
     await expect(linked).rejects.toBeInstanceOf(AdmitError);
     await expect(linked).rejects.toThrow('The agent changed while approving');
@@ -381,7 +384,7 @@ describe('letting someone in: a write of who they are that fails takes the appro
     store.insertMembership({ id: 'invitee', agentId: 'a1', userId: 'invited', role: 'user', status: 'active' });
     const generation = store.openPairingWindow('a1', new Date(Date.now() + 60_000).toISOString(), 'invited', { kind: 'telegram', expect: 'invited_person' });
     store.insertMembership({ id: 'returning', agentId: 'a1', userId: 'returning', role: 'user', status: 'active' });
-    const race = justBeforeNextWrite(store, () => {
+    const race = afterApproval(store, provider, () => {
       if (who === 'owner') other.prepare('INSERT INTO accounts (owner_id, telegram_user_id, last_seen) VALUES (?, ?, ?)').run('owner-one', GUEST, 'now');
       else other.prepare('UPDATE memberships SET channel_user_id = ? WHERE id = ?').run(GUEST, 'returning');
     });

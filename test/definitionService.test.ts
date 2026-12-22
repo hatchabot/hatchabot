@@ -43,11 +43,12 @@ function world(beforeTurn?: (id: string) => Promise<void>, store = new Store(new
   const provider = {
     exec: async (): Promise<ExecResult> => ({ code: 0, stdout: '', stderr: '' }),
     execShell: async (_ref: string, script: string): Promise<ExecResult> => {
-      if (script.startsWith('head -c ')) {
-        const path = JSON.parse(/^head -c \d+ ("[^"]*")/.exec(script)![1]!) as string;
+      const read = /^(?:head -c \d+|node -) ("[^"]*")/.exec(script);
+      if (read) {
+        const path = JSON.parse(read[1]!) as string;
         if (w.outOfReach.has(path)) return { code: 255, stdout: '', stderr: '', unreachable: true };
         const text = w.files.get(path);
-        return text === undefined ? { code: 0, stdout: '', stderr: '' } : { code: 0, stdout: text, stderr: text === '' ? 'EMPTY' : '' };
+        return text === undefined ? { code: 0, stdout: '', stderr: '' } : { code: 0, stdout: text, stderr: text === '' ? 'hatchabot:empty-file' : '' };
       }
       if (script.includes('mv -fT -- ')) {
         const b64 = JSON.parse(/echo ("[^"]*") \| base64 -d/.exec(script)![1]!) as string;

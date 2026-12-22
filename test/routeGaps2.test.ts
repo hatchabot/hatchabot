@@ -229,7 +229,7 @@ describe('derived images: rebuild and build log', () => {
     w.store.setDerivedImageStatus(rec.name, 'READY', null);
     const r = await w.f.inject({ method: 'POST', url: '/v1/images/tcpdump/rebuild', headers: as(), payload: { base: 'hatchabot-runtime:2026.9.7' } });
     expect(r.statusCode).toBe(202);
-    expect(r.json()).toEqual({ building: true });
+    expect(r.json()).toEqual({ building: true, build: expect.any(String), tag: rec.tag });
     expect(w.builds).toEqual(['tcpdump']);
     expect(w.store.getDerivedImage('tcpdump')?.base).toBe('hatchabot-runtime:2026.9.7');
     const bad = await w.f.inject({ method: 'POST', url: '/v1/images/tcpdump/rebuild', headers: as(), payload: { base: 'ubuntu:latest' } });

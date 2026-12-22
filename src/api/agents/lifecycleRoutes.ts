@@ -3,7 +3,7 @@ import type { PublicAccessApi } from '../publicAccess.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
-import { REBUILD_MAX_AGE_MOST, REBUILD_POLICIES, rebuildMaxAgeDays, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
+import { REBUILD_MAX_AGE_MOST, REBUILD_POLICIES, pendingRebuildReply, rebuildMaxAgeDays, rebuildPolicy, type RebuildPolicy } from '../../domain/rebuildPolicy.js';
 import { canTransition } from '../../domain/stateMachine.js';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { NoLongerSleepy } from '../../orchestrator/lifecycle/hibernate.js';
@@ -291,15 +291,15 @@ export function registerLifecycleRoutes(app: FastifyInstance, ctx: RouteContext,
       if (!body.success) return reply.code(400).send({ error: zodMessage(body.error) });
       const checkpoint = body.data?.checkpoint === true
         && agent.state === 'RUNNING';
-      // `stoppedWaits`: a rebuild to apply a change just made, not one asked for
-      // by name. A stopped or sleeping agent stays so and has it at its next start (HB-0420).
-      if (body.data?.stoppedWaits === true && agent.state === 'STOPPED') {
-        oweRebuild(agent.id);
-        return reply.code(202).send({ rebuilding: false, atNextStart: true });
-      }
-      if (heldOnDocker(agent, reply)) return reply;
-      if (!kickRebuild(agent.id, { checkpoint })) {
-        return reply.code(409).send({ error: 'Another operation is already running on this agent.' });
+      // A change on a stopped agent belongs to the queued start, if any.
+      if (body.data?.stoppedWaits && agent.state === 'STOPPED') {
+        const timing = ctx.rebuildOrOwe(agent);
+        if (timing !== 'rebuilding') return reply.code(202).send({ rebuilding: false, ...pendingRebuildReply(timing) });
+      } else {
+        if (heldOnDocker(agent, reply)) return reply;
+        if (!kickRebuild(agent.id, { checkpoint })) {
+          return reply.code(409).send({ error: 'Another operation is already running on this agent.' });
+        }
       }
       // Its operation (queued just now) too, so a caller can follow it to
       // its end rather than take "accepted" for "rebuilt" (#127).

@@ -653,10 +653,10 @@ describe("the repository's record files", () => {
       for (const s of parseBacklog(read(file)).sections) for (const it of s.items) where.set(it.slice(5, 12), { file, status: statusOf(it) });
     }
     const stays: Array<[string, string]> = [
-      ['HB-1599', 'first step'], ['HB-1608', 'to be confirmed'], ['HB-0372', 'Still open:'], ['HB-0374', 'Still open:'], ['HB-0537', 'Left open:'],
-      ['HB-1337', 'Left:'], ['HB-1479', 'Left:'], ['HB-1481', 'Left:'], ['HB-1519', 'Left:'], ['HB-1611', 'Left:'], ['HB-1620', 'Left:'],
-      ['HB-0531', 'to be checked'], ['HB-1379', 'fixed in part'], ['HB-1448', 'fixed in part'], ['HB-1467', 'fixed in part'], ['HB-0043', 'stay on hold'],
-      ['HB-0378', 'Not done:'],
+      ['HB-1599', 'first step'], ['HB-0252', 'Left:'], ['HB-0372', 'Still open:'], ['HB-0374', 'Still open:'], ['HB-0537', 'Left open:'],
+      ['HB-0259', 'Left:'], ['HB-0261', 'Left:'], ['HB-1481', 'Left:'], ['HB-0925', 'Left:'], ['HB-1611', 'Left:'], ['HB-1620', 'Left:'],
+      ['HB-0531', 'to be checked'], ['HB-1379', 'fixed in part'], ['HB-1448', 'fixed in part'], ['HB-1367', 'Left:'], ['HB-0043', 'stay on hold'],
+      ['HB-0007', 'fixed in part'],
     ];
     const moves: Array<[string, string]> = [
       ['HB-0370', 'decided and done'], ['HB-0742', 'implemented for v2.187.0.'], ['HB-0743', 'implemented for v2.187.0.'], ['HB-0753', 'implemented in v2.188.1'],

@@ -143,6 +143,7 @@ async function create(name, hostId) {
   const profile = profiles.find((p) => p.defaultSource) ?? profiles[0];
   const r = await api('/v1/agents', { method: 'POST', body: { name, aiProfileId: profile.id, hostId, telegram: false } });
   if (r.status >= 300) throw new Error(`create ${name}: ${r.status} ${JSON.stringify(r.json)}`);
+  made.push(r.json.id);
   return settle(r.json.id, 'RUNNING', 25);
 }
 /**
@@ -195,7 +196,7 @@ async function main() {
   const runner = hosts.find((h) => h.kind !== 'local' && (h.id === want || h.name === want)) ?? (want ? undefined : hosts.find((h) => h.kind !== 'local'));
   if (!local || !runner) throw new Error(`No runner ${want ?? ''} (hosts: ${hosts.map((h) => h.name).join(', ')})`);
   const existing = (await api('/v1/agents')).json.filter((a) => a.name?.startsWith(PREFIX));
-  if (existing.length) throw new Error(`Test agents from an earlier run are still there: ${existing.map((a) => a.name).join(', ')} — delete them first.`);
+  if (existing.length) throw new Error(`An existing agent uses this scenario’s name prefix: ${existing.map((a) => a.name).join(', ')}. Check its identity before running this scenario.`);
   // Phase A makes 3 agents at once: say so before making any, not half-way
   // through (its later checks then failed for that reason only, 2026-10-09).
   await requireRoom(3);
@@ -219,9 +220,9 @@ async function main() {
   // ---- Phase A: the runner on an image older than 2026.8 ----------------------
   if (ping.hasImage && below2026_8(ping.imageVersion)) {
     await scenario('A0 set up: two agents on the runner\'s old image, one here', async () => {
-      T.old1 = await create(`${PREFIX} old one`, runner.id); made.push(T.old1.id);
-      T.old2 = await create(`${PREFIX} old two`, runner.id); made.push(T.old2.id);
-      T.cur = await create(`${PREFIX} current`, local.id); made.push(T.cur.id);
+      T.old1 = await create(`${PREFIX} old one`, runner.id);
+      T.old2 = await create(`${PREFIX} old two`, runner.id);
+      T.cur = await create(`${PREFIX} current`, local.id);
       await writeNote(T.old1, 1); await writeNote(T.old2, 2); await writeNote(T.cur, 3);
       const r1 = recalls(T.old1, 1), r3 = recalls(T.cur, 3);
       return [
@@ -302,7 +303,7 @@ async function main() {
       ];
     });
   }
-  if (!T.cur) { T.cur = await create(`${PREFIX} current`, local.id); made.push(T.cur.id); await writeNote(T.cur, 3); }
+  if (!T.cur) { T.cur = await create(`${PREFIX} current`, local.id); await writeNote(T.cur, 3); }
   const reindexes = async (id) => JSON.stringify(await eventsOf(id)).split('"memory.reindex"').length - 1;
   await scenario('B2 a current agent moves to the runner: built on the runner\'s service, re-indexed there', async () => {
     const before = await reindexes(T.cur.id);

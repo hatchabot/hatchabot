@@ -352,6 +352,10 @@ it('an aborted outer transaction leaves every quiet mark and note write unmade f
 
 /** The mark operations, written out here rather than taken from the store. */
 interface MarkOperations {
+  recordCarriedTask(agentId: string, sourceAgent: string, sourceId: string, copyId: string | undefined, fingerprint?: string): void;
+  rememberAdoptFingerprint(agentId: string, jobId: string, fingerprint: string): void;
+  adoptFingerprints(agentId: string): Map<string, string>;
+  forgetAdoptFingerprint(agentId: string, jobId: string): void;
   quietedCrons(agentId: string): string[];
   addQuietedCron(agentId: string, jobId: string, at: string): void;
   setQuietedCrons(agentId: string, jobIds: readonly string[], at: string, from?: readonly string[]): void;
@@ -363,7 +367,7 @@ interface MarkOperations {
 }
 
 /** The mark operations Store delegates for its callers from before the move; one added since is the mark store's only. */
-type Delegated = Exclude<keyof MarkOperations, 'forgetCronNote'>;
+type Delegated = Exclude<keyof MarkOperations, 'forgetCronNote' | 'rememberAdoptFingerprint' | 'adoptFingerprints' | 'forgetAdoptFingerprint'>;
 
 /** What cronTargetFor reads: the agent's chat apps, and the owner's ids there. */
 interface TargetReads {
@@ -412,7 +416,7 @@ type Flat<T> = { [K in keyof T]: K extends 'cronMarks' ? { [M in keyof T[K]]: T[
 type Shape<T> = { [K in keyof T]: T[K] };
 type Marks<K extends keyof MarkOperations> = { cronMarks: Pick<MarkOperations, K> };
 
-it('the mark store holds exactly its eight operations, and Store delegates the seven it had with the same signatures', () => {
+it('the mark store holds its task marks and legacy fingerprints, and Store delegates its existing operations with the same signatures', () => {
   expectTypeOf<keyof CronMarkStore>().toEqualTypeOf<keyof MarkOperations>();
   expectTypeOf<Pick<CronMarkStore, keyof MarkOperations>>().toEqualTypeOf<MarkOperations>();
   expectTypeOf<Pick<Store, Delegated>>().toEqualTypeOf<Pick<MarkOperations, Delegated>>();
@@ -433,7 +437,7 @@ it('each schedules service, the template tasks and the model review reach only t
 
   // The passes: every mark operation but turning a note on or off.
   type Sweeps = Parameters<typeof createTaskSweeps>[0];
-  expectTypeOf<Flat<SweepsStore>>().toEqualTypeOf<Flat<{ cronMarks: Omit<MarkOperations, 'setCronNote'> } & SweepReads & TargetReads>>();
+  expectTypeOf<Flat<SweepsStore>>().toEqualTypeOf<Flat<{ cronMarks: Omit<MarkOperations, 'setCronNote' | 'recordCarriedTask'> } & SweepReads & TargetReads>>();
   expectTypeOf<Sweeps['store']>().toEqualTypeOf<SweepsStore>();
   expectTypeOf<Shape<Omit<Sweeps, 'store'>>>().toEqualTypeOf<{
     shutdown?: AppShutdown;
@@ -456,7 +460,7 @@ it('each schedules service, the template tasks and the model review reach only t
 
   // The tasks: a task's note and quiet mark, and the template tasks still waiting.
   type Tasks = Parameters<typeof createScheduledTasks>[0];
-  expectTypeOf<Flat<TasksStore>>().toEqualTypeOf<Flat<Marks<'cronNotes' | 'setCronNote' | 'addQuietedCron'> & ParkedOperations & TargetReads>>();
+  expectTypeOf<Flat<TasksStore>>().toEqualTypeOf<Flat<Marks<'cronNotes' | 'setCronNote' | 'addQuietedCron' | 'forgetAdoptFingerprint'> & ParkedOperations & TargetReads>>();
   expectTypeOf<Tasks['store']>().toEqualTypeOf<TasksStore>();
   expectTypeOf<Shape<Omit<Tasks, 'store'>>>().toEqualTypeOf<{
     providerFor: (hostId: string) => RuntimeProvider;
@@ -477,7 +481,7 @@ it('each schedules service, the template tasks and the model review reach only t
 
   // The service the routes build is the three together (the agent read once).
   expectTypeOf<Flat<SchedulesDeps['store']>>()
-    .toEqualTypeOf<Flat<{ cronMarks: MarkOperations } & SweepReads & TargetReads & Omit<ParkedOperations, 'getAgent'> & Omit<TriggerOperations, 'getAgent'>>>();
+    .toEqualTypeOf<Flat<{ cronMarks: Omit<MarkOperations, 'recordCarriedTask'> } & SweepReads & TargetReads & Omit<ParkedOperations, 'getAgent'> & Omit<TriggerOperations, 'getAgent'>>>();
 
   // The model review: the quiet mark of its task made quiet.
   type Review = Parameters<typeof syncModelReviewCron>[0];

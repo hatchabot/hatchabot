@@ -2,6 +2,9 @@ import { AppShutdown } from '../src/util/appShutdown.js';
 import { AdoptionBarrier } from '../src/util/adoptionBarrier.js';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import Fastify from 'fastify';
+import { registerInstallSignIn } from '../src/api/routes.js';
+import { createLocalAccounts } from '../src/orchestrator/accounts/localAccounts.js';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -240,9 +243,11 @@ function recovery(over: Partial<TelegramRecoveryDeps> = {}, storeOver: Record<st
   const warned: Array<[Record<string, unknown>, string]> = [];
   const store = {
     localAccountByUsername: (u: string) => accounts.find((a) => a.username === u.toLowerCase()),
-    setLocalAccountClaim: (id: string, code: string | null, expires: string | null) => {
+    setLocalAccountClaim: (id: string, code: string | null, expires: string | null, expectedCode?: string | null) => {
       const a = accounts.find((x) => x.id === id)!;
+      if (expectedCode !== undefined && (a.claimCode ?? null) !== expectedCode) return false;
       a.claimCode = code ?? undefined; a.claimExpires = expires ?? undefined;
+      return true;
     },
   };
   const support = {
@@ -335,6 +340,55 @@ describe('"Forgot password?" by Telegram', () => {
     expect(r.sent.map(s => s.chat)).toEqual(['424242']);
   });
 
+  it.each([PRIVATE, fromAddress('203.0.113.7')])('keeps a pending link issued during delivery setup (HB-0458)', async asker => {
+    const db = new Database(':memory:');
+    onTestFinished(() => { db.close(); });
+    const store = new Store(db);
+    store.insertLocalAccount({ id: 'acct-member', username: 'member', pwHash: 'h', pwSalt: 's',
+      hostOwner: false, disabled: false, createdAt: 'now' });
+    const expires = new Date(Date.now() + 48 * 3_600_000).toISOString();
+    const r = recovery({ store, secrets: { get: async () => {
+      store.setLocalAccountClaim('acct-member', 'owner-issued', expires);
+      return BOT;
+    } } });
+    await r.svc.ask('member', asker);
+    expect(r.sent).toEqual([]);
+    expect(store.localAccountByUsername('member')).toMatchObject({ claimCode: 'owner-issued', claimExpires: expires });
+  });
+
+  it('a failed delivery keeps a newer owner link redeemable at its original expiry (HB-0458)', async () => {
+    const db = new Database(':memory:');
+    onTestFinished(() => { db.close(); });
+    const store = new Store(db);
+    const local = createLocalAccounts({ store: store.accounts, support: store, warn() {} });
+    const { id } = local.add({ username: 'member', password: { hash: 'h', salt: 's' } });
+    const app = Fastify();
+    await registerInstallSignIn(app, { secret: Buffer.alloc(32, 9), mode: 'accounts', store });
+    let started!: () => void, refuse!: (reply: Response) => void;
+    const sending = new Promise<void>(resolve => { started = resolve; });
+    const delivery = new Promise<Response>(resolve => { refuse = resolve; });
+    const r = recovery({ store, telegramFetch: () => async () => { started(); return delivery; } },
+      { knownChannelUserId: () => '434343' });
+    const recoveryDone = r.svc.ask('member', PRIVATE);
+    try {
+      await sending;
+      expect(store.localAccount(id)?.claimCode).toBeTruthy();
+      const owner = local.resetLink(id);
+      refuse(new Response('{"ok":false}', { status: 403 }));
+      await recoveryDone;
+      expect(r.warned.at(-1)?.[1]).toBe('account.recovery_not_delivered');
+      expect(store.localAccountByClaim(owner.code)?.claimExpires).toBe(owner.expiresAt);
+      const redeemed = await app.inject({ method: 'POST', url: '/v1/local-accounts/claim',
+        payload: { code: owner.code, password: PASSWORD } });
+      expect(redeemed.statusCode, redeemed.body).toBe(200);
+      expect(redeemed.json().id).toBe(id);
+    } finally {
+      refuse(new Response('{"ok":false}', { status: 403 }));
+      await recoveryDone;
+      await app.close();
+    }
+  });
+
   it('sends a member a one-use link for the address links are made for, and logs that it did', async () => {
     const r = recovery();
     await r.svc.ask('member', PRIVATE);
@@ -368,12 +422,20 @@ describe('"Forgot password?" by Telegram', () => {
     vi.setSystemTime(new Date('2026-11-22T10:00:00Z'));
     const r = recovery();
     await r.svc.ask('member', PRIVATE);
+    const first = r.accounts[1]!.claimCode;
+    expect(first).toBeTruthy();
+    // The public address has its own unused allowance but preserves every live link.
+    await r.svc.ask('member', fromAddress('203.0.113.7'));
+    expect(r.sent).toHaveLength(1);
+    expect(r.accounts[1]!.claimCode).toBe(first);
     vi.setSystemTime(new Date('2026-11-22T10:04:59Z'));
     await r.svc.ask('MEMBER', PRIVATE);
     expect(r.sent).toHaveLength(1);
     vi.setSystemTime(new Date('2026-11-22T10:05:00Z'));
     await r.svc.ask('member', PRIVATE);
     expect(r.sent).toHaveLength(2);
+    expect(r.accounts[1]!.claimCode).not.toBe(first);
+    expect(r.sent[1]!.text).toContain(`?claim=${r.accounts[1]!.claimCode}`);
     r.svc.resetLimits();
     await r.svc.ask('member', PRIVATE);
     expect(r.sent).toHaveLength(3);
@@ -622,7 +684,7 @@ describe('"Forgot password?" by Telegram', () => {
     const delivered = r2.accounts[1]!.claimCode!;
     expect(dms[0]).toContain(`?claim=${delivered}`);
 
-    // Five minutes on, nothing takes the next one: the link they got stays good.
+    // A retry whose deliveries all refuse restores the still-live previous link.
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(Date.now() + 5 * 60_000);
     discordTakes = false;

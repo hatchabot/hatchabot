@@ -39,6 +39,7 @@ export interface KeyedLock {
    * Not re-entrant: a holder that asks for its own key's turn waits for itself.
    */
   run<T>(key: string, fn: () => Promise<T>, waitMs?: number): Promise<T>;
+  has(key: string): boolean;
   /** Every waiter with a wait limit still waiting is refused now, as its limit would refuse it, and never runs. One with none waits on. */
   stop(): void;
   /** How many keys have a turn held or waited for: an idle key is forgotten. */
@@ -87,10 +88,18 @@ export function keyedLock(opts: { name?: string; refusal?: () => Error } = {}): 
       underWayCount.turns++;
       if (waiting) underWayCount.waiting++;
       const begun = (): void => { if (waiting) { waiting = false; underWayCount.waiting--; } };
-      const ended = (): void => { begun(); underWayCount.turns--; };
+      let tail: Promise<void>;
+      const ended = (): void => {
+        // A refused waiter still has its predecessor ahead of it. Its tail
+        // releases the key once that predecessor finishes.
+        if (!waiting && tails.get(key) === tail) tails.delete(key);
+        begun();
+        underWayCount.turns--;
+      };
       if (waitMs === undefined) {
         const mine = before.then(() => { begun(); return fn(); });
-        keep(key, mine.then(ended, ended));
+        tail = mine.then(ended, ended);
+        tails.set(key, tail);
         return mine;
       }
       const turn = new Promise<void>((resolve, reject) => {
@@ -103,7 +112,8 @@ export function keyedLock(opts: { name?: string; refusal?: () => Error } = {}): 
       void mine.then(ended, ended);
       // The next waits for the ones before this too: one that gave up does
       // not let it in while they still run.
-      keep(key, before.then(() => mine).then(() => {}, () => {}));
+      tail = before.then(() => mine).then(() => {}, () => {});
+      keep(key, tail);
       // A refusal comes while those still run, before the line above takes
       // `mine` up: handled here, as a failure is, it is its caller's alone.
       void mine.catch(() => {});
@@ -113,6 +123,7 @@ export function keyedLock(opts: { name?: string; refusal?: () => Error } = {}): 
       for (const wait of waits) { clearTimeout(wait.late); wait.refuse(); }
       waits.clear();
     },
+    has: key => tails.has(key),
     get size() { return tails.size; },
   };
 }

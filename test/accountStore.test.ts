@@ -180,8 +180,8 @@ it('the accounts builder wires feature storage separately from its services’ c
   expectTypeOf<Shape<Parameters<typeof createAccounts>[0]>>().toEqualTypeOf<Shape<Builder>>();
 });
 
-it('every account store operation serves an account service or checks a bearer at handover', () => {
-  type Admission = Pick<AccountStore, 'hasPersonalCliToken' | 'resolveCliToken'>;
+it('every account store operation serves an account service or sign-in admission', () => {
+  type Admission = Pick<AccountStore, 'hasPersonalCliToken' | 'resolveCliToken' | 'liveTypedNameLocks' | 'nameLockUntil'>;
   type Used = keyof Local | keyof Factors | keyof Security | keyof Family | keyof Recovery | keyof Directory | keyof Admission;
   expectTypeOf<keyof AccountStore>().toEqualTypeOf<Used>();
 });

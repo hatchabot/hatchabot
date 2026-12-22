@@ -56,9 +56,186 @@ export function pairingSeat(kind: string | undefined, openedFor: string | undefi
   return `${kind ?? 'telegram'}:${openedFor ?? 'owner'}`;
 }
 
+export const MEMBER_ACCESS_SCHEMA = `
+      CREATE TABLE IF NOT EXISTS member_identities (
+        agent_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        channel_user_id TEXT NOT NULL,
+        bound_at TEXT NOT NULL,
+        PRIMARY KEY (agent_id, user_id, kind)
+      );
+      CREATE TABLE IF NOT EXISTS member_access_intents (
+        id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, kind TEXT NOT NULL, bot_account TEXT NOT NULL,
+        sender_id TEXT NOT NULL, user_id TEXT NOT NULL, seat_id TEXT NOT NULL, generation INTEGER NOT NULL,
+        source_user_id TEXT, phase TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS member_access_agent ON member_access_intents(agent_id);
+      CREATE INDEX IF NOT EXISTS member_access_user ON member_access_intents(user_id, kind);
+      CREATE INDEX IF NOT EXISTS member_access_source ON member_access_intents(source_user_id, kind);
+      CREATE TABLE IF NOT EXISTS member_unlink_epochs (
+        user_id TEXT NOT NULL, kind TEXT NOT NULL, epoch INTEGER NOT NULL, PRIMARY KEY(user_id, kind)
+      );
+`;
+
+export class MemberAccessPendingError extends Error {
+  constructor() { super("A member's access is still being settled. Try linking again."); }
+}
+
+export interface SeatToken { seat_id: string; generation: number }
+export interface AccessIntent extends SeatToken {
+  id: string; agent_id: string; kind: ChannelKind; bot_account: string; sender_id: string;
+  user_id: string; source_user_id: string | null; phase: 'apply' | 'scrub';
+}
+
 /** Invitations, member admission and roster queries on the install's shared connection. */
 export class MemberStore {
   constructor(private readonly db: Database.Database) {}
+
+  seatToken(agentId: string, userId: string): SeatToken | undefined {
+    return this.db.prepare(`SELECT id AS seat_id, admission_generation AS generation FROM memberships
+      WHERE agent_id = ? AND user_id = ?`).get(agentId, userId) as SeatToken | undefined;
+  }
+
+  discordHolders(agentId: string, named?: string) {
+    return this.db.prepare(`SELECT i.channel_user_id AS sender, i.user_id AS user, COALESCE(i.source_user_id, i.user_id) AS source,
+      COALESCE(e.epoch, 0) AS epoch, COALESCE(s.epoch, 0) AS sourceEpoch FROM member_identities i
+      JOIN memberships m USING(agent_id, user_id) LEFT JOIN member_unlink_epochs e ON e.user_id = i.user_id AND e.kind = i.kind
+      LEFT JOIN member_unlink_epochs s ON s.user_id = COALESCE(i.source_user_id, i.user_id) AND s.kind = i.kind
+      WHERE i.agent_id = ? AND i.kind = 'discord' AND m.status = 'active' AND (? IS NULL OR i.user_id = ?)`)
+      .all(agentId, named ?? null, named ?? null) as { sender: string; user: string; source: string; epoch: number; sourceEpoch: number }[];
+  }
+
+  /** Attribution across agents fences an unlink. Only the active local holder can receive a binding. */
+  discordAttributions(sender?: string) {
+    return this.db.prepare(`WITH targets(sender, user, source) AS (
+      SELECT channel_user_id, user_id, source_user_id FROM member_identities WHERE kind = 'discord'
+      UNION SELECT sender_id, user_id, source_user_id FROM member_access_intents WHERE kind = 'discord' AND phase = 'scrub'
+    ), people AS (SELECT sender, user FROM targets UNION SELECT sender, source FROM targets WHERE source IS NOT NULL)
+    SELECT sender, user, COALESCE(epoch, 0) AS epoch FROM people
+    LEFT JOIN member_unlink_epochs ON user_id = user AND kind = 'discord' WHERE @sender IS NULL OR sender = @sender`)
+      .all({ sender: sender ?? null }) as { sender: string; user: string; epoch: number }[];
+  }
+
+  suppliesDiscord(owner: string, source: string, sender: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM member_identities i JOIN memberships m USING(agent_id, user_id)
+      JOIN agents a ON a.id = i.agent_id WHERE a.owner_id = ? AND i.user_id = ? AND i.channel_user_id = ?
+      AND i.kind = 'discord' AND m.status = 'active' AND i.source_user_id IS NULL LIMIT 1`).get(owner, source, sender);
+  }
+
+  discordEpoch(userId: string): number {
+    const row = this.db.prepare("SELECT epoch FROM member_unlink_epochs WHERE kind = 'discord' AND user_id = ?").get(userId) as { epoch: number } | undefined;
+    return row?.epoch ?? 0;
+  }
+
+  epochOpen(userId: string, epoch: number): boolean {
+    return epoch % 2 === 0 && this.discordEpoch(userId) === epoch;
+  }
+
+  reserveAccess(purpose: 'join' | 'grant' | 'unlink', target: Omit<AccessIntent, 'id' | 'phase'>): AccessIntent {
+    const intent: AccessIntent = { ...target, id: purpose + '/' + randomUUID(), phase: purpose === 'unlink' ? 'scrub' : 'apply' };
+    this.saveAccess(intent);
+    return intent;
+  }
+
+  private saveAccess(intent: AccessIntent): void {
+    this.db.prepare(`INSERT INTO member_access_intents
+      (id, agent_id, kind, bot_account, sender_id, user_id, seat_id, generation, source_user_id, phase, created_at)
+      VALUES (@id, @agent_id, @kind, @bot_account, @sender_id, @user_id, @seat_id, @generation, @source_user_id, @phase, @at)`)
+      .run({ ...intent, at: new Date().toISOString() });
+  }
+
+  accessIntents(agentId: string): AccessIntent[] {
+    return this.db.prepare('SELECT * FROM member_access_intents WHERE agent_id = ?').all(agentId) as AccessIntent[];
+  }
+
+  agentsSettling(): string[] {
+    return this.db.prepare('SELECT DISTINCT agent_id FROM member_access_intents').pluck().all() as string[];
+  }
+
+  applying(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM member_access_intents WHERE id = ? AND phase = 'apply'").get(id);
+  }
+
+  oweScrub(id: string, dispatched?: AccessIntent): void {
+    const changed = this.db.prepare("UPDATE member_access_intents SET phase = 'scrub' WHERE id = ?").run(id).changes;
+    if (!changed && dispatched) this.saveAccess({ ...dispatched, phase: 'scrub' });
+  }
+
+  scrubbingTarget(agent: string, kind: ChannelKind, sender: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM member_access_intents WHERE agent_id = ? AND kind = ?
+      AND sender_id = ? AND phase = 'scrub' LIMIT 1`).get(agent, kind, sender);
+  }
+
+  /** Retire only the claim window tagged by this exact grant, including on restart. */
+  retireClaim(row: AccessIntent): void {
+    for (const kind of ['pending-joins', 'first-contact']) {
+      const raw = this.db.prepare('SELECT value FROM agent_holds WHERE agent_id = ? AND kind = ?').pluck().get(row.agent_id, kind);
+      if (typeof raw !== 'string') continue;
+      let watches: { intentId?: string; generation?: string }[];
+      try { watches = JSON.parse(raw); } catch { continue; }
+      if (!Array.isArray(watches)) continue;
+      const mine = watches.find(w => w?.intentId === row.id);
+      if (!mine) continue;
+      this.db.prepare('DELETE FROM pairing_windows WHERE agent_id = ? AND seat = ? AND generation = ?')
+        .run(row.agent_id, pairingSeat(row.kind, row.user_id), mine.generation ?? '');
+      const rest = watches.filter(w => w !== mine);
+      if (rest.length) this.db.prepare('UPDATE agent_holds SET value = ? WHERE agent_id = ? AND kind = ?')
+        .run(JSON.stringify(rest), row.agent_id, kind);
+      else this.db.prepare('DELETE FROM agent_holds WHERE agent_id = ? AND kind = ?').run(row.agent_id, kind);
+    }
+  }
+
+  forgetAccess(id: string): void {
+    this.db.prepare('DELETE FROM member_access_intents WHERE id = ?').run(id);
+  }
+
+  undoJoin(row: AccessIntent): void {
+    if (!row.id.startsWith('join/')) return;
+    this.db.prepare(`UPDATE memberships SET status = 'revoked' WHERE id = @seat_id AND admission_generation = @generation
+      AND user_id = @user_id AND agent_id = @agent_id AND status = 'active' AND role = 'user' AND web_chat = 0
+      AND channel_user_id IS NULL AND NOT EXISTS (SELECT 1 FROM member_identities WHERE agent_id = @agent_id AND user_id = @user_id)`).run(row);
+  }
+
+  pendingUnlinks(): string[] {
+    return this.db.prepare("SELECT user_id FROM member_unlink_epochs WHERE kind = 'discord' AND epoch % 2 = 1").pluck().all() as string[];
+  }
+
+  discordWork(userId: string): AccessIntent[] {
+    return this.db.prepare(`SELECT * FROM member_access_intents WHERE kind = 'discord'
+      AND (user_id = ? OR source_user_id = ?)`).all(userId, userId) as AccessIntent[];
+  }
+
+  private scheduleUnbinds(userId: string, botAccount: string): void {
+    this.db.prepare(`UPDATE member_access_intents SET phase = 'scrub' WHERE kind = 'discord' AND (user_id = ? OR source_user_id = ?)`).run(userId, userId);
+    const rows = this.db.prepare(`SELECT i.agent_id, i.user_id, i.source_user_id, i.kind, i.channel_user_id AS sender_id,
+      COALESCE(m.id, '') AS seat_id, COALESCE(m.admission_generation, -1) AS generation FROM member_identities i
+      LEFT JOIN memberships m USING(agent_id, user_id) WHERE i.kind = 'discord' AND (i.user_id = ? OR i.source_user_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM member_access_intents p WHERE p.id LIKE 'unlink/%' AND p.agent_id = i.agent_id
+        AND p.user_id = i.user_id AND p.sender_id = i.channel_user_id AND p.seat_id = COALESCE(m.id, '')
+        AND p.generation = COALESCE(m.admission_generation, -1))`).all(userId, userId) as Omit<AccessIntent, 'id' | 'phase' | 'bot_account'>[];
+    for (const row of rows) this.reserveAccess('unlink', { ...row, bot_account: botAccount });
+  }
+
+  beginUnlink(userId: string, botAccount: string): number {
+    return this.db.transaction(() => {
+      const epoch = this.discordEpoch(userId);
+      if (epoch % 2 === 0) this.db.prepare(`INSERT INTO member_unlink_epochs VALUES (?, 'discord', ?)
+        ON CONFLICT(user_id, kind) DO UPDATE SET epoch = excluded.epoch`).run(userId, epoch + 1);
+      this.scheduleUnbinds(userId, botAccount);
+      return this.discordEpoch(userId);
+    }).immediate();
+  }
+
+  finishUnlink(userId: string, epoch: number, botAccount: string): boolean {
+    return this.db.transaction(() => {
+      if (this.discordEpoch(userId) !== epoch) return true;
+      this.scheduleUnbinds(userId, botAccount);
+      if (this.discordWork(userId).length) return false;
+      this.db.prepare("UPDATE member_unlink_epochs SET epoch = epoch + 1 WHERE user_id = ? AND kind = 'discord' AND epoch = ? AND epoch % 2 = 1").run(userId, epoch);
+      return true;
+    }).immediate();
+  }
 
   insertInvite(i: {
     id: string;
@@ -128,6 +305,11 @@ export class MemberStore {
     return (this.db.prepare(`SELECT id FROM invites WHERE agent_id = ? AND redeemed_by = ?`).all(agentId, userId) as Array<{ id: string }>).map((r) => r.id);
   }
 
+  redeemedFor(inviteId: string, agentId: string, userId: string, kind: ChannelKind): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM invites WHERE id = ? AND agent_id = ? AND redeemed_by = ? AND redeemed_via = ?`)
+      .get(inviteId, agentId, userId, kind);
+  }
+
   /** Which app a redeemed invite was used for (set by /v1/join). */
   setInviteRedeemedVia(code: string, kind: string): void {
     this.db.prepare(`UPDATE invites SET redeemed_via = ? WHERE code = ?`).run(kind, code.trim().toUpperCase());
@@ -168,7 +350,7 @@ export class MemberStore {
    * invite link and no pairing. The owner is excluded (they are every agent's
    * owner already), as is anyone already on the target agent.
    */
-  knownPeopleFor(ownerId: string, exceptAgentId?: string): Array<{ userId: string; name: string; channelUserId?: string; identities: Partial<Record<ChannelKind, string>> }> {
+  knownPeopleFor(ownerId: string, exceptAgentId?: string): Array<{ userId: string; name: string; channelUserId?: string; discordSource?: string; identities: Partial<Record<ChannelKind, string>> }> {
     // Everyone admitted to one of this owner's agents with an identity on any
     // channel: Telegram on the seat, Slack/Discord beside it. One row per
     // person, the newest id per channel.
@@ -182,11 +364,11 @@ export class MemberStore {
       .all(ownerId, ownerId) as Array<{ user_id: string; channel_user_id: string | null; name: string | null }>;
     const ids = this.db
       .prepare(
-        `SELECT i.user_id, i.kind, i.channel_user_id FROM member_identities i JOIN agents a ON a.id = i.agent_id
+        `SELECT i.user_id, i.source_user_id, i.kind, i.channel_user_id FROM member_identities i JOIN agents a ON a.id = i.agent_id
            JOIN memberships m ON m.agent_id = i.agent_id AND m.user_id = i.user_id AND m.status = 'active'
           WHERE a.owner_id = ? AND i.user_id != ? ORDER BY i.bound_at ASC`,
       )
-      .all(ownerId, ownerId) as Array<{ user_id: string; kind: ChannelKind; channel_user_id: string }>;
+      .all(ownerId, ownerId) as Array<{ user_id: string; source_user_id: string | null; kind: ChannelKind; channel_user_id: string }>;
     const already = new Set(
       exceptAgentId
         ? (this.db
@@ -194,7 +376,7 @@ export class MemberStore {
             .all(exceptAgentId) as Array<{ user_id: string }>).map((r) => r.user_id)
         : [],
     );
-    const people = new Map<string, { userId: string; name: string; channelUserId?: string; identities: Partial<Record<ChannelKind, string>> }>();
+    const people = new Map<string, { userId: string; name: string; channelUserId?: string; discordSource?: string; identities: Partial<Record<ChannelKind, string>> }>();
     for (const r of rows) {
       const p = people.get(r.user_id) ?? { userId: r.user_id, name: r.name || 'Member', identities: {} };
       if (r.channel_user_id) { p.channelUserId = r.channel_user_id; p.identities.telegram = r.channel_user_id; }
@@ -203,7 +385,10 @@ export class MemberStore {
     }
     for (const i of ids) {
       const p = people.get(i.user_id);
-      if (p) p.identities[i.kind] = i.channel_user_id;
+      if (p) {
+        p.identities[i.kind] = i.channel_user_id;
+        if (i.kind === 'discord') p.discordSource = i.source_user_id ?? i.user_id;
+      }
     }
     // One PERSON, not one row per agent: before account links every approval
     // minted its own member id, so the same Telegram id sat under three ids
@@ -213,12 +398,13 @@ export class MemberStore {
     // along so "already on this agent" still sees them. One on two channels
     // joins the two people met before on one each: they are all one, not
     // only the first of them (HB-1137).
-    type Person = { userId: string; name: string; channelUserId?: string; identities: Partial<Record<ChannelKind, string>>; ids: string[] };
+    type Person = { userId: string; name: string; channelUserId?: string; discordSource?: string; identities: Partial<Record<ChannelKind, string>>; ids: string[] };
     const byIdentity = new Map<string, Person>();
     const merged: Person[] = [];
     const absorb = (home: Person, p: Person) => {
       home.ids.push(...p.ids);
       if (home.name === 'Member' && p.name !== 'Member') { home.name = p.name; home.userId = p.userId; }
+      if (!home.identities.discord && p.identities.discord) home.discordSource = p.discordSource;
       for (const [k, v] of Object.entries(p.identities)) home.identities[k as ChannelKind] ??= v;
       home.channelUserId ??= p.channelUserId;
     };
@@ -246,7 +432,7 @@ export class MemberStore {
     );
     return merged
       .filter((p) => !p.ids.some((id) => already.has(id)) && !(p.identities.telegram && alreadyTg.has(p.identities.telegram)))
-      .map(({ ids: _ids, ...p }) => p);
+      .map(({ ids: _ids, discordSource, ...p }) => ({ ...p, ...(discordSource && discordSource !== p.userId ? { discordSource } : {}) }));
   }
 
   /** Turn web chat on or off for an active member. False when there is no such member. */
@@ -277,7 +463,7 @@ export class MemberStore {
       .prepare(
         `UPDATE memberships
            SET status = 'active', role = 'user', display_name = ?, channel_user_id = NULL,
-               joined_at = ?, web_chat = ?
+               joined_at = ?, web_chat = ?, admission_generation = admission_generation + 1
          WHERE agent_id = ? AND user_id = ?`,
       )
       .run(displayName, at, webChat ? 1 : 0, agentId, userId);
@@ -337,7 +523,12 @@ export class MemberStore {
    * carries the same id — the "same person listed twice" a fresh account's
    * first approval used to mint. Returns how many duplicates were absorbed.
    */
-  absorbOwnerTelegram(ownerId: string, channelUserId: string): number {
+  absorbOwnerTelegram(ownerId: string, channelUserId: string, ownIntent = ''): number {
+    // This link also changes owner seats on other agents, outside their config turns.
+    if (this.db.prepare(`SELECT 1 FROM member_access_intents i JOIN agents a ON i.agent_id = a.id
+      WHERE i.kind = 'telegram' AND i.sender_id = ? AND i.id != ? AND a.owner_id = ? LIMIT 1`)
+      .get(channelUserId, ownIntent, ownerId)) throw new MemberAccessPendingError();
+
     this.db
       .prepare(
         `UPDATE memberships SET channel_user_id = ?

@@ -45,7 +45,7 @@ const RebuildImage = z.object({ base: z.string().optional(), withoutBasePackages
 export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { deps, store, trace, providerFor, ownsLocalHost, memorySearch } = ctx;
   const { defaultBase: DEFAULT_BASE, runtimeRepo: RUNTIME_REPO, dataDir: buildDataDir } = ctx.machines.images;
-  const { isBuilding, buildDerived, forgetDerived, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
+  const { isBuilding, localImageTurn, buildDerived, readBuildPage, forgetDerived, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
 
   /** Fleet runtime images: every tag on the local daemon, who is pinned where, what :latest points at. */
   app.get<{ Querystring: { runnerDefaults?: string } }>('/v1/runtime/images', async (req, reply) => {
@@ -127,6 +127,8 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
         ? 'That is the fleet default, as HATCHABOT_IMAGE pins it: set HATCHABOT_IMAGE in .env to another image and restart Hatchabot first.'
         : 'That is the fleet default — promote another image first.' });
     }
+    const turn = localImageTurn(tag);
+    if (turn.busy()) return reply.code(409).send({ error: 'An image build or deletion is in progress. Try again when it finishes.' });
     // A derived image is deleted from its own row, which also forgets its
     // Dockerfile. But an image whose row is gone has no row to delete it from —
     // that was a dead end: the Derived images tab showed nothing and this route
@@ -140,32 +142,35 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       }
       // falls through: a leftover image with no row of its own
     }
-    const me = ownerIdOf(req);
-    const localHost = store.listHosts(me).find((h) => h.kind === 'local');
-    const inUse = await readImagesInUse(localHost);
-    const blockers = imageBlockers(tag, me, localHost, inUse);
-    if (blockers.length) return reply.code(409).send({ error: blockedMessage(tag, blockers) });
-    if (!localHost) return reply.code(400).send({ error: 'No local host.' });
-    // The name a stopped build of it left (checkTag) is not counted as
-    // another of the image's tags, so it goes first, or the image lives on
-    // under it in no list; one that is not there is gone (HB-1288 review).
-    const check = checkTag(tag);
-    if (!inUse || inUse.tags.some((t) => t.tag === check)) {
-      try { await providerFor(localHost.id).removeImageTag(check); }
-      catch (err) {
-        if (!/No such image|reference does not exist/i.test(String((err as Error).message))) {
-          return reply.code(409).send({ error: err instanceof ProviderError ? err.userMessage : String((err as Error).message) });
+    const result = await turn.run(async () => {
+      const me = ownerIdOf(req);
+      const localHost = store.listHosts(me).find((h) => h.kind === 'local');
+      const inUse = await readImagesInUse(localHost);
+      const blockers = imageBlockers(tag, me, localHost, inUse);
+      if (blockers.length) return { status: 409, body: { error: blockedMessage(tag, blockers) } };
+      if (!localHost) return { status: 400, body: { error: 'No local host.' } };
+      // The name a stopped build of it left (checkTag) is not counted as
+      // another of the image's tags, so it goes first, or the image lives on
+      // under it in no list; one that is not there is gone (HB-1288 review).
+      const check = checkTag(tag);
+      if (!inUse || inUse.tags.some((t) => t.tag === check)) {
+        try { await providerFor(localHost.id).removeImageTag(check); }
+        catch (err) {
+          if (!/No such image|reference does not exist/i.test(String((err as Error).message))) {
+            return { status: 409, body: { error: err instanceof ProviderError ? err.userMessage : String((err as Error).message) } };
+          }
         }
       }
-    }
-    try { await providerFor(localHost.id).removeImageTag(tag); }
-    catch (err) {
-      // Docker's refusal names no one: a look now can, when the first could not or the container is new.
-      const now = imageBlockers(tag, me, localHost, await readImagesInUse(localHost));
-      if (now.length) return reply.code(409).send({ error: blockedMessage(tag, now) });
-      return reply.code(409).send({ error: err instanceof ProviderError ? err.userMessage : String((err as Error).message) });
-    }
-    return { removed: tag };
+      try { await providerFor(localHost.id).removeImageTag(tag); }
+      catch (err) {
+        // Docker's refusal names no one: a look now can, when the first could not or the container is new.
+        const now = imageBlockers(tag, me, localHost, await readImagesInUse(localHost));
+        if (now.length) return { status: 409, body: { error: blockedMessage(tag, now) } };
+        return { status: 409, body: { error: err instanceof ProviderError ? err.userMessage : String((err as Error).message) } };
+      }
+      return { status: 200, body: { removed: tag } };
+    });
+    return reply.code(result.status).send(result.body);
   });
 
   /** Promote a built tag to the fleet default (:latest). Agents without a pin follow it on their next rebuild. */
@@ -324,7 +329,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
   app.get('/v1/images', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     // Annotate each with how many agents pin it, so the UI can gate delete.
-    const images = store.listDerivedImages().map((img) => ({
+    const images = store.listDerivedImages().map(({ buildId: _buildId, ...img }) => ({
       ...img,
       pinnedBy: store.agentsPinnedToImage(img.tag).length,
     }));
@@ -378,8 +383,9 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       if (buildErr) return reply.code(400).send({ error: buildErr });
       // A replaced image keeps the tag its agents pin; a new one is named in the fleet's repository.
       const tag = store.getDerivedImage(name)?.tag ?? deriveTag(name, RUNTIME_REPO);
-      buildDerived({ name, tag, base, dockerfile, createdBy: ownerIdOf(req) });
-      return reply.code(202).send({ building: true, tag, base, ...(fallback && 'said' in fallback && fallback.said ? { said: fallback.said } : {}) });
+      if (localImageTurn(tag).busy()) return reply.code(409).send({ error: 'An image build or deletion is in progress.' });
+      const build = buildDerived({ name, tag, base, dockerfile, createdBy: ownerIdOf(req) });
+      return reply.code(202).send({ building: true, build, tag, base, ...(fallback && 'said' in fallback && fallback.said ? { said: fallback.said } : {}) });
     },
   );
 
@@ -389,7 +395,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
       const rec = store.getDerivedImage(req.params.name);
       if (!rec) return reply.code(404).send({ error: 'Not found' });
-      if (isBuilding(rec.name) || rec.status === 'BUILDING') {
+      if (isBuilding(rec.name) || localImageTurn(rec.tag).busy() || rec.status === 'BUILDING') {
         return reply.code(409).send({ error: 'That image is already building.' });
       }
       // Rebuild against the same base by default; allow moving it onto a newer
@@ -411,13 +417,13 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const drop = body.data.withoutBasePackages === true && had.length > 0;
       const buildErr = derivedBuildProblem(rec.dockerfile, drop ? [] : rec.basePackages);
       if (buildErr) return reply.code(400).send({ error: buildErr });
-      buildDerived({
+      const build = buildDerived({
         name: rec.name, tag: rec.tag, base, dockerfile: rec.dockerfile, createdBy: rec.createdBy,
         ...(drop ? { basePackages: [] } : {}),
       });
       // Once the record is written, as before (its build starts with no line of its own on the timeline).
       if (drop) trace()('derived.base_packages_dropped', { name: rec.name, packages: had.length });
-      return reply.code(202).send({ building: true, ...(drop ? { droppedBasePackages: had } : {}) });
+      return reply.code(202).send({ building: true, build, tag: rec.tag, ...(drop ? { droppedBasePackages: had } : {}) });
     },
   );
 
@@ -428,35 +434,57 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     if (isBuilding(rec.name)) {
       return reply.code(409).send({ error: 'Cannot delete while it is building.' });
     }
-    // Refuse while anything needs it: a pinned agent's next rebuild would fail
-    // with a cryptic "no such image", a class would pin its next member to a
-    // missing image (night review), and Docker refuses while a container holds it.
-    const me = ownerIdOf(req);
-    const localHost = store.listHosts(me).find((h) => h.kind === 'local');
-    const blockers = imageBlockers(rec.tag, me, localHost, await readImagesInUse(localHost));
-    if (blockers.length) return reply.code(409).send({ error: blockedMessage(rec.tag, blockers) });
-    // Take the image away FIRST, and only forget the row if that worked.
-    // `docker rmi` resolves {ok:false} rather than throwing, and this ignored
-    // it: a failed removal (a stopped container still referencing the image is
-    // the usual cause) dropped the row and left a 2GB image with nothing left
-    // to delete it from — the dead end reported on 2026-09-19.
-    const removed = await (deps.removeImage ?? removeDerivedImage)(rec.tag);
-    if (!removed.ok) {
-      trace()('derived.remove_failed', { name: rec.name, error: String(removed.error ?? '').slice(0, 300) });
-      return reply.code(409).send({
-        error: `Docker would not remove ${rec.tag}: ${String(removed.error ?? 'no reason given').slice(0, 300)}`,
-      });
-    }
-    // Its build logs go with it: they were kept for ever (HB-1190).
-    await forgetDerived(rec.name);
-    return { deleted: true };
+    const turn = localImageTurn(rec.tag);
+    if (turn.busy()) return reply.code(409).send({ error: 'An image build or deletion is in progress. Try again when it finishes.' });
+    const result = await turn.run(async () => {
+      // Refuse while anything needs it: a pinned agent's next rebuild would fail
+      // with a cryptic "no such image", a class would pin its next member to a
+      // missing image (night review), and Docker refuses while a container holds it.
+      const me = ownerIdOf(req);
+      const localHost = store.listHosts(me).find((h) => h.kind === 'local');
+      const blockers = imageBlockers(rec.tag, me, localHost, await readImagesInUse(localHost));
+      if (blockers.length) return { status: 409, body: { error: blockedMessage(rec.tag, blockers) } };
+      // Take the image away FIRST, and only forget the row if that worked.
+      // `docker rmi` resolves {ok:false} rather than throwing, and this ignored
+      // it: a failed removal (a stopped container still referencing the image is
+      // the usual cause) dropped the row and left a 2GB image with nothing left
+      // to delete it from — the dead end reported on 2026-09-19.
+      const removed = await (deps.removeImage ?? removeDerivedImage)(rec.tag);
+      if (!removed.ok) {
+        trace()('derived.remove_failed', { name: rec.name, error: String(removed.error ?? '').slice(0, 300) });
+        return { status: 409, body: {
+          error: `Docker would not remove ${rec.tag}: ${String(removed.error ?? 'no reason given').slice(0, 300)}`,
+        } };
+      }
+      // Its build logs go with it: they were kept for ever (HB-1190).
+      await forgetDerived(rec.name);
+      return { status: 200, body: { deleted: true } };
+    });
+    return reply.code(result.status).send(result.body);
   });
 
   // Tail the build log so the CLI/web can show progress and diagnose a failure.
-  app.get<{ Params: { name: string } }>('/v1/images/:name/log', async (req, reply) => {
+  app.get<{ Params: { name: string }; Querystring: { build?: string; after?: string } }>('/v1/images/:name/log', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const rec = store.getDerivedImage(req.params.name);
     if (!rec) return reply.code(404).send({ error: 'Not found' });
+    const { build, after = '0' } = req.query;
+    if (build !== undefined) {
+      if (!z.string().uuid().safeParse(build).success) return reply.code(400).send({ error: 'build must be a UUID.' });
+      const position = Number(after);
+      if (typeof after !== 'string' || !/^\d+$/.test(after) || !Number.isSafeInteger(position)) {
+        return reply.code(400).send({ error: 'after must be a non-negative safe integer byte position.' });
+      }
+      const state = { build: rec.buildId ?? null, status: rec.status };
+      const empty = { log: '', missed: 0, more: false };
+      if (rec.buildId !== build) return { ...state, ...empty, done: true };
+      const page = readBuildPage(rec.name, build, position);
+      if (page && page !== 'unopened') return { ...state, error: rec.error, ...page };
+      const done = rec.status !== 'BUILDING';
+      return { ...state, error: rec.error, ...empty, done,
+        ...(!done || page === 'unopened' ? { end: position } : {}),
+        ...(done && page === 'unopened' ? { unopened: true } : {}) };
+    }
     // Its end only, read from there: a build log can be large (HB-0884).
     let log = '';
     try { log = await readLogTail(buildLogPath(rec.name, buildDataDir), 20_000); } catch { /* no log yet */ }

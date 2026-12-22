@@ -380,7 +380,7 @@ export async function buildRecipeOn(
   r: ImageRecipe,
   o: { where?: string; here?: boolean; prefer?: string; expect?: string | null; named?: string; room?: number; asRecord?: boolean } = {},
 ): Promise<RecipeBuilt> {
-  const got = await recipeBuilds.run(`${machineOf(target)} ${r.tag}`, () => buildRecipeNow(target, r, o));
+  const got = await imageTagTurn(target, r.tag).run(() => buildRecipeNow(target, r, o));
   // Whatever it says, in the room, cut at a word if it must be (HB-1333 review).
   return got.ok || o.room === undefined ? got : { ...got, problem: fitWords(got.problem, o.room) };
 }
@@ -438,6 +438,15 @@ function runsOtherwise(
  * docker has names of its own.
  */
 const recipeBuilds = keyedLock({ name: 'recipeBuilds' });
+
+/** A tag belongs to its Docker provider. Local Delete and derived builds take the same turn as a recipe. */
+export function imageTagTurn(target: RuntimeProvider | undefined, tag: string) {
+  const key = `${target ? machineOf(target) : 'local'} ${tag}`;
+  return {
+    busy: () => recipeBuilds.has(key),
+    run: <T>(work: () => Promise<T>) => recipeBuilds.run(key, work),
+  };
+}
 
 /**
  * Each machine's number for `recipeBuilds`, by its provider: one docker,

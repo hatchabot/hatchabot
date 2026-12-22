@@ -11,13 +11,14 @@ import { createAgentView } from '../src/orchestrator/lifecycle/agentView.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
-import { TelegramUnavailableError } from '../src/channels/telegramManual.js';
+import { InvalidBotTokenError, TelegramUnavailableError } from '../src/channels/telegramManual.js';
 import { clearBusy, isBusy } from '../src/orchestrator/coordination/busy.js';
 import { SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { resumeImport, startCutOffDownloads } from '../src/orchestrator/transfer/transfer.js';
+import { testWorld } from './helpers/testWorld.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
 const channelStub = { kind: 'telegram' } as unknown as ChannelProvisioner;
@@ -241,6 +242,27 @@ describe('curated choices in full transfers', () => {
 });
 
 describe('an imported bot token is checked (2026-09-25)', () => {
+  it.each(['/v1/agents/restore', '/v1/agents/import?wait=1'])('reports a Telegram outage and a refused token on %s (HB-1876)', async (url) => {
+    const src = await installation();
+    await seedSourceAgent(src);
+    const { data } = await exportAgent(src.deps, 'a1', { purpose: 'run-elsewhere' });
+    const dst = await installation('importer');
+    const w = testWorld({ store: dst.store, secrets: dst.secrets });
+    const verifyImportedToken = vi.fn().mockRejectedValueOnce(new TelegramUnavailableError('fixture outage'))
+      .mockRejectedValueOnce(new InvalidBotTokenError('token refused'));
+    const routes = await w.register({ verifyImportedToken });
+    try {
+      const restore = () => w.f.inject({ method: 'POST', url, payload: data,
+        headers: { 'content-type': 'application/octet-stream', 'x-hatchabot-owner': 'importer' } });
+      const outage = await restore();
+      expect(outage.statusCode, outage.body).toBe(503);
+      expect(outage.json().error).toMatch(/Try the import again/);
+      const refused = await restore();
+      expect(refused.statusCode, refused.body).toBe(400);
+      expect(refused.json().error).toMatch(/Telegram rejected.*Export the agent again/);
+    } finally { await routes.stop(); await w.f.close(); }
+  });
+
   it('the app\'s verifier must accept it and name the same bot; a file naming someone else\'s bot is refused and nothing is left behind', async () => {
     const src = await installation();
     await seedSourceAgent(src);

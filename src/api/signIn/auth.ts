@@ -71,7 +71,9 @@ const failures = new Map<string, Count>();
  * memory: a restart gives one more of each, which opens no door.
  */
 let throttleStore: Store | undefined;
+let trimmedFailures = false;
 const FAIL_BUCKET = 'signin:fail:';
+const NAME_LOCK_BUCKET = 'signin:name-lock:';
 const STRIKE_BUCKET = 'signin:strike:';
 /** The store's copy of one count; a write that fails leaves this process's, and is said. */
 function saveCount(prefix: string, k: string, v: { n: number; until: number } | undefined, req?: FastifyRequest): void {
@@ -81,10 +83,23 @@ function saveCount(prefix: string, k: string, v: { n: number; until: number } | 
 /** The store the counts are kept in, and what it holds read back at startup. */
 function keepThrottleIn(store: Store | undefined, log: FastifyInstance['log']): void {
   throttleStore = store;
+  trimmedFailures = false;
   if (!store) return;
   try {
     const now = Date.now();
-    for (const r of store.rateCounts(FAIL_BUCKET, now)) failures.set(r.bucket.slice(FAIL_BUCKET.length), { n: r.n, until: r.until });
+    for (const r of store.rateCounts(FAIL_BUCKET, now)) {
+      const key = r.bucket.slice(FAIL_BUCKET.length);
+      // A persisted sign-in name had reached its limit. Keep the lock to its original expiry.
+      failures.set(key, { n: isLoginName(key) ? limitFor(key) : r.n, until: r.until });
+    }
+    for (const r of store.rateCounts(NAME_LOCK_BUCKET, now)) {
+      const key = r.bucket.slice(NAME_LOCK_BUCKET.length);
+      const limit = limitFor(key);
+      const existing = failures.get(key);
+      // A name can become an account while its compact lock is still live.
+      if (existing && existing.n >= limit && existing.until >= r.until) continue;
+      failures.set(key, { n: limit, until: r.until, typed: true });
+    }
     for (const r of store.rateCounts(STRIKE_BUCKET, now)) strikes.set(r.bucket.slice(STRIKE_BUCKET.length), { n: r.n, until: r.until });
     bound(failures, now);
     bound(strikes, now);
@@ -181,9 +196,21 @@ function lockMsFor(k: string, req?: FastifyRequest): number {
   bound(strikes, now);
   return Math.min(FAIL_WINDOW_MS * 2 ** (n - 1), STRIKE_MEMORY_MS);
 }
+/** Unscoped password sign-in names, including the compact locks. */
+function isLoginName(key: string): boolean {
+  return (key.startsWith('user:') || key.startsWith('pub:user:')) && !SHARED_KEY.test(key);
+}
+
+/** Once the cache has evicted live counts, consult both durable formats for a missing name. */
+function failureCount(key: string, now: number): Count | undefined {
+  const cached = failures.get(key);
+  if (cached || !trimmedFailures || !throttleStore || !isLoginName(key)) return cached;
+  const until = throttleStore.accounts.nameLockUntil(FAIL_BUCKET + key, NAME_LOCK_BUCKET + key, now);
+  return until === null ? undefined : { n: limitFor(key), until };
+}
 export function throttled(req: FastifyRequest, who?: string | SharedBucket, scope?: 'link' | '2fa'): boolean {
   for (const k of throttleKeys(req, who, scope)) {
-    const f = failures.get(k);
+    const f = failureCount(k, Date.now());
     if (!f) continue;
     if (Date.now() > f.until) { failures.delete(k); continue; }
     if (f.n >= limitFor(k)) return true;
@@ -206,7 +233,7 @@ export function reserve(req: FastifyRequest, who?: string | SharedBucket, scope?
   const keys = throttleKeys(req, who, scope);
   const now = Date.now();
   for (const k of keys) {
-    const f = failures.get(k);
+    const f = failureCount(k, now);
     if (f && now > f.until) failures.delete(k);
     const counted = (f && now <= f.until ? f.n : 0) + pending.count(k);
     if (counted >= limitFor(k)) return undefined;
@@ -222,8 +249,8 @@ export function reserve(req: FastifyRequest, who?: string | SharedBucket, scope?
  */
 export function noteFailure(req: FastifyRequest, who?: string | SharedBucket, scope?: 'link' | '2fa', opts: { typed?: boolean } = {}, failureBurst?: PublicFailureBurst): void {
   for (const k of throttleKeys(req, who, scope)) {
-    const f = failures.get(k);
     const now = Date.now();
+    const f = failureCount(k, now);
     const cur: Count = !f || now > f.until ? { n: 1, until: now + FAIL_WINDOW_MS } : { n: f.n + 1, until: f.until };
     if (opts.typed === true) cur.typed = true;
     failures.set(k, cur);
@@ -241,17 +268,10 @@ export function noteFailure(req: FastifyRequest, who?: string | SharedBucket, sc
 }
 /**
  * How many typed names that are no account keep their count in the store.
- * Any name typed at /v1/login is counted, and a loopback peer that typed a
- * new one every ten misses wrote ten rows a name (2,000 names: 20,000 rows,
- * kept about 75 minutes; HB-1240). Past this many, such a name's count is
- * this process's only: a restart gives a name that is nobody's another
- * window's tries, at an account that does not exist. An account's own count
- * is always kept, however many made-up ones there are, so no flood of them
- * can make a restart forget a real account's lockout; and below the bound a
- * made-up name is kept like a real one, so a restart does not tell which
- * names are accounts either.
+ * Each completed lock is a single expiry row. Real accounts keep their
+ * own counts independently, including multi-row locks from older releases.
  */
-const MADE_UP_NAMES_KEPT = 500;
+const MADE_UP_NAMES_KEPT = 5_000;
 /**
  * A name's bucket. Anchored: only a `user:` or `pub:user:` key names an
  * account (an address key can hold any text). Its name is any text, line
@@ -274,12 +294,6 @@ function madeUpName(k: string, accounts?: Set<string>): boolean {
   const known = accounts ?? accountNameKeys();
   return known !== undefined && !known.has(name); // unread: kept, as an account's would be
 }
-/** How many typed-name buckets (accounts' and made-up ones, both addresses) the store keeps now. */
-function nameCountsKept(now: number): number {
-  if (!throttleStore) return 0;
-  try { return throttleStore.rateCounts(`${FAIL_BUCKET}user:`, now).length + throttleStore.rateCounts(`${FAIL_BUCKET}pub:user:`, now).length; }
-  catch { return 0; }
-}
 /**
  * The store's copy of a count that refuses: at most its limit's misses, and
  * written only when that number or its end changes (the miss that fills it,
@@ -295,7 +309,13 @@ function keep(k: string, was: { n: number; until: number } | undefined, cur: { n
   const limit = limitFor(k);
   const kept = (v?: { n: number; until: number }) => (v && now <= v.until ? Math.min(v.n, limit) : 0);
   if (kept(cur) < limit || (kept(was) === limit && was?.until === cur.until)) return;
-  if (typed && madeUpName(k) && nameCountsKept(now) >= MADE_UP_NAMES_KEPT) return;
+  if (typed && madeUpName(k)) {
+    if (!throttleStore) return;
+    try {
+      if (throttleStore.accounts.liveTypedNameLocks(now) < MADE_UP_NAMES_KEPT) saveCount(NAME_LOCK_BUCKET, k, { n: 1, until: cur.until }, req);
+    } catch (err) { req.log.warn({ err: String(err) }, 'signin.throttle_not_saved'); }
+    return;
+  }
   saveCount(FAIL_BUCKET, k, { n: limit, until: cur.until }, req);
 }
 /**
@@ -311,14 +331,14 @@ function keep(k: string, was: { n: number; until: number } | undefined, cur: { n
  * each missed as often as a locked-out account did the same (HB-1389); with
  * every address alike, 9,500 from a forging peer let a public address's
  * lockout and the ceiling go, a sign-in link's only limits (HB-1389
- * review). The counts read back at the start are held to it too (HB-0836):
- * they carry no `typed`, so they go with the accounts' (the store keeps at
- * most MADE_UP_NAMES_KEPT made-up ones).
+ * review). The counts read back at the start are held to it too (HB-0836). Compact
+ * locks are marked typed. Legacy rows without that marker go with the accounts.
  */
 function bound(m: Map<string, Count>, now: number): void {
   if (m.size <= SIGNIN_COUNTS_KEPT) return;
   for (const [k, f] of m) if (now > f.until) m.delete(k);
   if (m.size > 8_000) {
+    if (m === failures) trimmedFailures = true;
     const accounts = accountNameKeys();
     // 0: this side's address below its limit, or a name typed here that is nobody's account;
     // 1: this side's address at its limit; 2: anything public, an account's, a shared bucket's
@@ -347,6 +367,7 @@ export function clearFailures(who: string, ownerId?: string): void {
   for (const k of keys) {
     failures.delete(k);
     saveCount(FAIL_BUCKET, k, undefined);
+    saveCount(NAME_LOCK_BUCKET, k, undefined);
     strikes.delete(k);
     saveCount(STRIKE_BUCKET, k, undefined);
   }
@@ -354,7 +375,7 @@ export function clearFailures(who: string, ownerId?: string): void {
 /** Password mode has one password, so one bucket for it: forged forwarded-for addresses each got a fresh client bucket and unlimited guesses (night review). */
 const PASSWORD_BUCKET: SharedBucket = { shared: 'shared-password' };
 /** Test hook. */
-export function _resetLoginThrottle(): void { failures.clear(); strikes.clear(); pending.clear(); }
+export function _resetLoginThrottle(): void { failures.clear(); strikes.clear(); pending.clear(); trimmedFailures = false; }
 /** Test hook: the bucket names in use (never their counts). */
 export function _loginThrottleKeys(): string[] { return [...failures.keys()]; }
 /** Test hook: the buckets with a strike (never their counts). */
@@ -836,7 +857,8 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
   app.post('/v1/session', async (req, reply) => {
     const idToken = SessionBody.safeParse(req.body).data?.idToken;
     if (!idToken) return reply.code(400).send({ error: 'idToken required' });
-    if (throttled(req)) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
+    const release = reserve(req);
+    if (!release) return reply.code(429).send({ error: 'Too many failed attempts — try again later.' });
     try {
       const token = await verifier.verify(idToken);
       // Admission refuses an unverified email. It ran AFTER the cookie
@@ -863,7 +885,7 @@ async function registerIdentityAuth(app: FastifyInstance, opts: AuthDeps, change
       opts.guard.noteFailure(req);
       if (err instanceof IdentityError) return reply.code(401).send({ error: err.userMessage });
       throw err;
-    }
+    } finally { release(); }
   });
 
   app.post('/v1/logout', async (req, reply) => {

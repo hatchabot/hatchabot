@@ -722,12 +722,15 @@ printf '%s\\n' "$text"
     const source = readFileSync(join(repo, 'scripts', 'restore-drill.sh'), 'utf8');
     const funcs = source.slice(source.indexOf('take_lock() {'), source.indexOf('\ntrap finish EXIT'));
     const start = (n: number) => new Promise<{ code: number | null; out: string }>((done) => {
-      const c = spawn('bash', ['-c', `set -euo pipefail\nLOCK=""\n${funcs}\ntake_lock\necho entered\nsleep 0.3`], {
+      // The one that enters holds the lock until the other has ended (or 30 s): a fixed
+      // 0.3 s let a slow runner's second drill find it gone, a stale lock it rightly took.
+      const hold = `for _ in $(seq 1 3000); do [ -e ${shellWord(join(root, 'release'))} ] && break; sleep 0.01; done`;
+      const c = spawn('bash', ['-c', `set -euo pipefail\nLOCK=""\n${funcs}\ntake_lock\necho entered\n${hold}`], {
         env: { PATH: `${bin}:/usr/bin:/bin`, RECORD_DIR: dir, HOME: root, DRILL: String(n) },
       });
       let out = '';
       c.stdout.on('data', (d) => (out += d)); c.stderr.on('data', (d) => (out += d));
-      c.on('close', (code) => done({ code, out }));
+      c.on('close', (code) => { writeFileSync(join(root, 'release'), ''); done({ code, out }); });
     });
     const both = await Promise.all([start(1), start(2)]);
     expect(readdirSync(gate)).toHaveLength(2);

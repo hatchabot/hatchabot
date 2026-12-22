@@ -607,3 +607,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Upgrade to a release containing HB-1857. It reads each header in linear time.
 - **Fixed in:** — (unreleased, HB-1857).
 - **Code:** `src/api/console/controlUiAsset.ts` — `consoleAssetRepresentation`, `src/api/principal.ts` — `cliTokenFromHeader`.
+
+### Activity shows part of a console identity after a downgrade
+- **Check:** Check an import or app rollback recorded while an older release was running.
+- **Cause:** Older releases could mark clipped outcomes as safe or replace an outcome while keeping its previous marker.
+- **Fix:** Upgrade. Activity and operation details mask historical fragments on read, including rows written after an earlier upgrade.
+- **Fixed in:** — unreleased (HB-1858).
+- **Code:** `src/store/store.ts` — `operationFromRow`; `src/domain/consoleIdentityShape.ts` — `redactStoredEventDetail`

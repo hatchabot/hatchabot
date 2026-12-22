@@ -160,7 +160,7 @@ async function chanSwap(id, kind) {
     const r = kind === 'telegram'
       ? await session.request(`/v1/agents/${id}/channel/swap`, { method: 'POST', body: {} })
       : await session.request(`/v1/agents/${id}/channels/${kind}/swap`, { method: 'POST', body: {} });
-    toast(`Moved to ${kind === 'telegram' ? `@${r.to}` : `“${r.channel?.botName || 'the spare bot'}”`}${r.told ? ` — told ${r.told} ${r.told === 1 ? 'person' : 'people'} on the old bot` : ''}. ${r.atNextStart ? 'It stays down; this applies when it next starts.' : 'Rebuilding…'}`, 10000);
+    toast(`Moved to ${kind === 'telegram' ? `@${r.to}` : `“${r.channel?.botName || 'the spare bot'}”`}${r.told ? ` — told ${r.told} ${r.told === 1 ? 'person' : 'people'} on the old bot` : ''}. ${r.rebuildMessage ?? (r.atNextStart ? 'It stays down; this applies when it next starts.' : 'Rebuilding…')}`, 10000);
     await refresh(true);
     void v2LoadChans(id, session);
   } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 9000); }
@@ -1152,7 +1152,7 @@ function chanShowConnected(c) {
   $('chanGo').hidden = true;
   $('chanClose').textContent = 'Done';
   $('chanBody').innerHTML = html`
-    <p>It is <b>${c.displayName || label}</b>. ${c.atNextStart ? 'It stays stopped, and picks this up when it next starts (its memory is kept).' : 'It restarts now to pick this up (its memory is kept).'}</p>
+    <p>It is <b>${c.displayName || label}</b>. ${c.rebuildMessage ?? (c.atNextStart ? 'It stays stopped, and picks this up when it next starts (its memory is kept).' : 'It restarts now to pick this up (its memory is kept).')}</p>
     ${c.warnings?.length ? html`<ul class="v2chan-warn">${c.warnings.map(w => html`<li>${w}</li>`)}</ul>` : ''}
     <ol class="v2steps">
       ${httpsUrl(c.addToServerUrl) ? html`<li><a class="btn primary" href="${c.addToServerUrl}" target="_blank" rel="noopener">Add it to your server</a>. People can only message it once they share a server with it.</li>` : ''}
@@ -1200,7 +1200,7 @@ async function chanRecheck(id, kind, btn) {
     await withBusy(btn, async () => {
       const c = await session.request(`/v1/agents/${id}/channels/${kind}/recheck`, { method: 'POST', body: {} });
       if (c.placesChanged && await confirmRebuild(id, `Answering in its new ${kind === 'slack' ? 'channels' : 'servers'}`, undefined, session.lifetime.signal)) {
-        await session.request(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } }).then((r) => toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: it answers in the new places from its next start.' : 'Rebuilding — it answers in the new places when it is back.')).catch(e => toast(e.message, 8000));
+        await session.request(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } }).then((r) => toast(r?.rebuildMessage ?? (r?.atNextStart ? 'Saved. It is not running, so it stays that way: it answers in the new places from its next start.' : 'Rebuilding — it answers in the new places when it is back.'))).catch(e => toast(e.message, 8000));
       }
       if (session.lifetime.signal.aborted) return;
       toast(c.warnings?.length ? `${V2_CHAN_LABEL[kind]}: ${c.warnings.length} thing${c.warnings.length === 1 ? '' : 's'} still to fix.` : `${V2_CHAN_LABEL[kind]}: all good.`);
@@ -1222,7 +1222,7 @@ async function chanSaveRooms(id, kind, btn) {
       } else {
         if (!await confirmRebuild(id, 'Changing its group chats', undefined, session.lifetime.signal)) return; // withBusy gives the button back
         const r = await session.request(`/v1/agents/${id}/channels/${kind}`, { method: 'PATCH', body: { rooms: mode === 'room' ? { mode, roomId } : { mode } } });
-        toast(r?.atNextStart ? 'Saved. It is not running, so it stays that way: this applies when it next starts.' : mode === 'room' ? `Saved. It restarts to join that ${kind === 'slack' ? 'channel' : 'server'}.` : mode === 'members' ? `Saved: every ${kind === 'slack' ? 'channel' : 'server'} it is in, for people you admitted. It restarts to apply this.` : 'Saved: direct messages only. It restarts to apply this.', 6000);
+        toast(r?.rebuildMessage ?? (r?.atNextStart ? 'Saved. It is not running, so it stays that way: this applies when it next starts.' : mode === 'room' ? `Saved. It restarts to join that ${kind === 'slack' ? 'channel' : 'server'}.` : mode === 'members' ? `Saved: every ${kind === 'slack' ? 'channel' : 'server'} it is in, for people you admitted. It restarts to apply this.` : 'Saved: direct messages only. It restarts to apply this.'), 6000);
       }
       await refresh(false);
       void v2LoadChans(id, session);
@@ -1250,7 +1250,7 @@ async function chanRemove(id, kind) {
     const r = await session.request(`/v1/agents/${id}/channels/${kind}`, { method: 'DELETE' });
     const outcome = r.parked ? `${label} detached — ${kind === 'slack' ? 'the app' : 'the bot'} is parked for another agent.`
       : r.parked === false ? `${label} detached. It could not be saved as a spare.` : `${label} detached.`;
-    toast(outcome + (r.atNextStart ? ' It stays down; this applies when it next starts.' : ''), 5000);
+    toast(outcome + (r.rebuildMessage ? ' ' + r.rebuildMessage : r.atNextStart ? ' It stays down; this applies when it next starts.' : ''), 5000);
     await refresh(false);
   } catch (e) { if (session.lifetime.signal.aborted) return; toast(e.message, 8000); }
 }

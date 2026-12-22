@@ -5,14 +5,14 @@ import { stopAndConfirm } from '../coordination/quiesce.js';
 import type { Agent } from '../../domain/types.js';
 import { isDiskFull, type RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { whileBusy } from '../coordination/busy.js';
+import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { beginOperation, handleFor, rethrowIfCrash, stepReached, type OpHandle } from '../coordination/operations.js';
 import { buildRuntimeSpec, forgetEmbedDecision, recordApplied } from '../provisioning/runtimeSpec.js';
 import { reindexMemoryIfSwitched } from '../provisioning/memoryIndex.js';
 import { runOwedRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisioning/readiness.js';
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { scrubRemovedDataSources } from '../apps/gitDataSources.js';
-import { TransferError } from './transfer.js';
+import { requireSettledMemberAccess, TransferError } from './transfer.js';
 import { dropMoveCopy, newMoveCopy } from '../backups/backupFiles.js';
 
 function moveErrorExcerpt(err: unknown, limit: number): string {
@@ -94,6 +94,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
 
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new TransferError('This agent has no runtime to move yet.');
+  requireSettledMemberAccess(store, agentId);
   requireSettledClass(store, agent);
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
     throw new TransferError(`Can't move while the agent is ${agent.state}.`);
@@ -201,7 +202,9 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
   let stateFile: string | undefined;
   try {
     stateFile = newMoveCopy(deps.dbPath);
+    requireSettledMemberAccess(store, agentId);
     await source.exportStateToFile(oldRef, stateFile);
+    requireSettledMemberAccess(store, agentId);
   } catch (err) {
     dropMoveCopy(stateFile);
     rethrowIfCrash(err);
@@ -225,6 +228,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
       op.fail(e);
       throw e;
     }
+    if (err instanceof AgentBusyError) { op.rolledBack(err.userMessage); throw err; }
     const e = new TransferError(
       isDiskFull(err)
         ? "This machine's disk is too full to hold a copy of the agent for the move — the move was cancelled and nothing was changed. Free some space, then try again."
@@ -253,6 +257,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
     op.step('target-created', { newRef: progress.newRef });
     await target.importStateFromFile(progress.newRef!, stateFile);
     op.step('state-copied');
+    requireSettledMemberAccess(store, agentId);
     // Data is on the target now — safe to point the record there.
     store.setAgentHost(agentId, targetHostId);
     op.step('host-flipped');
@@ -280,6 +285,7 @@ async function moveInner(deps: MoveDeps, agentId: string, targetHostId: string):
       op.fail(e);
       throw e;
     }
+    if (err instanceof AgentBusyError) { op.rolledBack(err.userMessage); throw err; }
     const e = new TransferError(
       `Move failed and was rolled back — the agent stays on ${sourceHost.name}. (${moveErrorExcerpt(err, 300)})`,
     );
@@ -384,6 +390,7 @@ async function completeOnTarget(
     if (store.getAgent(agentId)!.state !== 'RUNNING') store.setAgentState(agentId, 'RUNNING');
     tdeps.afterStart(agentId);
   }
+  requireSettledMemberAccess(store, agentId);
   op.step('settled');
   // Settled there: the removal is recorded done only now, by scrubbing the
   // copy again (judged by what is left, so a second pass is a no-op). Never

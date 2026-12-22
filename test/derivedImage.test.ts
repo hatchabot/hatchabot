@@ -900,14 +900,14 @@ describe('POST /v1/images', () => {
       // Was: no way to let go of them but deriving again under a new name.
       const res = await f.inject({ method: 'POST', url: '/v1/images/media/rebuild', headers: H(OWNER), payload: { withoutBasePackages: true } });
       expect(res.statusCode).toBe(202);
-      expect(res.json()).toEqual({ building: true, droppedBasePackages: ['jq', 'g++'] });
+      expect(res.json()).toEqual({ building: true, tag: deriveTag('media'), build: store.getDerivedImage('media')!.buildId, droppedBasePackages: ['jq', 'g++'] });
       await new Promise((r) => setTimeout(r, 0));
       expect(asked.at(-1)).toMatchObject({ name: 'media', dockerfile: 'RUN true' });
       expect(asked.at(-1)!.basePackages ?? []).toEqual([]);
       expect(store.getDerivedImage('media')).toMatchObject({ status: 'READY', basePackages: [], dockerfile: 'RUN true' });
       // With none to let go of, it is a plain Rebuild.
       const again = await f.inject({ method: 'POST', url: '/v1/images/media/rebuild', headers: H(OWNER), payload: { withoutBasePackages: true } });
-      expect(again.json()).toEqual({ building: true });
+      expect(again.json()).toEqual({ building: true, tag: deriveTag('media'), build: store.getDerivedImage('media')!.buildId });
       expect((await f.inject({ method: 'POST', url: '/v1/images/media/rebuild', headers: H(OWNER), payload: { withoutBasePackages: 'yes' } })).statusCode).toBe(400);
     } finally { await f.close(); }
   });
@@ -1607,8 +1607,7 @@ esac`);
       /** The commands asked so far. */
       now: read,
       /**
-       * Every command, once each docker the build ran has ended (`rmi` of the build's name may end after the
-       * answer, as best it can be): each wrote its line first. Not 2 s waited for an rmi, which a build that
+       * Every command, once each docker the build ran has ended: each wrote its line first. Not 2 s waited for an rmi, which a build that
        * never makes one sat through, and a loaded machine could outrun (HB-1631).
        */
       calls: async (lastCommand?: string) => {
@@ -1870,23 +1869,23 @@ esac`);
     }
   });
 
-  it.runIf(existsSync(sleep))("once named, the build is told done: its own name's removal is as best it can be", async () => {
-    // A removal that hangs until the test lets it go, and one that fails: the answer comes while the first still
-    // hangs, with no time moved on the build's own timers (setTimeout faked), where 2 s of the wall clock stood for
-    // "not waited for" (HB-1631). Waited for, it would never come, or come at the time limit as "timed out".
+  it.each(['finish', 'stop'] as const)('keeps a named image successful and its turn held through cleanup: %s (HB-1321)', async how => {
     const go = join(dir, 'go');
-    for (const rmi of [hangUntil(go), 'echo "Error: conflict" >&2; exit 1']) {
-      rmSync(join(dir, 'calls'), { force: true });
-      const d = fake({ rmi });
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      try {
-        expect(await until("the build's answer, its own name's removal not waited for", outcome(build(d.bin, { timeoutMs: 1000 })))).toEqual({ value: { ok: true } });
-      } finally {
-        vi.useRealTimers();
-        writeFileSync(go, '');
-      }
-      expect((await d.calls('rmi')).at(-1)).toBe(`rmi ${BUILT}`);
-    }
+    const d = fake({ rmi: hangUntil(go) + '; exit 1' });
+    const stop = new AbortController();
+    const onOutcome = vi.fn();
+    const building = outcome(buildDerivedImage({ name: 'media', base: BASE, dockerfile: 'RUN true',
+      tag: TAG, docker: d.bin, dataDir: join(dir, 'data'), signal: stop.signal, onOutcome }));
+    try {
+      await asked('rmi');
+      expect(onOutcome.mock.calls).toEqual([[{ ok: true }]]);
+      expect(building()).toBeUndefined();
+      if (how === 'stop') stop.abort();
+      else writeFileSync(go, '');
+      expect(await until('the named build to finish cleanup', building)).toEqual({ value: { ok: true } });
+      expect([...d.shim.running.values()].map(args => args[0])).not.toContain('rmi');
+      expect(onOutcome.mock.calls).toEqual([[{ ok: true }]]);
+    } finally { writeFileSync(go, ''); }
   });
 
   it.runIf(existsSync(sleep))('the service stopping after the image took its tag leaves its record READY, not failed at the next start', async () => {

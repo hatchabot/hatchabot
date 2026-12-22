@@ -305,6 +305,37 @@ describe('moving agents to another source (HB-0411)', () => {
 });
 
 describe('a setting that needs a new container (HB-0420)', () => {
+  it('a named rebuild queued on a stopped agent applies the browser switch and starts it (HB-0482)', async () => {
+    vi.stubEnv('HATCHABOT_REBUILD_CONCURRENCY', '1');
+    const w = await makeWorld().finally(() => vi.unstubAllEnvs());
+    const first = await w.agent('garden', 'RUNNING');
+    const id = await w.agent('kitchen', 'STOPPED');
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    w.provision.mockImplementationOnce(async spec => { await held; return { runtimeRef: `mock://${spec.agentId}` }; });
+    try {
+      for (const target of [first, id]) {
+        const result = await w.f.inject({ method: 'POST', url: `/v1/agents/${target}/rebuild`, headers: H, payload: {} });
+        expect(result.statusCode).toBe(202);
+      }
+      const saved = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: H, payload: { browser: true } });
+      expect(saved.json().browserPending).toMatch(/queued rebuild.*start the agent/);
+      expect(w.store.getAgent(id)?.rebuildOnStart).toBeTruthy();
+      // The pin flow asks for its rebuild separately after saving the image.
+      w.provider.tags = [{ tag: 'hatchabot-runtime:trial', imageId: 'trial-image' }];
+      const pin = await w.f.inject({ method: 'PATCH', url: `/v1/agents/${id}`, headers: H, payload: { image: 'hatchabot-runtime:trial' } });
+      expect(pin.statusCode, pin.body).toBe(200);
+      const applying = await w.f.inject({ method: 'POST', url: `/v1/agents/${id}/rebuild`, headers: H, payload: { stoppedWaits: true } });
+      expect(applying.statusCode, applying.body).toBe(202);
+      expect(applying.json()).toMatchObject({ rebuilding: true, operation: { status: 'queued' } });
+      expect(applying.json().atNextStart).toBeFalsy();
+    } finally { release(); await w.settled(id); }
+    const spec = w.provision.mock.calls.find(([spec]) => spec.agentId === id)?.[0];
+    expect(spec).toMatchObject({ image: 'hatchabot-runtime:trial', workspace: { configPatch: { browser: true } } });
+    expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+    expect(w.store.getAgent(id)?.rebuildOnStart).toBeUndefined();
+  });
+
   it('its browser: saved, says so, stays stopped, and Start applies it', async () => {
     const w = await makeWorld();
     const id = await w.agent('kitchen', 'STOPPED');

@@ -247,7 +247,7 @@ describe('core-features entry point', () => {
         gatewayTool.mockImplementation(async (_agent, tool) => tool === 'web_search'
           ? { status: 200, ok: true, text: '', data: { provider: row.answered, count: 1 } }
           : { status: 200, ok: true, text: 'Reserved Top Level DNS Names' });
-        await main();
+        await main(async () => [{ RELIED_PLUGINS: [] }, () => new Map()]);
         expect(checks.C1, JSON.stringify(row)).toBe(row.pass);
         expect(inAgent.mock.calls.some(([, args]) => args[0] === 'node' && args[2].includes('openclaw.json'))).toBe(true);
         if (row.transition) expect(api.mock.calls.length).toBeGreaterThanOrEqual(3);
@@ -258,6 +258,56 @@ describe('core-features entry point', () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+});
+
+it('a reset must create a new dated excerpt with the previous turn in its summary', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'hb-reset-')); vi.stubEnv('HOME', home);
+  try {
+    // @ts-expect-error plain mjs scenario
+    const { resetCheckpoint } = await import('../scripts/core-scenarios.mjs');
+    let calls = 1, llmSlug = false;
+    const usage = () => ({ status: 200, json: { calls, totalTokens: 12 } });
+    const phrase = 'This is the cedar ledger fixture.';
+    const args = ['openclaw', 'agent', '--agent', 'fixture', '--session-id', 'core-fixture'];
+    const valid = '# Session: 2026-09-08 12:30:00 UTC\n\n- **Session Key**: agent:fixture:main\n- **Session ID**: outgoing-id\n- **Source**: cli\n\n## Conversation Summary\n\n' + phrase;
+    let version = '2026.9.6', resets = 0;
+    const run = (_agent: object, argv: string[]) => {
+      if (argv[1] === '--version') return { code: 0, out: 'OpenClaw ' + version };
+      if (argv[1] === 'config') return { code: 0, out: JSON.stringify({ entries: { 'session-memory': { llmSlug } } }) };
+      if (argv[0] === 'openclaw') {
+        expect(argv.slice(0, args.length)).toEqual(args);
+        expect(argv.slice(args.length, args.length + 2)).toEqual(['--message', '/reset']);
+        resets++;
+        writeFileSync(join(home, '2026-09-08-1230-2.md'), valid.replace('## Conversation Summary', '## Other'));
+        writeFileSync(join(home, '2026-09-08-1230-4.md'), valid.replace(phrase, 'another turn'));
+        writeFileSync(join(home, '2026-09-08-1230-5.md'), valid.replace('outgoing-id', 'wrong-id'));
+        writeFileSync(join(home, 'undated.md'), valid);
+        return { code: 0, out: '' };
+      }
+      expect(argv[3]).toBe('/home/node/.openclaw/agents/fixture/agent/memory');
+      const r = spawnSync(process.execPath, [...argv.slice(1, 3), home, ...argv.slice(4)], {
+        env: { HOME: home, PATH: home }, encoding: 'utf8',
+      });
+      if (r.error) throw r.error;
+      return { code: r.status, out: r.stdout };
+    };
+    writeFileSync(join(home, '2026-09-08-1230.md'), valid);
+    const agent = { slug: 'fixture' };
+    expect((await resetCheckpoint(agent, args, phrase, run, undefined, usage)).skipped).toContain('2026.9.6');
+    expect(resets).toBe(0);
+    version = '2026.9.7';
+    llmSlug = true;
+    await expect(resetCheckpoint(agent, args, phrase, run, undefined, usage, 'outgoing-id')).rejects.toThrow(/model-generated/);
+    expect(resets).toBe(0);
+    llmSlug = false;
+    const appeared = vi.fn(() => writeFileSync(join(home, '2026-09-08-1230-3.md'), valid));
+    const checks = await resetCheckpoint(agent, args, phrase, run, appeared, usage, 'outgoing-id');
+    expect(appeared).toHaveBeenCalledOnce();
+    expect(resets).toBe(1);
+    expect(checks).toEqual([['reset saved this turn in memory/2026-09-08-1230-3.md', true], ['reset added no model usage', true]]);
+    const extraCall = () => { calls++; writeFileSync(join(home, '2026-09-08-1230-6.md'), valid); };
+    expect((await resetCheckpoint(agent, args, phrase, run, extraCall, usage, 'outgoing-id')).at(-1)).toEqual(['reset added no model usage', false]);
+  } finally { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }
 });
 
 describe('the plugins Hatchabot relies on, against an agent', () => {
@@ -415,4 +465,20 @@ describe("the tool call on an agent's running gateway (scripts/gateway-tool.cjs)
     expect((await run(['web_search', '[1]', 'meal-planner'], null)).code).toBe(2);
     expect((await run(['web_search', '{}', '../etc'], null)).code).toBe(2);
   });
+});
+
+it('requires the Google account in the installed section and the subject in a successful final reply', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'hb-mail-evidence-'));
+  vi.stubEnv('HOME', home);
+  try {
+    // @ts-expect-error plain JS scenario
+    const { googleEvidence } = await import('../scripts/google-scenarios.mjs');
+    const section = 'Mail account: pat@example.org';
+    const check = (input: string, installed: string, code: number, reply: string) => googleEvidence(input, { code: 0, out: installed },
+      { code, out: JSON.stringify({ status: 'ok', result: { meta: { codeModeEngaged: true, toolResult: 'Pumpkin soup recipe' }, payloads: [{text: reply}] } }) })
+      .map(([, ok]: [string, boolean]) => ok);
+    expect(check(section, section, 0, 'Pumpkin soup recipe')).toEqual([true, true, true]);
+    expect(check('', section, 0, 'No mail')).toEqual([false, true, false]);
+    expect(check(section, 'Other notes', 1, 'Pumpkin soup recipe')).toEqual([false, false, false]);
+  } finally { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); }
 });

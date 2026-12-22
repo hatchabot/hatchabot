@@ -285,7 +285,7 @@ it('the inbox takes only its delivery operations, shared lookups, lineage write 
     };
     copies: {
       template(agent: Agent, includeMemory: boolean): Promise<{
-        filename: string; data: Buffer; personal: PersonalScan; edited: string[]; originalHashes: NonNullable<Agent['templateFileHashes']>;
+        filename: string; data: Buffer; personal: PersonalScan; edited: string[]; filesNotCopied?: string[]; originalHashes: NonNullable<Agent['templateFileHashes']>;
       }>;
       materializeImportEffects(agent: Agent, envValues: Array<{ name: string; value: string }>,
         dataSourceValues: Array<{ key: string; sshUrl: string; repoName: string }>, opts?: { shareImport?: OpHandle; childOf?: string }): Promise<void>;

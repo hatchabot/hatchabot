@@ -456,6 +456,48 @@ it('uses the watcher selection for a rotated fleet key and a manually configured
   expect(manual.search).toBeUndefined();
 });
 
+it.each(['gateway', 'inventory'])('clears a stale Brave finding using only the %s while DuckDuckGo is live', async evidence => {
+  const secrets = new MemSecrets();
+  await secrets.put(SEARCH_KEY_REF, 'fixture');
+  let available = false;
+  const w = world({ secrets, probe: async (_ref, script) => {
+    const answers: Record<string, unknown> = {
+      'gateway call config.get --params {} --json': { valid: true, config: { tools: { web: { search: { provider: 'duckduckgo' } } } } },
+    };
+    if (!available) answers['plugins list --json'] = [{ id: 'duckduckgo' }];
+    else if (evidence === 'gateway') answers['health --json --timeout 8000'] = { plugins: { loaded: ['duckduckgo', 'brave'], errors: [] } };
+    else answers['plugins list --json'] = [{ id: 'duckduckgo' }, { id: 'brave' }];
+    return { code: 0, stdout: capabilityContainer(script, answers).stdout, stderr: '' };
+  } });
+  const agent = w.agent('garden');
+  await w.svc.capabilitySweep();
+  expect(w.store.agentHold(agent.id, 'capability-alerts')).toContain("Brave search isn't installed");
+  available = true;
+  if (evidence === 'inventory') vi.spyOn(secrets, 'get').mockRejectedValue(new Error('unavailable'));
+  await w.svc.capabilitySweep();
+  expect(w.store.agentHold(agent.id, 'capability-alerts') ?? '').not.toContain("Brave search isn't installed");
+  expect(w.store.listEvents([agent.id]).find(e => e.event === 'capability.fixed')?.detail?.piece).toContain("Brave search isn't installed");
+});
+
+it('an unread fleet key keeps the last missing Brave installation finding (HB-1606)', async () => {
+  const secrets = new MemSecrets();
+  await secrets.put(SEARCH_KEY_REF, 'fixture');
+  const w = world({ secrets, probe: async (_ref, script) => {
+    const { stdout } = capabilityContainer(script, {
+      'gateway call config.get --params {} --json': { valid: true, config: { tools: { web: { search: { provider: 'duckduckgo' } } } } },
+      'plugins list --json': [{ id: 'duckduckgo' }],
+    });
+    return { code: 0, stdout, stderr: '' };
+  } });
+  const agent = w.agent('garden');
+  await w.svc.capabilitySweep();
+  const prior = w.store.agentHold(agent.id, 'capability-alerts');
+  expect(prior).toContain("Brave search isn't installed");
+  vi.spyOn(secrets, 'get').mockRejectedValue(new Error('store unavailable'));
+  await w.svc.capabilitySweep();
+  expect(w.store.agentHold(agent.id, 'capability-alerts')).toBe(prior);
+});
+
 it('uses the current fleet key before a quota check saves its new fingerprint', async () => {
   const secrets = new MemSecrets();
   await secrets.put(SEARCH_KEY_REF, 'new fixture');

@@ -5,6 +5,8 @@ import { APP_DEFAULT, testWorld } from './helpers/testWorld.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { LocalDockerProvider } from '../src/providers/localDockerProvider.js';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { buildRecipeOn, imageTagTurn } from '../src/orchestrator/machines/imageRecipe.js';
+import { checkTag } from '../src/orchestrator/machines/derivedImage.js';
 import { needsSharedEmbedder } from '../src/orchestrator/machines/buildFailure.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -110,6 +112,62 @@ describe('"Used by" and the delete agree (HB-0380)', () => {
     expect(res.json().error).toContain(name);
     expect(res.json().error).toContain(r.blockers[0].fix);
   };
+
+  it.each(['runtime', 'derived'])('a %s Delete leaves the image a local recipe is checking (HB-1321)', async kind => {
+    const { f, store, provider } = await world();
+    const tag = kind === 'runtime' ? X : 'hatchabot-runtime:derived-pdf';
+    if (kind === 'derived') {
+      store.upsertDerivedImage({ name: 'pdf', tag, base: X, dockerfile: 'RUN true', createdBy: OWNER });
+      store.setDerivedImageStatus('pdf', 'READY', null);
+    }
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const inspect = provider.inspectImage.bind(provider);
+    vi.spyOn(provider, 'inspectImage').mockImplementation(async ref => {
+      if (ref === checkTag(tag)) await held;
+      return inspect(ref);
+    });
+    const build = buildRecipeOn(provider, { tag, base: X, packages: ['jq'], channels: [] });
+    try {
+      await vi.waitFor(() => expect(provider.inspectImage).toHaveBeenCalledWith(checkTag(tag)));
+      const result = kind === 'runtime' ? await del(f) : await f.inject({ method: 'DELETE', url: '/v1/images/pdf', headers: as });
+      expect(result.statusCode).toBe(409);
+    } finally { release(); }
+    expect(await build).toMatchObject({ ok: true, built: true });
+    expect(provider.tags.find(t => t.tag === tag)?.imageId).toBe(`built-${checkTag(tag)}`);
+  });
+
+  it('holds the recipe turn until its temporary tag has been removed (HB-1321)', async () => {
+    const { provider } = await world();
+    const turn = imageTagTurn(provider, X);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const remove = provider.removeImageTag.bind(provider);
+    vi.spyOn(provider, 'removeImageTag').mockImplementation(async ref => {
+      await held;
+      await remove(ref);
+    });
+    const building = buildRecipeOn(provider, { tag: X, base: X, packages: ['jq'], channels: [] });
+    try {
+      await vi.waitFor(() => expect(provider.removeImageTag).toHaveBeenCalledWith(checkTag(X)));
+      expect(turn.busy()).toBe(true);
+    } finally { release(); }
+    expect(await building).toMatchObject({ ok: true });
+    expect(provider.tags.some(t => t.tag === checkTag(X))).toBe(false);
+  });
+
+  it.each([false, true])('the image tag is idle as its turn settles (failure %s, HB-1321)', async fails => {
+    const turn = imageTagTurn(undefined, X);
+    const result = turn.run(async () => { if (fails) throw new Error('build failed'); });
+    try {
+      await result;
+      expect(fails).toBe(false);
+    } catch (err) {
+      expect(fails).toBe(true);
+      expect(err).toEqual(new Error('build failed'));
+    }
+    expect(turn.busy()).toBe(false);
+  });
 
   it('"nothing" means the delete succeeds', async () => {
     const { f, provider } = await world();

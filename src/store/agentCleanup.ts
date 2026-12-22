@@ -79,6 +79,7 @@ export const AGENT_CLEANUP: readonly AgentCleanup[] = [
   // its credentials and the people on it since 2026-09-02. A table any page,
   // tool or report still reads for one is kept below, with where.
   // Its people, links and keys.
+  { table: 'member_access_intents', column: 'agent_id', clear: true },
   { table: 'memberships', column: 'agent_id', clear: true },
   { table: 'member_identities', column: 'agent_id', clear: true },
   { table: 'invites', column: 'agent_id', clear: true },
@@ -106,6 +107,7 @@ export const AGENT_CLEANUP: readonly AgentCleanup[] = [
   { table: 'agent_app_pending', column: 'agent_id', clear: true,
     alsoArchived: 'an archive drops an app still waiting to go in (a restored agent is installed into again by hand); one an older release kept held its values, secrets included, in plain JSON (2026-10-10)' },
   { table: 'agent_apps', column: 'agent_id', clear: true },
+  { table: 'adopt_task_routes', column: 'agent_id', clear: true },
   { table: 'adopt_pending', column: 'agent_id', clear: true },
   { table: 'adopt_carried_tasks', column: 'agent_id', clear: true },
   { table: 'adopt_carried_tasks', column: 'source_agent', keep: "the agent the tasks were carried from, on the record of the agent they came to, which is that agent's own" },
@@ -236,7 +238,7 @@ export const TOMBSTONE: readonly TombstoneColumn[] = [
   ...([
     'shared_memory', 'rich_messages', 'files_max_mb', 'cron_triggers', 'browser', 'embed_mode', 'applied_embed_mode', 'embed_indexed_at',
     'memory_cap', 'memory_cap_baseline', 'memory_cap_baseline_started', 'memory_peak_since', 'memory_peak_cleared_at',
-    'hibernated_at', 'hibernate', 'woken_at', 'exported_at', 'rebuild_hook_due', 'rebuild_on_start', 'web_only_if_no_bot', 'hibernate_mark',
+    'hibernated_at', 'hibernate_sleep_id', 'hibernate', 'woken_at', 'exported_at', 'rebuild_hook_due', 'rebuild_on_start', 'web_only_if_no_bot', 'hibernate_mark',
     'swap_allowance', 'allow_knocks', 'web_only', 'ops', 'applied_app_version', 'applied_search_key',
   ] as const).map((column) => ({ column, keep: SETTING })),
 ];

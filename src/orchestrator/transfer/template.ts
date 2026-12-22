@@ -87,6 +87,7 @@ export interface TemplateManifest {
    *  because Hatchabot before v2.170.0 refuses a template without it (HB-0094). */
   agent: { name: string; persona: string; memberPersona?: string | null; sharedMemory?: true; icon?: string; iconColor?: string; curatedSkills?: string[] };
   files: Record<string, string>;
+  filesNotCopied?: string[];
   ai: { vendor: string };
   /** What the agent expects to read — declarations only, never secrets. */
   dataNeeds: Array<{ kind: string; access: string; mountName: string; repoUrl?: string }>;
@@ -118,6 +119,7 @@ const TemplateSchema = z.object({
   files: z
     .record(z.string().max(200), z.string().max(MAX_FILE_BYTES))
     .refine((r) => Object.keys(r).length <= 200, { message: 'too many files in template' }),
+  filesNotCopied: z.array(z.string().max(200)).max(3).optional(),
   ai: z.object({ vendor: z.string().max(32) }),
   dataNeeds: z
     .array(
@@ -168,11 +170,22 @@ export interface TemplateDeps {
   log?: (event: string, detail: Record<string, unknown>) => void;
 }
 
+// Only the two instruction files can become a master's reusable definition.
+export async function readTemplateOriginal(provider: RuntimeProvider, ref: string, slug: string, name: string) {
+  let target: string | undefined;
+  const read = (file: string) => readCoreFile(provider, ref, slug, file, { onSharedLink: value => { target = value; } });
+  const original = await read(name);
+  if (target === undefined || !TRAINED_FILES.includes(target)) return original;
+  const file = target;
+  const text = await read(file);
+  return file === 'AGENTS.md' && text !== undefined ? stripManagedSections(text) : text;
+}
+
 export async function exportTemplate(
   deps: TemplateDeps,
   agentId: string,
-  opts: { includeMemory?: boolean; copyForOwner?: string } = {},
-): Promise<{ filename: string; data: Buffer; personal: PersonalScan; edited: string[]; originalHashes: NonNullable<Agent['templateFileHashes']> }> {
+  opts: { includeMemory?: boolean; copyForOwner?: string; cloneNotes?: boolean } = {},
+): Promise<{ filename: string; data: Buffer; personal: PersonalScan; edited: string[]; filesNotCopied?: string[]; carried?: Awaited<ReturnType<typeof readCloneMemory>>; originalHashes: NonNullable<Agent['templateFileHashes']> }> {
   const { store, provider } = deps;
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new TransferError('This agent has no runtime to export yet.');
@@ -213,6 +226,8 @@ export async function exportTemplate(
   // sharer is told (HB-0117); the layer stays the source, or the author's
   // answers would travel in place of the fields again (#164).
   const edited: string[] = [];
+  const aliases = new Map<string, { target: string; verified: boolean }>();
+  const filesNotCopied: string[] = [];
   for (const name of wanted) {
     const key = name === 'SOUL.md' ? 'soul' : name === 'AGENTS.md' ? 'agents' : undefined;
     const raw = key && layer?.[key];
@@ -220,30 +235,52 @@ export async function exportTemplate(
     // layer proves what was there before the sender supplied answers.
     const verified = agent.templateFileHashes === undefined || (key && typeof raw === 'string'
       && layerHashes[key] === agent.templateFileHashes[key]);
-    if (key && !verified && !ownCopy) continue;
-    let text: string;
-    if (typeof raw === 'string') {
-      text = raw;
-      const live = await readCoreFile(provider, agent.runtimeRef, agent.slug, name).catch(() => undefined);
-      if (live !== undefined && comparable(live) !== comparable(applyParamValues(raw, agent.paramValues ?? {}))) edited.push(name);
-    } else {
-      try {
-        // A file that is not there exports empty; one that is there but could
-        // not be read stops the export — it went out empty, as if the agent
-        // had no persona or instructions (#119).
-        text = (await readCoreFile(provider, agent.runtimeRef, agent.slug, name)) ?? '';
-      } catch (err) {
-        if (err instanceof CoreFileTooBigError) throw tooBig(name);
-        if (err instanceof SnapshotError) {
-          throw new TransferError(`${err.userMessage.replace(/\.$/, '')} — nothing was exported, so the copy would not be missing it. Try again once the agent is healthy.`);
-        }
-        throw err;
+
+    const read = () => readCoreFile(provider, agent.runtimeRef!, agent.slug, name, {
+      onSharedLink: target => { aliases.set(name, { target, verified: !!verified }); },
+    });
+    if (key && !verified && !ownCopy) {
+      await read().catch(() => undefined);
+      assertSourceCurrent();
+      const link = aliases.get(name);
+      if (link) {
+        aliases.delete(name);
+        filesNotCopied.push(wanted.includes(link.target) ? name + ' (no verified original to share)' : name + ' (link target is outside the shared files)');
       }
+      continue;
+    }
+    let live: string | undefined;
+    try {
+      live = await read();
+    } catch (err) {
+      if (err instanceof CoreFileTooBigError) {
+        if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_FILE_BYTES) throw tooBig(name);
+        edited.push(name);
+      } else if (err instanceof SnapshotError) {
+        throw new TransferError(`${err.userMessage.replace(/\.$/, '')} — nothing was exported, so the copy would not be missing it. Try again once the agent is healthy.`);
+      } else throw err;
     }
     assertSourceCurrent();
+    if (aliases.has(name)) continue;
+    const text = typeof raw === 'string' ? raw : live ?? '';
+    if (typeof raw === 'string' && live !== undefined && comparable(live) !== comparable(applyParamValues(raw, agent.paramValues ?? {}))) edited.push(name);
     files[name] = name === 'AGENTS.md' ? stripManagedSections(text) : text;
     if (key && verified) originals[key] = files[name];
     if (Buffer.byteLength(files[name]!, 'utf8') > MAX_FILE_BYTES) throw tooBig(name);
+  }
+  const carried = opts.cloneNotes && ownCopy ? await readCloneMemory(provider, agent.runtimeRef, agent.slug) : undefined;
+  assertSourceCurrent();
+  for (const [name, { target, verified }] of aliases) {
+    const text = Object.hasOwn(files, target) ? files[target] : carried && Object.hasOwn(carried.files, target) ? carried.files[target] : undefined;
+    if (text === undefined) {
+      filesNotCopied.push(name + ' (link target is outside the shared files)');
+      continue;
+    }
+    if (Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES) throw tooBig(name);
+    files[name] = name === 'AGENTS.md' ? stripManagedSections(text) : text;
+    if (carried && name === 'MEMORY.md' && TRAINED_FILES.includes(target)) (carried.coreAliases ??= {})[name] = target;
+    if (verified && name === 'SOUL.md') originals.soul = files[name];
+    if (verified && name === 'AGENTS.md') originals.agents = files[name];
   }
   let memberPersona = agent.memberPersona;
   if (typeof memberPersona === 'string') {
@@ -303,6 +340,7 @@ export async function exportTemplate(
     agent: { name: agent.name, persona, memberPersona, sharedMemory: true, icon: agent.icon, iconColor: agent.iconColor,
       ...(!agent.ops && agent.curatedSkills !== undefined ? { curatedSkills: agent.curatedSkills } : {}) },
     files,
+    ...(filesNotCopied.length && { filesNotCopied }),
     ai: { vendor: profile?.vendor ?? 'anthropic' },
     schedules: tasks.map((c) => ({
         name: (c.name || 'task').slice(0, 80),
@@ -334,6 +372,8 @@ export async function exportTemplate(
     data: await gzipAsync(Buffer.from(JSON.stringify(manifest))),
     personal,
     edited,
+    ...(filesNotCopied.length && { filesNotCopied }),
+    ...(carried && { carried }),
     originalHashes: templateFileHashes(originals),
   };
 }
@@ -365,28 +405,67 @@ export const CLONE_MEMORY_TOTAL_BYTES = 5 * 1024 * 1024;
 const READ_MEMORY_JS = `
 const fs = require('fs');
 const PER = ${CLONE_MEMORY_FILE_BYTES}, TOTAL = ${CLONE_MEMORY_TOTAL_BYTES};
-const files = {}, skipped = []; let total = 0;
+const path = require('node:path');
+const root = path.resolve(process.argv[1]);
+const files = Object.create(null), aliases = Object.create(null), skipped = [];
+let total = 0;
 const okName = (rel) => rel.split('/').every((s) => s && !s.startsWith('.') && s.length <= 120 && !/[\\u0000-\\u001f\\\\]/.test(s));
-function take(rel) {
-  let st; try { st = fs.lstatSync(rel); } catch { return; }
-  if (!st.isFile()) return;
-  if (!okName(rel) || st.size > PER || total + st.size > TOTAL) { skipped.push(rel); return; }
-  let b; try { b = fs.readFileSync(rel); } catch { skipped.push(rel); return; }
-  const t = b.toString('utf8');
-  if (!Buffer.from(t, 'utf8').equals(b)) { skipped.push(rel); return; }
-  files[rel] = t; total += st.size;
+function visit(rel, source, directory, depth) {
+  const name = directory ? rel + '/' : rel;
+  if (!okName(rel)) { skipped.push(name + ' (unsupported file name)'); return; }
+  let fd;
+  try {
+    const flags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK;
+    let link = false;
+    try { fd = fs.openSync(source, flags | fs.constants.O_NOFOLLOW); }
+    catch (e) {
+      if (e.code !== 'ELOOP') throw e;
+      link = true;
+      fd = fs.openSync(source, flags);
+    }
+    const handle = '/proc/self/fd/' + fd;
+    const st = fs.fstatSync(fd);
+    if (link) {
+      const actual = fs.readlinkSync(handle);
+      if (!directory && st.isFile() && actual.startsWith(root + '/')) aliases[rel] = actual.slice(root.length + 1);
+      else skipped.push(name + ' (link target is outside the shared files)');
+      return;
+    }
+    if (directory && st.isDirectory()) {
+      for (const entry of fs.readdirSync(handle, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+        if (entry.name.startsWith('.')) continue;
+        const child = rel + '/' + entry.name;
+        if (entry.isDirectory() && depth >= 8) skipped.push(child + '/ (folder depth limit)');
+        else visit(child, handle + '/' + entry.name, entry.isDirectory(), depth + 1);
+      }
+    } else if (!directory && st.isFile()) {
+      if (st.size > PER || total + st.size > TOTAL) { skipped.push(rel + ' (clone memory size limit)'); return; }
+      const buffer = Buffer.alloc(st.size + 1);
+      let bytes = 0, count;
+      do {
+        count = fs.readSync(fd, buffer, bytes, buffer.length - bytes, null);
+        bytes += count;
+      } while (count && bytes < buffer.length);
+      const data = buffer.subarray(0, bytes), text = data.toString('utf8');
+      if (bytes > st.size || !Buffer.from(text).equals(data)) { skipped.push(rel + ' (changed size or is not UTF-8 text)'); return; }
+      files[rel] = text; total += bytes;
+    } else skipped.push(name + ' (unsupported file type)');
+  } catch (e) {
+    if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes(e.code) && fs.lstatSync(source, { throwIfNoEntry: false })?.isSymbolicLink())
+      skipped.push(name + ' (link target is unavailable)');
+    else if (e.code !== 'ENOENT') skipped.push(name + ' (could not be read)');
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
-function walk(dir, depth) {
-  let names; try { names = fs.readdirSync(dir).sort(); } catch (e) { if (!e || e.code !== 'ENOENT') skipped.push(dir + '/'); return; }
-  for (const n of names) {
-    if (n.startsWith('.')) continue;
-    const rel = dir + '/' + n;
-    let st; try { st = fs.lstatSync(rel); } catch (e) { if (!e || e.code !== 'ENOENT') skipped.push(rel); continue; }
-    if (st.isDirectory()) { if (depth < 8) walk(rel, depth + 1); else skipped.push(rel + '/'); } else take(rel);
-  }
-}
-take('USER.md'); walk('memory', 1);
-process.stdout.write(JSON.stringify({ files, skipped }));
+let workspace;
+try { workspace = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW); }
+catch { process.exit(5); }
+try {
+  const handle = '/proc/self/fd/' + workspace;
+  if (fs.readlinkSync(handle) !== root) process.exit(5);
+  visit('USER.md', handle + '/USER.md', false, 0);
+  visit('memory', handle + '/memory', true, 1);
+} finally { fs.closeSync(workspace); }
+process.stdout.write(JSON.stringify({ files, aliases, skipped }));
 `;
 
 /**
@@ -401,24 +480,39 @@ export async function readCloneMemory(
   provider: RuntimeProvider,
   runtimeRef: string,
   slug: string,
-): Promise<{ files: Record<string, string>; skipped: string[]; failed?: boolean }> {
+): Promise<{ files: Record<string, string>; skipped: string[]; coreAliases?: Record<string, string>; failed?: boolean }> {
   const b64 = Buffer.from(READ_MEMORY_JS).toString('base64');
   const res = await provider
-    .execShell(runtimeRef, `cd ${JSON.stringify(workspacePath(slug, '.'))} && node -e "$(printf %s ${b64} | base64 -d)"`)
+    .execShell(runtimeRef, `node -e "$(printf %s ${b64} | base64 -d)" ${JSON.stringify(workspacePath(slug, '.'))}`)
     .catch(() => undefined);
+  if (res?.code === 5) throw new TransferError("Couldn't open the source workspace. Check the agent's files before cloning it.");
   try {
     if (!res || res.code !== 0) throw new Error('read failed');
-    const out = JSON.parse(res.stdout) as { files?: Record<string, unknown>; skipped?: unknown };
+    const out = JSON.parse(res.stdout) as { files?: Record<string, unknown>; aliases?: Record<string, unknown>; skipped?: unknown };
     const files: Record<string, string> = {};
     // Names come from inside the agent: only USER.md and memory/… are seeds a
     // clone may carry, never a path that climbs out of its workspace.
+    const allowed = (name: string) => name === 'USER.md' || /^memory\/(?!\.)(?!.*\/\.)[^\\\0]+$/.test(name);
+    let bytes = 0;
     for (const [name, text] of Object.entries(out.files ?? {})) {
-      if (typeof text !== 'string') continue;
-      if (name !== 'USER.md' && !/^memory\/(?!\.)(?!.*\/\.)[^\\\0]+$/.test(name)) continue;
+      if (typeof text !== 'string' || !allowed(name)) continue;
       files[name] = text;
+      bytes += Buffer.byteLength(text);
     }
-    const skipped = Array.isArray(out.skipped) ? out.skipped.filter((s): s is string => typeof s === 'string').slice(0, 50) : [];
-    return { files, skipped };
+    const skipped = Array.isArray(out.skipped) ? out.skipped.filter((s): s is string => typeof s === 'string') : [];
+    const coreAliases: Record<string, string> = {};
+    for (const [name, target] of Object.entries(out.aliases ?? {})) {
+      if (!allowed(name) || typeof target !== 'string') continue;
+      if (CORE_FILES.some(file => file === target)) {
+        coreAliases[name] = target;
+        continue;
+      }
+      const text = Object.hasOwn(files, target) ? files[target] : undefined;
+      if (text === undefined) skipped.push(name + ' (link target is outside the shared files)');
+      else if (bytes + Buffer.byteLength(text) > CLONE_MEMORY_TOTAL_BYTES) skipped.push(name + ' (clone memory size limit)');
+      else { files[name] = text; bytes += Buffer.byteLength(text); }
+    }
+    return { files, skipped, ...(Object.keys(coreAliases).length && { coreAliases }) };
   } catch {
     return { files: {}, skipped: [], failed: true };
   }

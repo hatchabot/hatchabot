@@ -575,3 +575,27 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** For an existing link, replace its origin with the address used to open Hatchabot and keep the claim query private. Without a public URL, open the local link on the machine running Hatchabot. To give someone a link they can open on another device, set `HATCHABOT_PUBLIC_URL` to the address they use. A scoped IPv6 listener requires a browser-usable public URL before account creation.
 - **Fixed in:** — (HB-1891, pending release)
 - **Code:** `src/cli.ts` uses `serviceUrl` from `src/doctor.ts`.
+
+### Google sign-in returns HTTP 429 while verification keys load
+
+- **Check:** Check whether several sign-ins from the same client are waiting for Google verification.
+- **Cause:** Each sign-in now reserves a place in the client limit while it waits for keys. Older versions checked only completed failures.
+- **Fix:** Let the pending sign-ins finish and retry. A successful sign-in or an unavailable key service returns its place.
+- **Fixed in:** — (unreleased, HB-1242).
+- **Code:** `src/api/signIn/auth.ts` — `registerIdentityAuth`, `reserve`.
+
+### A restart clears some username sign-in limits
+
+- **Check:** Compare the time of restart to the 15-minute default sign-in window. Earlier versions retained only 500 typed-name buckets before omitting additional unknown names.
+- **Cause:** Retaining a separate row for each miss limited the number of distinct locks that fit in the same space.
+- **Fix:** Upgrade. Each locked unknown name uses one expiry row. Up to 5,000 such locks survive restart. Both kinds of stored lock last until their original expiry, including after a change to the sign-in limit or eviction from memory.
+- **Fixed in:** — (unreleased, HB-1392).
+- **Code:** `src/api/signIn/auth.ts` — `keep`, `keepThrottleIn`.
+
+### An owner’s reset link stops working while a recovery message is being prepared
+
+- **Check:** Check whether someone requested **Forgot password?** around the time the owner issued the link.
+- **Cause:** Recovery previously replaced a live claim at the private address. At either address, delivery setup could finish after the owner issued a newer link.
+- **Fix:** Use the live owner link. If an older installation already replaced it, ask the owner for another link and upgrade. A private recovery can send a replacement after five minutes. Self-service links issued before the upgrade have no origin marker and remain protected until they expire.
+- **Fixed in:** — (unreleased, HB-0458).
+- **Code:** `src/orchestrator/accounts/telegramRecovery.ts` — `createTelegramRecovery`. `src/store/accountStore.ts` — `setLocalAccountClaim`.

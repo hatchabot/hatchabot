@@ -89,6 +89,7 @@ import { createFilesCap } from '../orchestrator/lifecycle/filesCap.js';
 import { createAgentView } from '../orchestrator/lifecycle/agentView.js';
 import { createDefaultAliases } from '../orchestrator/lifecycle/defaultAliases.js';
 import { createSelfRestarts } from '../orchestrator/lifecycle/selfRestarts.js';
+import { resumeMemberAccess } from '../orchestrator/members/members.js';
 import { createAfterStart, type AfterStartDeps } from '../orchestrator/lifecycle/afterStart.js';
 import { registerLifecycleRoutes } from './agents/lifecycleRoutes.js';
 import { createAiSources } from '../orchestrator/sources/aiSources.js';
@@ -876,6 +877,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   const logError = (obj: object, msg: string) => app.log.error(obj, msg);
   const recovery = {
     store, bootUpWait, afterStart, logError,
+    resumeMemberAccess: (settledFor: (id: string) => Promise<void>) => resumeMemberAccess(store, providerFor, logError, settledFor),
     settleOwnerStarts: usage.budgets.settleOwnerStarts, recordCutOffPauses: usage.budgets.recordCutOffPauses, resumePendingJoins: members.invites.resumePendingJoins,
     resumeContacts: () => resumeFirstContacts({ store, providerFor, trace, logError }),
     startOperations: operationsResume.start, resumeSettings: settings.resume, resumeKnockDoors: channels.knocks.resumeKnockDoors,

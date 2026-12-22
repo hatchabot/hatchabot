@@ -134,7 +134,7 @@ key that expired), not a bug. Say which it is.
     the table's `CREATE TABLE`: a new database runs every step too, and
     `test/schemaVersion.test.ts` holds it to the schema an older one comes
     to. A new table is a `CREATE TABLE IF NOT EXISTS` in `Store`, needs no
-    step, and is named in that test's `TABLES_SINCE_2_190`. A step that is
+    step, and is recorded with its first release's schema number in `TABLE_FIRST_STEP`. A step that is
     there is never edited, moved or removed: the test holds each one's
     fingerprint, and prints the line to add for a new one. Mark a step
     `additive: false` when an older release cannot run on a database that

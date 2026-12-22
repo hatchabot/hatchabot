@@ -260,7 +260,7 @@ function openSendAgent(id, name) {
   scan.style.color = ''; scan.textContent = 'Checking what the copy mentions…';
   api(`/v1/agents/${id}/export/scan?excludeMemory=1`).then(p => {
     if (!sendCurrent(opening)) return;
-    const what = personalSummary(p), edits = editedNote(p);
+    const what = personalSummary(p), edits = [editedNote(p), omittedFilesNote(p?.filesNotCopied)].filter(Boolean).join(' ');
     const editsHtml = edits ? html`<div style="margin-top:6px">${edits}</div>` : '';
     if (edits) scan.style.color = 'var(--warn)';
     if (!what) { scan.innerHTML = html`The copy mentions no email addresses, phone numbers or keys.${editsHtml}`; return; }
@@ -283,10 +283,10 @@ async function doSendAgent() {
   if (!toEmail) { $('sendErr').textContent = 'Enter a recipient email.'; return; }
   await withBusy($('sendBtn'), async () => {
     try {
-      await api(`/v1/agents/${opening.id}/send`, { method: 'POST', body: { toEmail, message: $('sendMessage').value.trim() || undefined }, retrySignal: opening.lifetime.signal });
+      const sent = await api(`/v1/agents/${opening.id}/send`, { method: 'POST', body: { toEmail, message: $('sendMessage').value.trim() || undefined }, retrySignal: opening.lifetime.signal });
       if (!sendCurrent(opening)) return;
       $('sendAgentDlg').close();
-      toast(`Sent to ${toEmail} — it's in their inbox.`);
+      toast([`Sent to ${toEmail} — it's in their inbox.`, omittedFilesNote(sent?.filesNotCopied)].filter(Boolean).join(' '));
     } catch (e) { if (sendCurrent(opening)) $('sendErr').textContent = e.message; }
   }, { current: () => sendCurrent(opening) });
 }
@@ -436,6 +436,9 @@ function personalWhere(p) {
   return (p?.hits || []).map(h => `${h.where}, line ${h.line}: ${h.sample}`)
     .concat(p?.more ? [`…and ${p.more} more`] : []);
 }
+function omittedFilesNote(files) {
+  return files?.length ? `Files left out: ${files.join(', ')}.` : '';
+}
 // A configured copy travels as its setup version ({{fields}} and all); the
 // files the agent or its console changed since the values were applied are
 // not in it (HB-0117). The server names them (edited).
@@ -451,7 +454,7 @@ function editedNote(p) {
 async function personalCheck(res, signal) {
   let p = null;
   try { p = JSON.parse(decodeURIComponent(res.headers.get('x-hatchabot-personal') || '')); } catch { p = null; }
-  const what = personalSummary(p), edits = editedNote(p);
+  const what = personalSummary(p), edits = [editedNote(p), omittedFilesNote(p?.filesNotCopied)].filter(Boolean).join(' ');
   if (!what && !edits) return true;
   return await askConfirm([
     what ? `This copy mentions ${what} — read it before you send it.\n\n` +
@@ -565,8 +568,8 @@ async function cloneAgent(id, name) {
     // Its model, where the copy's AI source does not offer it (HB-1165).
     if (res.modelNotCopied) left += ` Its model ${res.modelNotCopied} is not one its AI source offers, so the copy runs on that source's default.`;
     // Its daily notes come too (2026-09-30); say when some could not.
-    if (res.memoryCopyFailed) left += " Its daily notes (memory/) and USER.md couldn't be read, so only MEMORY.md came along.";
-    else if ((res.memoryNotCopied || []).length) left += ` Some memory files were too big, not text or unreadable and stayed behind: ${res.memoryNotCopied.slice(0, 5).join(', ')}${res.memoryNotCopied.length > 5 ? '…' : ''}.`;
+    if (res.memoryCopyFailed) left += " Its daily notes (memory/) and USER.md couldn't be read.";
+    if (res.memoryNotCopied?.length) left += ' ' + omittedFilesNote(res.memoryNotCopied);
     toast(`Cloned as "${res.name}" — it runs here in Hatchabot, without a Telegram bot; give it one from its Telegram tab when you want it.${left}`, 30000);
     await refresh(true);
   } catch (e) { toast(e.message, 30000); }
@@ -783,10 +786,10 @@ async function deriveChild(id, masterName) {
     if (values === null) return; // cancelled
   }
   try {
-    await api(`/v1/agents/${id}/derive`, { method: 'POST', body: { name: name.trim(), values } });
+    const child = await api(`/v1/agents/${id}/derive`, { method: 'POST', body: { name: name.trim(), values } });
     const boundRepo = (a?.parameters ?? []).some(p => p.target === 'datasource' && values?.[p.key]);
-    toast(`Child "${name.trim()}" is being created — it'll nest under ${masterName}.` +
-      (boundRepo ? ' Its repo binding got a fresh deploy key: add it to the repo via 🔑 Deploy key on the child card (private repos won\'t clone until you do).' : ''), boundRepo ? 15000 : undefined);
+    toast(`Child "${name.trim()}" is being created — it'll nest under ${masterName}.` + (child?.filesNotCopied?.length ? ' ' + omittedFilesNote(child.filesNotCopied) : '') +
+      (boundRepo ? ' Its repo binding got a fresh deploy key: add it to the repo via 🔑 Deploy key on the child card (private repos won\'t clone until you do).' : ''), boundRepo || child?.filesNotCopied?.length ? 15000 : undefined);
     setTimeout(() => refresh(false), 800);
   } catch (e) { toast(e.message, 10000); }
 }

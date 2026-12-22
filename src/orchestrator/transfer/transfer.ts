@@ -23,7 +23,7 @@ import { runRebuildHook, waitForHealthy, waitForSkillsSettled } from '../provisi
 import type { ProvisionDeps } from '../provisioning/provisionDeps.js';
 import { slugify } from '../../domain/slug.js';
 import { sharePathProblem, hostPathTargetProblem } from '../../domain/sharePaths.js';
-import { busyDone, heldFor, markBusy } from '../coordination/busy.js';
+import { busyDone, heldFor, markBusy, AgentBusyError } from '../coordination/busy.js';
 import { clearStaleRuntimePins } from '../sources/runtimePins.js';
 import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { clientEnvProblem, ENV_NAME_RE, envValueProblem, MAX_IMPORTED_ENV_VARS, reservedEnvProblem } from '../../domain/envPolicy.js';
@@ -311,10 +311,16 @@ export interface ExportManifest {
 /** Cleanup is unconfirmed: a peer must keep its source stopped. */
 export class ImportCleanupPending extends Error {}
 
+export function requireSettledMemberAccess(store: Pick<ProvisionDeps['store'], 'members'>, agentId: string): void {
+  if (store.members.accessIntents(agentId).length) throw new AgentBusyError("A member's access is still being settled.");
+}
+
 export class TransferError extends Error {
   readonly userMessage: string;
-  constructor(message: string, options?: ErrorOptions) {
+  readonly statusCode: number;
+  constructor(message: string, options?: ErrorOptions & { statusCode?: 503 }) {
     super(redactConsoleIdentities(message), options);
+    this.statusCode = options?.statusCode ?? 400;
     this.userMessage = this.message;
     this.name = 'TransferError';
   }
@@ -622,6 +628,7 @@ export async function exportAgent(
 
   const agent = store.getAgent(agentId);
   if (!agent?.runtimeRef) throw new TransferError('This agent has no runtime to export yet.');
+  requireSettledMemberAccess(store, agentId);
   requireSettledClass(store, agent);
   if (agent.state !== 'RUNNING' && agent.state !== 'STOPPED') {
     throw new TransferError(`Can't export while the agent is ${agent.state}.`);
@@ -822,6 +829,7 @@ export async function exportAgent(
   let reader: Readable | undefined;
   try {
     if (wasRunning) store.setAgentState(agentId, 'STOPPED');
+    requireSettledMemberAccess(store, agentId);
     // Restore writes the destination config. Only the manifest may carry a bot:
     // even stale config backups can contain credentials for a detached channel.
     let data: Buffer | Readable;
@@ -851,6 +859,7 @@ export async function exportAgent(
     // final write fails, no file is returned: a sleeper must keep its wake
     // mark (and previous wake/export timestamps), not become plain STOPPED.
     store.transact(() => {
+      requireSettledMemberAccess(store, agentId);
       if (!registrationOnly && !mayCopyBot()) throw new TransferError('The Telegram bot changed during export. Download a new copy.');
       if (agent.hibernatedAt) store.setHibernated(agentId, null);
       // A backup can follow a copy already running elsewhere. Preserve that earlier mark.
@@ -1365,7 +1374,7 @@ async function importAgentInner(
     let username: string;
     try { username = await opts.verifyToken(manifest.channel.botToken); }
     catch (err) {
-      if (err instanceof TelegramUnavailableError) throw new TransferError('Telegram did not answer, so the bot token in this file could not be checked. Try the import again in a moment.');
+      if (err instanceof TelegramUnavailableError) throw new TransferError('Telegram did not answer, so the bot token in this file could not be checked. Try the import again in a moment.', { statusCode: err.statusCode });
       throw new TransferError('Telegram rejected the bot token in this file. Export the agent again, or import it and add a bot afterwards.');
     }
     if (username.toLowerCase() !== manifest.channel.accountId.toLowerCase()) {

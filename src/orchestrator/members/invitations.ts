@@ -1,16 +1,18 @@
 import type { Agent, Channel } from '../../domain/types.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import { whileBusy } from '../coordination/busy.js';
+import type { AccessIntent, SeatToken } from '../../store/memberStore.js';
 import { NAMES_NOBODY, normalizeHandle, pairingSeat } from '../../store/memberStore.js';
-import { ID_SHAPE } from '../../domain/channelIds.js';
-import { claimFirstContact, holdDoorForKnocks, KnockWindowError, watchTimeLeft, windowRanOut, type ClaimDeps, type WatchTime } from './claim.js';
-import { AdmitError, grantChannelAccess, PRESS_WAIT_MS, removeUnboundChannelAccess } from './members.js';
-import { checkInvite, createInvite, InviteInvalidError, redeemInvite, refuseOnRead, type InviteCheck, type JoinResult } from './invite.js';
+import { ACCOUNT_SHAPE, ID_SHAPE } from '../../domain/channelIds.js';
+import { claimFirstContact, holdDoorForKnocks, retireLegacyContacts, KnockWindowError, watchTimeLeft, windowRanOut, type ClaimDeps, type WatchTime } from './claim.js';
+import { AdmitError, applyAccess, watchChannel, grantChannelAccessInTurn, PRESS_WAIT_MS } from './members.js';
+import { checkInvite, createInvite, InviteInvalidError, redeemInvite, refuseOnRead, type InviteCheck } from './invite.js';
 import type { MemberData, MemberRefusal, MemberServiceDeps } from './memberServiceTypes.js';
 
 export interface InvitationsDeps extends MemberServiceDeps {
-  store: ClaimDeps['store'] & Parameters<typeof redeemInvite>[0] & MemberData<'insertInvite' | 'setInviteRedeemedVia' | 'inviteJoinFor',
-    'adoption' | 'agentHolds' | 'identityOfUserAnywhere' | 'knownChannelUserId' | 'listAgents' | 'listChannelsForAgent' | 'replaceAgentHold'>;
+  store: ClaimDeps['store'] & Parameters<typeof redeemInvite>[0] & MemberData<'insertInvite' | 'setInviteRedeemedVia' | 'inviteJoinFor' | 'redeemedFor',
+    'adoption' | 'agentHolds' | 'identityOfUserAnywhere' | 'knownChannelUserId' | 'listAgents' | 'listChannelsForAgent' | 'recordEvent' | 'replaceAgentHold'>;
   /** The bots' tokens for looking up Telegram handles and messages waiting in the queue. */
   secrets: Pick<SecretStore, 'get'>;
   /** Forget the channels service's knock cache. */
@@ -94,6 +96,8 @@ export interface Invitations {
  * `at`: when they joined, the time its window counts from.
  */
 interface PendingJoin {
+  channel?: string;
+  token?: SeatToken; epoch?: number; inviteId?: string; intentId?: string;
   userId: string; kind: Channel['kind']; at: number; expect?: string;
   /**
    * Telegram ids its window never lets in: for an invite that names nobody,
@@ -258,7 +262,12 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
 
   // Redeem + start watching for the invitee's first Telegram contact,
   // exactly like the owner's claim.
-  const joinOnApp: Invitations['joinOnApp'] = async ({ code, name, accountId, joinKind, pre }) => {
+  const joinOnApp: Invitations['joinOnApp'] = async (join) => {
+    const current = checkInvite(store, join.code);
+    if (!current.valid) throw new InviteInvalidError(current.reason);
+    return whileBusy(current.agentId, 'member-join', () => joinHeld(join));
+  };
+  const joinHeld: Invitations['joinOnApp'] = async ({ code, name, accountId, joinKind, pre }) => {
     /** Why this join cannot use the invite for that app now, or nothing. */
     const appRefusal = (): MemberRefusal | undefined => {
       if (!pre.valid) return undefined;
@@ -297,31 +306,17 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
     const refused = appRefusal();
     if (refused) return refused;
     refuseOnRead(store, code, accountId);
-    // Then the same checks, the redemption, and the app it was used for, in
-    // one write transaction (HB-1708). Checked only before it, an app removed
-    // in between spent the code for a way in the agent no longer had; and the
-    // app written after it, a write that failed left a seat and a spent code
-    // behind a join that said it failed.
-    const redeemed = store.transact((): MemberRefusal | JoinResult => {
-      const late = appRefusal();
-      if (late) return late;
-      const joined = redeemInvite(store, code, name, accountId);
-      // Which app they chose: "Let them in again" reopens that one only (2026-09-30).
-      store.members.setInviteRedeemedVia(code, joinKind);
-      return joined;
-    }, 'immediate');
-    if ('refused' in redeemed) return redeemed;
-    const joined = redeemed;
-    const agent = store.getAgent(joined.agentId)!;
+    const invite = store.members.getInviteByCode(code.trim().toUpperCase())!;
+    const agent = store.getAgent(invite.agentId)!;
+    const epoch = joinKind === 'discord' && accountId ? store.members.discordEpoch(accountId) : 0;
     const channelRow = store.getChannelForAgent(agent.id, joinKind);
     const admissionProvider = providerFor(agent.hostId);
     const channelsBefore = JSON.stringify(store.listChannelsForAgent(agent.id));
-    const joinStillCurrent = () => {
+    const agentCurrent = () => {
       const now = store.getAgent(agent.id);
       return !!now && now.ownerId === agent.ownerId && now.runtimeRef === agent.runtimeRef && now.hostId === agent.hostId
         && now.state === agent.state && providerFor(now.hostId) === admissionProvider
-        && JSON.stringify(store.listChannelsForAgent(agent.id)) === channelsBefore
-        && store.getMembership(agent.id, joined.membershipUserId)?.status === 'active';
+        && JSON.stringify(store.listChannelsForAgent(agent.id)) === channelsBefore;
     };
     // Someone who already uses another of this owner's agents is not a
     // stranger: their Telegram id is on file, so admit them outright rather
@@ -333,7 +328,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
     // used outright only when the invite named that very id; otherwise the
     // claim below checks the handle (night review, 2026-09-27).
     // As read back (expectedHandle): its name, or NAMES_NOBODY, which no id or name compared as one can be.
-    const expected = joined.expectHandle;
+    const expected = invite.expectHandle;
     const knownIdRaw = knownOn(accountId, joinKind);
     // The handle behind a known Telegram id, asked of a bot of the owner's
     // that already talks to them: a known member invited for their own
@@ -383,64 +378,69 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
     // Asleep, and open to anyone: who has written to the bot meanwhile wrote
     // before this join, and is never let in by its window (HB-1221).
     const wroteBefore = joinKind === 'telegram' && channelRow && agent.hibernatedAt && agent.state === 'STOPPED'
-      && !joined.expectHandle && !knownId ? await wroteBeforeJoin(agent, channelRow) : undefined;
-    if (!joinStillCurrent()) throw new AdmitError('The agent or your membership changed while joining. Ask the owner for a new invitation.');
-    if (knownId && agent.runtimeRef && channelRow && agent.state === 'RUNNING') {
-      const grantOpts = { agentId: agent.id, runtimeRef: agent.runtimeRef, kind: joinKind, accountId: joinKind === 'telegram' ? channelRow.accountId : CHANNEL_ACCOUNT, channelUserId: knownId };
-      const grantDeps = { store, provider: admissionProvider, log: trace(agent.id) };
-      let granted = false;
-      let skipped = false;
-      const identityNow = () => (!accountId ? undefined : joinKind === 'telegram'
-        ? store.knownChannelUserId(accountId) : store.identityOfUserAnywhere(accountId, joinKind));
-      try {
-        // The join, and the id they are known by, looked at again in the
-        // grant's turn: removed while it waited for their removal's scrub, it
-        // wrote them back after the flip (HB-1554); an id unlinked meanwhile
-        // is not let in either. Not still so, nothing is written.
-        skipped = (await grantChannelAccess(grantDeps, { ...grantOpts, onlyIf: () => joinStillCurrent() && identityNow() === knownId })) === 'skipped';
-        granted = !skipped;
-      } catch (err) {
-        logError({ err }, 'known-invitee grant failed'); // fall through to pairing after cleanup
-      }
-      const current = joinStillCurrent() && identityNow() === knownId;
-      const bound = granted && current && (joinKind === 'telegram'
-        ? store.bindMembershipChannelUser(agent.id, joined.membershipUserId, knownId)
-        : store.bindMemberIdentity(agent.id, joined.membershipUserId, joinKind, knownId));
-      if (!bound) {
-        // Skipped, nothing was written: nothing to take back.
-        if (!skipped && !(await removeUnboundChannelAccess(grantDeps, grantOpts, knownId))) {
-          throw new AdmitError('The chat approval could not be removed after joining failed. Ask the owner to check the agent\'s channel access.');
-        }
-        if (!current || granted) throw new AdmitError('Your membership or chat identity changed while joining. Ask the owner for a new invitation.');
-      } else {
-        trace(agent.id)('member.known_admitted', { userId: joined.membershipUserId });
-        await restDoor(agent);
-      }
+      && !expected && !knownId ? await wroteBeforeJoin(agent, channelRow) : undefined;
+    const botAccount = joinKind === 'telegram' ? channelRow?.accountId : CHANNEL_ACCOUNT;
+    if (channelRow && (!botAccount || !ACCOUNT_SHAPE.test(botAccount) || (knownId && !ID_SHAPE[joinKind].test(knownId)))) {
+      return conflict('The stored chat identity or bot account is invalid. Your invitation is still good.');
     }
-    // Stopped (asleep too), or being set up or rebuilt: the join is kept,
-    // and its window waits for the agent to run, as claimFirstContact waits:
-    // one that names its person up to a week, one open to anyone an hour from
-    // the join, time down included. It consumed the invite and opened
-    // nothing before, and their first message was dropped under the
-    // allowlist (HB-0992).
-    let notRunning = false;
-    if (!store.memberIdentities(agent.id, joined.membershipUserId)[joinKind]
-        && agent.runtimeRef && channelRow && (agent.state === 'RUNNING' || WAITS_TO_RUN.has(agent.state))) {
-      // Someone known on that app, not let in outright (the agent not running,
-      // or the grant failed): the window is for their id. Open to anyone, it
-      // turned their own knock away, as an id known here (HB-0992 review).
-      const expect = joined.expectHandle ?? knownId;
-      const join: PendingJoin = {
-        userId: joined.membershipUserId, kind: joinKind, at: Date.now(), ...(expect ? { expect } : {}),
-        ...(!expect && wroteBefore?.length ? { excludeIds: wroteBefore } : {}),
+    const checkEpoch = (user: string) => joinKind !== 'discord' || store.members.epochOpen(user, epoch);
+    const changed = 'Your membership or chat identity changed while joining. Ask the owner for a new invitation.';
+    const redeemed = store.transact(() => {
+      const late = appRefusal();
+      if (late) return late;
+      const fresh = store.members.getInviteByCode(code.trim().toUpperCase());
+      if (!agentCurrent() || fresh?.id !== invite.id || fresh.expectHandle !== expected || fresh.webChat
+          || knownOn(accountId, joinKind) !== knownIdRaw || (accountId && !checkEpoch(accountId))) {
+        return conflict('The agent or chat identity changed while joining. Open the invitation again.');
+      }
+      const joined = redeemInvite(store, code, name, accountId);
+      const userId = joined.membershipUserId;
+      store.members.setInviteRedeemedVia(code, joinKind);
+      const token = store.members.seatToken(agent.id, userId)!;
+      let row: AccessIntent | undefined, pending: PendingJoin | undefined;
+      if (knownId && botAccount && agent.runtimeRef && channelRow && agent.state === 'RUNNING') {
+        row = store.members.reserveAccess('join', { ...token, agent_id: agent.id, user_id: userId, kind: joinKind,
+          bot_account: botAccount, sender_id: knownId, source_user_id: null });
+      } else if (agent.runtimeRef && channelRow && (agent.state === 'RUNNING' || WAITS_TO_RUN.has(agent.state))) {
+        const expect = expected ?? knownId;
+        pending = { userId, kind: joinKind, at: Date.now(), token, epoch, channel: watchChannel(channelRow), inviteId: invite.id,
+          ...(expect ? { expect } : {}), ...(!expect && wroteBefore?.length ? { excludeIds: wroteBefore } : {}) };
+        keepJoin(agent.id, pending);
+      }
+      return { userId, token, row, pending };
+    }, 'immediate');
+    if ('refused' in redeemed) return redeemed;
+    const { row, pending, token, userId } = redeemed;
+    if (row) {
+      const valid = () => {
+        const now = store.members.seatToken(agent.id, userId);
+        return agentCurrent() && now?.seat_id === token.seat_id && now.generation === token.generation
+          && store.getMembership(agent.id, userId)?.status === 'active' && knownOn(accountId, joinKind) === row.sender_id
+          && checkEpoch(userId) && store.members.redeemedFor(invite.id, agent.id, userId, joinKind);
       };
-      // Kept whether or not it runs: a restart while their window is open
-      // left it with nothing watching it, and their first message showed as
-      // a stranger's knock (HB-0838). The next start watches it again.
-      keepJoin(agent.id, join);
-      if (agent.state !== 'RUNNING') notRunning = true;
-      watchJoin(agent, join, channelRow);
+      const deps = { store, provider: admissionProvider, log: trace(agent.id) };
+      try {
+        await applyAccess(deps, row, valid, async () => {
+          await grantChannelAccessInTurn(deps, { agentId: agent.id, runtimeRef: agent.runtimeRef!, kind: joinKind,
+            accountId: row.bot_account, channelUserId: row.sender_id });
+        }, () => {
+          const bound = joinKind === 'telegram' ? store.bindMembershipChannelUser(agent.id, userId, row.sender_id)
+            : store.bindMemberIdentity(agent.id, userId, joinKind, row.sender_id);
+          if (!bound) throw new AdmitError(changed);
+        }, changed, agent.runtimeRef!);
+      } catch (err) {
+        if (store.members.accessIntents(agent.id).some(r => r.id === row.id)) throw err;
+        const current = store.getMembership(agent.id, userId);
+        if (current?.status === 'active') throw new AdmitError(current.webChat
+          ? 'You can use Chat on the web. Ask the owner to reopen your chat app in Sharing → Members.'
+          : 'Ask the owner to open Sharing → Members and choose Let them in again.');
+        throw new AdmitError(changed);
+      }
+      trace(agent.id)('member.known_admitted', { userId });
+      await restDoor(agent);
     }
+    const notRunning = !!pending && agent.state !== 'RUNNING';
+    if (pending && channelRow) watchJoin(agent, pending, channelRow);
     // Every way in, so the join page can offer a button per app.
     const ways = store.listChannelsForAgent(agent.id).map((c) => {
       const st = (c.settings ?? {}) as Record<string, unknown>;
@@ -503,7 +503,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
     store.getMembership(agentId, join.userId)?.status === 'active' && !store.memberIdentities(agentId, join.userId)[join.kind];
   const sameJoin = (a: PendingJoin, b: PendingJoin) => a.userId === b.userId && a.kind === b.kind;
   /** This very join, not a later one of the same seat (joined again after a removal). */
-  const thisJoin = (a: PendingJoin, b: PendingJoin) => sameJoin(a, b) && a.at === b.at;
+  const thisJoin = (a: PendingJoin, b: PendingJoin) => sameJoin(a, b) && a.at === b.at && a.inviteId === b.inviteId;
   const keepJoin = (agentId: string, join: PendingJoin): void => {
     store.setAgentHold(agentId, 'pending-joins', JSON.stringify([...pendingJoins(agentId).filter((j) => !sameJoin(j, join)), join]));
   };
@@ -554,7 +554,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
    * join, with its own time, and stays.
    */
   const watchJoin = (agent: Agent, join: PendingJoin, channelRow: Channel, timeoutMs = 30 * 60_000): void => {
-    let takenOver = false;
+    let takenOver = false, approvalFailed = false;
     /** This watch's window, as it told the store (onKept). */
     let mine: string | undefined;
     void claimFirstContact(
@@ -564,7 +564,25 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
         runtimeRef: agent.runtimeRef!,
         accountId: join.kind === 'telegram' ? channelRow.accountId : CHANNEL_ACCOUNT,
         forUserId: join.userId,
-        kind: join.kind,
+        kind: join.kind, token: join.token, epoch: join.epoch, inviteId: join.inviteId,
+        onJoinFailed: async settling => {
+          approvalFailed = true;
+          await store.adoption.reader(async () => {
+            const current = store.getAgent(agent.id);
+            if (!current || current.ownerId !== agent.ownerId) return;
+            const headline = `The invitation to "${current.name}" could not finish approving a chat account.`;
+            const detail = settling ? 'Chat access is still being cleaned up. Start the agent and check Sharing → Members before inviting again.'
+              : store.getMembership(agent.id, join.userId)?.status === 'active' ? 'Open Sharing → Members and choose Let them in again.'
+              : 'Send a new invitation and ask the person to message the bot again.';
+            trace(agent.id)('invite.approval_failed', { message: headline, detail });
+            await opsPush.waiting(agent.ownerId, headline, detail);
+          }, true);
+        },
+        onIntent: (intentId) => {
+          const all = pendingJoins(agent.id);
+          if (!all.some(j => thisJoin(j, join) && j.generation === mine)) throw new AdmitError('This invitation window changed.');
+          store.setAgentHold(agent.id, 'pending-joins', JSON.stringify(all.map(j => thisJoin(j, join) ? { ...j, intentId } : j)));
+        },
         expect: join.expect,
         ...(Array.isArray(join.excludeIds) ? { excludeIds: join.excludeIds.filter((id): id is string => typeof id === 'string') } : {}),
         timeoutMs,
@@ -576,6 +594,7 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
       },
     ).then(
       (bound) => {
+        if (approvalFailed) return;
         const went = letJoinGo(agent.id, join, mine);
         if (takenOver) return;
         // Removed meanwhile: nobody is waiting to be told about (HB-1223).
@@ -644,7 +663,28 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
   const stillWaits = (agent: Agent, join: PendingJoin): boolean =>
     !!agent.runtimeRef && (agent.state === 'RUNNING' || WAITS_TO_RUN.has(agent.state)) && unlinkedMember(agent.id, join);
   const resumePendingJoins: Invitations['resumePendingJoins'] = () => {
-    for (const { agentId } of store.agentHolds('pending-joins')) {
+    const agents = new Set([...store.agentHolds('pending-joins'), ...store.agentHolds('first-contact')].map(h => h.agentId));
+    for (const agentId of agents) {
+      const notice = store.transact(() => {
+        const retired = retireLegacyContacts(store, agentId);
+        for (const join of pendingJoins(agentId)) {
+          if ((join.token && join.channel && join.inviteId) || join.intentId || !letJoinGo(agentId, join)) continue;
+          const seat = pairingSeat(join.kind, join.userId);
+          if (join.generation && store.pairingWindows(agentId, new Date(0)).some(w => w.seat === seat && w.generation === join.generation)) {
+            store.closePairingWindow(agentId, seat);
+          }
+          retired.push(join.userId);
+        }
+        const agent = store.getAgent(agentId);
+        if (!retired.length || !agent) return;
+        const people = [...new Set(retired.map(id => store.getMembership(agentId, id)?.displayName || (id === agent.ownerId ? 'the owner' : 'a member')))];
+        const message = `The upgrade closed the first-message window for ${people.join(', ')}. Open Sharing → Members → Let them in again when they are ready to write.`;
+        store.recordEvent(agentId, 'claim.upgrade_window_closed', { message });
+        return { ownerId: agent.ownerId, name: agent.name, message };
+      }, 'immediate');
+      if (notice) void opsPush.waiting(notice.ownerId, notice.name, notice.message)
+        .catch(err => logError({ err, agentId }, 'upgrade window notice failed'));
+
       const agent = store.getAgent(agentId);
       const joins = pendingJoins(agentId);
       if (!joins.length) store.clearAgentHold(agentId, 'pending-joins');
@@ -652,6 +692,14 @@ export function createInvitations(deps: InvitationsDeps): Invitations {
         const channelRow = agent ? store.getChannelForAgent(agent.id, join.kind) : undefined;
         const seat = pairingSeat(join.kind, join.userId);
         const row = store.pairingWindows(agentId, new Date(0)).find((w) => w.seat === seat);
+        if (join.intentId && store.members.accessIntents(agentId).some(r => r.id === join.intentId)) continue;
+        const token = store.members.seatToken(agentId, join.userId);
+        if (join.intentId || join.channel !== watchChannel(channelRow) || !join.token || token?.seat_id !== join.token.seat_id || token.generation !== join.token.generation
+            || !join.inviteId || !store.members.redeemedFor(join.inviteId, agentId, join.userId, join.kind)) {
+          if (row && join.generation && row.generation === join.generation) store.closePairingWindow(agentId, seat);
+          letJoinGo(agentId, join);
+          continue;
+        }
         const passedOver = !!join.excludeIds?.length;
         if (!agent || !channelRow || !stillWaits(agent, join)) {
           const went = letJoinGo(agentId, join);

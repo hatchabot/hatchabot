@@ -1,4 +1,5 @@
 #!/usr/bin/env -S npx tsx
+import { shellQuote } from './openclaw/configWriter.js';
 import { adoptionNotice } from './domain/localOwner.js';
 /**
  * hatchabot — command-line companion to the web app, speaking the same /v1
@@ -372,10 +373,11 @@ Commands:
                                provide; your lines run as root, then USER node.
   image derive <name> [--from <file>] [--base <tag>] [--timeout <min>]
                                Build one (Dockerfile lines from --from or stdin)
-                               and follow the build (up to 60 min; it goes on
-                               regardless). Run on the host.
+                               and follow its output (default 60 min). The build
+                               continues after timeout. Run on the host.
   image rebuild <name> [--base <tag>] [--timeout <min>]
-                               Rebuild (e.g. onto a promoted base) and follow it
+                               Rebuild and follow its output. Both commands report
+                               bytes missed if the reader falls behind.
   image rm <name>              Delete it (refused while an agent pins it)
   image log <name>             Show the last build's output
   image pin <agent> <name-or-tag>       Pin an agent to an image (next rebuild)
@@ -598,7 +600,7 @@ export function tokenTurnedDown(err: unknown): boolean {
  * as with --url to another machine (HB-1282).
  */
 export function gatewayRestartCommand(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
-  return platform === 'linux' ? `systemctl --user restart ${env.HATCHABOT_OPENCLAW_GATEWAY_UNIT || 'openclaw-gateway'}` : 'openclaw gateway restart';
+  return platform === 'linux' ? `systemctl --user restart ${shellQuote(env.HATCHABOT_OPENCLAW_GATEWAY_UNIT || 'openclaw-gateway')}` : 'openclaw gateway restart';
 }
 
 /** The bot an agent is on: its botUsername, or (a server before v2.178 sends none for one agent) its t.me link. */
@@ -952,10 +954,10 @@ async function api(ctx: Ctx, path: string, init: RequestInit = {}): Promise<Resp
  */
 const LOOK_MIN_MS = 5_000;
 const LOOK_MAX_MS = 2_147_483_647;
-async function pollJson(ctx: Ctx, path: string, deadline: number, init: RequestInit = {}): Promise<any> {
+async function pollJson(ctx: Ctx, path: string, deadline: number, init: RequestInit = {}, minimum = LOOK_MIN_MS): Promise<any> {
   let signal: AbortSignal | undefined;
   try {
-    const left = Math.ceil(Math.max(deadline - Date.now(), LOOK_MIN_MS));
+    const left = Math.ceil(Math.max(deadline - Date.now(), minimum));
     signal = AbortSignal.timeout(Number.isFinite(left) ? Math.min(left, LOOK_MAX_MS) : LOOK_MIN_MS);
     return await (await api(ctx, path, { ...init, signal })).json();
   } catch (e) {
@@ -1015,6 +1017,21 @@ const imageBuildOver = (name: string, limit: number, started: boolean): never =>
   ? `\nstill building after ${limit} min — it goes on. Its output so far: hatchabot image log ${name} · done or not: hatchabot image list`
   : `\nno answer from the server in ${limit} min — the build may have started. See: hatchabot image list · its output so far: hatchabot image log ${name}`);
 
+/** Read-only follow-up requests share the accepted build's deadline. */
+async function readBuild(ctx: Ctx, path: string, deadline: number, over: () => never, retry: boolean) {
+  while (Date.now() < deadline) {
+    try {
+      return (await pollJson(ctx, path, deadline, {}, 1)) ?? over();
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException };
+      const code = e?.cause?.code ?? e?.code;
+      if (!retry || !code || !['ECONNREFUSED', 'ECONNRESET', 'UND_ERR_SOCKET'].includes(code)) throw err;
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(1200, deadline - Date.now()))));
+    }
+  }
+  return over();
+}
+
 /**
  * Poll a derived image's build log and stream new output until it finishes.
  * The build runs server-side (survives the CLI exiting); this just follows it.
@@ -1024,22 +1041,36 @@ const imageBuildOver = (name: string, limit: number, started: boolean): never =>
  * left of it (pollJson): a server that took a look and never answered, or a
  * build that never ended, held it for good (HB-1229). The build goes on.
  */
-async function streamImageBuild(ctx: Ctx, name: string, tag: string, limit: number, deadline: number): Promise<void> {
+async function streamImageBuild(ctx: Ctx, name: string, tag: string, limit: number, deadline: number, build?: string): Promise<void> {
   const over = () => imageBuildOver(name, limit, true);
-  let printed = 0;
+  let printed = 0; // Older servers return a rolling text tail.
+  let after = 0;
   for (;;) {
-    const r: any = (await pollJson(ctx, `/v1/images/${encodeURIComponent(name)}/log`, deadline)) ?? over();
+    const query = build ? `?build=${encodeURIComponent(build)}&after=${after}` : '';
+    const r = await readBuild(ctx, `/v1/images/${encodeURIComponent(name)}/log${query}`, deadline, over, !!build);
     const log: string = r.log ?? '';
-    if (log.length > printed) {
+    if (build) {
+      if (r.build !== build) fail(`A newer build of ${name} started before this one's end was seen. See its outcome with hatchabot image list.`);
+      if (r.missed) console.error(`[${r.missed} bytes of output were not shown. The saved log keeps the start and the end. See hatchabot image log ${name} for its latest output.]`);
+      if (log) {
+        const output = r.raw ? Buffer.from(r.raw, 'base64') : log;
+        await new Promise<void>((resolve, reject) => process.stdout.write(output, err => err ? reject(err) : resolve()));
+      }
+      if (r.end !== undefined) after = r.end;
+      if (r.unopened) console.error('This build ended before its log opened.');
+      else if (r.done && r.end === undefined) console.error(`After the restart, hatchabot image log ${name} shows the latest saved output, which may belong to another build.`);
+    } else if (log.length > printed) {
       process.stdout.write(log.slice(printed));
       printed = log.length;
     }
-    if (r.status === 'READY') {
+    const drained = !build || (r.done && !r.more);
+    if (drained && r.status === 'READY') {
       console.log(`\n✓ Built ${tag}. Pin an agent:  hatchabot image pin <agent> ${name}`);
       return;
     }
-    if (r.status === 'FAILED') fail(`\n✗ Build failed: ${r.error ?? 'see the log above'}`);
+    if (drained && r.status === 'FAILED') fail(`\n✗ Build failed: ${r.error ?? 'see the log above'}`);
     if (Date.now() > deadline) over();
+    if (build && r.more) continue;
     await new Promise((res) => setTimeout(res, 1200));
   }
 }
@@ -1528,8 +1559,8 @@ export function fmtFleetUsage(f: any): string {
   return lines.join('\n');
 }
 
-async function main() {
-  const { flags, positional } = parseArgs(process.argv.slice(2));
+export async function main(argv = process.argv.slice(2)) {
+  const { flags, positional } = parseArgs(argv);
   const [cmd, ...rest] = positional;
   const devDir = process.env.HATCHABOT_DEV_DIR ?? configDefaults().HATCHABOT_DEV_DIR;
   if (!cmd || cmd === 'help' || flags.has('help')) {
@@ -2227,7 +2258,7 @@ async function main() {
         // The switch is already recorded: a refused rebuild (busy, mid-checkpoint) must say so, not read as "nothing happened".
         try {
           const r: any = await (await jsonPost(`/v1/agents/${a.id}/rebuild`, { stoppedWaits: true })).json().catch(() => null);
-          console.log(r?.atNextStart ? `"${a.name}" stays ${a.hibernatedAt ? 'asleep' : 'stopped'}, and is on that AI source when it next starts (memory kept).` : `"${a.name}" is rebuilding onto that AI source now (memory kept).`);
+          console.log(r?.rebuildMessage ?? (r?.atNextStart ? `"${a.name}" stays ${a.hibernatedAt ? 'asleep' : 'stopped'}, and is on that AI source when it next starts (memory kept).` : `"${a.name}" is rebuilding onto that AI source now (memory kept).`));
         } catch (err) {
           console.log(`The switch is recorded, but the rebuild could not start (${err instanceof Error ? err.message : String(err)}). Later: hatchabot rebuild "${a.name}"`);
         }
@@ -2814,7 +2845,7 @@ async function main() {
         // The base it took for the fleet's image, when that is pinned by digest (HB-1353).
         if (res.said) console.log(res.said);
         console.log(`Building ${res.tag}… (runs as root, then restores USER node)\n`);
-        await streamImageBuild(ctx, name, res.tag, limit, deadline);
+        await streamImageBuild(ctx, name, res.tag, limit, deadline, res.build);
         return;
       }
 
@@ -2824,10 +2855,10 @@ async function main() {
         if (flags.get('base')) body.base = flags.get('base');
         // Its start and the look for its tag within the --timeout too (review of HB-1229).
         const limit = minutesFlag(60), deadline = Date.now() + limit * 60_000;
-        (await pollJson(ctx, `/v1/images/${encodeURIComponent(name)}/rebuild`, deadline, jsonInit(body))) ?? imageBuildOver(name, limit, false);
+        const res: any = (await pollJson(ctx, `/v1/images/${encodeURIComponent(name)}/rebuild`, deadline, jsonInit(body))) ?? imageBuildOver(name, limit, false);
         console.log(`Rebuilding ${name}…\n`);
-        fleet = Promise.resolve((await pollJson(ctx, '/v1/images', deadline)) ?? imageBuildOver(name, limit, true));
-        await streamImageBuild(ctx, name, await toTag(name), limit, deadline);
+        if (!res.tag) fleet = readBuild(ctx, '/v1/images', deadline, () => imageBuildOver(name, limit, true), true);
+        await streamImageBuild(ctx, name, res.tag || await toTag(name), limit, deadline, res.build);
         return;
       }
 
@@ -2886,6 +2917,7 @@ async function main() {
         const r: any = await (await jsonPost(`/v1/agents/${a.id}`, { image: tag }, 'PATCH')).json();
         if (r.sameImage) { console.log(`"${a.name}" pinned to ${tag} — it already runs that image, nothing to rebuild.`); return; }
         const b: any = await (await jsonPost(`/v1/agents/${a.id}/rebuild`, { stoppedWaits: true }, 'POST')).json().catch(() => null);
+        if (b?.rebuildMessage) { console.log(`"${a.name}" is pinned to ${tag}. ${b.rebuildMessage}`); return; }
         console.log(b?.atNextStart
           ? `"${a.name}" stays ${a.hibernatedAt ? 'asleep' : 'stopped'}, and moves onto ${tag} when it next starts (memory kept). Undo: hatchabot image unpin "${a.name}"`
           : `"${a.name}" is rebuilding on ${tag} (memory kept). Undo: hatchabot image unpin "${a.name}" && hatchabot rebuild "${a.name}"`);
@@ -3330,7 +3362,8 @@ async function main() {
       console.log('Read it before you send it: an agent may have written names or addresses into its instructions.');
       // What the server found in it (2026-09-30): the count, then where.
       try {
-        const p = JSON.parse(decodeURIComponent(res.headers.get('x-hatchabot-personal') ?? '')) as import('./domain/personalData.js').PersonalScan;
+        const p = JSON.parse(decodeURIComponent(res.headers.get('x-hatchabot-personal') ?? '')) as import('./domain/personalData.js').PersonalScan & { filesNotCopied?: string[] };
+        if (p.filesNotCopied?.length) console.log(`Files left out: ${p.filesNotCopied.join(', ')}.`);
         const { personalSummary } = await import('./domain/personalData.js');
         const what = personalSummary(p);
         if (what) {
@@ -3407,8 +3440,8 @@ async function main() {
       const name = rest.slice(1).join(' ').trim() || `${a.name} (copy)`;
       const res: any = await (await jsonPost(`/v1/agents/${a.id}/clone`, { name, ...(flags.has('no-telegram') ? { telegram: false } : {}) })).json();
       console.log(`cloned "${a.name}" → "${res.name}" (${res.state})${flags.has('no-telegram') ? ' — no Telegram: talk to it in the web app.' : ' — connect its Telegram bot to finish.'}`);
-      if (res.memoryCopyFailed) console.log("note: its daily notes (memory/) and USER.md couldn't be read — only MEMORY.md came along.");
-      else if (res.memoryNotCopied?.length) console.log(`note: these memory files stayed behind (too big, not text or unreadable): ${res.memoryNotCopied.join(', ')}`);
+      if (res.memoryCopyFailed) console.log("note: its daily notes (memory/) and USER.md couldn't be read.");
+      if (res.memoryNotCopied?.length) console.log(`Files left out: ${res.memoryNotCopied.join(', ')}`);
       if (res.notCopied?.length) console.log(`note: its data sources (${res.notCopied.join(', ')}) did not come along — add them again.`);
       return;
     }
@@ -3539,7 +3572,7 @@ async function main() {
         if (!/^y(es)?$/i.test(typed.trim())) fail('not confirmed — nothing changed');
       }
       const r: any = await (await api(ctx, `/v1/agents/${a.id}/telegram`, { method: 'DELETE' })).json();
-      console.log(`${telegramDetachOutcome(r, a.botUsername)} "${a.name}" ${r.atNextStart ? 'stays down until its next start' : 'is rebuilding'}. You can still talk to it in the app.`);
+      console.log(`${telegramDetachOutcome(r, a.botUsername)} ${r.rebuildMessage ?? `"${a.name}" ${r.atNextStart ? 'stays down until its next start' : 'is rebuilding'}.`} You can still talk to it in the app.`);
       return;
     }
     case 'discord':
@@ -3559,7 +3592,7 @@ async function main() {
       if (sub === 'add') {
         const r: any = await (await api(ctx, `/v1/agents/${a.id}/channels/${app_}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pooled: 'first' }) })).json();
         if (r.error) fail(r.error);
-        console.log(`"${a.name}" is now “${r.botName ?? r.displayName ?? `a ${Label} bot`}” on ${Label} — ${r.atNextStart ? 'it stays stopped, and answers there once it next starts' : 'rebuilding so it answers there'} (memory kept).`);
+        console.log(`"${a.name}" is now “${r.botName ?? r.displayName ?? `a ${Label} bot`}” on ${Label} — ${r.rebuildMessage ?? (r.atNextStart ? 'it stays stopped, and answers there once it next starts (memory kept).' : 'rebuilding so it answers there (memory kept).')}`);
         return;
       }
       if (!flags.has('yes')) {
@@ -3569,7 +3602,7 @@ async function main() {
       const r: any = await (await api(ctx, `/v1/agents/${a.id}/channels/${app_}`, { method: 'DELETE' })).json();
       if (r.error) fail(r.error);
       console.log([`"${a.name}" is off ${Label}.`, spareDetachOutcome(r),
-        r.atNextStart ? 'It stays down, and this applies when it next starts.' : 'It is rebuilding.'].filter(Boolean).join(' '));
+        r.rebuildMessage ?? (r.atNextStart ? 'It stays down, and this applies when it next starts.' : 'It is rebuilding.')].filter(Boolean).join(' '));
       return;
     }
     case 'skip-telegram': {

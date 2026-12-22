@@ -87,6 +87,30 @@ export type VolumeAccess = { onVolume?: boolean; image?: string };
 /** Said on stderr by the read below when the file is there and empty. */
 const EMPTY_FILE_MARK = 'hatchabot:empty-file';
 
+// A shared link contributes its target's independently shareable text. Report
+// its workspace-relative name only. Never read through an unchecked descriptor.
+function sharedCoreRead(path: string): string {
+  return `node - ${path} <<'HB_SHARED_FILE'
+const fs = require('node:fs'), path = require('node:path');
+const file = process.argv[2], root = path.dirname(file);
+let fd;
+try {
+  fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+} catch (e) {
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) process.exit(4);
+  process.exit(e.code === 'ENOENT' ? 0 : 3);
+}
+const actual = fs.readlinkSync('/proc/self/fd/' + fd);
+if (actual !== file || !fs.fstatSync(fd).isFile()) {
+  if (actual !== file && actual.startsWith(root + '/') && fs.fstatSync(fd).isFile())
+    fs.writeSync(1, actual.slice(root.length + 1));
+  process.exit(4);
+}
+if (!fs.fstatSync(fd).size) process.stderr.write('${EMPTY_FILE_MARK}');
+fs.createReadStream(file, { fd, end: ${MAX_FILE_BYTES} }).pipe(process.stdout);
+HB_SHARED_FILE`;
+}
+
 /**
  * One core file as it is: its text, '' when it is there and empty, undefined
  * when it is not there at all. A file that is there but cannot be read, or a
@@ -99,18 +123,22 @@ export async function readCoreFile(
   runtimeRef: string,
   slug: string,
   name: string,
-  via: VolumeAccess = {},
+  via: VolumeAccess & { onSharedLink?: (target: string) => void } = {},
 ): Promise<string | undefined> {
   const q = JSON.stringify(workspacePath(slug, name));
   // Read one byte past the cap so an oversized file is *detectable*:
   // silently truncating would store a partial MEMORY.md and later restore
   // it over the real one — data loss by the system meant to prevent it.
-  const script =
+  const script = via.onSharedLink ? sharedCoreRead(q) :
     `head -c ${MAX_FILE_BYTES + 1} ${q} 2>/dev/null || { [ ! -e ${q} ] || exit 3; }; ` +
     `if [ -e ${q} ] && [ ! -s ${q} ]; then echo ${EMPTY_FILE_MARK} >&2; fi`;
   const res = via.onVolume
     ? await provider.execShellOnVolume(runtimeRef, script, { readOnly: true, image: via.image })
     : await provider.execShell(runtimeRef, script);
+  if (via.onSharedLink && res.code === 4) {
+    via.onSharedLink(res.stdout);
+    return undefined;
+  }
   if (res.volumeMissing) throw new SnapshotError(VOLUME_GONE);
   if (res.code !== 0) {
     throw new SnapshotError(

@@ -2,6 +2,7 @@ import { factoryPhases, type FactoryStartup } from '../../util/startPhases.js';
 import { buildRelease, isPublishedRelease } from '../../openclaw/compatibility.js';
 import { envSettings } from '../../config/envCatalog.js';
 import { serviceEnvironment } from '../../config/liveSettings.js';
+import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -12,11 +13,11 @@ import { quoteOutput } from '../../ops/notify.js';
 import { beginOperation, currentBootId, handleFor, type OperationRecorder, type Operation, type OpHandle } from '../coordination/operations.js';
 import type { EmbedEngine, ImagesInUse, ImageTagInfo, RuntimeInfo, RuntimeProvider } from '../../providers/provider.js';
 import type { Store } from '../../store/store.js';
-import { appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
+import { type BuildLog, appendBuildLogLine, baseProblem, buildDerivedImage, buildLogPath, checkTag, openBuildLog, readLogTail, removeBuildLogs } from './derivedImage.js';
 import { descendants } from '../../util/processTree.js';
 import { isDerived } from './buildInputs.js';
 import { buildFailureReason, needsSharedEmbedder } from './buildFailure.js';
-import { APT_PACKAGE_NAME } from './imageRecipe.js';
+import { APT_PACKAGE_NAME, imageTagTurn } from './imageRecipe.js';
 import { imageRepository } from '../../domain/imageRepository.js';
 import { coalescer, underWay } from '../../util/queues.js';
 
@@ -70,6 +71,7 @@ export interface RuntimeImages {
   readonly dataDir: string;
   /** Is a derived image of this name building in this process? */
   isBuilding(name: string): boolean;
+  localImageTurn(tag: string): ReturnType<typeof imageTagTurn>;
   /** Build a derived image from its row, in the background; its owner is told how it ended. Nothing when one is building. */
   kickImageBuild(name: string): void;
   /**
@@ -77,7 +79,8 @@ export interface RuntimeImages {
    * building (its base packages kept unless given), and its build started
    * (kickImageBuild) (HB-1621: the routes' write).
    */
-  buildDerived(rec: { name: string; tag: string; base: string; dockerfile: string; createdBy: string; basePackages?: string[] }): void;
+  buildDerived(rec: { name: string; tag: string; base: string; dockerfile: string; createdBy: string; basePackages?: string[] }): string;
+  readBuildPage(name: string, id: string, after: number): ReturnType<BuildLog['readPage']> | 'unopened' | undefined;
   /** A derived image Docker has removed: its record forgotten, then its build logs, which were kept for ever (HB-1190; HB-1621: the route's). */
   forgetDerived(name: string): Promise<void>;
   /** Docker's view of which images are held, or null when it cannot be asked. */
@@ -413,6 +416,11 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
   // In-process guard against two concurrent builds of the same name (the store's
   // BUILDING status is the cross-request signal; this stops a double-submit).
   const buildingImages = underWay();
+  const buildLogs = new Map<string, { id: string; log?: BuildLog }>();
+  const localImageTurn = (tag: string) => {
+    const hostId = store.localHostId();
+    return imageTagTurn(hostId ? providerFor(hostId) : undefined, tag);
+  };
   const settlingBuilds = underWay();
   let startedHere = false;
   let baseBuild: BaseBuild = { running: false, candidate: true };
@@ -609,27 +617,29 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     if (buildingImages.has(name)) return;
     const rec = store.getDerivedImage(name);
     if (!rec) return;
+    const entry = buildLogs.get(name);
     const built = buildingImages.enter(name);
     const { signal } = derivedHalt;
     const build = deps.buildImage ?? buildDerivedImage;
-    void build({
+    void localImageTurn(rec.tag).run(() => build({
       name, base: rec.base, basePackages: rec.basePackages, dockerfile: rec.dockerfile, tag: rec.tag, dataDir: buildDataDir, signal,
+      onLogOpen: (log) => { if (entry) entry.log = log; },
       // READY as soon as its image has taken its tag, not once its log has
       // closed: a service stop in the log's grace (up to 10 seconds) left the
       // record BUILDING, and the start after marked a good image failed (HB-1292).
-      onOutcome: (res) => { if (res.ok) { try { store.setDerivedImageStatus(name, 'READY', null); } catch { /* closing: the start after marks it failed */ } } },
-    })
+      onOutcome: (res) => { if (res.ok) { try { store.setDerivedImageStatus(name, 'READY', null, rec.buildId); } catch { /* closing: the start after marks it failed */ } } },
+    }))
       .then((res) => {
         // Stopped with the service: the database may be closing. The start
         // after marks it failed (failInterruptedImageBuilds), unless its
         // image took its tag before the stop: then it is READY, if the
         // database still takes it.
         if (signal.aborted) {
-          if (res.ok) { try { store.setDerivedImageStatus(name, 'READY', null); } catch { /* closing: the start after marks it failed */ } }
+          if (res.ok) { try { store.setDerivedImageStatus(name, 'READY', null, rec.buildId); } catch { /* closing: the start after marks it failed */ } }
           log.info({ name, ok: res.ok }, 'derived image build stopped with the service');
           return;
         }
-        store.setDerivedImageStatus(name, res.ok ? 'READY' : 'FAILED', res.ok ? null : res.error);
+        if (!store.setDerivedImageStatus(name, res.ok ? 'READY' : 'FAILED', res.ok ? null : res.error, rec.buildId)) return;
         log.info({ name, ok: res.ok }, 'derived image build finished');
         // Docker's output is quoted as such; Hatchabot's own reason (the
         // image would run as root, a time limit) is said as the reason.
@@ -640,7 +650,7 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
             : `The derived image "${name}" FAILED to build: ${quoteOutput(res.error, 400)}`);
       })
       .catch((err) => {
-        store.setDerivedImageStatus(name, 'FAILED', String(err?.message ?? err));
+        if (!store.setDerivedImageStatus(name, 'FAILED', String(err?.message ?? err), rec.buildId)) return;
         log.error({ err, name }, 'derived image build threw');
         notify(rec.createdBy, `The derived image "${name}" FAILED to build: ${quoteOutput(err, 400)}`);
       })
@@ -908,10 +918,22 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     runtimeRepo: RUNTIME_REPO,
     dataDir: buildDataDir,
     isBuilding: (name) => buildingImages.has(name),
+    localImageTurn,
     kickImageBuild,
-    buildDerived: (rec) => { store.upsertDerivedImage(rec); kickImageBuild(rec.name); },
+    buildDerived: (rec) => {
+      const id = randomUUID();
+      store.upsertDerivedImage({ ...rec, buildId: id });
+      buildLogs.set(rec.name, { id });
+      kickImageBuild(rec.name);
+      return id;
+    },
+    readBuildPage: (name, id, after) => {
+      const entry = buildLogs.get(name);
+      return entry?.id === id ? (entry.log?.readPage(after) ?? 'unopened') : undefined;
+    },
     forgetDerived: async (name) => {
       store.deleteDerivedImage(name);
+      buildLogs.delete(name);
       await removeBuildLogs(name, buildDataDir).catch(() => {});
     },
     readImagesInUse,

@@ -472,12 +472,42 @@ export function buildConfigCommands(patch: OpenClawConfigPatch): ConfigCommand[]
     // switch the owner turned on with no named entries (open discovery, or
     // hook packs they installed) is theirs to manage: leave it. Named entries
     // are already an allowlist, and this one joins it.
+    const includedHooks = '[c, c.hooks, c.hooks?.internal, c.hooks?.internal?.entries, c.hooks?.internal?.installs].some(v => v && Object.hasOwn(v, "$include"))';
+    // OpenClaw reads JSON5 and resolves the include. Ask for the parent so a
+    // missing entry and an unreadable file have distinct outcomes. Only the
+    // policy category leaves the pipe, never the owner's configuration.
+    const classify = `const fs=require("fs"), h=JSON.parse(fs.readFileSync(0,"utf8")).internal ?? {};
+      const entries=h.entries ?? {};
+      console.log(Object.hasOwn(entries,"session-memory") ? "managed" : h.enabled===false ? "off" :
+        h.enabled===true && !Object.keys(entries).length ? "open" : "absent")`.replace(/\n\s*/g, ' ');
+    cmds.push({
+      argv: [],
+      rawShell: `hb_checkpoint_policy=; if [ -f /home/node/.openclaw/openclaw.json ]; then hb_checkpoint_policy=$(openclaw config get hooks --json 2>/dev/null | node -e ${shellQuote(classify)} 2>/dev/null) || hb_checkpoint_policy=unreadable; fi`,
+      skipIf: `(() => {
+        if (configUnreadable) {
+          try {
+            const runtime = require("node:module").createRequire("/usr/local/lib/node_modules/openclaw/package.json");
+            c = runtime("json5").parse(require("fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));
+          } catch { return false; }
+        }
+        return !(${includedHooks});
+      })()`.replace(/\n\s*/g, ' '),
+    });
+    for (const [policy, advice] of [
+      ['off', 'internal hooks are disabled. Review the hooks you want to run, enable hooks.internal.enabled, and include session-memory alongside any already selected entries.'],
+      ['open', 'internal hook discovery is open. Check session-memory with openclaw hooks list and keep discovery open to preserve the other hooks.'],
+      ['unreadable', 'OpenClaw could not read the hook policy. Check the config and its include paths before changing hook selection.'],
+      ['absent', 'to enable it, set hooks.internal.entries.session-memory.enabled to true alongside the existing entries.'],
+    ]) {
+      cmds.push({ argv: [], optional: true, name: 'checkpoint in included hooks: ' + advice,
+        rawShell: `[ "\${hb_checkpoint_policy:-}" != ${policy} ]` });
+    }
     cmds.push({
       argv: ['config', 'set', 'hooks.internal.entries.session-memory', '{"enabled":true}'],
       skipIf: `(() => {
         if (configUnreadable) return true;
         const h = c.hooks?.internal;
-        if ([c, c.hooks, h, h?.entries, h?.installs].some(v => v && Object.hasOwn(v, "$include"))) return true;
+        if (${includedHooks}) return true;
         if (h?.enabled === false || Object.hasOwn(h?.entries ?? {}, "session-memory")) return true;
         return h?.enabled === true && !Object.keys(h.entries ?? {}).length;
       })()`.replace(/\n\s*/g, ' '),

@@ -11,7 +11,7 @@ import { CORE_FILES_WAIT_MS } from '../files/coreFileTurns.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { agentOwnerId } from '../../store/agentWorkState.js';
 import { autoSnapshot, CoreFileTooBigError, MAX_FILE_BYTES, readCoreFile, SnapshotError, writeFileInAgent } from '../files/snapshots.js';
-import { applyParamValues, pushedParameters, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
+import { applyParamValues, pushedParameters, readTemplateOriginal, renderedTooBig, renderPersona, resolveParamValues } from '../transfer/template.js';
 import { TransferError } from '../transfer/transfer.js';
 
 /** One child's line in a push's answer. */
@@ -80,9 +80,9 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
      * so a SOUL.md the owner had cleared on purpose stayed as it was on every
      * child while the push reported success (review 2026-10-23).
      */
-    const readCapped = async (agentLike: Agent, nameF: string): Promise<string | undefined> => {
+    const readCapped = async (agentLike: Agent, nameF: string, original = false): Promise<string | undefined> => {
       try {
-        return await readCoreFile(providerFor(agentLike.hostId), agentLike.runtimeRef!, agentLike.slug, nameF);
+        return await (original ? readTemplateOriginal : readCoreFile)(providerFor(agentLike.hostId), agentLike.runtimeRef!, agentLike.slug, nameF);
       } catch (err) {
         if (err instanceof CoreFileTooBigError) throw new TransferError(`${nameF} is over ${MAX_FILE_BYTES / 1024}KB — trim it before pushing.`);
         throw err;
@@ -101,9 +101,9 @@ export function createDefinitionPush(deps: DefinitionPushDeps): DefinitionPush {
     let layer: { soul?: string; agents?: string; persona?: string };
     try {
       layer = master.paramFiles ?? await whileBusy(master.id, 'definition-read', async () => {
-        const soul = await readCapped(master, 'SOUL.md');
+        const soul = await readCapped(master, 'SOUL.md', true);
         assertMasterCurrent();
-        const agents = await readCapped(master, 'AGENTS.md');
+        const agents = await readCapped(master, 'AGENTS.md', true);
         assertMasterCurrent();
         return { soul, agents, persona: typeof master.persona === 'string' ? master.persona : undefined };
       });

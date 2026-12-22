@@ -252,7 +252,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the window approved their message with OpenClaw before binding it to their seat. A removal that landed in between left the approval with no member row to remove them by.
 - **Fix:** upgrade. An approval that cannot be bound is now taken back and the window closes. On an older version, invite them again and remove them once they are in.
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `scrubApproval`
+- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`; `src/orchestrator/members/members.ts` — `settleAccessInTurn`
 
 ### `hatchabot bots` lists a sleeping agent's bot as reclaimable
 - **Check:** the bot's agent shows `[STOPPED]` in the list and is asleep (its tile says so; `HATCHABOT_HIBERNATE_AFTER` is set).
@@ -512,7 +512,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the watcher checked for replacement only before asynchronous work, and identified windows by their deadlines, which could be equal.
 - **Fix:** use a build with this fix. Each window has its own generation, checked after reads and approvals. An obsolete approval is removed unless a current member legitimately owns that identity; the replacement window is preserved.
 - **Fixed in:** `v2.185.1` (HB-0692).
-- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `scrubApproval`; `src/store/memberStore.ts` — `openPairingWindow`, `src/store/store.ts` — `pairingWindows`
+- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`; `src/orchestrator/members/members.ts` — `settleAccessInTurn`; `src/store/memberStore.ts` — `openPairingWindow`, `src/store/store.ts` — `pairingWindows`
 
 ### A channel identity changes owner while its admission is pending
 - **Check:** Approve a pending Telegram identity as yourself while another account claims it, or while your owner seat becomes bound to another identity.
@@ -1000,3 +1000,10 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** before upgrading, open the agent → Sharing → Members, press **Let them in again** and give their @handle (the name after `t.me/`), or invite them again by their @handle. After upgrading, a `t.me/` or `telegram.me/` link is read as the name after it, in an invite and in **Let them in again**, and an invite made earlier for such a link is read the same way. A handle that cannot be one (nothing after the @ or the link, or a name over 64 characters) is asked for again, in both, and refused if sent. Before, `@` alone made it anyone's, while the invite said it was for that handle alone; a bare link matched nobody. An invite made earlier for a bare link, with no name in it, can no longer be used: its page says it names nobody and to ask for a new one. For someone who joined by one, **Let them in again** asks for their @handle. The invite dialog now says whom the invite was kept for.
 - **Fixed in:** `v2.193.0` (HB-1439 review).
 - **Code:** `src/store/memberStore.ts` — `handleText`, `normalizeHandle`, `expectedHandle`, `NAMES_NOBODY`; `src/api/chat/memberRoutes.ts` — `typedHandle`, `NOT_A_HANDLE`; `src/orchestrator/members/invite.ts` — `checkInvite`, `NAMES_NOBODY_INVITE`; `src/orchestrator/members/roster.ts` — `reopen`; `web/app/panels.js` — `askHandle`, `invite`, `reopenDoor`
+
+### An open pairing window disappears after upgrading an older install
+- **Check:** Look for an invitation opened before the upgrade that should still be within its original time limit.
+- **Cause:** The first startup tried to copy windows before adding the expected-handle column.
+- **Fix:** Upgrade. Startup now carries the open seat and its expiry forward immediately. Reopen an invitation if it already expired.
+- **Fixed in:** — unreleased (HB-1872).
+- **Code:** `src/store/store.ts` — `pairingWindows`

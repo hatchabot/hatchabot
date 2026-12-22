@@ -49,7 +49,7 @@ export class ShareNoLongerPending extends Error {}
  */
 export interface Inbox {
   /** Send its template to `toEmail`'s inbox. 'too-large' past 8 MB; TransferError when it cannot be made. */
-  send(agent: Agent, from: ShareCaller, toEmail: string, message: string | undefined): Promise<'sent' | 'too-large'>;
+  send(agent: Agent, from: ShareCaller, toEmail: string, message: string | undefined): Promise<'sent' | 'too-large' | { filesNotCopied: string[] }>;
   /**
    * A page of the shares waiting for the caller (INBOX_PAGE, or `limit`),
    * newest first, from `after` (a page's `next`) or from the newest. Each
@@ -91,7 +91,7 @@ export function createInbox(deps: InboxDeps): Inbox {
       // its tasks, declared needs, NO bot/members/secrets — and whatever
       // personal notes the agent wrote there, which the dialog showed first.
       // In its core-files turn, as every copy of its template is made (copies.ts, HB-0964).
-      const { data } = await deps.copies.template(agent, false);
+      const { data, filesNotCopied } = await deps.copies.template(agent, false);
       if (data.length > 8 * 1024 * 1024) return 'too-large';
       // Its setup fields, read once here, as the list shows them (HB-0960).
       const parameters = await templateParameters(data);
@@ -113,7 +113,7 @@ export function createInbox(deps: InboxDeps): Inbox {
           sourceAgentId: agent.id, // lineage: an accepted copy records its master
         });
       }, 'immediate');
-      return 'sent';
+      return filesNotCopied ? { filesNotCopied } : 'sent';
     },
 
     list: async (me, page = {}) => {

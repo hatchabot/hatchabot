@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { signinLink } from './signin-link.mjs';
+import { releaseModules } from './live.mjs';
 
 // Read the processes themselves, not the user Docker chooses for an exec.
 // /proc and shell builtins also work in the browser image without procps.
@@ -46,7 +46,7 @@ export function chromiumProcessCheck({ code, out }) {
 export const gatewayComingUp = (out) => /GatewayTransportError|Gateway not reachable|ECONNREFUSED/.test(String(out ?? ''));
 
 /** A real owner session, like the console test; absent key is the only skip. */
-export async function browserSession({ argv = process.argv.slice(2), home = homedir(), publicUrl = process.env.HATCHABOT_PUBLIC_URL, fetchImpl = fetch } = {}) {
+export async function browserSession({ argv = process.argv.slice(2), home = homedir(), publicUrl = process.env.HATCHABOT_PUBLIC_URL, fetchImpl = fetch, sign } = {}) {
   const at = argv.indexOf('--signin-key');
   const defaultKey = join(home, '.config', 'hatchabot', 'signin-live-test.key');
   const key = at >= 0 ? argv[at + 1] : existsSync(defaultKey) ? defaultKey : undefined;
@@ -59,7 +59,8 @@ export async function browserSession({ argv = process.argv.slice(2), home = home
   }
   const origin = address.origin;
   let link;
-  try { link = signinLink({ privateKey: readFileSync(key), url: origin, owner: true, ttl: 300 }); }
+  const signer = sign ?? (await releaseModules('scripts/signin-link.mjs'))[0].signinLink;
+  try { link = signer({ privateKey: readFileSync(key), url: origin, owner: true, ttl: 300 }); }
   catch { throw new Error('Could not read or use the browser live-test sign-in key.'); }
   let signedIn;
   try { signedIn = await fetchImpl(link, { redirect: 'manual', signal: AbortSignal.timeout(30_000) }); }

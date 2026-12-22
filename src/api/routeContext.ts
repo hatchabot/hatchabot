@@ -1,3 +1,4 @@
+import type { RebuildQueue } from '../orchestrator/lifecycle/rebuildQueue.js';
 import type { AgentChecks } from './agentChecks.js';
 import type { AgentView } from '../orchestrator/lifecycle/agentView.js';
 import type { IncomingMessage } from 'node:http';
@@ -170,7 +171,7 @@ export interface RouteContext {
    * stopped one owes it at its next start. `was` is the agent as it was
    * before the change.
    */
-  rebuildOrOwe: (was: Agent, opts?: { handover?: boolean }) => 'rebuilding' | 'next-start' | 'not-started';
+  rebuildOrOwe: RebuildQueue['rebuildOrOwe'];
 
   // ---- the model-change ledger (orchestrator/usage/modelLedger.ts) --------------
   /**

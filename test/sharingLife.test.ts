@@ -1,3 +1,5 @@
+import { onShell } from './helpers/modelCommands.js';
+import { findShellOperation } from '../src/providers/mockShellOperations.js';
 /**
  * Promises about sharing and an agent's life, held to what enforces them
  * (review, 2026-09-30): a shared copy says what it mentions about people; a
@@ -6,15 +8,16 @@
  * sleeper wakes on a message whose update id sits below its bedtime mark.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fixtureShell } from './helpers/scriptEnv.js';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { personalSummary, scanPersonalData } from '../src/domain/personalData.js';
 import { readCloneMemory, scanTemplate, stripManagedSections, type TemplateManifest } from '../src/orchestrator/transfer/template.js';
 import { aiSourceHealth } from '../src/orchestrator/health/health.js';
-import { workspacePath } from '../src/orchestrator/files/snapshots.js';
+import { readCoreFile, workspacePath } from '../src/orchestrator/files/snapshots.js';
 import type { RuntimeProvider } from '../src/providers/provider.js';
 import { makeWorld, seedRunningAgent, as, OWNER } from './support/world.js';
 import Database from 'better-sqlite3';
@@ -122,11 +125,13 @@ describe('what a shared copy mentions', () => {
 });
 
 /** A provider whose shell runs the real script against a local folder standing in for the workspace. */
-function localShell(ws: string, slug: string): RuntimeProvider {
+function localShell(home: string, slug: string, ws = home, preload?: string): RuntimeProvider {
+  const shell = fixtureShell(home, ['bash', 'node', 'base64', 'sha256sum', 'find', 'sort', 'cut', 'cat']);
+  if (preload) shell.env.NODE_OPTIONS = '--require ' + JSON.stringify(preload);
   return {
     execShell: async (_ref: string, script: string) => {
-      const local = script.replaceAll(workspacePath(slug, '.'), ws);
-      try { return { code: 0, stdout: execFileSync('bash', ['-c', local], { encoding: 'utf8' }), stderr: '' }; }
+      const local = script.replaceAll(workspacePath(slug, ''), ws + '/');
+      try { return { code: 0, stdout: execFileSync('bash', ['-c', local], { ...shell, encoding: 'utf8' }), stderr: '' }; }
       catch (err: any) { return { code: err.status ?? 1, stdout: String(err.stdout ?? ''), stderr: String(err.stderr ?? '') }; }
     },
   } as unknown as RuntimeProvider;
@@ -230,7 +235,128 @@ describe('a clone carries the daily notes and USER.md', () => {
     expect(out.failed).toBeUndefined();
     expect(Object.keys(out.files).sort()).toEqual(['USER.md', 'memory/2026-05-02.md#append', 'memory/2026-09-29.md', 'memory/archive/2026-01-01.md']);
     expect(out.files['memory/2026-09-29.md']).toBe('did things\n');
-    expect(out.skipped.sort()).toEqual(['memory/huge.md', 'memory/photo.bin']);
+    expect(out.skipped.sort()).toEqual(['memory/huge.md (clone memory size limit)', 'memory/photo.bin (changed size or is not UTF-8 text)']);
+  });
+
+  it('copies a shared root alias and reports each link outside the selected files (HB-1938)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'hb-shared-files-'));
+    const w = await makeWorld();
+    try {
+      const id = await seedRunningAgent(w);
+      const source = w.store.getAgent(id)!;
+      const reader = localShell(dir, source.slug);
+      const original = w.provider.execShell.bind(w.provider);
+      onShell(w.provider, (ref, script, opts) => script.startsWith('node - ') || script.startsWith('node -e "$(printf %s ')
+        ? reader.execShell(ref, script, opts) : original(ref, script, opts));
+      writeFileSync(join(dir, 'MEMORY.md'), 'shared notes');
+      writeFileSync(join(dir, 'draft'), 'unshared draft');
+      symlinkSync('MEMORY.md', join(dir, 'SOUL.md'));
+      symlinkSync('draft', join(dir, 'AGENTS.md'));
+      mkdirSync(join(dir, 'journal'));
+      writeFileSync(join(dir, 'journal', 'daily'), 'unshared daily entry');
+      symlinkSync('journal', join(dir, 'memory'));
+      const download = await w.f.inject({ url: '/v1/agents/' + id + '/export', headers: as() });
+      expect(download.statusCode).toBe(200);
+      const template = JSON.parse(gunzipSync(download.rawPayload).toString());
+      expect(template.files).toEqual({ 'MEMORY.md': 'shared notes', 'SOUL.md': 'shared notes' });
+      expect(template.filesNotCopied).toEqual(['AGENTS.md (link target is outside the shared files)']);
+      const clone = async (name: string) => {
+        const res = await w.f.inject({ method: 'POST', url: '/v1/agents/' + id + '/clone', headers: as(), payload: { name } });
+        expect(res.statusCode, res.body).toBe(201);
+        return { seed: w.store.getAgentSeed(res.json().id), skipped: res.json().memoryNotCopied };
+      };
+      const first = await clone('Garden copy');
+      expect(first.skipped).toContain('memory/ (link target is outside the shared files)');
+      expect(Object.values(first.seed)).not.toContain('unshared daily entry');
+      rmSync(join(dir, 'memory'));
+      mkdirSync(join(dir, 'memory'));
+      writeFileSync(join(dir, 'memory', 'today'), 'shared daily entry');
+      writeFileSync(join(dir, 'summary-draft'), 'unshared summary');
+      symlinkSync('../summary-draft', join(dir, 'memory', 'summary'));
+      symlinkSync('today', join(dir, 'memory', 'latest'));
+      const second = await clone('Journal copy');
+      expect(second.skipped).toContain('memory/summary (link target is outside the shared files)');
+      expect(second.seed['memory/latest']).toBe('shared daily entry');
+      expect(Object.values(second.seed)).not.toContain('unshared summary');
+    } finally { await w.routes?.stop(); await w.f.close(); }
+  });
+
+  it('keeps the opened root, directory and child when their names are replaced (HB-1938)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'hb-copy-replace-'));
+    const ws = join(dir, 'workspace');
+    mkdirSync(join(ws, 'memory'), { recursive: true });
+    mkdirSync(join(ws, 'replacement'));
+    writeFileSync(join(ws, 'SOUL.md'), 'original instruction');
+    writeFileSync(join(ws, 'next-root'), 'replacement instruction');
+    writeFileSync(join(ws, 'memory', 'today'), 'original note');
+    writeFileSync(join(ws, 'next-note'), 'replacement note');
+    writeFileSync(join(ws, 'replacement', 'today'), 'replacement directory');
+    writeFileSync(join(ws, 'about'), 'owner notes');
+    linkSync(join(ws, 'about'), join(ws, 'USER.md'));
+    // Replace ordinary fixture files at known points in the read. Each Node
+    // process sees its own hooks. The two readers share the fixture directory.
+    const preload = join(dir, 'replace.cjs');
+    writeFileSync(preload, `
+      const fs = require('node:fs'), ws = ${JSON.stringify(ws)};
+      const stat = fs.fstatSync, entries = fs.readdirSync;
+      fs.fstatSync = function(fd, ...args) {
+        const result = stat.call(fs, fd, ...args), file = fs.readlinkSync('/proc/self/fd/' + fd);
+        if (file === ws + '/SOUL.md' && fs.existsSync(ws + '/next-root'))
+          fs.renameSync(ws + '/next-root', file);
+        if (file === ws + '/previous/today' && fs.existsSync(ws + '/next-note'))
+          fs.renameSync(ws + '/next-note', file);
+        return result;
+      };
+      fs.readdirSync = function(handle, ...args) {
+        const result = entries.call(fs, handle, ...args);
+        if (String(handle).startsWith('/proc/self/fd/') && fs.readlinkSync(handle) === ws + '/memory') {
+          fs.renameSync(ws + '/memory', ws + '/previous');
+          fs.renameSync(ws + '/replacement', ws + '/memory');
+        }
+        return result;
+      };
+    `);
+    const provider = localShell(dir, 'garden', ws, preload);
+    const instruction = await readCoreFile(provider, 'ref', 'garden', 'SOUL.md', { onSharedLink: () => { throw new Error('ordinary file'); } });
+    expect(instruction).toBe('original instruction');
+    const notes = await readCloneMemory(provider, 'ref', 'garden');
+    expect(notes).toEqual({ files: { 'USER.md': 'owner notes', 'memory/today': 'original note' }, skipped: [] });
+    expect(readFileSync(join(ws, 'SOUL.md'), 'utf8')).toBe('replacement instruction');
+    expect(readFileSync(join(ws, 'memory', 'today'), 'utf8')).toBe('replacement directory');
+    expect(readFileSync(join(ws, 'previous', 'today'), 'utf8')).toBe('replacement note');
+  });
+
+  it('refuses a missing source workspace but accepts an empty one (HB-1938)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'hb-copy-workspace-'));
+    const ws = join(dir, 'workspace');
+    const provider = localShell(dir, 'garden', ws);
+    await expect(readCloneMemory(provider, 'ref', 'garden')).rejects.toThrow('source workspace');
+    mkdirSync(ws);
+    expect(await readCloneMemory(provider, 'ref', 'garden')).toEqual({ files: {}, skipped: [] });
+  });
+
+  it.each([true, false])('clones the rendered alias only when its source workspace exists: %s (HB-1938)', async exists => {
+    const w = await makeWorld();
+    try {
+      const id = await seedRunningAgent(w);
+      w.store.setAgentParameters(id, [{ key: 'name', label: 'Name', type: 'text', required: true, target: 'soul' }]);
+      w.store.setAgentParamState(id, { name: 'Garden' }, { soul: 'Hello {{name}}' });
+      const original = w.provider.execShell.bind(w.provider);
+      onShell(w.provider, async (ref, script, opts) => {
+        if (findShellOperation(script, 'container')?.name !== 'readCloneMemory') return original(ref, script, opts);
+        if (!exists) return { code: 5, stdout: '', stderr: '' };
+        return { code: 0, stdout: JSON.stringify({ aliases: { 'USER.md': 'SOUL.md' } }), stderr: '' };
+      });
+      const res = await w.f.inject({ method: 'POST', url: '/v1/agents/' + id + '/clone', headers: as(), payload: { name: 'Garden copy' } });
+      if (exists) {
+        expect(res.statusCode, res.body).toBe(201);
+        expect(w.store.getAgentSeed(res.json().id)).toMatchObject({ 'SOUL.md': 'Hello Garden', 'USER.md': 'Hello Garden' });
+      } else {
+        expect(res.statusCode, res.body).toBe(400);
+        expect(res.json().error).toContain('source workspace');
+        expect(w.store.listAgents(OWNER).map(a => a.name)).not.toContain('Garden copy');
+      }
+    } finally { await w.routes?.stop(); await w.f.close(); }
   });
 
   it('a note a few folders down is copied; a folder past the depth limit is listed, not left out unsaid (review 2026-10-22, A48)', async () => {
@@ -242,7 +368,7 @@ describe('a clone carries the daily notes and USER.md', () => {
     writeFileSync(join(deep, 'i', 'too-deep.md'), 'x\n');
     const out = await readCloneMemory(localShell(dir, 'kitchen'), 'ref', 'kitchen');
     expect(out.files['memory/a/b/c/note.md']).toBe('deep\n');
-    expect(out.skipped).toEqual(['memory/a/b/c/d/e/f/g/h/']);
+    expect(out.skipped).toEqual(['memory/a/b/c/d/e/f/g/h/ (folder depth limit)']);
   });
 
   it.skipIf(process.getuid?.() === 0)('a folder or note that cannot be read is listed, not left out unsaid (HB-0295)', async () => {
@@ -257,7 +383,7 @@ describe('a clone carries the daily notes and USER.md', () => {
       const out = await readCloneMemory(localShell(dir, 'kitchen'), 'ref', 'kitchen');
       expect(out.failed).toBeUndefined();
       expect(out.files).toEqual({ 'memory/open.md': 'open\n' });
-      expect(out.skipped.sort()).toEqual(['memory/locked.md', 'memory/private/']);
+      expect(out.skipped.sort()).toEqual(['memory/locked.md (could not be read)', 'memory/private/ (could not be read)']);
     } finally {
       chmodSync(join(dir, 'memory', 'private'), 0o700);
       chmodSync(join(dir, 'memory', 'locked.md'), 0o600);
@@ -291,7 +417,7 @@ describe('a clone carries the daily notes and USER.md', () => {
     await seedRunningAgent(w);
     const real = w.provider.execShell.bind(w.provider);
     w.provider.execShell = async (ref, script, opts) =>
-      script.includes('base64 -d') && script.startsWith('cd ')
+      script.startsWith('node -e "$(printf %s ') && script.includes('base64 -d')
         ? { code: 0, stderr: '', stdout: JSON.stringify({ files: { 'USER.md': '# Them\n', 'memory/2026-09-29.md': 'notes\n' }, skipped: ['memory/big.pdf'] }) }
         : real(ref, script, opts);
     const res = await w.f.inject({ method: 'POST', url: '/v1/agents/a1/clone', headers: as(), payload: { name: 'Kitchen Copy' } });

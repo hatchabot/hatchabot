@@ -61,6 +61,20 @@ function cli(...args: string[]): Promise<{ code: number; out: string; err: strin
 }
 const leftovers = () => readdirSync(work).filter((f) => f.endsWith('.part'));
 
+it('export names the omitted instruction and reason from the downloaded copy (HB-1938)', async () => {
+  const reason = 'SOUL.md (link target is outside the shared files)';
+  handler = (req, res) => {
+    if (req.url !== `/v1/agents/${AGENT.id}/export?excludeMemory=1`) return false;
+    res.writeHead(200, { 'x-hatchabot-personal': encodeURIComponent(JSON.stringify({ filesNotCopied: [reason] })) });
+    res.end('fixture template');
+    return true;
+  };
+  const result = await cli('export', 'Test Agent');
+  expect(result.code, result.err).toBe(0);
+  expect(result.out).toContain(reason);
+  expect(readFileSync(join(work, 'test-agent.template.hatchabot'), 'utf8')).toBe('fixture template');
+}, 60_000);
+
 describe('hatchabot backup: the destination is checked before the agent is stopped (HB-0358)', () => {
   it('an existing folder as --out is refused, and the backup is never asked for', async () => {
     mkdirSync(join(work, 'saved'));

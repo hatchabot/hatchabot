@@ -60,8 +60,7 @@ export interface SchemaStep {
  *     its column already there is recorded as done: older databases had
  *     some of steps 1 to 112 before the schema had a number.)
  *   - A new table needs no step: its `CREATE TABLE IF NOT EXISTS` in
- *     `Store` makes it on every database. Name it in the test's
- *     TABLES_SINCE_2_190.
+ *     `Store` makes it on every database. Record its first release's schema number in TABLE_FIRST_STEP.
  *   - Mark it `additive: false` when a release without the step cannot run
  *     on a database that has had it. That stops every older release from
  *     starting there, which is what a rollback then meets: say so in the
@@ -456,12 +455,35 @@ export const SCHEMA_STEPS: readonly SchemaStep[] = [
     backfill: `UPDATE invites SET expect_app = 'telegram' WHERE expect_handle IS NOT NULL` },
   { n: 148, additive: true, sql: `ALTER TABLE cron_notes ADD COLUMN destination TEXT NOT NULL DEFAULT 'telegram'` },
   { n: 149, additive: true, sql: `ALTER TABLE agent_apps ADD COLUMN guidance_notice TEXT` },
+  { n: 150, additive: true, sql: `ALTER TABLE derived_images ADD COLUMN build_id TEXT` },
+  // Only a writer masking this UPDATE supplies 3. Older writers can leave the stored 2
+  // untouched. Consume the transient stamp in the same statement, even after downgrade.
+  { n: 151, additive: true, sql: `CREATE TRIGGER operations_outcome_stamp AFTER UPDATE OF outcome ON operations
+    WHEN NEW.outcome_masked IN (2, 3)
+    BEGIN UPDATE operations SET outcome_masked = CASE WHEN NEW.outcome_masked = 3 AND NEW.outcome IS NOT NULL THEN 2 ELSE 0 END
+      WHERE id = NEW.id; END`, backfill: `UPDATE operations SET outcome_masked = 0 WHERE outcome_masked = 2` },
+  { n: 152, additive: true, sql: `ALTER TABLE agents ADD COLUMN hibernate_sleep_id TEXT` },
+  { n: 153, additive: true, sql: `ALTER TABLE memberships ADD COLUMN admission_generation INTEGER NOT NULL DEFAULT 0` },
+  { n: 154, additive: true, sql: `ALTER TABLE member_identities ADD COLUMN source_user_id TEXT` },
+  { n: 155, additive: true, sql: `CREATE TRIGGER memberships_legacy_reactivation AFTER UPDATE OF status ON memberships
+    WHEN OLD.status != 'active' AND NEW.status = 'active' AND NEW.admission_generation = OLD.admission_generation
+    BEGIN UPDATE memberships SET admission_generation = OLD.admission_generation + 1 WHERE id = NEW.id; END` },
   // ↑ Append the next step above this line, with the next number. Then run
   //   test/schemaVersion.test.ts: it prints the fingerprint line to record.
 ];
 
 /** The newest step this release has: the schema number it brings a database to. */
 export const SCHEMA_VERSION = SCHEMA_STEPS.length;
+
+/** First released schema number with each bootstrap table added after v2.190.0.
+ * Earlier tables belong to the baseline. Indexes, columns and triggers follow their table. */
+export const TABLE_FIRST_STEP: Readonly<Record<string, number>> = {
+  adopt_carried_tasks: 116, agent_holds: 116, ai_profile_tombstones: 116,
+  connection_cleanups: 116, connection_removed: 116, practice_usage: 116,
+  console_image_digests: 125, public_cleanup: 125,
+  adoption_recovery: 135, move_cancellations: 135, move_offers: 135, move_request_leases: 135,
+  adopt_task_routes: 155, member_access_intents: 155, member_unlink_epochs: 155,
+};
 
 /** Where a database stands against a step list. */
 export interface SchemaStanding {
@@ -551,7 +573,7 @@ export function effectiveSchemaVersion(db: Database.Database, steps: readonly Sc
     } catch {
       refuse('this release could not reproduce the schema at that step');
     }
-    const actual = new Set(structure(db)), expected = new Set(structure(fresh));
+    const actual = new Set(structure(db)), expected = new Set(structure(fresh).filter(item => (TABLE_FIRST_STEP[item.split(':')[1]!] ?? 0) <= at));
     for (const name of expected) {
       if (actual.has(name)) continue;
       // Store skips this unique index when older channel rows collide under NOCASE.

@@ -96,6 +96,8 @@ describe('a window held open for a named person', () => {
       exec: async () => ({ code: 0, stdout: '', stderr: '' }),
     } as never;
 
+    // A running agent's window is for its runtime: a claim on another binds nothing (HB-1934).
+    s.setAgentRuntimeRef('a1', 'ref');
     const bound = await claimFirstContact(
       { store: s, provider, sleep: async () => {} },
       { agentId: 'a1', runtimeRef: 'ref', accountId: 'bot', forUserId: 'user-guest',
@@ -298,6 +300,7 @@ describe('the 30th audit: two windows on one agent', () => {
       exec: async () => ({ code: 0, stdout: '', stderr: '' }),
     } as never;
     const deps = { store: s, provider, sleep: async () => {} };
+    s.setAgentRuntimeRef('a1', 'ref'); // the runtime both windows are for (HB-1934)
     // The owner's window (no expected handle) is open and waiting…
     const ownerClaim = claimFirstContact(deps, { agentId: 'a1', runtimeRef: 'ref', accountId: 'bot', forUserId: OWNER, timeoutMs: 400, pollIntervalMs: 5,
       excludeIds: ['555'] });

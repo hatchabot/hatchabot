@@ -2,12 +2,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fixtureBin, fixtureToolPath, scriptEnv } from './helpers/scriptEnv.js';
 // @ts-expect-error — a plain .mjs script, no types
-import { LIVE_TESTS, committedRuns, coreSearchWarning, dueFor, endedOn, planRun, readRuns, resultOf, runDueArgs, splitDue, touches } from '../scripts/live.mjs';
+import { LIVE_TESTS, checkpointEligible, completedCheckpoint, committedRuns, coreSearchWarning, dueFor, endedOn, planRun, readRuns, resultOf, runDueArgs, splitDue, touches } from '../scripts/live.mjs';
 
 /**
  * The live tests' register (scripts/live.mjs): every test names a script that
@@ -29,6 +29,15 @@ describe('the register', () => {
     }
     const rows = [...doc.matchAll(/^\| `([a-z0-9-]+)` \|/gm)].map((m) => m[1]);
     expect(rows.sort()).toEqual(tests.map((t) => t.name).sort());
+  });
+
+  it('requires a C6 result and only accepts a reset skip for an older stable OpenClaw', () => {
+    const skip = (label: string) => `  Skipped  C6 reset  — OpenClaw ${label} predates the session-memory hook`;
+    expect(completedCheckpoint('  PASS  C5 file copy  (1s)')).toBe(false);
+    expect(completedCheckpoint('  PASS  C6 reset  (1s)')).toBe(true);
+    expect(completedCheckpoint(skip('2026.9.6-2'))).toBe(true);
+    expect(checkpointEligible('2026.10')).toBeUndefined();
+    for (const label of ['2026.10', '2026.9.7', '2026.9.8', '2026.9.7-beta', 'unknown']) expect(completedCheckpoint(skip(label))).toBe(false);
   });
 
   // Review of HB-1418: the candidate gate's practice turn runs the usage reader (usage.ts), which its area missed.
@@ -136,8 +145,8 @@ describe('when a live test is due', () => {
   /** A repo with v1 → v2 (changes src/x.ts, the area) → v3 (changes elsewhere only). */
   function repo() {
     const dir = mkdtempSync(join(tmpdir(), 'hb-live-')); dirs.push(dir);
-    const env = { HOME: dir, PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
-      GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+    const tools = mkdtempSync(join(tmpdir(), 'hb-git-tools-')); dirs.push(tools);
+    const env = scriptEnv(dir, fixtureToolPath(fixtureBin(tools, dirs), ['git']));
     const git = (...a: string[]) => { const r = spawnSync('git', a, { cwd: dir, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); };
     git('init', '-q', '-b', 'main');
     mkdirSync(join(dir, 'src'));
@@ -185,12 +194,14 @@ describe('when a live test is due', () => {
     };
     mkdirSync(join(dir, 'docs')); mkdirSync(join(dir, 'scripts')); mkdirSync(join(dir, 'node_modules/.bin'), { recursive: true });
     writeFileSync(join(dir, 'scripts/live.mjs'), readFileSync('scripts/live.mjs'));
+    mkdirSync(join(dir, 'src', 'openclaw'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'openclaw', 'releaseLabel.mjs'), readFileSync('src/openclaw/releaseLabel.mjs'));
     writeFileSync(join(dir, 'diagnostics.cjs'), "global.fetch = async () => ({ json: async () => ({ version: 'v2', openclaw: 'fixture' }) });");
     const record = join(dir, 'docs/live-test-runs.md');
     const row = (name: string, release: string) => `| 2026-10-08 | ${name} | pass | ${release} | 1 | |\n`;
     writeFileSync(record, tests.map(t => row(t.name, t.name === 'core-features' ? 'v1' : 'v2')).join(''));
     const core = (line: string, exit: number) => {
-      writeFileSync(join(dir, 'node_modules/.bin/tsx'), `#!/bin/sh\nprintf '%s\\n' Summary '${line}' '  PASS  C2 page  (0s)'\nexit ${exit}\n`, { mode: 0o700 });
+      writeFileSync(join(dir, 'node_modules/.bin/tsx'), `#!/bin/sh\nprintf '%s\\n' Summary '${line}' '  PASS  C2 page  (0s)' '  PASS  C6 reset  (0s)'\nexit ${exit}\n`, { mode: 0o700 });
       run(['run', 'core-features', '--note', 'fixture | run'], exit);
       return readRuns(readFileSync(record, 'utf8')).at(-1);
     };
@@ -380,6 +391,8 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-live-end-')); dirs.push(root);
     mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'docs'));
     writeFileSync(join(root, 'scripts', 'live.mjs'), readFileSync('scripts/live.mjs'));
+    mkdirSync(join(root, 'src', 'openclaw'), { recursive: true });
+    writeFileSync(join(root, 'src', 'openclaw', 'releaseLabel.mjs'), readFileSync('src/openclaw/releaseLabel.mjs'));
     writeFileSync(join(root, 'scripts', 'clean-install-test.sh'), body);
     writeFileSync(join(root, 'package.json'), '{"version":"2.171.0"}\n');
     writeFileSync(join(root, 'docs', 'live-test-runs.md'), '');
@@ -392,7 +405,9 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
     const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'clean-install', '--tag', 'v2.171.0'], options);
     return { code: r.status, out: r.stdout + r.stderr, rows: readRuns(readFileSync(join(root, 'docs', 'live-test-runs.md'), 'utf8')) };
   }
-  const say = (v: string) => `echo; echo "── 18 passed, 0 failed · ${v} · logs: /x ──"; echo deleted\n`;
+  const say = (v: string) => `echo; if [ "${v}" = "v2.171.0" ]; then
+    if [ "$1" = --image ]; then echo "Install paths: fresh ${v} on $2"; else echo "Install paths: fresh ${v} on ubuntu:24.04, stable to ${v} on ubuntu:24.04"; fi
+    fi; echo "── 18 passed, 0 failed · ${v} · logs: /x ──"; echo deleted\n`;
 
   it('records the release when a promotion tag shares HEAD, and refuses a promotion-only checkout before running', () => {
     const both = runIt(say('v2.171.0'), ['channels-latest', 'v2.171.0']);
@@ -427,6 +442,8 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
     const ledger = join(root, 'docs/live-test-runs.md');
     writeFileSync(ledger, '');
     writeFileSync(join(root, 'scripts/live.mjs'), readFileSync('scripts/live.mjs'));
+    mkdirSync(join(root, 'src', 'openclaw'), { recursive: true });
+    writeFileSync(join(root, 'src', 'openclaw', 'releaseLabel.mjs'), readFileSync('src/openclaw/releaseLabel.mjs'));
     writeFileSync(join(root, 'scripts/clean-install-test.sh'), say('v2.171.0'));
     writeFileSync(join(root, 'diagnostics.cjs'), "global.fetch = async () => ({json: async () => ({version:'v2.171.0'})});");
     writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '2.171.0', dependencies: { tsx: '4.0.0' } }));
@@ -457,12 +474,192 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
     expect(live(['due'])).not.toMatch(/^  (?:upgrade-check|clean-install)/m);
   }, 30_000);
 
+  it('records a transfer pass only with the checksum from the completed large copy', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-transfer-ledger-')); dirs.push(root);
+    const env = scriptEnv(root, fixtureToolPath(fixtureBin(root, dirs), ['node']), {
+      NODE_OPTIONS: '--require=' + join(root, 'diagnostics.cjs'),
+    });
+    mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'docs'));
+    mkdirSync(join(root, 'src/openclaw'), { recursive: true });
+    for (const file of ['scripts/live.mjs', 'src/openclaw/releaseLabel.mjs']) {
+      writeFileSync(join(root, file), readFileSync(file));
+    }
+    writeFileSync(join(root, 'diagnostics.cjs'), "global.fetch = async () => Response.json({version:'v2.209.0'});");
+    const smallCopy = 'Summary\n  PASS  T1 clone  (1s)\n  PASS  T2 template  (1s)\n  PASS  T3 restore  (1s)';
+    const proof = 'Large transfer verified (HATCHABOT/2, source restart, imported SHA-256): ' + 'a'.repeat(64);
+    for (const [report, result] of [[smallCopy, 'fail'], [proof + '\n' + smallCopy, 'pass']]) {
+      writeFileSync(join(root, 'scripts/transfer-scenarios.mjs'), 'console.log(' + JSON.stringify(report) + ')');
+      const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'transfer'], { cwd: root, env, encoding: 'utf8' });
+      const rows = readRuns(readFileSync(join(root, 'docs/live-test-runs.md'), 'utf8'));
+      expect(r.error).toBeUndefined();
+      expect(rows.at(-1), r.stdout + r.stderr).toMatchObject({ test: 'transfer', result, release: 'v2.209.0' });
+      expect(r.status, r.stderr).toBe(result === 'pass' ? 0 : 1);
+    }
+  });
+  it('pins parallel and serial run-due children and rejects a serving release change before recording', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-batch-pin-')); dirs.push(root);
+    const bin = fixtureBin(root, dirs);
+    const env = scriptEnv(root, fixtureToolPath(bin, ['git', 'node']), { NODE_OPTIONS: '--require=' + join(root, 'fixture.cjs'), TMPDIR: root });
+    const options = { cwd: root, env, encoding: 'utf8' as const };
+    mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'docs'));
+    writeFileSync(join(root, 'scripts/live.mjs'), readFileSync('scripts/live.mjs'));
+    mkdirSync(join(root, 'src', 'openclaw'), { recursive: true });
+    writeFileSync(join(root, 'src', 'openclaw', 'releaseLabel.mjs'), readFileSync('src/openclaw/releaseLabel.mjs'));
+    const due = ['privacy', 'capabilities'], tag = 'v2.171.0';
+    const ledger = join(root, 'docs/live-test-runs.md');
+    writeFileSync(ledger, tests.filter(t => !due.includes(t.name)).map(t => `| 2026-10-08 | ${t.name} | pass | ${tag} | 1 | |\n`).join(''));
+    for (const script of ['privacy-check.mjs', 'capability-scenario.mjs']) writeFileSync(join(root, 'scripts', script), 'console.log("fixture")');
+    writeFileSync(join(root, 'fixture.cjs'), `
+      let reads = 0;
+      global.fetch = async () => ({json: async () => ({version: ++reads === 1 ? '${tag}' : 'v2.172.0'})});
+      if (process.argv[2] === 'run') require('node:fs').appendFileSync('children', JSON.stringify(process.argv.slice(2))+'\\n');
+    `);
+    for (const args of [['init', '-q'], ['add', '.'], ['commit', '-qm', 'release'], ['tag', tag]]) {
+      const git = spawnSync('git', args, options); expect(git.status, git.stderr).toBe(0);
+    }
+    const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run-due', tag], options);
+    expect(r.status, r.error?.message ?? r.stdout).toBe(1);
+    expect(readFileSync(join(root, 'children'), 'utf8').trim().split('\n').map(s => JSON.parse(s)).sort())
+      .toEqual(due.map(name => ['run', name, '--tag', tag]).sort());
+    for (const name of due) expect(readRuns(readFileSync(ledger, 'utf8')).find((row: {test: string}) => row.test === name))
+      .toMatchObject({ release: tag, result: 'fail', note: expect.stringContaining('v2.172.0') });
+  });
+  it('uses tagged Google instructions and plugin rules with the current scenarios', () => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-live-inputs-')); dirs.push(root);
+    const bin = fixtureBin(root, dirs);
+    const env = scriptEnv(root, fixtureToolPath(bin, ['git', 'bash']), { HB_LIVE_TEST_RELEASE: 'v2.171.0' });
+    const options = { cwd: root, env, encoding: 'utf8' as const };
+    const git = (...args: string[]) => expect(spawnSync('git', args, options).status).toBe(0);
+    mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'src/openclaw'), { recursive: true });
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', version: '2.171.0' }));
+    for (const script of ['live', 'core-scenarios', 'core-live-helpers', 'google-scenarios']) {
+      writeFileSync(join(root, `scripts/${script}.mjs`), readFileSync(`scripts/${script}.mjs`));
+    }
+    const npm = join(bin, 'npm');
+    writeFileSync(npm, '#!/bin/sh\n[ "$*" = "ci --offline --ignore-scripts --include=dev --no-audit --no-fund" ]\n', { mode: 0o700 });
+    writeFileSync(join(bin, 'docker'), '#!/bin/sh\necho "sample||none"\n', { mode: 0o700 });
+    const product = (name: string, code: string) => writeFileSync(join(root, 'src/openclaw', name), code);
+    product('releaseLabel.mjs', 'export const atLeast=()=>false, practiceVersionOutput=/^(OpenClaw)/');
+    product('workspace.ts', 'export const googleAccountsSection = () => "tagged mail section for pat@example.org"');
+    product('configWriter.ts', 'export const RELIED_PLUGINS = [{ id: "tagged-required", from: "bundled" }]');
+    product('capabilityProbe.cjs', 'exports.registryPlugins = () => new Map()');
+    writeFileSync(join(root, 'scripts/live-lib.mjs'), `
+      export const api = path => ({status:200,json:path.endsWith('/usage') ? {calls:1,totalTokens:12} : {active:'duckduckgo',keySet:false}});
+      export const createAgent = () => { console.log('AGENT CREATED'); return {name:'test',slug:'test'}; };
+      export const log = console.log, summary = () => true, workspaceOf = () => '/workspace';
+      export const requireRoom = () => {}, cleanupAgents = () => {}, gatewayTool = () => {};
+      export const inAgent = (_, argv) => {
+        console.log(JSON.stringify(argv));
+        if (argv[1] === '--version') return {code:0,out:'OpenClaw 2026.9.8'};
+        if (argv[1] === 'config' && argv[2] === 'get') return {code:0,out:'{}'};
+        if (argv[1] === 'agent') return {code:0,out:'{"result":{"meta":{"agentMeta":{"sessionId":"fixture"}}}}'};
+        if (argv[0] === 'node' && argv.length > 4) return {code:0,out:'"2026-09-08-1230.md"'};
+        return {code:0,out:'[]'};
+      };
+      export const scenario = async (name, fn) => { if (/^(C4|C5|C6|G1) /.test(name)) console.log(await fn()); };
+    `);
+    git('init', '-q'); git('add', '.'); git('commit', '-qm', 'release'); git('tag', 'v2.171.0');
+    // The harness asks its own checkout's boundary (the real one), never the tag's broken comparator.
+    const boundary = readFileSync('src/openclaw/releaseLabel.mjs');
+    product('releaseLabel.mjs', boundary.toString());
+    product('workspace.ts', 'export const googleAccountsSection = () => "checkout mail section"');
+    product('configWriter.ts', 'export const RELIED_PLUGINS = []');
+    product('capabilityProbe.cjs', 'exports.registryPlugins = () => new Map([["tagged-required", {}]])');
+    git('commit', '-qam', 'changed product inputs');
+    const run = (script: string, status = 0) => {
+      const r = spawnSync(process.execPath, [`scripts/${script}-scenarios.mjs`], options);
+      if (r.error) throw r.error;
+      expect(r.status, r.stdout + r.stderr).toBe(status);
+      return r.stdout;
+    };
+    const mail = run('google');
+    expect(mail).toContain(Buffer.from('tagged mail section for pat@example.org').toString('base64'));
+    expect(mail).not.toContain(Buffer.from('checkout mail section').toString('base64'));
+    const core = run('core');
+    expect(core).toContain('tagged-required (undefined) is no longer part of this OpenClaw');
+    expect(core).toContain('reset saved this turn');
+    const helper = join(root, 'scripts/core-live-helpers.mjs'), harness = readFileSync(helper);
+    const tag = (version: string) => {
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module', version }));
+      git('add', '.'); git('commit', '-qm', version); git('tag', 'v' + version);
+      env.HB_LIVE_TEST_RELEASE = 'v' + version;
+    };
+    // No CJS parser or releaseLabel on the historical tag.
+    rmSync(join(root, 'src/openclaw/capabilityProbe.cjs'));
+    rmSync(join(root, 'src/openclaw/releaseLabel.mjs'));
+    product('configWriter.ts', 'export const RELIED_PLUGINS = [{id:"historical",from:"bundled"}]');
+    writeFileSync(helper, 'export function pluginsById(){ console.log("HISTORICAL PARSER"); return new Map() }');
+    tag('2.172.0');
+    writeFileSync(helper, harness);
+    product('releaseLabel.mjs', boundary.toString());
+    expect(run('core')).toContain('HISTORICAL PARSER');
+    product('capabilityProbe.cjs', 'exports.registryPlugins = false');
+    tag('2.173.0');
+    const missing = run('core', 1);
+    expect(missing).toContain('lacks callable registryPlugins');
+    expect(missing).not.toContain('AGENT CREATED');
+
+  });
+
+  it.each(['cache miss', 'SIGINT', 'SIGTERM'])('cleans up offline input preparation on %s before an agent is created', async mode => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-offline-input-')); dirs.push(root);
+    const bin = fixtureBin(root, dirs);
+    const env = scriptEnv(root, fixtureToolPath(bin, ['git']), { HB_LIVE_TEST_RELEASE: 'v2.171.0', TMPDIR: root });
+    const options = { cwd: root, env };
+    mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'src/openclaw'), { recursive: true });
+    writeFileSync(join(root, 'package.json'), '{"type":"module","version":"2.171.0"}');
+    writeFileSync(join(root, 'src/openclaw/workspace.ts'), 'export const googleAccountsSection = () => ""');
+    writeFileSync(join(root, 'src/openclaw/releaseLabel.mjs'), readFileSync('src/openclaw/releaseLabel.mjs'));
+    for (const name of ['live', 'google-scenarios']) writeFileSync(join(root, 'scripts', name + '.mjs'), readFileSync('scripts/' + name + '.mjs'));
+    writeFileSync(join(root, 'scripts/live-lib.mjs'), `
+      import {writeFileSync} from 'node:fs';
+      export const createAgent = () => writeFileSync('created','unexpected');
+      export const cleanupAgents = () => {}, inAgent = () => {}, workspaceOf = () => '', requireRoom = () => {}, scenario = () => {}, summary = () => true, log = console.log;
+    `);
+    const hold = `exec ${process.execPath} -e 'console.log("preparing");setTimeout(()=>process.exit(75),5000)'`;
+    writeFileSync(join(bin, 'npm'), `#!/bin/sh
+      [ "$*" = 'ci --offline --ignore-scripts --include=dev --no-audit --no-fund' ] || exit 99
+      echo "$*" > "$HOME/npm-args"
+      ${mode === 'cache miss' ? 'exit 1' : hold}
+    `, { mode: 0o700 });
+    const git = (...args: string[]) => spawnSync('git', args, { ...options, encoding: 'utf8' });
+    for (const args of [['init', '-q'], ['add', '.'], ['commit', '-qm', 'release'], ['tag', env.HB_LIVE_TEST_RELEASE!]]) expect(git(...args).status).toBe(0);
+    const child = spawn(process.execPath, ['scripts/google-scenarios.mjs'], { ...options, stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000 });
+    let out = '', signalled = false;
+    child.stdout.on('data', chunk => {
+      out += chunk;
+      if (mode !== 'cache miss' && !signalled && out.includes('preparing')) {
+        signalled = true;
+        child.kill(mode as NodeJS.Signals);
+      }
+    });
+    child.stderr.on('data', chunk => { out += chunk; });
+    const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+    expect(code, out).toBe(1);
+    expect(out).toContain(mode === 'cache miss' ? 'npm cache' : 'interrupted');
+    expect(signalled).toBe(mode !== 'cache miss');
+    expect(readFileSync(join(root, 'npm-args'), 'utf8')).toContain('--offline --ignore-scripts');
+    expect(existsSync(join(root, 'created'))).toBe(false);
+    expect(readdirSync(root).filter(f => f.startsWith('hb-release-'))).toEqual([]);
+    expect(git('worktree', 'list', '--porcelain').stdout.match(/^worktree /gm)).toHaveLength(1);
+  });
   it('run: ended on the release: a pass', () => {
     const r = runIt(say('v2.171.0'));
-    expect(r.rows).toEqual([expect.objectContaining({ test: 'clean-install', result: 'pass', release: 'v2.171.0', note: '' })]);
+    expect(r.rows).toEqual([expect.objectContaining({ test: 'clean-install', result: 'pass', release: 'v2.171.0', note: 'fresh v2.171.0 on ubuntu:24.04, stable to v2.171.0 on ubuntu:24.04' })]);
     expect(r.code, r.out).toBe(0);
     expect(r.out).not.toMatch(/Not a pass/);
   }, 30_000);
+  it('a matching doctor version alone cannot earn an install pass', () => {
+    const r = runIt('echo "── 18 passed, 0 failed · v2.171.0 · logs: /x ──"');
+    expect(r.rows).toEqual([expect.objectContaining({ result: 'fail', note: 'no completed install paths reported' })]);
+    expect(r.code).toBe(1);
+  });
+  it.each(['fresh v2.171.0 on ubuntu:24.04', 'fresh v2.171.0 on hb-debian-12',
+    'fresh v2.170.0 on ubuntu:24.04, stable to v2.171.0 on ubuntu:24.04'])('rejects the wrong install paths %s', paths => {
+    const r = runIt(`echo "Install paths: ${paths}"; echo "── 18 passed, 0 failed · v2.171.0 · logs: /x ──"`);
+    expect(r.code, r.out).toBe(1);
+    expect(r.rows.at(-1)).toMatchObject({ result: 'fail', note: 'wrong install paths: ' + paths });
+  });
   it('run: ended on another release: recorded as a failure with why, says so, and does not exit 0', () => {
     const r = runIt(say('v2.170.1'));
     expect(r.rows).toEqual([expect.objectContaining({ result: 'fail', release: 'v2.170.1', note: 'ended on v2.170.1, not v2.171.0' })]);
@@ -519,6 +716,8 @@ describe('the gate and the drill run from the live install\'s folder (HB-1759)',
     const install = o.prodDir === 'default' ? join(home, 'hatchabot-prod') : join(root, 'made-up-install');
     for (const d of [join(checkout, 'scripts'), join(checkout, 'docs'), join(install, 'scripts'), join(home, '.config', 'hatchabot')]) mkdirSync(d, { recursive: true });
     writeFileSync(join(checkout, 'scripts', 'live.mjs'), readFileSync('scripts/live.mjs'));
+    mkdirSync(join(checkout, 'src', 'openclaw'), { recursive: true });
+    writeFileSync(join(checkout, 'src', 'openclaw', 'releaseLabel.mjs'), readFileSync('src/openclaw/releaseLabel.mjs'));
     writeFileSync(join(checkout, 'package.json'), '{"version":"2.300.0"}\n');
     writeFileSync(join(checkout, 'docs', 'live-test-runs.md'), '');
     // Each stand-in says whose copy it is, where it ran, and what it was given.
@@ -660,8 +859,8 @@ describe('review of 2026-10-09: when a test is due', () => {
   afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
   function repo() {
     const dir = mkdtempSync(join(tmpdir(), 'hb-live2-')); dirs.push(dir);
-    const env = { HOME: dir, PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
-      GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+    const tools = mkdtempSync(join(tmpdir(), 'hb-git-tools-')); dirs.push(tools);
+    const env = scriptEnv(dir, fixtureToolPath(fixtureBin(tools, dirs), ['git']));
     const git = (...a: string[]) => { const r = spawnSync('git', a, { cwd: dir, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); };
     git('init', '-q', '-b', 'main');
     mkdirSync(join(dir, 'src', 'api'), { recursive: true }); mkdirSync(join(dir, 'docs'));
@@ -751,6 +950,15 @@ describe('review of 2026-10-09: when a test is due', () => {
     expect(dueFor('v2', [{ ...pass('v1'), test: 'browser' }], browser, r.dir))
       .toEqual([{ test: 'browser', why: expect.stringContaining(file) }]);
     expect(browser[0]!.area).toContain('src/providers/dockerClient.ts');
+  });
+
+  it.each([['transfer', 'src/providers/portableArchive.cjs'], ['transfer', 'src/providers/portableConfig.ts'],
+    ['console', 'scripts/signin-link.mjs']])('makes %s due when only %s changes', (name, file) => {
+    const r = repo();
+    mkdirSync(dirname(join(r.dir, file)), { recursive: true });
+    r.commit(file, 'old', 'v1'); r.commit(file, 'changed', 'v2');
+    expect(dueFor('v2', [{ ...pass('v1'), test: name }], tests.filter(t => t.name === name), r.dir))
+      .toEqual([{ test: name, why: expect.stringContaining(file) }]);
   });
 
   it.each(['src/index.ts', 'src/api/signIn/accountsRoutes.ts', 'deploy/hatchabot.service', 'deploy/hatchabot-backup.service',

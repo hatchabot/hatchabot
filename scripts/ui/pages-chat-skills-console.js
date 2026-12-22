@@ -1753,6 +1753,37 @@
         if (sendAgentDlg.open) sendAgentDlg.close();
       }
     },
+    // HB-1938: a copy with its sole instruction omitted names the file in each flow.
+    shareOmittedInstruction: async () => {
+      const reason = 'SOUL.md (link target is outside the shared files)';
+      const brief = { filesNotCopied: [reason], hits: [], emails: 0, phones: 0, tokens: 0 };
+      const answers = window.__answer, prompt = window.__promptAnswer, confirm = window.__confirmAnswer;
+      const scanPath = '/v1/agents/a1/export/scan';
+      try {
+        window.__override[scanPath] = brief;
+        openSendAgent('a1', 'Garden');
+        await until(() => $('sendScan').textContent.includes(reason));
+        window.__answer = { 'POST /v1/agents/a1/send': [{ status: 201, body: brief }] };
+        $('sendToEmail').value = 'reader@example.com';
+        await doSendAgent();
+        ok('Send names the instruction omitted from the delivered copy', $('toastBox').textContent.includes(reason));
+        window.__confirmAnswer = false;
+        const response = new Response('', { headers: { 'x-hatchabot-personal': encodeURIComponent(JSON.stringify(brief)) } });
+        ok('Share asks before saving the copy', !await personalCheck(response));
+        ok('the file and reason appear in the download confirmation', window.__confirms.at(-1).includes(reason));
+        window.__promptAnswer = 'Garden copy';
+        window.__answer = { 'POST /v1/agents/a1/derive': [{ status: 201, body: brief }],
+          'POST /v1/agents/a1/clone': [{ status: 201, body: { name: 'Garden copy', memoryNotCopied: [reason] } }] };
+        await deriveChild('a1', 'Garden');
+        ok('Derive names the omitted instruction', $('toastBox').textContent.includes(reason) && $('toastBox').textContent.includes('Child'));
+        await cloneAgent('a1', 'Garden');
+        ok('Clone names the omitted instruction', $('toastBox').textContent.includes(reason) && $('toastBox').textContent.includes('Cloned'));
+      } finally {
+        delete window.__override[scanPath];
+        window.__answer = answers; window.__promptAnswer = prompt; window.__confirmAnswer = confirm;
+        if (sendAgentDlg.open) sendAgentDlg.close();
+      }
+    },
     // HB-0117: a configured copy whose AGENTS.md the agent changed itself travels without that change, and both ways of sharing say so.
     shareEdited: async () => {
       const prev = window.__reply;

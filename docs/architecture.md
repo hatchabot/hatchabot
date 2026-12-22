@@ -269,11 +269,11 @@ kept once it refuses, written once as its limit's misses, so a flood of
 made-up names, each missed once, writes nothing, and each bucket kept costs
 a window's misses; a forwarded-for address, which a peer that reaches the
 listener for `tailscale serve` can make up, is never kept (the account's count and the public address's carry the
-rule). A name typed at sign-in that is nobody's account is kept like an
-account's while the store holds fewer than 500 name counts, and past that in
+rule). A name typed at sign-in that is nobody's account is kept as one expiry row
+while the store holds fewer than 5,000 such locks, and past that in
 memory only (HB-1240): an account's count is always kept, so no flood of
 made-up names makes a restart forget a real lockout, and below the bound a
-restart does not tell which names are accounts. The table is pruned by time
+restart does not tell which names are accounts. Both retain their expiry when the sign-in limit changes across restart. After memory eviction, a sign-in checks the saved name lock. The table is pruned by time
 once a minute, by an index (step 114).
 Recovering an account clears its password and second-factor counts and
 their strikes. The other
@@ -472,9 +472,10 @@ sweep of guests' consoles ends by itself once none is open.
 | --- | --- | --- | --- |
 | `imageCopies` | `imageInstalls.ts` | cache | The bytes copied so far, and the stop of the copy under way (its `AbortController`, which Remove anyway aborts: `stop`, HB-1254). The copy is an operation on disk: "interrupted: Install again"; a restart ends its docker with it. |
 | `statsCache` | `resources.ts` | cache | Nothing: read again (a `cachedReads`, three seconds from each sample's answer). |
+| `buildLogs` | `runtimeImages.ts` | cache | The latest accepted derived build and its writer per image. A restart loses the live output window. The row keeps the build ID and outcome, and the file keeps the saved log. |
 | `buildingImages` | `runtimeImages.ts` | lock | Nothing: one build of a derived image at a time (an `underWay`). A build cut off is marked failed as the service is built (`failInterruptedImageBuilds`, the same boot step as before, now in `createRuntimeImages`). |
 | `distTagsRead` | `runtimeImages.ts` | lock | Nothing: the npm dist-tags read under way, which everyone asking meanwhile shares (a `coalescer` with one key, HB-0905). |
-| `recipeBuilds` | `imageRecipe.ts` | lock | Nothing: one build of a recipe's tag at a time on each machine (a move's, an import's), as each builds to the tag's one check name in that machine's docker (HB-1322). A restart has none running. |
+| `recipeBuilds` | `imageRecipe.ts` | lock | Nothing: local derived builds and deletions share their tag’s turn with recipe builds; one build of a recipe's tag at a time on each machine (a move's, an import's), as each builds to the tag's one check name in that machine's docker (HB-1322). A restart has none running. |
 | `recipeMachines` | `imageRecipe.ts` | cache | Nothing: each machine's number for `recipeBuilds`, by its provider, given again as each is first asked. |
 | `derivedHalt` | `runtimeImages.ts` | lock | Nothing: the stop of every derived build under way (one `AbortController` for the builds started since the last `stop()`, which aborts it and makes the next), for `stop()` to end each with its process group. After a stop the restart has none running; after a crash or a SIGKILL, docker's own group can outlive the service (under launchd at least), and is not ended. Either way the start marks one cut off failed (`failInterruptedImageBuilds`), unless its image had taken its tag: it is READY as soon as that is done, not once its log has closed (HB-1292). |
 
@@ -661,6 +662,8 @@ timer, as before.
 
 | State | Where | Kind | What a restart loses |
 | --- | --- | --- | --- |
+| `gatewayRestarts` | `openclawImport.ts` | lock | Each config’s real path has one hand-over at a time, from the config read through the quiet check. A waiting caller has made no change. |
+| `loadedConfig` | `openclawImport.ts` | cache | File revision loaded by the last successful restart under the lock. After a process restart the next hand-over reloads the gateway. |
 | `adoptRan`, `adoptLastTry` | `adopts.ts` | cache | A deferred adopt gets one early look and its day again. The adopts themselves are in the store (`adopt_pending`). |
 | `adoptWaitSaid`, `adoptRefused`, `adoptFailSaid` | `adopts.ts` | cache | What was said once is said once more: a waiting adopt, a run of refused re-points, a run of failed ones; and the first pass after a refusal looks at its gateway again before the re-point. (`adoptWaitSaid` was a module-level Set of routes.ts; now one per service, and the service is built once.) |
 | `pendingLeaseFinishes` | `src/store/moveReceiptStore.ts` | cache | The ten-minute recovery pass retries the final transaction for each request whose write failed. After restart the database still holds its lease. Startup releases interrupted unlinked leases and recovers linked imports from their operations. |
@@ -862,7 +865,7 @@ tables below.
 | `owedHooks` | `provisioning/readiness.ts` | lock | Nothing: the owed rebuild hooks under way (a coalescer by agent, host, container name and due value), one run of each at a time, so a start handed on twice runs its hook once (HB-1768). Before dispatch, the verified container and due value go into an `owed-hook-attempt` hold in the same transaction that consumes `rebuild_hook_due`. Boot and periodic recovery settle abandoned receipts. The confirmed Activity result and receipt removal commit together. |
 | `sessionsGapAfterForce` | `provisioning/memoryIndex.ts` | cache | One forced index more at the next rebuild, at most. |
 | `unsureSaid`, `budgetUnsureSaid` | `files/agentsMd.ts` | cache | A section its code fences leave unsure is said once more, at the next sync and at each start's `tellRunning`. |
-| `markPending`, `waking`, `idleSweeping`, `sweeping` | `lifecycle/hibernate.ts` | lock | Nothing: a bedtime is on the record before the container stops. `markPending` is the bedtime mark being read per agent (an `underWay`, a hold per read: two sleeps of one agent can read at once, after each one's reservation is let go). `waking` is the wake under way per agent (a `coalescer`), which every ask meanwhile awaits. `idleSweeping` and `sweeping` are the idle sweep and the wake sweep under way, one pass of each at a time (each an `underWay`); the next interval sweeps again. |
+| `markPending`, `waking`, `idleSweeping`, `sweeping` | `lifecycle/hibernate.ts` | lock | Nothing: a bedtime is on the record before the container stops. `markPending` is the bedtime mark being read per durable sleep ID (an `underWay`, a hold per read: two sleeps of one agent can read at once, after each one's reservation is let go). `waking` is the wake under way per agent (a `coalescer`), which every ask meanwhile awaits. `idleSweeping` and `sweeping` are the idle sweep and the wake sweep under way, one pass of each at a time (each an `underWay`); the next interval sweeps again. |
 | `wakeFailures`, `refusedTokens` | `lifecycle/hibernate.ts` | cache | Three more tries at a wake that fails; a refused token is said once more. |
 | `compactingNow`, `capSyncs` | `coordination/compactionState.ts`, `memory/compaction.ts` | lock | Nothing: `compactingNow` is the compactions under way, by agent (an `underWay`). a cap not written is found by the next pass. A compaction cut off is finished in the ledger as interrupted at the next start (`finishInterruptedCompactions`), saying whether it had been sent to the agent; it is not run again. |
 | `sampling`, `lastStarted` | `usage/sourceUsage.ts` | lock, cache | Nothing: list order once. |

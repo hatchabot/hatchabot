@@ -53,7 +53,7 @@ describe('sharing and cloning retain the authorized source (HB-0720)', () => {
     } else {
       const exec = w.provider.execShell.bind(w.provider);
       w.provider.execShell = async (ref, script, options) => {
-        if (script.includes('&& node -e "$(printf %s ')) {
+        if (script.startsWith('node -e "$(printf %s ')) {
           transferOwner(w);
           return { code: 0, stdout: JSON.stringify({ files: { 'USER.md': 'PRIVATE MEMORY' }, skipped: [] }), stderr: '' };
         }

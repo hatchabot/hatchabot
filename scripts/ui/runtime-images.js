@@ -1,5 +1,38 @@
   // Runtime and derived images (made-up data): Try and Promote, a pin, base packages, a derived build's log.
   Object.assign(T, {
+    imageTrialWithQueuedBudgetResume: async () => {
+      const agent = agents.find(a => a.name === 'Tax Filing');
+      const tag = 'hatchabot-runtime:candidate';
+      const message = 'If its budget allows the queued rebuild, the agent starts with this change. Otherwise the change applies at its next start.';
+      try {
+        patchReply(agent.id);
+        scenarioReply('POST /v1/agents/' + agent.id + '/rebuild', { atNextStart: true, conditionalStart: true, rebuildMessage: message }, 202);
+        window.__confirmAnswer = true;
+        tryOnAgent(tag);
+        tryPick(agent.id, true);
+        await runTryOnAgents();
+        const said = $('toastBox').textContent;
+        ok('the trial names the conditional start: ' + said, said.includes(agent.name) && said.includes(message) && !said.includes('stays that way'));
+        let peerMessage;
+        await peerRebuilds({ confirm: async () => true, request: api, say: text => { peerMessage = text; } }, () => true,
+          { needRebuild: [agent] }, 'Peer change saved.');
+        ok('the peer result includes the queued resume', peerMessage?.includes(message) && !peerMessage.includes('stays that way'));
+
+        await openFleetActions();
+        await until(() => document.querySelectorAll('.faCb').length);
+        document.querySelectorAll('.faCb').forEach(cb => { cb.checked = cb.dataset.id === agent.id; });
+        $('faAction').value = 'image'; faRenderAction();
+        const option = document.createElement('option');
+        option.value = tag; $('faImage').replaceChildren(option);
+        await faApply();
+        await until(() => !$('faApplyBtn').disabled);
+        ok('the bulk result includes the queued resume', $('faResults').textContent.includes(message));
+      } finally {
+        tryState = null; window.__answer = {};
+        if (tryDlg.open) tryDlg.close();
+        if (fleetActionsDlg.open) fleetActionsDlg.close();
+      }
+    },
     // HB-0350: Try on agents says Chat → Memory runs first; the rebuild asks for it.
     auditTrySavesChatFirst: async () => {
       patchReply('a1');

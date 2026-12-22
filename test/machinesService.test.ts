@@ -783,6 +783,8 @@ describe('the images', () => {
     w.store.upsertDerivedImage({ name: 'tools', tag: 'hatchabot-runtime:derived-tools', base: BASE, dockerfile: 'RUN true', createdBy: OWNER });
     w.svc.images.kickImageBuild('tools');
     w.svc.images.kickImageBuild('tools');
+    // The build starts in its tag's turn (imageTagTurn), a tick later; the second kick never does.
+    await settle();
     expect(w.derived).toHaveLength(1);
     expect(w.svc.images.isBuilding('tools')).toBe(true);
     w.derived[0]!.finish({ ok: true });

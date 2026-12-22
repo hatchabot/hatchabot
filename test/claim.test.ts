@@ -48,7 +48,7 @@ describe('claimFirstContact', () => {
     // is live, and bails out for itself when the agent stops being RUNNING.
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'RUNNING',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
@@ -81,7 +81,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'RUNNING',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
     // The owner is already bound to telegram 999 (e.g. a concurrent window
@@ -115,7 +115,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'RUNNING',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
@@ -163,7 +163,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'REBUILDING',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
@@ -195,7 +195,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'STOPPED',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
     provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [{ id: '555', code: 'BBBB' }] }), stderr: '' });
@@ -241,7 +241,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'STOPPED',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
     const real = Date.now;
@@ -287,7 +287,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'STOPPED',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
     provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
@@ -328,7 +328,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'STOPPED',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
     const real = Date.now;
@@ -483,7 +483,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'STOPPED',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
     // Someone already let in: the door's rest is the allowlist.
@@ -535,7 +535,7 @@ describe('claimFirstContact', () => {
       });
       store.insertAgent({
         id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'STOPPED',
-        aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
+        runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
       });
       store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active', channelUserId: '4242' });
       store.insertMembership({ id: 'm2', agentId: 'a1', userId: 'u2', role: 'user', status: 'active' });
@@ -567,7 +567,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'RUNNING',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
     provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests: [] }), stderr: '' });
@@ -625,7 +625,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'STOPPED',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
     const real = Date.now;
@@ -660,7 +660,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'FAILED',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
     const claimed = await claimFirstContact(
@@ -681,7 +681,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a1', ownerId: 'u1', name: 'A', slug: 'a1', state: 'RUNNING',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
     store.insertMembership({ id: 'm1', agentId: 'a1', userId: 'u1', role: 'owner', status: 'active' });
@@ -758,7 +758,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a2', ownerId: 'u1', name: 'B', slug: 'a2', state: 'RUNNING',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
     let now = 0;
@@ -789,7 +789,7 @@ describe('claimFirstContact', () => {
     });
     store.insertAgent({
       id: 'a4', ownerId: 'u1', name: 'D', slug: 'a4', state: 'RUNNING',
-      aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
+      runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false,
       createdAt: 'now', updatedAt: 'now',
     });
     // The owner is in already, so a window that closes shuts the door (allowlist).
@@ -975,7 +975,7 @@ describe('the owner claim never takes a known person (2026-09-25)', () => {
     const provider = new MockProvider();
     const { runtimeRef } = await provisionRunning(provider, { agentId: 'a1', slug: 'a1', workspace: { files: {}, configPatch: { agentId: 'a1', authMode: 'api-key' } }, env: {} });
     for (const [id, owner] of [['a1', 'u1'], ['b1', 'u2']] as const) {
-      store.insertAgent({ id, ownerId: owner, name: id, slug: id, state: 'RUNNING', aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+      store.insertAgent({ id, ownerId: owner, name: id, slug: id, state: 'RUNNING', runtimeRef, aiProfileId: 'p', hostId: 'h', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
       store.insertMembership({ id: `m-${id}`, agentId: id, userId: owner, role: 'owner', status: 'active' });
     }
     provider.shellAnswers.set('pairingRequests', { code: 0, stdout: JSON.stringify({ requests }), stderr: '' });

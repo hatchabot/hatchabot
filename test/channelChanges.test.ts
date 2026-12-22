@@ -824,6 +824,30 @@ describe('POST /v1/agents/:id/channels/:kind: connecting an app', () => {
     expect(w.store.memberIdentities(other, OWNER)[kind]).toBe('guest-on-app');
   });
 
+  it('owner seed excludes a completed unlink between source lookup and bind', async () => {
+    const w = await apps();
+    const source = await w.add();
+    const target = await w.add();
+    const sender = '3000000000000000001';
+    w.store.bindMemberIdentity(source, OWNER, 'discord', sender);
+    const read = w.store.identityOfUserAnywhere.bind(w.store);
+    w.store.identityOfUserAnywhere = (...args) => {
+      const value = read(...args);
+      // A competing writer can finish here only outside the seed's transaction.
+      if (!w.store.rawDb().inTransaction) {
+        const epoch = w.store.members.beginUnlink(OWNER, 'hatchabot');
+        w.store.unbindMemberIdentity(source, OWNER, 'discord');
+        for (const r of w.store.members.discordWork(OWNER)) w.store.members.forgetAccess(r.id);
+        expect(w.store.members.finishUnlink(OWNER, epoch, 'hatchabot')).toBe(true);
+      }
+      return value;
+    };
+    const r = await w.inject('POST', `/v1/agents/${target}/channels/discord`, { token: 'ok-good' });
+    expect(r.statusCode).toBe(202);
+    expect(w.store.memberIdentities(source, OWNER).discord).toBe(sender);
+    expect(w.store.memberIdentities(target, OWNER).discord).toBe(sender);
+  });
+
   it('a pasted app: the token stored, the row, a parked copy of it removed, the owner known from elsewhere bound; 202 with atNextStart', async () => {
     const w = await apps();
     const elsewhere = await w.add({ name: 'Recipe Box' });
@@ -2085,17 +2109,18 @@ describe('DELETE /v1/account/discord: every agent forgets the caller\'s Discord'
   const scrubs = (w: Awaited<ReturnType<typeof apps>>) =>
     w.provider.execLog.filter((l) => l[0] === 'sh-volume').map((l) => l[1]!.includes(ID) && l[1]!.includes('discord-hatchabot-allowFrom.json'));
 
-  it('scrubs each running agent with a Discord app of the id it knows, then forgets it; one with no app or no container only forgets it; 200 with how many', async () => {
+  it('scrubs the saved Discord identity even after detach and keeps a missing runtime pending', async () => {
     const w = await apps({ running: true });
     const a = await knowing(w, 'Garden Helper');
     const b = await knowing(w, 'Recipe Box', { app: false });
     const c = await knowing(w, 'Tide Clock', { state: 'STOPPED' });
     w.store['db'].prepare(`UPDATE agents SET runtime_ref = NULL WHERE id = ?`).run(c);
     const r = await w.inject('DELETE', '/v1/account/discord');
-    expect([r.statusCode, r.json()]).toEqual([200, { unlinked: true, agents: 3 }]);
-    expect(scrubs(w)).toEqual([true]);
-    for (const id of [a, b, c]) expect(w.store.memberIdentities(id, OWNER).discord).toBeUndefined();
-    for (const id of [a, b, c]) expect(w.events(id)).toEqual([]);
+    expect(r.statusCode).toBe(502);
+    expect(r.json()).toMatchObject({ unlinked: false, agents: 2, failed: ['Tide Clock'] });
+    expect(scrubs(w)).toEqual([true, true]);
+    for (const id of [a, b]) expect(w.store.memberIdentities(id, OWNER).discord).toBeUndefined();
+    expect(w.store.memberIdentities(c, OWNER).discord).toBe(ID);
     // Nobody else's is touched, and nothing left is 0.
     expect((await w.inject('DELETE', '/v1/account/discord', undefined, STRANGER)).json()).toEqual({ unlinked: true, agents: 0 });
   });

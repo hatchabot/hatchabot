@@ -143,7 +143,8 @@ async function saveImagePin() {
       if (!await confirmRebuild(f.id, v ? `Moving onto ${v}` : 'Returning to the fleet default image', now, f.signal)) { f.say('Pinned — it moves onto that image at its next rebuild.', 6000); await refresh(false); return; }
       // That read is the page's last poll, and the question above takes as long as it takes: stopped by now, it stays so.
       const r2 = await f.request(`/v1/agents/${f.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
-      if (r2?.atNextStart) f.say(v ? `Pinned to ${v} — it moves onto it when it next starts.` : 'Back on the fleet default image — it moves onto it when it next starts.');
+      if (r2?.rebuildMessage) f.say(r2.rebuildMessage);
+      else if (r2?.atNextStart) f.say(v ? `Pinned to ${v} — it moves onto it when it next starts.` : 'Back on the fleet default image — it moves onto it when it next starts.');
       else f.say(v ? `Pinned to ${v} — rebuilding onto it now, memory kept (about a minute).` : 'Back on the fleet default — rebuilding, memory kept.');
     } else {
       // It stays down; Start or a wake is the rebuild (HB-0441).

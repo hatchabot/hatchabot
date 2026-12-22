@@ -10,7 +10,8 @@ import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, resolve } from 'node:path';
-import { openclawConfigAgents, openclawUserPath } from '../../openclaw/configWriter.js';
+import { openclawConfigAgents, openclawUserPath, shellQuote } from '../../openclaw/configWriter.js';
+import { keyedLock } from '../../util/queues.js';
 import { botPollState } from './botPollState.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
 import type { Store } from '../../store/store.js';
@@ -198,7 +199,7 @@ const GATEWAY_RESTART_MS = 3 * 60_000;
  */
 export function restartByHand(how: ReturnType<typeof gatewayRestart> = gatewayRestart()): string {
   if ('problem' in how || how.cmd !== 'systemctl') return 'openclaw gateway restart';
-  return ['systemctl', ...how.args].join(' ');
+  return `systemctl --user restart ${shellQuote(how.name)}`;
 }
 
 /**
@@ -264,6 +265,10 @@ export interface QuiesceResult {
   unconfirmed: string[];
 }
 
+const gatewayRestarts = keyedLock();
+// The file revision present at the start of the last successful restart.
+const loadedConfig = new Map<string, string>();
+
 /**
  * Disable each named bot in OpenClaw, restart the gateway ONCE, then confirm
  * each bot has actually gone quiet before the caller reuses it. Injectables
@@ -290,62 +295,68 @@ export async function quiesceOpenclawBots(
   const how = gatewayRestart(opts.platform, opts.env);
   const restart = opts.restart ?? (() => restartOpenclawGateway(how));
 
-  const cfg = readCfg(configPath);
-  if (!cfg) throw new Error('OpenClaw config not found or unreadable.');
-  const accounts = cfg.channels?.telegram?.accounts ?? {};
+  let key: string;
+  try { key = realpathSync(configPath); } catch { throw new Error('OpenClaw config not found or unreadable.'); }
+  return gatewayRestarts.run(key, async () => {
+    const cfg = readCfg(key);
+    if (!cfg) throw new Error('OpenClaw config not found or unreadable.');
+    const accounts = cfg.channels?.telegram?.accounts ?? {};
 
-  // Validate EVERY id before writing anything: a bad id partway through must
-  // not leave earlier bots disabled-in-config with no gateway restart — the
-  // silent split-poll state this whole module exists to prevent.
-  for (const id of accountIds) {
-    // Own keys only: "__proto__" or "constructor" would pass a truthiness check and the write below
-    // would land on Object.prototype (CodeQL js/prototype-polluting-assignment, 2026-10-24).
-    if (!Object.hasOwn(accounts, id) || !accounts[id]) throw new Error(`No Telegram account "${id}" in the OpenClaw config.`);
-  }
-  // No way to restart it here: refused before a bot is switched off in its config.
-  if (!opts.restart && 'problem' in how) throw new Error(how.problem);
-
-  // One backup, one atomic write for the whole batch.
-  let changed = false;
-  for (const id of accountIds) {
-    if (accounts[id]!.enabled !== false) {
-      accounts[id]!.enabled = false;
-      changed = true;
+    // Validate EVERY id before writing anything: a bad id partway through must
+    // not leave earlier bots disabled-in-config with no gateway restart — the
+    // silent split-poll state this whole module exists to prevent.
+    for (const id of accountIds) {
+      // Own keys only: "__proto__" or "constructor" would pass a truthiness check and the write below
+      // would land on Object.prototype (CodeQL js/prototype-polluting-assignment, 2026-10-24).
+      if (!Object.hasOwn(accounts, id) || !accounts[id]) throw new Error(`No Telegram account "${id}" in the OpenClaw config.`);
     }
-  }
-  if (changed) {
-    copyFileSync(configPath, `${configPath}.agentclaw-bak`);
-    writeConfigAtomic(configPath, cfg);
-  }
+    // No way to restart it here: refused before a bot is switched off in its config.
+    if (!opts.restart && 'problem' in how) throw new Error(how.problem);
 
-  // Restart unconditionally so the disables take effect AND any lingering
-  // poller (a bot disabled earlier but never reloaded) actually stops. One
-  // that fails or runs out of time leaves them switched off in the config,
-  // the gateway perhaps still polling: said, with how to finish (HB-1028).
-  try {
-    await restart();
-  } catch (err) {
-    // One sentence end, whatever the failure ended with (systemctl's own ends in a full stop).
-    const why = String((err as Error)?.message ?? err).replace(/[:.\s]+$/, '');
-    // Named as OpenClaw's config names them: an account's key ("default") is no bot's @handle.
-    const named = accountIds.map((id) => `"${id}"`).join(', ');
-    const bots = accountIds.length === 1 ? `OpenClaw's Telegram account ${named} is` : `OpenClaw's Telegram accounts ${named} are`;
-    throw new Error(`${why}. ${bots} already switched off in its config: `
-      + `restart its gateway yourself (${restartByHand(how)}), then try again.`);
-  }
-  await sleep(opts.settleMs ?? 1500);
-
-  const quiet: string[] = [];
-  const stillBusy: string[] = [];
-  const unconfirmed: string[] = [];
-  for (const id of accountIds) {
-    const token = accounts[id]?.botToken;
-    if (!token) {
-      stillBusy.push(id);
-      continue;
+    // One backup, one atomic write for the whole batch.
+    let changed = false;
+    for (const id of accountIds) {
+      if (accounts[id]!.enabled !== false) {
+        accounts[id]!.enabled = false;
+        changed = true;
+      }
     }
-    const state = await botQuiet(token, fetchImpl, 4, opts.pollGapMs);
-    (state === 'quiet' ? quiet : state === 'busy' ? stillBusy : unconfirmed).push(id);
-  }
-  return { quiet, stillBusy, unconfirmed };
+    if (changed) {
+      copyFileSync(key, `${configPath}.agentclaw-bak`);
+      writeConfigAtomic(key, cfg);
+    }
+
+    const st = statSync(key, { bigint: true });
+    const revision = [st.dev, st.ino, st.ctimeNs, st.mtimeNs].join(':');
+    try {
+      if (changed || loadedConfig.get(key) !== revision) {
+        loadedConfig.delete(key);
+        await restart();
+        loadedConfig.set(key, revision);
+      }
+    } catch (err) {
+      // One sentence end, whatever the failure ended with (systemctl's own ends in a full stop).
+      const why = String((err as Error)?.message ?? err).replace(/[:.\s]+$/, '');
+      // Named as OpenClaw's config names them: an account's key ("default") is no bot's @handle.
+      const named = accountIds.map((id) => `"${id}"`).join(', ');
+      const bots = accountIds.length === 1 ? `OpenClaw's Telegram account ${named} is` : `OpenClaw's Telegram accounts ${named} are`;
+      throw new Error(`${why}. ${bots} already switched off in its config: `
+        + `restart its gateway yourself (${restartByHand(how)}), then try again.`);
+    }
+    await sleep(opts.settleMs ?? 1500);
+
+    const quiet: string[] = [];
+    const stillBusy: string[] = [];
+    const unconfirmed: string[] = [];
+    for (const id of accountIds) {
+      const token = accounts[id]?.botToken;
+      if (!token) {
+        stillBusy.push(id);
+        continue;
+      }
+      const state = await botQuiet(token, fetchImpl, 4, opts.pollGapMs);
+      (state === 'quiet' ? quiet : state === 'busy' ? stillBusy : unconfirmed).push(id);
+    }
+    return { quiet, stillBusy, unconfirmed };
+  });
 }

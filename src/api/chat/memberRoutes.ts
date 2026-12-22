@@ -3,7 +3,7 @@ import type { SessionAccess } from '../apiDeps.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { Agent } from '../../domain/types.js';
-import { AgentBusyError, markBusy } from '../../orchestrator/coordination/busy.js';
+import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { pairingKind } from '../../orchestrator/channels/knocks.js';
 import { AdmitError, RevokeError } from '../../orchestrator/members/members.js';
 import { ALREADY_MEMBER, checkInvite, InviteInvalidError } from '../../orchestrator/members/invite.js';
@@ -306,11 +306,6 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
     // an open window on every channel would hand the seat to whoever DMs first.
     const joinKind = pairingKind(body.channel);
     if (!joinKind) return reply.code(400).send({ error: 'Unknown channel.' });
-    let admissionTurn: string | undefined;
-    /** The admission's own hold on its agent's busy flag, let go however the join ends (HB-1385). */
-    let letAdmissionGo: (() => void) | undefined;
-    /** A sleeping agent joined: woken once its turn is let go (HB-0992). */
-    let wakeAfter: string | undefined;
     try {
       // Full invite (phase 4): when the invitee signs in, the membership is
       // keyed to their real account, so they can log in and see this agent.
@@ -346,21 +341,16 @@ export function registerMemberRoutes(app: FastifyInstance, ctx: RouteContext, se
       if (currentInvite.valid) {
         const joiningAgent = store.getAgent(currentInvite.agentId)!;
         if (refuseAgentWork(joiningAgent, reply, { audience: 'invitee' })) return reply;
-        letAdmissionGo = markBusy(joiningAgent.id, 'member-join');
-        admissionTurn = joiningAgent.id;
       }
       const joined = await invites.joinOnApp({ code: body.code, name: body.name ?? '', accountId, joinKind, pre });
       if ('refused' in joined) return refuse(reply, joined);
-      if (joined.notRunning) wakeAfter = admissionTurn;
+      if (joined.notRunning && currentInvite.valid) invites.wakeForJoin(currentInvite.agentId);
       return reply.code(201).send(joined);
     } catch (err) {
       if (err instanceof InviteInvalidError || err instanceof AdmitError) {
         return reply.code(err instanceof AdmitError ? err.status : 400).send({ error: err.userMessage });
       }
       throw err;
-    } finally {
-      letAdmissionGo?.();
-      if (wakeAfter) invites.wakeForJoin(wakeAfter);
     }
   });
 

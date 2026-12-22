@@ -68,7 +68,7 @@ export interface ScheduledTasks {
  * (TemplateTasksStore: those tasks, the agent, and where a task's results
  * go); nothing else of Store (test/cronMarkStore.test.ts holds the type).
  */
-export type TasksStore = { cronMarks: Pick<CronMarkStore, 'cronNotes' | 'setCronNote' | 'addQuietedCron'> } & TemplateTasksStore;
+export type TasksStore = { cronMarks: Pick<CronMarkStore, 'cronNotes' | 'setCronNote' | 'addQuietedCron' | 'forgetAdoptFingerprint'> } & TemplateTasksStore;
 
 export interface ScheduledTasksDeps {
   store: TasksStore;
@@ -237,7 +237,10 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
       const ok = await whileBusy(agent.id, 'task-remove', () =>
         deleteCron(providerFor(agent.hostId), agent.runtimeRef!, jobId),
       );
-      if (ok) store.cronMarks.setCronNote(agent.id, jobId, false, 0);
+      if (ok) {
+        store.cronMarks.setCronNote(agent.id, jobId, false, 0);
+        store.cronMarks.forgetAdoptFingerprint(agent.id, jobId);
+      }
       return ok;
     },
   };

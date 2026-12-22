@@ -184,19 +184,61 @@ describe('the throttle map keeps the account being guessed at', () => {
     expect(keys).toContain('user:flood-9499');
   }, 120_000);
 
+  async function restart(store: Store, previous: Awaited<ReturnType<typeof accounts>>['f']) {
+    await previous.close();
+    _resetLoginThrottle();
+    const app = Fastify();
+    await registerInstallSignIn(app, { secret: SECRET, mode: 'accounts', store });
+    return app;
+  }
+
+  it.each(['changed limit', 'trimmed cache'])('account and compact locks give the same refusal after restart with a %s (HB-1392)', async scenario => {
+    process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '2';
+    const { f, store } = await accounts();
+    try {
+      for (const name of ['robin', 'unassigned']) {
+        for (let i = 0; i < 2; i++) noteFailure(here(fwd(i)), name, undefined, { typed: true });
+      }
+      if (scenario === 'changed limit') process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '3';
+      else {
+        const until = Date.now() + 60_000;
+        store.transact(() => {
+          for (let i = 0; i < 10_000; i++) store.setRateCount(`signin:fail:ip:${fwd(i)}`, 2, until);
+        });
+      }
+      const app = await restart(store, f);
+      try {
+        for (const username of ['robin', 'unassigned']) {
+          expect(throttled(here(fwd(20)), username)).toBe(true);
+          const reply = await app.inject({ method: 'POST', url: '/v1/login', payload: { username, password: 'wrong-password' } });
+          expect(reply.statusCode).toBe(429);
+          expect(reply.json()).toEqual({ error: 'Too many failed attempts — try again later.' });
+        }
+        expect(throttled(here(fwd(20)), 'never-locked')).toBe(false);
+      } finally { await app.close(); }
+    } finally { delete process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; }
+  });
+
   it('a name typed with a line break in it is a name: held to the stored cap on made-up names like any other (HB-1389 review)', async () => {
     process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW = '1';
     try {
-      const { store } = await accounts();
-      const stored = () => store.rateCounts('signin:fail:user:', Date.now()).length;
-      for (let i = 0; i < 600; i++) noteFailure(here(fwd(i)), `plain-${i}`, undefined, { typed: true });
-      const capped = stored();
-      expect(capped).toBeLessThanOrEqual(500);
-      // Was: none of these was a name key, so each was stored, past the cap (and ranked as an address).
-      for (const [i, br] of ['\n', '\r', '\u2028', '\u2029'].entries()) {
-        for (let j = 0; j < 50; j++) noteFailure(here(fwd(1_000 + i * 100 + j)), `line-${i}-${j}${br}break`, undefined, { typed: true });
+      const { f, store } = await accounts();
+      const until = Date.now() + 60_000;
+      for (let i = 0; i < 4999; i++) store.setRateCount(`signin:name-lock:user:plain-${i}`, 1, until);
+      const last = 'last\nbreak';
+      noteFailure(here(fwd(1)), last, undefined, { typed: true });
+      for (const br of ['\n', '\r', '\u2028', '\u2029']) {
+        const name = `overflow${br}break`;
+        noteFailure(here(fwd(2)), name, undefined, { typed: true });
+        expect(store.rateHitsSince(`signin:name-lock:user:${name}`, 0)).toEqual([]);
       }
-      expect(stored()).toBe(capped);
+      expect(store.rateCounts('signin:fail:user:', 0)).toEqual([]);
+      expect(store.rateHitsSince(`signin:name-lock:user:${last}`, 0)).toHaveLength(1);
+      const app = await restart(store, f);
+      try {
+        expect(throttled(here(fwd(3)), last)).toBe(true);
+        expect(throttled(here(fwd(3)), 'overflow\nbreak')).toBe(false);
+      } finally { await app.close(); }
     } finally { delete process.env.HATCHABOT_LOGIN_FAILS_PER_WINDOW; }
   }, 120_000);
 

@@ -365,8 +365,8 @@ describe('adopt (HB-0542, HB-0543, HB-0544)', () => {
     expect(r.stderr).toContain('  openclaw config set channels.telegram.accounts.made_up_old_bot.enabled false\n  systemctl --user restart made-up-gateway\n');
   });
   it('the gateway restart: the systemd unit on Linux, OpenClaw\'s own command on a Mac', () => {
-    expect(gatewayRestartCommand('linux', {})).toBe('systemctl --user restart openclaw-gateway');
-    expect(gatewayRestartCommand('linux', { HATCHABOT_OPENCLAW_GATEWAY_UNIT: 'made-up-gateway' })).toBe('systemctl --user restart made-up-gateway');
+    expect(gatewayRestartCommand('linux', {})).toBe("systemctl --user restart 'openclaw-gateway'");
+    expect(gatewayRestartCommand('linux', { HATCHABOT_OPENCLAW_GATEWAY_UNIT: "my gateway's" })).toBe("systemctl --user restart 'my gateway'\\''s'");
     expect(gatewayRestartCommand('darwin', {})).toBe('openclaw gateway restart');
   });
 

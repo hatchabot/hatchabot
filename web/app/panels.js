@@ -2,7 +2,7 @@
 // One of the page's classic scripts (HB-0811). web/index.html loads them in
 // order and they share one global scope; code that runs at load may reach only
 // what this file and the ones before it declare (scripts/check-web.mjs).
-/* offers: confirmRebuild, del, forgetInvite, loadCrons, loadRecommended, prepareCrons, reasonFor, reasonsSaid,
+/* offers: conditionalRebuildMessage, confirmRebuild, del, forgetInvite, loadCrons, loadRecommended, prepareCrons, reasonFor, reasonsSaid,
    rebuild, rebuildChangesIt, rebuildOrMark, rebuildOtherReasons, recEarlierSpike, renderBotWho,
    renderEditMembers, tgWebLink, updateBlurb */
 
@@ -1151,12 +1151,16 @@ async function rebuildOrMark(a) {
   if (!rebuildPlan(a)) return 'not needed';
   try {
     const r = await api(`/v1/agents/${a.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
-    return r?.atNextStart ? 'next start' : 'rebuilding';
+    return r?.conditionalStart ? r : r?.atNextStart ? 'next start' : 'rebuilding';
   } catch (e) {
     if (e?.status === 409) return 'busy';
     throw e;
   }
 }
+function conditionalRebuildMessage(reply) {
+  return reply.rebuildMessage || 'If its budget allows the queued rebuild, the agent starts with this change. Otherwise it applies at the next start.';
+}
+
 /** One agent's reason, as Rebuild all and Bulk actions name it: its name and what was said, without the closing stop. */
 function reasonFor(name, e) {
   return `${name}: ${String(e?.message ?? e).replace(/[.\s]+$/, '')}`;
@@ -1186,7 +1190,7 @@ async function rebuildAll(btn) {
     `You can close this page — it carries on.${later ? `\n\n${later}` : ''}`
   )) return;
 
-  let started = 0, skipped = 0, nextStart = 0, failed = 0; const reasons = [];
+  let started = 0, skipped = 0, nextStart = 0, failed = 0; const reasons = [], conditional = [];
   // Immediate feedback — the POSTs now return fast (the snapshot moved into the
   // background task server-side), but say so up front so the row never sits
   // silent, then repaint chips as they flip to REBUILDING.
@@ -1200,7 +1204,8 @@ async function rebuildAll(btn) {
     for (const a of [...list, ...down]) {
       try {
         const r = await rebuildOrMark(a);
-        if (r === 'next start') nextStart++; else if (r === 'rebuilding') started++; else if (r === 'busy') skipped++;
+        if (r?.conditionalStart) conditional.push(a.name + ': ' + conditionalRebuildMessage(r));
+        else if (r === 'next start') nextStart++; else if (r === 'rebuilding') started++; else if (r === 'busy') skipped++;
       } catch (e) {
         // Anything but busy failed, and is named with its reason, as Bulk actions names them: not passed off as busy.
         failed++; if (reasons.length < 3) reasons.push(reasonFor(a.name, e));
@@ -1208,8 +1213,9 @@ async function rebuildAll(btn) {
     }
   });
   const took = Math.max(1, Math.round((started / atOnce) * 1.1));
-  toast(`${started || !(nextStart || skipped || failed) ? `Rebuilding ${started} agent${started === 1 ? '' : 's'}, ${atOnce} at a time — about ${took} minute${took === 1 ? '' : 's'}. ` : ''}`
+  toast(`${started || !(nextStart || skipped || failed || conditional.length) ? `Rebuilding ${started} agent${started === 1 ? '' : 's'}, ${atOnce} at a time — about ${took} minute${took === 1 ? '' : 's'}. ` : ''}`
     + `${nextStart ? `${nextStart} not running: ${nextStart === 1 ? 'it is' : 'each is'} rebuilt when it next starts. ` : ''}`
+    + (conditional.length ? conditional.join(' ') + ' ' : '')
     + `${skipped ? `${skipped} skipped (busy or already changing). ` : ''}`
     + `${failed ? `${failed} failed — ${reasonsSaid(reasons, failed)}. ` : ''}Memory is kept.`, failed ? 20000 : 12000);
   await refresh(false);

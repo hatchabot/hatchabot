@@ -1788,3 +1788,28 @@ it('failed destination cleanup holds a migration and keeps both identities until
     expect((await dst.f.inject({ method: 'GET', url: `/v1/moves/${receiptId}`, headers: as(dst.owner) })).json().state).toBe('failed');
   } finally { spy.mockRestore(); await src.f.close(); await dst.f.close(); }
 });
+
+it.each(['peer delivery refuses late unlink', 'peer preflight refuses pending unlink'])('%s and restores the source', async boundary => {
+  const w = await world();
+  const agent = w.store.getAgent('a1')!;
+  const peer = peerResponds({});
+  w.store.bindMemberIdentity('a1', 'o', 'discord', '3000000000000000001');
+  const unlink = () => w.store.members.beginUnlink('o', 'hatchabot');
+  if (boundary.startsWith('peer preflight')) unlink();
+  else {
+    const get = w.secrets.get.bind(w.secrets);
+    vi.spyOn(w.secrets, 'get').mockImplementation(async ref => {
+      if (ref === PEER.secretRef && w.store.getAgent('a1')?.exportedAt) unlink();
+      return get(ref);
+    });
+  }
+  await expect(migrateAgent({ ...w.deps, opsDoor: NO_OPS_DOOR }, 'a1', PEER)).rejects.toMatchObject({ name: 'AgentBusyError' });
+  expect(peer.mock.calls.some(([url]) => String(url).includes('/restore'))).toBe(false);
+  if (boundary.startsWith('peer preflight')) expect(peer).not.toHaveBeenCalled();
+  else expect(w.store.listOperations(['a1'])[0]?.status).toBe('rolled_back');
+  expect(w.store.activeOperationFor('a1')).toBeUndefined();
+  expect(w.store.getAgent('a1')).toMatchObject({ hostId: agent.hostId, runtimeRef: agent.runtimeRef, state: 'RUNNING' });
+  expect(w.store.getAgent('a1')?.exportedAt).toBe(agent.exportedAt);
+  expect(w.store.agentHold('a1', 'download-stop')).toBeUndefined();
+  expect((await w.provider.status(agent.runtimeRef!)).phase).toBe('running');
+});

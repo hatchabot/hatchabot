@@ -2,6 +2,49 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.209.0] — 2026-12-21
+
+### Upgrading
+
+- Six database steps (150 to 155) add columns and two triggers. All are additive, so a rollback to v2.208.0 still runs on the database. A SQL dump from v2.208.0 restores on this release.
+- **A first-message window that is open when you upgrade closes**: an invitation still waiting for the person's first message, or your own first-contact window on a new bot. You are told which, and **Sharing → Members → Let them in again** opens it again.
+- **Discord aliases copied with Add known before this release** do not record which account supplied them. To take such an alias's access away, unlink Discord from the account that **received** it; unlinking the account it came from leaves it in place.
+- A chat approval cut short before this release left no record, so it is not taken back automatically. Removing the person in **Sharing → Members** still takes their access away.
+- After a rollback to v2.208.0, the older release does not finish chat-access cleanup this release left outstanding; upgrading again finishes it at each agent's next start, and leaves alone a seat the older release opened again meanwhile.
+- After a rollback to v2.208.0, sign-in names that match no account and were locked out by this release are open again.
+- **Rebuilding an agent whose OpenClaw hook settings come from an included file** leaves those settings as they are and says, in the rebuild's notes, what to set for the chat checkpoint on `/new` and `/reset`.
+
+### Changed
+
+- **Moving an agent, downloading its full copy or moving it to another Hatchabot waits for its chat access to settle.** While a member's access to that agent is still being added or taken back (an approval cut short, a Discord unlink in progress), these are refused with a message to try again shortly. Such a change during a move between your own machines rolls the move back.
+- **A runtime image is built or deleted one thing at a time.** Deleting an image while it is being built, and deriving or rebuilding an image while it is being deleted, are refused; try again once the other has finished.
+- **Sharing an agent leaves out a file reached through a link** to anything outside what is shared. Send, Share, Derive, Clone and the CLI name each file left out and why.
+
+### Fixed
+
+- `hatchabot image derive` and `hatchabot image rebuild` print all of a long build's output instead of stopping after 20,000 characters. They say how much they missed if they fell behind, keep following across a service restart within `--timeout`, and exit with their own build's outcome.
+- A chat approval cut short by a restart is taken back at the next start (from the agent's credentials, pairing list, direct messages and rooms) unless the seat it was for was saved. A cleanup that could not reach the agent is tried again at its next start or wake, a stopped agent included.
+- A Discord unlink finishes only once no agent is still granting that Discord user, and an approval, a join or Add known that would let them back in meanwhile is refused.
+- A join that was delayed while the person was invited again no longer takes the newer invitation's seat. After a join that failed, the same account can join with a new code: the failed seat is removed, and web chat it had on its own stays.
+- A first-message join that fails after the page said it worked is tried again while the request is still valid. Otherwise you are told, and the agent's door is put back as it was.
+- Checking a bot's status no longer closes an invitation's first-message window or cancels an approval or Add known in progress. Replacing the bot does.
+- The guests switch refuses a value that is not on or off, and changes nothing.
+- A burst of identity sign-ins is counted before the provider's keys are fetched, so it is limited as other sign-ins are.
+- A sign-in name that matches no account stays locked across a restart, as an account's does, for up to 5,000 names.
+- Asking for a recovery link no longer replaces or shortens one the machine's owner made.
+- Activity masks an operation's outcome that an older release wrote after a rollback.
+- A pairing window that was open when you upgraded from an older release stays open.
+- A restore that meets a Telegram outage says to try again, instead of calling the copy bad.
+- Snapshot history gives the size of files with non-ASCII text in bytes.
+- A configured agent whose live `SOUL.md` grew too large can be shared again: the copy carries its setup version and says the live edit was left out.
+- After taking over an OpenClaw setup, the restart command shown for its gateway quotes the service's name. Two takeovers at once restart the gateway one after the other.
+- Re-pointing adopted tasks that keeps failing stops after a day, and your timeline names the tasks that did not come. Adopting again no longer duplicates a task that names a chat app the agent does not have. The re-point writes a linked file at its real place, keeps hard links together without risking their contents, and names any file it skipped.
+- A change saved on a stopped agent whose rebuild is queued says whether the rebuild starts it now, at its next start, or only if its budget allows, on the agent's page and in Runtime images.
+- Two overlapping sleeps of one agent no longer mix up where it had read Telegram to, so a message sent meanwhile wakes it.
+- A Delete during a recipe image's build no longer removes the image the build is checking.
+- An agent with a Brave key that was stopped and started but never rebuilt is reported when it lacks the Brave plugin. A search check that could not run neither raises nor clears that finding, and a gateway that reports Brave loaded clears it.
+- The live tests that gate a release count a check as passed only when it ran: a copy test without its large copy, an import that never finishes and an OpenClaw version they cannot compare no longer pass.
+
 ## [2.208.0] — 2026-12-20
 
 ### Upgrading

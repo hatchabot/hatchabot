@@ -82,7 +82,7 @@ describe('run_backup (HB-0563)', () => {
 
 describe('clone_agent (HB-0572)', () => {
   it('names what the copy does not have, beside how its setup ended', async () => {
-    const reply = { id: 'clone-1', name: 'Garden Notes copy', slug: 'garden-notes-copy', state: 'PROVISIONING', operation: { id: 'clone-op', status: 'running' }, notCopied: ['seed-catalog'], envNotCopied: ['SEED_SHOP_KEY'], modelNotCopied: 'made-up-model', memoryNotCopied: [], memoryCopyFailed: true };
+    const reply = { id: 'clone-1', name: 'Garden Notes copy', slug: 'garden-notes-copy', state: 'PROVISIONING', operation: { id: 'clone-op', status: 'running' }, notCopied: ['seed-catalog'], envNotCopied: ['SEED_SHOP_KEY'], modelNotCopied: 'made-up-model', memoryNotCopied: ['MEMORY.md (link target is outside the shared files)'], memoryCopyFailed: true };
     const { run } = broker((_m, path) => {
       if (path === '/v1/agents/a1/clone') return reply;
       if (path === '/v1/operations/clone-op') return { id: 'clone-op', status: 'succeeded', outcome: 'Set up and running.' };
@@ -94,6 +94,8 @@ describe('clone_agent (HB-0572)', () => {
     expect(text).toContain('SEED_SHOP_KEY');
     expect(text).toContain('Its model made-up-model is not one its AI source offers');
     expect(text).toMatch(/daily notes/);
+    expect(text).toContain('MEMORY.md (link target is outside the shared files)');
+    expect(text).not.toContain('MEMORY.md came along');
   });
 
   it('a complete copy adds nothing', async () => {

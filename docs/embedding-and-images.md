@@ -136,8 +136,12 @@ Built as a first-class feature (⚙ Settings → Advanced → Derived images, or
   hidden in them, fails the build, and the tag stays on the image it had. A base moved during the build (a promote) fails it too: Rebuild.
   Delete removes the build's name too, should a stopped build have left it. No `--pull`: the base is a local
   image, never a registry one. Tag: `hatchabot-runtime:derived-<name>`.
-- **Track** (`derived_images` store table): name, base, Dockerfile, status,
-  built-at. The Dockerfile is kept so **Rebuild** reruns it against a promoted
+- **Track** (`derived_images` store table): name, base, Dockerfile, build ID, status,
+  built-at. The derive and rebuild commands follow that ID by byte position.
+  A slow reader sees a count of missed bytes. The CLI retries a refused or reset
+  log connection within its timeout. After a restart, the saved log can belong
+  to an earlier build if this one stopped before opening its file. If a newer build starts first,
+  the command exits non-zero and points to `hatchabot image list`. The Dockerfile is kept so **Rebuild** reruns it against a promoted
   base after a fleet upgrade.
 - **Use**: the existing per-agent pin attaches an agent to the derived tag; the
   provider already runs `spec.image ?? :latest`, so a rebuild lands the agent on

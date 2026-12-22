@@ -1,15 +1,23 @@
+import { whileBusy, type Reservation } from '../coordination/busy.js';
 import { configKeys } from '../../openclaw/compatibility.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import type { Agent, ChannelKind } from '../../domain/types.js';
+import type { Agent, Channel, ChannelKind } from '../../domain/types.js';
 import { VOLUME_GONE, type RuntimeProvider } from '../../providers/provider.js';
 import type { MemberData } from './memberServiceTypes.js';
+import { MemberAccessPendingError, type AccessIntent } from '../../store/memberStore.js';
 import type { Store } from '../../store/store.js';
 import { ACCOUNT_SHAPE, ID_SHAPE } from '../../domain/channelIds.js';
 import { approvePairing, listPairingRequests, PAIRING_DB, PAIRING_DB_JS, pairingStorePath } from './pairingRequests.js';
 import { CHANNEL_ACCOUNT } from '../../openclaw/configWriter.js';
-import { keyedLock, type KeyedLock } from '../../util/queues.js';
+import { keyedLock, sixAtATimeWhenReady, type KeyedLock } from '../../util/queues.js';
 import { beginDmPolicyAssertion, dmPolicyAsserted, forgetDmPolicy, rememberDmPolicy } from '../coordination/dmPolicyMemo.js';
+
+/** The attachment ID changes on bot replacement, including for Telegram bots with a reused name. */
+export function watchChannel(channel: Channel | undefined): string {
+  return JSON.stringify(channel ? [channel.kind, channel.id, channel.accountId,
+    channel.settings?.botUserId, channel.settings?.appId] : null);
+}
 
 /**
  * Each agent's turns at its chat apps' access on its volume (HB-1554): the
@@ -120,8 +128,13 @@ interface MemberRuntimeDeps<S> {
 type ChannelConfigData = Pick<Store, 'getAgent'>;
 type DoorData = Pick<Store, 'getAgent' | 'listAllowedChannelUserIds'>;
 type UnboundData = MemberData<'getMemberByIdentity', 'getAgent' | 'getActiveMembershipByChannelUser'>;
-type AdmissionData = MemberData<'absorbOwnerTelegram' | 'canBindMemberIdentity' | 'getMemberByIdentity' | 'telegramBoundOutside',
-  'bindMemberIdentity' | 'bindMembershipChannelUser' | 'closePairingWindow' | 'getActiveMembershipByChannelUser'
+type SettlementData = MemberData<'seatToken' | 'retireClaim' | 'accessIntents' | 'oweScrub' | 'forgetAccess'
+  | 'undoJoin' | 'getMemberByIdentity' | 'unbindMemberIdentity',
+  'getAgent' | 'getActiveMembershipByChannelUser' | 'memberIdentities' | 'transact'>;
+export type AccessData = SettlementData & MemberData<'reserveAccess' | 'discordEpoch' | 'epochOpen' | 'applying', 'getMembership'>;
+
+type AdmissionData = AccessData & MemberData<'discordAttributions' | 'discordHolders' | 'absorbOwnerTelegram' | 'canBindMemberIdentity' | 'getMemberByIdentity' | 'telegramBoundOutside',
+  'getChannelForAgent' | 'bindMemberIdentity' | 'bindMembershipChannelUser' | 'closePairingWindow' | 'getActiveMembershipByChannelUser'
   | 'getAgent' | 'getMembership' | 'insertMembership' | 'knownChannelUserId' | 'listMemberships'
   | 'memberIdentities' | 'adoptionRecovery' | 'pairingWindows' | 'setAccountTelegram' | 'transact'>;
 /**
@@ -176,6 +189,8 @@ export interface AdmitOptions {
    * Telegram profile, and the account-level link never formed.
    */
   asSelf?: boolean;
+  reservation?: Reservation;
+  epochs?: ReturnType<typeof pairingEpochs>;
   /**
    * "Yes, it's <invitee>": the requester is the person an open, named invite
    * on this agent and app still waits for (waitingInvitees), writing from
@@ -267,208 +282,254 @@ export async function removeUnboundChannelAccess(
   opts: { agentId: string; runtimeRef: string; kind?: ChannelKind; accountId: string },
   id: string,
 ): Promise<boolean> {
+  return inChannelConfigTurn(deps.store, opts.agentId, () => removeUnboundInTurn(deps, opts, id));
+}
+
+export async function removeUnboundInTurn(deps: MemberRuntimeDeps<UnboundData>,
+  opts: { agentId: string; runtimeRef: string; kind?: ChannelKind; accountId: string }, id: string): Promise<boolean> {
   const kind = opts.kind ?? 'telegram';
-  // Whose it is, and the scrub, in one turn: bound to somebody meanwhile, it is theirs to keep.
-  return inChannelConfigTurn(deps.store, opts.agentId, async () => {
-    const holder = kind === 'telegram'
-      ? deps.store.getActiveMembershipByChannelUser(opts.agentId, id)
-      : deps.store.members.getMemberByIdentity(opts.agentId, kind, id);
-    if (holder) return true;
-    let removed = false;
-    if (ID_SHAPE[kind].test(id) && ACCOUNT_SHAPE.test(opts.accountId)) {
-      const script = allowlistScrubScript([{
-        channel: kind, acct: opts.accountId, id,
-        cred: `/home/node/.openclaw/credentials/${kind}-${opts.accountId.toLowerCase()}-allowFrom.json`,
-      }]);
-      const result = await deps.provider.execShellOnVolume(opts.runtimeRef, script).catch(() => undefined);
-      removed = !!result && result.code === 0 && !result.volumeMissing;
+  const holder = kind === 'telegram'
+    ? deps.store.getActiveMembershipByChannelUser(opts.agentId, id)
+    : deps.store.members.getMemberByIdentity(opts.agentId, kind, id);
+  if (holder) return true;
+  let removed = false;
+  if (ID_SHAPE[kind].test(id) && ACCOUNT_SHAPE.test(opts.accountId)) {
+    const script = allowlistScrubScript([{
+      channel: kind, acct: opts.accountId, id,
+      cred: `/home/node/.openclaw/credentials/${kind}-${opts.accountId.toLowerCase()}-allowFrom.json`,
+    }]);
+    const result = await deps.provider.execShellOnVolume(opts.runtimeRef, script).catch(() => undefined);
+    removed = !!result && result.code === 0 && !result.volumeMissing;
+  }
+  deps.log?.(removed ? 'member.unbound_approval_scrubbed' : 'member.unbound_approval_scrub_failed', { agentId: opts.agentId, kind });
+  return removed;
+}
+
+interface RetryWatch {
+  pending(): Promise<boolean>;
+  /** Recheck the watch and clear its intent tag inside the cleanup acknowledgement. */
+  keep(): boolean;
+}
+
+/** Called under the agent reservation and channel-config turn, also on a stopped agent at boot. */
+export async function settleAccessInTurn(deps: MemberRuntimeDeps<SettlementData>, row: AccessIntent, liveRef?: string, retry?: RetryWatch): Promise<'done' | 'failed' | 'volume-gone'> {
+  const { store } = deps;
+  const { agent_id: agentId, kind, sender_id: sender, bot_account: account, user_id: user } = row;
+  if (!liveRef && !store.members.accessIntents(agentId).some(r => r.id === row.id)) return 'done';
+  // A failed bind can leave SQLite read-only. The apply row already describes the scrub.
+  try { store.members.oweScrub(row.id, liveRef ? row : undefined); }
+  catch (err) { deps.log?.('member.scrub_phase_failed', { agentId, error: String(err) }); }
+  const unlink = row.id.startsWith('unlink/');
+  const exactBinding = () => {
+    const token = store.members.seatToken(agentId, user);
+    return (token?.seat_id ?? '') === row.seat_id && (token?.generation ?? -1) === row.generation
+      && store.memberIdentities(agentId, user)[kind] === sender;
+  };
+  const holder = kind === 'telegram' ? store.getActiveMembershipByChannelUser(agentId, sender)
+    : store.members.getMemberByIdentity(agentId, kind, sender);
+  if (!holder || (unlink && holder.userId === user && exactBinding())) {
+    const ref = liveRef ?? store.getAgent(agentId)?.runtimeRef;
+    if (!ref || !ID_SHAPE[kind].test(sender) || !ACCOUNT_SHAPE.test(account)) return 'failed';
+    const script = allowlistScrubScript([{ channel: kind, acct: account, id: sender,
+      cred: `/home/node/.openclaw/credentials/${kind}-${account.toLowerCase()}-allowFrom.json` }]);
+    forgetDmPolicy(agentId);
+    const res = await deps.provider.execShellOnVolume(ref, script).catch(() => undefined);
+    if (res?.volumeMissing) return 'volume-gone';
+    if (res?.code !== 0) return 'failed';
+    if (!unlink) deps.log?.('member.unbound_approval_scrubbed', { agentId, kind });
+  }
+  const pending = retry && await retry.pending();
+  store.transact(() => {
+    if (pending && retry.keep()) {
+      store.members.forgetAccess(row.id);
+      return;
     }
-    deps.log?.(removed ? 'member.unbound_approval_scrubbed' : 'member.unbound_approval_scrub_failed', { agentId: opts.agentId, kind });
-    return removed;
+    if (unlink && kind === 'discord' && exactBinding()) store.members.unbindMemberIdentity(agentId, user, kind);
+    if (!liveRef || row.id.startsWith('join/')) store.members.retireClaim(row);
+    store.members.undoJoin(row);
+    store.members.forgetAccess(row.id);
+  }, 'immediate');
+  return 'done';
+}
+
+type UnlinkRecoveryData = MemberData<'pendingUnlinks' | 'finishUnlink' | 'discordEpoch', never>;
+
+/** Reconcile abandoned writes without replaying an approval. Busy or unreachable agents keep their work. */
+export async function recoverMemberAccess(store: SettlementData & UnlinkRecoveryData, providerFor: (hostId: string) => RuntimeProvider,
+  agentId: string): Promise<void> {
+  if (!store.members.accessIntents(agentId).length) return;
+  await whileBusy(agentId, 'member-grant', () => inChannelConfigTurn(store, agentId, async () => {
+    const agent = store.getAgent(agentId);
+    if (!agent) return;
+    const deps = { store, provider: providerFor(agent.hostId) };
+    for (const row of store.members.accessIntents(agentId)) await settleAccessInTurn(deps, row);
+  }));
+  finishPendingUnlinks(store);
+}
+
+export function finishPendingUnlinks(store: UnlinkRecoveryData): void {
+  for (const user of store.members.pendingUnlinks()) store.members.finishUnlink(user, store.members.discordEpoch(user), CHANNEL_ACCOUNT);
+}
+
+/**
+ * At the start: finish the Discord unlinks with nothing left outstanding, then
+ * settle each agent's outstanding member access, six at a time, each once
+ * `settledFor` says the agent is ready. A failure leaves that agent's work for
+ * its next start or wake.
+ */
+export async function resumeMemberAccess(store: SettlementData & UnlinkRecoveryData & MemberData<'agentsSettling', never>,
+  providerFor: (hostId: string) => RuntimeProvider, logError: (obj: object, msg: string) => void,
+  settledFor: (id: string) => Promise<void>): Promise<void> {
+  finishPendingUnlinks(store);
+  await sixAtATimeWhenReady(store.members.agentsSettling(), settledFor, async id => {
+    try { await recoverMemberAccess(store, providerFor, id); }
+    catch (err) { logError({ agentId: id, err: String(err) }, 'Member access cleanup is still pending'); }
   });
 }
 
-async function refuseApprovedIdentity(deps: MemberRuntimeDeps<UnboundData>, opts: AdmitOptions, id: string, message: string): Promise<never> {
-  if (!(await removeUnboundChannelAccess(deps, opts, id))) {
-    throw new AdmitError(`${message} The chat approval could not be removed; check the agent's channel access before trying again.`);
-  }
-  throw new AdmitError(message);
-}
-
-/**
- * The Telegram-native invite path (§12.3 without the web page): the invitee
- * simply messages the bot from anywhere — no tailnet needed — and the owner's
- * "Let them in" tap turns the pending pairing request into a real membership.
- * The §12.6 shared-memory disclosure, which the web join page would have
- * shown before joining, is delivered as the bot's first message instead.
- */
-export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: AdmitOptions): Promise<AdmitResult> {
-  const kind = opts.kind ?? 'telegram';
-  forgetDmPolicy(opts.agentId); // a member change: the next rest asserts the door afresh
-  if (kind !== 'telegram') return admitOtherChannel(deps, { ...opts, kind });
-  const { store, provider } = deps;
-  const log = deps.log ?? (() => {});
-  const before = store.getAgent(opts.agentId);
-  if (!before) throw new AdmitError('The agent is no longer available.');
-
-  const requests = await pendingRequests(provider, opts.runtimeRef, opts.accountId, 'telegram');
-  if (!admissionAgentUnchanged(store, before)) throw new AdmitError('The agent changed while reading requests. Refresh and try again.');
-  const req = requests.find((r) => r.code === opts.code);
-  if (!req) throw new AdmitError('That request is no longer pending. Ask them to message again.');
-
-  // Every refusal before the approval: approving first let a refused "That's
-  // me" in anyway, with no member row to remove them by (night review).
-  const owner = store.getAgent(opts.agentId);
-  const bindingOwner = owner && (opts.asSelf || store.knownChannelUserId(owner.ownerId) === req.id);
-  if (bindingOwner) {
-    const refusal = telegramOwnerRefusal(store, opts.agentId, owner.ownerId, req.id, !!opts.asSelf);
-    if (refusal) throw new AdmitError(refusal);
-  }
-
-  if (opts.asMember) {
-    if (bindingOwner) throw new AdmitError(INVITE_GONE);
-    requireInvitee(store, opts, req.id);
-  }
-
-  if (!(await approvePairing(provider, opts.runtimeRef, opts.accountId, opts.code))) {
-    throw new AdmitError("Couldn't approve the request — try again.");
-  }
-  if (!admissionAgentUnchanged(store, before)) {
-    return refuseApprovedIdentity(deps, opts, req.id, 'The agent changed while approving. Refresh and try again.');
-  }
-
-  // The owner talking to their OWN agent should claim the owner seat, not
-  // become a "member" of it. On an agent whose owner seat was never bound to
-  // Telegram (typically one created before pair-once), the owner's first
-  // message lands here as a pending request; without this it would mint a
-  // member row named from their Telegram profile — the same person listed
-  // twice. If this telegram id is the owner's own (known from any of their
-  // agents), bind the owner seat instead.
-  if (bindingOwner) {
-    const ownerId = owner.ownerId;
-    let absorbed = 0;
+/** The caller holds the lifecycle reservation. Only this continuation may commit its admission. */
+export async function applyAccess<T>(deps: MemberRuntimeDeps<AccessData>, row: AccessIntent, valid: () => boolean,
+  write: () => Promise<void>, bind: () => T, changed: string, runtimeRef: string, beforeDispatch?: () => void, retry?: RetryWatch): Promise<T> {
+  const { store } = deps;
+  const check = () => {
+    if (!store.members.applying(row.id) || !valid()) throw new AdmitError(changed);
+  };
+  return inChannelConfigTurn(store, row.agent_id, async () => {
+    let dispatched = false;
     try {
-      // The agent still theirs, and the id nobody else's, decided under the
-      // writer lock with the link they allow (HB-1708): checked before this
-      // transaction, another account's link of the same id written in between
-      // left two accounts with one Telegram, and both got its recovery links.
-      store.transact(() => {
-        if (store.getAgent(opts.agentId)?.ownerId !== ownerId) throw new AdmitError('The agent changed while approving. Refresh and try again.');
-        const refusal = telegramOwnerRefusal(store, opts.agentId, ownerId, req.id, !!opts.asSelf);
-        if (refusal) throw new AdmitError(refusal);
-        if (opts.asSelf) {
-          // Link and absorb duplicates in the same transaction as the seat:
-          // a failed binding must never leave an account-level identity behind.
-          store.setAccountTelegram(ownerId, req.id);
-          absorbed = store.members.absorbOwnerTelegram(ownerId, req.id);
-        }
-        if (!store.bindMembershipChannelUser(opts.agentId, ownerId, req.id)) {
-          throw new AdmitError('Your Telegram identity could not be linked to this agent. Refresh and try again.');
-        }
+      check();
+      beforeDispatch?.();
+      dispatched = true;
+      await write();
+      return store.transact(() => {
+        check();
+        const result = bind();
+        store.members.retireClaim(row);
+        store.members.forgetAccess(row.id);
+        return result;
       }, 'immediate');
-    } catch (error) {
-      if (!(error instanceof AdmitError)) {
-        // The link's write failed (a full disk, the writer lock not had in
-        // time): the approval stays in the runtime with no seat to remove it
-        // by, unless taken back here (HB-1708 review).
-        await removeUnboundChannelAccess(deps, opts, req.id).catch(() => false);
-        throw error;
+    } catch (err) {
+      if (!dispatched) {
+        store.transact(() => {
+          if (row.id.startsWith('join/')) store.members.retireClaim(row);
+          store.members.undoJoin(row);
+          store.members.forgetAccess(row.id);
+        }, 'immediate');
+      } else if (await settleAccessInTurn(deps, row, runtimeRef, retry) !== 'done') {
+        throw new AdmitError("The chat approval could not be removed yet. A member's access is still being settled.");
       }
-      return refuseApprovedIdentity(deps, opts, req.id, error.userMessage);
+      throw err;
     }
-    if (opts.asSelf) {
-      log('member.telegram_linked', { agentId: opts.agentId, channelUserId: req.id, absorbed });
-    } else {
-      log('member.owner_self_claim', { agentId: opts.agentId, channelUserId: req.id });
-    }
-    return {
-      userId: ownerId,
-      displayName: 'You', // the owner seat is rendered as "You", never a name
-      channelUserId: req.id,
-      alreadyMember: true,
-    };
-  }
-
-  // Re-approval for someone already admitted (e.g. after a rebuild reset the
-  // runtime's pairing state) must not mint a second membership.
-  const existing = store.getActiveMembershipByChannelUser(opts.agentId, req.id);
-  if (existing && !opts.asMember) {
-    return {
-      userId: existing.userId,
-      displayName: existing.displayName ?? existing.userId,
-      channelUserId: req.id,
-      alreadyMember: true,
-      username: req.meta?.username,
-    };
-  }
-
-  // The invitee's own seat, as its window would have linked them had they
-  // written from the account it named; the window has then done its job.
-  // Read again: the window may have ended, or claimed someone, meanwhile.
-  let userId: string, displayName: string;
-  try {
-    if (opts.asMember) {
-      ({ userId, displayName } = linkInvitee(store, opts, req.id));
-      log('member.invitee_linked', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
-    } else {
-      displayName =
-        ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') ||
-          req.meta?.username ||
-          `Member ${req.id}`).slice(0, 64);
-      userId = `member-${randomUUID()}`;
-      store.insertMembership({
-        id: randomUUID(),
-        agentId: opts.agentId,
-        userId,
-        role: 'user',
-        displayName,
-        channelUserId: req.id,
-        status: 'active',
-        joinedAt: new Date().toISOString(),
-      });
-      log('member.admitted', { agentId: opts.agentId, userId, channelUserId: req.id, displayName });
-    }
-  } catch (error) {
-    // A write that failed (a full disk, the writer lock not had in time):
-    // the approval stays in the runtime with no seat to remove it by,
-    // unless taken back here, as the owner's link does (HB-1708 review 2).
-    if (error instanceof AdmitError) return refuseApprovedIdentity(deps, opts, req.id, error.userMessage);
-    await removeUnboundChannelAccess(deps, opts, req.id).catch(() => false);
-    throw error;
-  }
-
-  // Welcome + disclosure. Best-effort: the membership is already real, and
-  // they'll see the agent respond to their held message either way.
-  // Always said: an agent has one memory, reachable from every conversation
-  // (it was said only for "shared" agents, and "private" ones were not private).
-  const disclosure = ' Heads up: this is a shared agent — things you tell it may be remembered and shared with the other people who use it.';
-  const welcome = `You're in! You're now a member of ${opts.agentName}.${disclosure} Say hi whenever you're ready.`;
-  const sent = await provider
-    .exec(opts.runtimeRef, [
-      'message',
-      'send',
-      '--channel',
-      'telegram',
-      '--account',
-      opts.accountId,
-      '--target',
-      req.id,
-      '-m',
-      welcome,
-    ])
-    .catch(() => ({ code: 1, stdout: '', stderr: 'exec failed' }));
-  if (sent.code !== 0) {
-    log('member.welcome_failed', { agentId: opts.agentId, userId, stderr: sent.stderr });
-  }
-
-  return { userId, displayName, channelUserId: req.id, alreadyMember: false, username: req.meta?.username, ...(opts.asMember ? { linkedInvitee: true as const } : {}) };
+  });
 }
 
-/**
- * admitMember for Slack and Discord. Same shape as Telegram's, with the
- * identity kept in member_identities. There is no account-level link for
- * these yet, so the owner is recognised only by "That's me".
- */
+/** Remember whose Discord request a delayed read can approve, even if unlink finishes during that read. */
+export function pairingEpochs(store: AdmissionData, agent: Agent, named?: string) {
+  const holders = new Map<string, { userId: string; epoch: number; source: string; sourceEpoch: number }>();
+  for (const r of store.members.discordHolders(agent.id, named)) {
+    holders.set(r.sender, { userId: r.user, source: r.source, epoch: r.epoch, sourceEpoch: r.sourceEpoch });
+  }
+  return { holders, attributions: store.members.discordAttributions(), named: store.members.discordEpoch(named ?? agent.ownerId) };
+}
+
+/** Approve one pending request and publish the exact selected seat with its binding. */
+export async function admitMember(deps: MemberRuntimeDeps<AdmissionData>, opts: AdmitOptions): Promise<AdmitResult> {
+  try { return await whileBusy(opts.agentId, 'pairing-approve', () => admitPending(deps, opts), { reuse: opts.reservation }); }
+  catch (err) {
+    if (err instanceof MemberAccessPendingError) throw new AdmitError(err.message);
+    throw err;
+  }
+}
+
+async function admitPending(deps: MemberRuntimeDeps<AdmissionData>, opts: AdmitOptions): Promise<AdmitResult> {
+  const { store, provider } = deps;
+  const { agentId, runtimeRef, accountId } = opts;
+  const kind = opts.kind ?? 'telegram';
+  const agent = store.getAgent(agentId);
+  if (!agent) throw new AdmitError('The agent is no longer available.');
+  const epochs = kind === 'discord' ? opts.epochs ?? pairingEpochs(store, agent, opts.asSelf ? agent.ownerId : opts.asMember) : undefined;
+  const currentChannel = () => watchChannel(store.getChannelForAgent(agentId, kind));
+  const openedOn = currentChannel();
+  const requests = await pendingRequests(provider, runtimeRef, accountId, kind);
+  if (!admissionAgentUnchanged(store, agent)) throw new AdmitError('The agent changed while reading requests. Refresh and try again.');
+  const req = requests.find(r => r.code === opts.code);
+  if (!req) throw new AdmitError('That request is no longer pending. Ask them to message again.');
+  if (!ID_SHAPE[kind].test(req.id) || !ACCOUNT_SHAPE.test(accountId)) throw new AdmitError('That chat identity cannot be approved.');
+  const getHolder = () => kind === 'telegram' ? store.getActiveMembershipByChannelUser(agentId, req.id)
+    : store.members.getMemberByIdentity(agentId, kind, req.id);
+  const holder = getHolder();
+  const owner = opts.asSelf || (kind === 'telegram' && store.knownChannelUserId(agent.ownerId) === req.id);
+  if (opts.asMember && owner) throw new AdmitError(INVITE_GONE);
+
+  const checkInvitee = () => {
+    if (opts.asMember) requireInvitee(store, opts, req.id);
+  };
+  checkInvitee();
+  const userId = owner ? agent.ownerId : opts.asMember ?? holder?.userId ?? `member-${randomUUID()}`;
+  const seat = store.members.seatToken(agentId, userId);
+  const guest = !owner && !opts.asMember && !holder;
+  const prior = epochs?.holders.get(req.id);
+  const epoch = owner || opts.asMember ? epochs?.named : prior?.epoch ?? 0;
+  const displayName = owner ? 'You' : store.getMembership(agentId, userId)?.displayName ??
+    ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') || req.meta?.username || `Member ${req.id}`).slice(0, 64);
+  const valid = () => {
+    if (kind === 'discord' && epochs && (epochs.attributions.some(a => a.sender === req.id && !store.members.epochOpen(a.user, a.epoch))
+        || store.members.discordAttributions(req.id).some(a => a.epoch % 2 === 1))) return false;
+    if (kind === 'discord' && (!store.members.epochOpen(userId, epoch!) || prior?.userId !== getHolder()?.userId
+        || (prior && !store.members.epochOpen(prior.source, prior.sourceEpoch)))) return false;
+    if (agent.runtimeRef !== runtimeRef || !admissionAgentUnchanged(store, agent) || currentChannel() !== openedOn) return false;
+    if (owner && kind === 'telegram') {
+      const refusal = telegramOwnerRefusal(store, agentId, userId, req.id, !!opts.asSelf);
+      if (refusal) throw new AdmitError(refusal);
+      if (!opts.asSelf && store.knownChannelUserId(userId) !== req.id) return false;
+    } else if (owner && kind !== 'telegram' && !store.members.canBindMemberIdentity(agentId, userId, kind, req.id)) {
+      throw new AdmitError('You are already linked to a different account on this channel.');
+    }
+    const now = store.members.seatToken(agentId, userId);
+    return guest ? !now && !getHolder() : !!seat && now?.seat_id === seat.seat_id && now.generation === seat.generation
+      && store.getMembership(agentId, userId)?.status === 'active';
+  };
+  const changed = 'The agent changed while approving. Refresh and try again.';
+  const row = store.transact(() => {
+    if (!valid()) throw new AdmitError(changed);
+    return store.members.reserveAccess('grant', { agent_id: agentId, kind, bot_account: accountId, user_id: userId,
+      sender_id: req.id, source_user_id: prior?.source ?? null, ...(seat ?? { seat_id: randomUUID(), generation: 0 }) });
+  }, 'immediate');
+  forgetDmPolicy(agentId);
+  await applyAccess(deps, row, valid, async () => {
+    if (!(await approvePairing(provider, runtimeRef, accountId, opts.code, kind))) throw new AdmitError("Couldn't approve the request — try again.");
+    if (kind !== 'telegram' && !(await grantRoomAccessInTurn(deps, { agentId, runtimeRef, kind, channelUserId: req.id,
+      onlyIf: () => store.members.applying(row.id) && valid() }))) throw new AdmitError('Adding access to the rooms failed. Refresh and try again.');
+  }, () => {
+    if (opts.asMember) linkInvitee(store, opts, req.id);
+    else {
+      if (guest) store.insertMembership({ id: row.seat_id, agentId, userId, role: 'user', displayName,
+        status: 'active', joinedAt: new Date().toISOString() });
+      if (kind === 'telegram') {
+        if (opts.asSelf) {
+          // Link and absorb duplicates in the same transaction as the seat.
+          store.setAccountTelegram(userId, req.id);
+          const absorbed = store.members.absorbOwnerTelegram(userId, req.id, row.id);
+          deps.log?.('member.telegram_linked', { agentId, channelUserId: req.id, absorbed });
+        }
+        if (!store.bindMembershipChannelUser(agentId, userId, req.id)) throw new AdmitError('Your Telegram identity could not be linked to this agent. Refresh and try again.');
+      } else {
+        if (!store.bindMemberIdentity(agentId, userId, kind, req.id)) throw new AdmitError('You are already linked to a different account on this channel.');
+        if (opts.asSelf && kind === 'discord') store.adoptionRecovery.confirm(userId, kind, req.id);
+      }
+    }
+  }, changed, runtimeRef, checkInvitee);
+  if (!owner && !holder) {
+    deps.log?.(opts.asMember ? 'member.invitee_linked' : 'member.admitted', { agentId, userId, ...(kind !== 'telegram' ? { kind } : {}), channelUserId: req.id, displayName });
+    const welcome = `You're in! You're now a member of ${opts.agentName}. Heads up: this is a shared agent — things you tell it may be remembered and shared with the other people who use it. Say hi whenever you're ready.`;
+    const sent = await provider.exec(runtimeRef, ['message', 'send', '--channel', kind, '--account', accountId,
+      '--target', kind === 'telegram' ? req.id : `user:${req.id}`, '-m', welcome]).catch(() => ({ code: 1, stderr: 'exec failed' }));
+    if (sent.code !== 0) deps.log?.('member.welcome_failed', { agentId, userId, kind, stderr: sent.stderr });
+  } else if (owner && !(opts.asSelf && kind === 'telegram')) deps.log?.('member.owner_self_claim', { agentId, kind, channelUserId: req.id });
+  return { userId, displayName, channelUserId: req.id, alreadyMember: !!(owner || holder),
+    ...(!owner && kind === 'telegram' && req.meta?.username ? { username: req.meta.username } : {}), ...(opts.asMember ? { linkedInvitee: true } : {}) };
+}
+
 /**
  * The requests waiting at the agent's door, read strictly: a read that failed
  * said "That request is no longer pending. Ask them to message again." of a
@@ -480,95 +541,6 @@ async function pendingRequests(provider: RevokeDeps['provider'], runtimeRef: str
 }
 /** What letting in or turning away says when the agent's waiting requests could not be read (HB-1050). */
 export const REQUESTS_UNREAD = "Couldn't read the requests waiting at the agent's door just now — try again in a moment.";
-
-async function admitOtherChannel(deps: MemberRuntimeDeps<AdmissionData>, opts: AdmitOptions & { kind: Exclude<ChannelKind, 'telegram'> }): Promise<AdmitResult> {
-  const { store, provider } = deps;
-  const log = deps.log ?? (() => {});
-  const { kind } = opts;
-  const before = store.getAgent(opts.agentId);
-  if (!before) throw new AdmitError('The agent is no longer available.');
-
-  const requests = await pendingRequests(provider, opts.runtimeRef, opts.accountId, kind);
-  if (!admissionAgentUnchanged(store, before)) throw new AdmitError('The agent changed while reading requests. Refresh and try again.');
-  const req = requests.find((r) => r.code === opts.code);
-  if (!req) throw new AdmitError('That request is no longer pending. Ask them to message again.');
-  const owner = store.getAgent(opts.agentId);
-  if (owner && opts.asSelf && !store.members.canBindMemberIdentity(opts.agentId, owner.ownerId, kind, req.id)) {
-    throw new AdmitError('You are already linked to a different account on this channel.');
-  }
-  if (opts.asMember) requireInvitee(store, opts, req.id);
-  if (!(await approvePairing(provider, opts.runtimeRef, opts.accountId, opts.code, kind))) {
-    throw new AdmitError("Couldn't approve the request — try again.");
-  }
-  if (!admissionAgentUnchanged(store, before)) {
-    return refuseApprovedIdentity(deps, opts, req.id, 'The agent changed while approving. Refresh and try again.');
-  }
-
-  // Their rooms too, not just their DMs: OpenClaw's approval writes only the
-  // DM allow store (2026-09-30).
-  try {
-    if (!(await grantRoomAccess(deps, { agentId: opts.agentId, runtimeRef: opts.runtimeRef, kind, channelUserId: req.id }))) {
-      throw new AdmitError('Adding access to the rooms failed.');
-    }
-  } catch {
-    return refuseApprovedIdentity(deps, opts, req.id, 'Adding access to the rooms failed. Refresh and try again.');
-  }
-  if (!admissionAgentUnchanged(store, before)) {
-    return refuseApprovedIdentity(deps, opts, req.id, 'The agent changed while approving. Refresh and try again.');
-  }
-
-  const agent = store.getAgent(opts.agentId);
-  if (agent && opts.asSelf) {
-    const linked = store.transact(() => {
-      if (!store.bindMemberIdentity(opts.agentId, agent.ownerId, kind, req.id)) return false;
-      if (kind === 'discord') store.adoptionRecovery.confirm(agent.ownerId, kind, req.id);
-      return true;
-    });
-    if (!linked) return refuseApprovedIdentity(deps, opts, req.id, 'You are already linked to a different account on this channel.');
-    log('member.owner_self_claim', { agentId: opts.agentId, kind, channelUserId: req.id });
-    return { userId: agent.ownerId, displayName: 'You', channelUserId: req.id, alreadyMember: true };
-  }
-
-  let userId: string, displayName: string;
-  if (opts.asMember) {
-    try {
-      ({ userId, displayName } = linkInvitee(store, opts, req.id));
-    } catch (error) {
-      if (error instanceof AdmitError) return refuseApprovedIdentity(deps, opts, req.id, error.userMessage);
-      await removeUnboundChannelAccess(deps, opts, req.id).catch(() => false);
-      throw error;
-    }
-    log('member.invitee_linked', { agentId: opts.agentId, userId, kind, channelUserId: req.id, displayName });
-  } else {
-    const existing = store.members.getMemberByIdentity(opts.agentId, kind, req.id);
-    if (existing) {
-      const m = store.listMemberships(opts.agentId).find((x) => x.userId === existing.userId);
-      return { userId: existing.userId, displayName: m?.displayName ?? existing.userId, channelUserId: req.id, alreadyMember: true };
-    }
-
-    displayName =
-      ([req.meta?.firstName, req.meta?.lastName].filter(Boolean).join(' ') ||
-        req.meta?.username ||
-        `Member ${req.id}`).slice(0, 64);
-    userId = `member-${randomUUID()}`;
-    store.insertMembership({
-      id: randomUUID(), agentId: opts.agentId, userId, role: 'user', displayName,
-      status: 'active', joinedAt: new Date().toISOString(),
-    });
-    store.bindMemberIdentity(opts.agentId, userId, kind, req.id);
-    log('member.admitted', { agentId: opts.agentId, userId, kind, channelUserId: req.id, displayName });
-  }
-
-  const disclosure = ' Heads up: this is a shared agent — things you tell it may be remembered and shared with the other people who use it.';
-  const sent = await provider
-    .exec(opts.runtimeRef, [
-      'message', 'send', '--channel', kind, '--account', opts.accountId, '--target', `user:${req.id}`,
-      '-m', `You're in! You're now a member of ${opts.agentName}.${disclosure} Say hi whenever you're ready.`,
-    ])
-    .catch(() => ({ code: 1, stdout: '', stderr: 'exec failed' }));
-  if (sent.code !== 0) log('member.welcome_failed', { agentId: opts.agentId, userId, kind, stderr: sent.stderr });
-  return { userId, displayName, channelUserId: req.id, alreadyMember: false, ...(opts.asMember ? { linkedInvitee: true as const } : {}) };
-}
 
 /**
  * Tell everyone in the agent's chat something — one DM per active member with
@@ -681,6 +653,17 @@ export async function denyPairing(
  */
 export async function grantChannelAccess(
   deps: MemberRuntimeDeps<ChannelConfigData>,
+  opts: Parameters<typeof grantChannelAccessInTurn>[1],
+): Promise<'granted' | 'skipped'> {
+  return inChannelConfigTurn(deps.store, opts.agentId, () => grantChannelAccessInTurn(deps, opts));
+}
+
+export function validAccessTarget(kind: ChannelKind, sender: string, account: string): boolean {
+  return ID_SHAPE[kind].test(sender) && ACCOUNT_SHAPE.test(account);
+}
+
+export async function grantChannelAccessInTurn(
+  deps: MemberRuntimeDeps<ChannelConfigData>,
   opts: {
     agentId: string; runtimeRef: string; kind: ChannelKind; accountId: string; channelUserId: string;
     /**
@@ -692,7 +675,7 @@ export async function grantChannelAccess(
   },
 ): Promise<'granted' | 'skipped'> {
   const log = deps.log ?? (() => {});
-  if (!ID_SHAPE[opts.kind].test(opts.channelUserId) || !/^[A-Za-z0-9_]{1,64}$/.test(opts.accountId)) {
+  if (!validAccessTarget(opts.kind, opts.channelUserId, opts.accountId)) {
     throw new AdmitError('That chat id has an unexpected shape, so the allowlist was not touched.');
   }
   const target = {
@@ -737,11 +720,9 @@ export async function grantChannelAccess(
       ${ROOM_USERS_ADD_JS}
       if (changed) writeAtomic(cfgPath, cfg);
     }'`;
-  const res = await inChannelConfigTurn(deps.store, opts.agentId, async () => {
-    if (opts.onlyIf && !opts.onlyIf()) return undefined;
-    forgetDmPolicy(opts.agentId); // the config's allowFrom is being written
-    return deps.provider.execShellOnVolume(opts.runtimeRef, script);
-  });
+  const allowed = !opts.onlyIf || opts.onlyIf();
+  if (allowed) forgetDmPolicy(opts.agentId);
+  const res = allowed ? await deps.provider.execShellOnVolume(opts.runtimeRef, script) : undefined;
   if (!res) {
     log('member.grant_skipped', { agentId: opts.agentId, kind: opts.kind, what: 'door' });
     return 'skipped';
@@ -787,6 +768,13 @@ const ROOM_USERS_ADD_JS = `
  */
 export async function grantRoomAccess(
   deps: MemberRuntimeDeps<ChannelConfigData>,
+  opts: Parameters<typeof grantRoomAccessInTurn>[1],
+): Promise<boolean> {
+  return inChannelConfigTurn(deps.store, opts.agentId, () => grantRoomAccessInTurn(deps, opts));
+}
+
+export async function grantRoomAccessInTurn(
+  deps: MemberRuntimeDeps<ChannelConfigData>,
   opts: {
     agentId: string; runtimeRef: string; kind: ChannelKind; channelUserId: string;
     /**
@@ -812,9 +800,8 @@ export async function grantRoomAccess(
     ${ROOM_USERS_ADD_JS}
     if (changed) writeAtomic(cfgPath, cfg);
     console.log(changed ? "added" : "unchanged");'`;
-  const res = await inChannelConfigTurn(deps.store, opts.agentId, async () => (
-    opts.onlyIf && !opts.onlyIf() ? undefined : deps.provider.execShellOnVolume(opts.runtimeRef, script)
-  )).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+  const res = opts.onlyIf && !opts.onlyIf() ? undefined : await deps.provider.execShellOnVolume(opts.runtimeRef, script)
+    .catch(() => ({ code: 1, stdout: '', stderr: '' }));
   if (!res) {
     deps.log?.('member.grant_skipped', { agentId: opts.agentId, kind: opts.kind, what: 'rooms' });
     return false;

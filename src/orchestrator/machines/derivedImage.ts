@@ -6,6 +6,7 @@
 // host-owner gated at the API, because running a Dockerfile on this box is a
 // privilege the local-host owner already has (they can run docker directly).
 
+import { isUtf8 } from 'node:buffer';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { close as fsClose, constants as fsc, fstat, ftruncate, open as fsOpen, write as fsWrite } from 'node:fs';
@@ -127,7 +128,7 @@ export const BUILD_LOG = { cap: 4 * 2 ** 20, head: 64 * 2 ** 10, keep: 2 ** 20, 
  * and every build's output was kept until the next build of that image
  * replaced it.
  */
-export function openBuildLog(path: string, limits: typeof BUILD_LOG = BUILD_LOG): Writable {
+export function openBuildLog(path: string, limits: typeof BUILD_LOG = BUILD_LOG): BuildLog {
   return new BuildLog(path, limits);
 }
 
@@ -137,7 +138,30 @@ export async function removeBuildLogs(name: string, dataDir = 'data', kept = BUI
   for (let n = 0; n < kept; n++) await rm(n ? `${path}.${n}` : path, { force: true });
 }
 
-class BuildLog extends Writable {
+const LOG_PAGE = 256 * 1024;
+
+/** The UTF-8 sequence crossing a byte boundary. An unfinished valid prefix at the live end waits for its suffix. */
+function utf8AcrossBoundary(bytes: Buffer, cut: number, openEnd: boolean): { start: number; end: number } | undefined {
+  let start = cut - 1;
+  while (start >= 0 && cut - start <= 3 && (bytes[start]! & 0xc0) === 0x80) start--;
+  if (start < 0 || cut - start > 3) return;
+  const lead = bytes[start]!;
+  if (lead < 0xc2 || lead > 0xf4) return;
+  const length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+  if (start + length <= cut) return;
+  let end = start + 1;
+  while (end < start + length && end < bytes.length) {
+    const b = bytes[end]!;
+    if ((b & 0xc0) !== 0x80) break;
+    // Exclude overlong sequences, surrogates and values above U+10FFFF.
+    if (end === start + 1 && ((lead === 0xe0 && b < 0xa0) || (lead === 0xed && b >= 0xa0)
+      || (lead === 0xf0 && b < 0x90) || (lead === 0xf4 && b >= 0x90))) break;
+    end++;
+  }
+  if (end === start + length || (openEnd && end === bytes.length && end >= cut)) return { start, end };
+}
+
+export class BuildLog extends Writable {
   readonly #path: string;
   readonly #limits: typeof BUILD_LOG;
   #fd = -1;
@@ -162,21 +186,32 @@ class BuildLog extends Writable {
   #lastBytes = 0;
   /** Where the first lines kept end, once the log has been cut. */
   #headEnd?: number;
-  /**
-   * A pipe (or a device) that took no more without waiting (EAGAIN): the
-   * output after it is not written, as nobody is reading it. Opened to wait,
-   * a write to a pipe nobody read held a thread that does file work for good,
-   * and after four every file read and write in the service stalled (HB-1289).
-   */
+  /** Stop disk writes after a full pipe, a best-effort file error or an expired grace. Memory still takes the stream. */
   #stalled = false;
   /** A write or cut on the file not yet finished, and the close waiting for it. */
   #inFlight = false;
   #afterWrite?: () => void;
+  /** The Writable callback, released once by the disk result or by abandonFile. */
+  #writeDone?: (err?: Error | null) => void;
 
-  constructor(path: string, limits: typeof BUILD_LOG) {
+  constructor(path: string, limits: typeof BUILD_LOG, private readonly bestEffortFile = false) {
     super();
     this.#path = path;
     this.#limits = limits;
+    const trim = () => {
+      this.off('finish', trim);
+      this.off('close', trim);
+      // Copy the retained bytes so the cache can release all earlier chunks, including large backing buffers.
+      const tail = this.#range(Math.max(0, this.#seen - Math.min(LOG_PAGE, limits.keep) - 3), this.#seen);
+      this.#first = [];
+      this.#last = [tail];
+      this.#lastAt = 0;
+      this.#lastBytes = tail.length;
+      this.#recent = [];
+      this.#recentBytes = 0;
+    };
+    this.once('finish', trim);
+    this.once('close', trim);
   }
 
   override _construct(done: (err?: Error | null) => void): void {
@@ -200,7 +235,6 @@ class BuildLog extends Writable {
   }
 
   override _write(chunk: Buffer, _enc: BufferEncoding, done: (err?: Error | null) => void): void {
-    if (this.#stalled) return done();
     const { cap, head, keep } = this.#limits;
     this.#seen += chunk.length;
     if (this.#firstBytes < head) {
@@ -216,15 +250,23 @@ class BuildLog extends Writable {
       this.#recent = [];
       this.#recentBytes = 0;
     }
-    while (this.#lastAt < this.#last.length && this.#lastBytes - this.#last[this.#lastAt]!.length >= keep) this.#lastBytes -= this.#last[this.#lastAt++]!.length;
+    while (this.#lastAt < this.#last.length && this.#lastBytes - this.#last[this.#lastAt]!.length >= keep + 3) this.#lastBytes -= this.#last[this.#lastAt++]!.length;
     if (this.#lastAt > 1024 && this.#lastAt * 2 > this.#last.length) { this.#last = this.#last.slice(this.#lastAt); this.#lastAt = 0; }
+    if (this.#stalled) return done();
     this.#inFlight = true;
-    const stopped = () => this.destroyed;
+    this.#writeDone = done;
+    const stopped = () => this.destroyed || this.#stalled;
     const finish = (err?: NodeJS.ErrnoException | null) => {
-      // Full, and nobody reading it: let go of the rest, not an error (HB-1289).
-      if (err?.code === 'EAGAIN') { this.#stalled = true; err = null; }
+      // A derived build keeps collecting both Docker streams if saving its file fails.
+      // A base build still reports write failures. A full pipe is best-effort for both (HB-1289).
+      if (err && (this.bestEffortFile || err.code === 'EAGAIN')) {
+        this.#stalled = true;
+        err = null;
+      }
+      const complete = this.#writeDone;
+      this.#writeDone = undefined;
       this.#settled();
-      done(err);
+      complete?.(err);
     };
     if (!this.#cut || this.#size + chunk.length <= cap) {
       return writeAll(this.#fd, chunk, (err) => {
@@ -255,12 +297,62 @@ class BuildLog extends Writable {
     // part of its new end (HB-1293). A write let go part-way leaves the old
     // end where it was, uncut.
     writeAll(this.#fd, out, (err, whole) => {
-      if (err || !whole) return finish(err);
+      if (err || !whole || stopped()) return finish(err);
       ftruncate(this.#fd, from + out.length, (e) => {
         if (!e) this.#size = from + out.length;
         finish(e);
       });
     }, stopped, from);
+  }
+
+  /** Copy just the requested absolute byte range out of the writer's retained chunks. */
+  #range(start: number, end: number): Buffer {
+    let pos = this.#seen - this.#lastBytes;
+    const parts: Buffer[] = [];
+    for (const chunk of [...this.#last.slice(this.#lastAt), ...this.#recent]) {
+      if (pos >= end) break;
+      if (pos + chunk.length > start) parts.push(chunk.subarray(Math.max(0, start - pos), end - pos));
+      pos += chunk.length;
+    }
+    return Buffer.concat(parts);
+  }
+
+  readPage(after: number) {
+    const done = this.writableFinished || this.closed;
+    const keep = done ? Math.min(LOG_PAGE, this.#limits.keep) : this.#limits.keep;
+    const oldest = Math.max(0, this.#seen - keep);
+    const start = Math.max(oldest, Math.min(after, this.#seen));
+    // Three bytes on either side distinguish a split character from a stray continuation byte.
+    const base = Math.max(0, start - 3);
+    const bytes = this.#range(base, Math.min(this.#seen, start + LOG_PAGE + 6));
+    const from = utf8AcrossBoundary(bytes, start - base, false)?.end ?? start - base;
+    const cut = Math.min(bytes.length, from + LOG_PAGE);
+    const until = utf8AcrossBoundary(bytes, cut, !done)?.start ?? cut;
+    const page = bytes.subarray(from, Math.max(from, until));
+    return {
+      log: page.toString('utf8'),
+      // JSON text cannot represent malformed UTF-8. Preserve the original page for byte-exact stdout.
+      ...(!isUtf8(page) ? { raw: page.toString('base64') } : {}),
+      end: Math.max(after, base + from + page.length),
+      missed: Math.max(0, base + from - after),
+      more: base + cut < this.#seen, done,
+    };
+  }
+
+  /** Grace expired after end(). Drain queued output into memory while the fd waits for its outstanding write. */
+  abandonFile(): void {
+    this.#stalled = true;
+    const complete = this.#writeDone;
+    this.#writeDone = undefined;
+    complete?.();
+  }
+
+  /** Backing storage reachable from the retained output, including shared or oversized buffers (for tests). */
+  get heldStorageBytes(): number {
+    const storage = new Set([...this.#first, ...this.#last, ...this.#recent].map(chunk => chunk.buffer));
+    let bytes = 0;
+    for (const buffer of storage) bytes += buffer.byteLength;
+    return bytes;
   }
 
   /** A write is done: a close that waited for it goes ahead. */
@@ -822,6 +914,7 @@ export async function buildDerivedImage(opts: {
   docker?: string;
   dataDir?: string;
   onLog?: (chunk: string) => void;
+  onLogOpen?: (log: BuildLog) => void;
   timeoutMs?: number;
   /** How long a build that has ended waits for its log to be written; then the log is let go. */
   logGraceMs?: number;
@@ -849,17 +942,18 @@ export async function buildDerivedImage(opts: {
   const cleanup = () => void rm(contextDir, { recursive: true, force: true }).catch(() => {}); // force does not cover EACCES or EBUSY (HB-0374)
   // Whatever fails before the build starts takes the build context and the
   // log with it: they were left behind (review of HB-1026).
-  let log: Writable | undefined;
+  let log: BuildLog | undefined;
   try {
     await mkdir(join(dataDir, 'derived-builds'), { recursive: true });
     await writeFile(join(contextDir, 'Dockerfile'), renderDockerfile(opts.base, opts.dockerfile, basePackages), 'utf8');
-    const opening = openBuildLog(logFile);
+    const opening = new BuildLog(logFile, BUILD_LOG, true);
     log = opening;
     // A log that cannot be opened fails the build, as it did.
     await new Promise<void>((ok, fail) => {
       opening.once('open', () => { opening.off('error', fail); ok(); });
       opening.once('error', fail);
     });
+    opts.onLogOpen?.(opening);
   } catch (err) {
     cleanup();
     log?.destroy();
@@ -876,6 +970,8 @@ export async function buildDerivedImage(opts: {
     const job = derivedBuildDocker(docker, () => ended);
     /** A checked image is being given the record's tag: that is let end (nameGraceMs), so the answer says what is under the tag. */
     let naming = false;
+    let named = false;
+    let removing = false;
     let late: ReturnType<typeof setTimeout> | undefined;
     let outputs: Readable[] = [];
     /** Stop writing docker's output to the log, and let it drain unread, so docker never waits on it. */
@@ -899,10 +995,10 @@ export async function buildDerivedImage(opts: {
       cleanup();
       if (last && !out.destroyed) out.write(last);
       out.end();
-      opts.onOutcome?.(res);
+      if (!named) opts.onOutcome?.(res);
       // The outcome comes at the grace's end whether or not the log has
       // closed by then: a close waits for a write still in flight.
-      const grace = setTimeout(() => { out.destroy(); resolve(res); }, opts.logGraceMs ?? 10_000);
+      const grace = setTimeout(() => { out.abandonFile(); resolve(res); }, opts.logGraceMs ?? 10_000);
       grace.unref();
       closed.then(() => { clearTimeout(grace); resolve(res); });
     };
@@ -915,12 +1011,17 @@ export async function buildDerivedImage(opts: {
      * answer is what it did.
      */
     const halt = (res: BuildResult, last: string) => {
+      const stop = () => {
+        stopAll();
+        // The removal's close settles useBuiltImage, even if the stop killed it.
+        // Until then its tag still belongs to this build.
+        if (!removing) end(res, last);
+      };
       if (naming) {
-        if (!late) { late = setTimeout(() => { stopAll(); end(res, last); }, opts.nameGraceMs ?? 10_000); late.unref(); }
+        if (!late) { late = setTimeout(stop, opts.nameGraceMs ?? 10_000); late.unref(); }
         return;
       }
-      stopAll();
-      end(res, last);
+      stop();
     };
     const timer = setTimeout(() => halt({ ok: false, error: 'Build timed out.' }, '\n[timed out]\n'), opts.timeoutMs ?? 30 * 60_000);
     timer.unref();
@@ -940,9 +1041,15 @@ export async function buildDerivedImage(opts: {
       name: async (id, to) => {
         naming = true;
         const r = await job.tagImage(id, to).finally(() => { naming = false; });
-        return r.code === 0 ? null : why(r, 'docker tag');
+        if (r.code !== 0) return why(r, 'docker tag');
+        named = true;
+        opts.onOutcome?.({ ok: true });
+        return null;
       },
-      remove: async (ref) => { await job.removeImageTag(ref); },
+      remove: async (ref) => {
+        removing = true;
+        try { await job.removeImageTag(ref); } finally { removing = false; }
+      },
     };
 
     const run = async () => {
@@ -1083,7 +1190,7 @@ export async function useBuiltImage(
   if (why) { await ops.remove(building); return { ok: false, error: why, refused: true }; }
   const not = await ops.name(seen.id, tag);
   if (not !== null) { await ops.remove(building); return { ok: false, error: `The built image could not be named ${tag}: ${not}.` }; }
-  void ops.remove(building).catch(() => {});
+  await ops.remove(building).catch(() => {});
   return { ok: true };
 }
 

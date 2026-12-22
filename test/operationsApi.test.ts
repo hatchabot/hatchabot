@@ -74,11 +74,36 @@ it('upgrades marked import and app rollback excerpts and preserves newly written
   const w = testWorld({ db });
   const routes = await w.register();
   try {
+    // After the migration has run, a compatible older writer can mark
+    // another clipped rollback with its old value (HB-1858).
+    const rollback = stored[0]!;
+    const current = beginOperation(quietOperations(w.store), 'import', 'garden', { shareId: 'garden-share' }, { requestedBy: ownerId });
+    const marker = () => db.prepare('SELECT outcome_masked FROM operations WHERE id = ?').pluck().get(current.id);
+    expect(marker()).toBe(0);
+    w.store.updateOperation(current.id, { status: 'rolled_back', outcome: 'Ready', finishedAt: new Date().toISOString() });
+    expect(marker()).toBe(2);
+    // A compatible release finishing or revising the operation only writes outcome.
+    const revised = rollback.text.replace('Cannot', 'Failed');
+    const masked = rollback.safe.replace('Cannot', 'Failed');
+    db.prepare('UPDATE operations SET outcome = ? WHERE id = ?').run(revised, current.id);
+    const reply = await w.f.inject({ url: '/v1/operations/' + current.id, headers: as(ownerId) });
+    expect(reply.json().outcome).toBe(masked);
+    const olderUpdateActivity = (await w.f.inject({ url: '/v1/events', headers: as(ownerId) })).json();
+    expect(olderUpdateActivity).toContainEqual(expect.objectContaining({ event: 'inbox.import_rolled_back', label: masked }));
+    expect(olderUpdateActivity.map((e: { label: string }) => e.label)).not.toContain(revised);
+    db.prepare('UPDATE operations SET outcome = ?, outcome_masked = 1 WHERE id = ?').run(rollback.text, rollback.id);
+    db.prepare('INSERT INTO agent_events (agent_id, at, event, detail) VALUES (?, ?, ?, ?)')
+      .run('garden', new Date().toISOString(), 'op.rolled_back', JSON.stringify({
+        op: rollback.id, kind: rollback.kind, outcome: rollback.text, outcomeMasked: true,
+      }));
+    expect(w.store.eventsForOperation('garden', rollback.id).at(-1)?.detail?.outcome).toBe(rollback.safe);
     const activity = (await w.f.inject({ url: '/v1/events', headers: as(ownerId) })).json();
     const inbox = activity.filter((e: { event: string }) => e.event === 'inbox.import_rolled_back');
     for (const { safe } of stored.filter(row => row.kind === 'import')) expect(inbox).toContainEqual(expect.objectContaining({ label: safe }));
     for (const row of stored) {
       const read = async () => (await w.f.inject({ url: '/v1/operations/' + row.id, headers: as(ownerId) })).json().outcome;
+      expect(await read()).toBe(row.safe);
+      db.prepare('UPDATE operations SET outcome = ?, outcome_masked = 1 WHERE id = ?').run(row.safe, row.id);
       expect(await read()).toBe(row.safe);
       // Same words written after upgrade: a hostname exactly at the limit.
       w.store.updateOperation(row.id, { outcome: row.text });

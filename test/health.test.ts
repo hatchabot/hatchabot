@@ -340,6 +340,39 @@ describe('GET /v1/agents/:id/health', () => {
   });
 });
 
+it.each([
+  { keyed: true, installed: false, live: 'duckduckgo' },
+  { keyed: true, installed: true, live: 'duckduckgo' },
+  { keyed: false, installed: false, live: 'duckduckgo' },
+  { keyed: false, installed: false, live: 'gemini' },
+])('Start checks the saved Brave key with live $live, container key $keyed and plugin $installed (HB-1606)', async ({ keyed, installed, live }) => {
+  const { f, store, provider } = await world('STOPPED');
+  store.insertAgentEnv({ id: 'search', agentId: 'a1', name: 'BRAVE_API_KEY', secretRef: 'agent-env/search', createdAt: 'now' });
+  expect(store.appliedSearchKey('a1')).toBeUndefined();
+  const plugins = [live, ...(installed ? ['brave'] : [])];
+  stubCapabilityProbe(provider, async (_ref, script) => {
+    const { stdout } = capabilityContainer(script, {
+      'gateway call config.get --params {} --json': { valid: true, config: { tools: { web: { search: { provider: live } } } } },
+      'health --json --timeout 8000': { plugins: { loaded: plugins, errors: [] } },
+      'plugins list --json': plugins.map(id => ({ id })),
+    }, keyed ? { BRAVE_API_KEY: 'fixture search key' } : {});
+    return { code: 0, stdout, stderr: '' };
+  });
+  try {
+    const started = await f.inject({ method: 'POST', url: '/v1/agents/a1/start', headers: as, payload: {} });
+    expect(started.statusCode).toBe(200);
+    await vi.waitFor(async () => {
+      const agents = (await f.inject({ url: '/v1/agents', headers: as })).json();
+      const agent = agents.find((a: { id: string }) => a.id === 'a1');
+      expect(agent.state).toBe('RUNNING');
+      // An independent finding proves the completed probe is visible, also in the healthy Brave case.
+      expect(agent.capabilityAlerts).toContain("Memory search isn't loaded");
+      const brave = agent.capabilityAlerts.filter((label: string) => label.startsWith('Brave')).sort();
+      expect(brave).toEqual(installed ? [] : keyed ? ["Brave search isn't installed", "Brave search isn't loaded"] : ["Brave search isn't installed"]);
+    });
+  } finally { await f.close(); }
+});
+
 it('Check all receives only normalized health and keeps independent findings after a failed config read', async () => {
   const { f, store, provider } = await world();
   store.insertChannel({ id: 'bot', kind: 'telegram', agentId: 'a1', accountId: 'garden', secretRef: 'fixture', deepLink: '', createdAt: 'now' });
@@ -489,7 +522,7 @@ it('the promotion read uses owner settings for a keyless agent with a peer and s
   store.setAgentPeers('a1', []);
   store.setAgentCuratedSkills('a1', []);
   const healthy = await liveCapabilityChecks(get, 'a1');
-  expect(healthy).toContainEqual(['Search activation is unreported by OpenClaw 2026.9.8', true, 'unknown']);
+  expect(healthy).toContainEqual(['Search activation is unreported by this OpenClaw', true, 'unknown']);
   expect(healthy.every(([, ok]: [string, boolean]) => ok)).toBe(true);
   await f.close();
 });

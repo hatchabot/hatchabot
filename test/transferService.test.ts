@@ -1,3 +1,4 @@
+import { eventLabel } from '../src/orchestrator/health/eventLabels.js';
 import { buffer } from 'node:stream/consumers';
 import { holdChatSecret } from '../src/store/chatSecrets.js';
 import { TelegramPoolProvisioner } from '../src/channels/telegramPool.js';
@@ -97,7 +98,7 @@ function world(): World {
       if (hostId === 'h2') return runner;
       throw new Error(`no host ${hostId}`);
     },
-    trace: () => (event) => { w.events.push(event); },
+    trace: (id) => (event, detail) => { w.events.push(event); if (id) store.recordEvent(id, event, detail); },
     channel: { kind: 'telegram', pool: { availableCount: () => 0, owns: () => false }, release: async () => {}, discardPending: () => {} } as never,
     embedder: () => undefined as never,
     isInFlight: () => false,
@@ -787,7 +788,7 @@ describe('a template read beside a change to its definition', () => {
     const on = new Map(Object.entries(files).map(([name, text]) => [workspacePath(slug, name), text]));
     const sh = w.local.execShell.bind(w.local);
     w.local.execShell = async (ref, script, opts) => {
-      const read = /^head -c \d+ "([^"]+)"/.exec(script);
+      const read = /^(?:head -c \d+|node -) "([^"]+)"/.exec(script);
       if (read) {
         const text = on.get(read[1]!);
         return text === undefined ? { code: 0, stdout: '', stderr: '' } : { code: 0, stdout: text, stderr: '' };
@@ -1541,7 +1542,7 @@ describe('adopts', () => {
     } finally { await turn.free(); vi.useRealTimers(); }
     expect(w.store.listAdoptPending()).toEqual([]);
     expect(adds(w)[0]).toContain('--disabled');
-    expect(w.events).toContain('adopt.deferred_done');
+    expect(w.store.listEvents([id]).map((e) => e.event)).toContain('adopt.deferred_done');
   });
 
   // What ends a run of refusals (HB-1466): a re-point that runs, the agent
@@ -1726,6 +1727,147 @@ describe('adopts', () => {
     } finally { answer(); }
     // Was: once, the first adopt's word kept in memory for good.
     expect(w.events.filter((e) => e === 'adopt.deferred_waiting')).toHaveLength(2);
+  });
+
+  it('shows partial paths and the skipped file in the deferred timeline (HB-1467)', async () => {
+    const w = world();
+    const id = await putOffThenStarted(w);
+    w.local.shellAnswers.set('rewriteImportedPaths', { code: 0, stdout: JSON.stringify([{ path: 'TOOLS.md', reason: 'EACCES' }]), stderr: '' });
+    await w.svc.adopts.finishDeferredAdopts();
+    const labels = w.store.listEvents([id]).map((e) => eventLabel(e.event, e.detail));
+    expect(labels).toContainEqual(expect.stringMatching(/TOOLS\.md.*EACCES/));
+    expect(labels).toContainEqual(expect.stringMatching(/paths came over only in part/));
+  });
+
+  it.each(['before the re-point', 'during migration'])('a replacement pending generation survives a pass %s (HB-1504)', async (when) => {
+    const w = world();
+    const id = await putOffThenStarted(w);
+    const replace = () => w.store.setAdoptPending(id, ws, 'replacement');
+    if (when === 'before the re-point') {
+      const snapshot = w.store.listAdoptPending();
+      vi.spyOn(w.store, 'listAdoptPending').mockImplementationOnce(() => { replace(); return snapshot; });
+    } else {
+      vi.spyOn(w.store, 'carriedTasks').mockImplementationOnce(() => { replace(); return []; });
+    }
+    await w.svc.adopts.finishDeferredAdopts();
+    expect(w.store.listAdoptPending()).toEqual([{ agentId: id, path: ws, at: 'replacement' }]);
+    if (when === 'before the re-point') expect(adds(w)).toEqual([]);
+    expect(w.store.listEvents([id]).some((e) => e.event === 'adopt.deferred_done')).toBe(false);
+  });
+
+  it.each(['unreadable', 'malformed'])('a source that is %s cannot discard a pending adopt as empty (HB-1504)', async (kind) => {
+    const w = world();
+    const id = await putOffThenStarted(w);
+    const bad = join(tmp, 'invalid-config.json');
+    writeFileSync(bad, kind === 'unreadable' ? '{' : JSON.stringify({ agents: { list: [{ id: 'made', workspace: 12 }] } }));
+    vi.stubEnv('OPENCLAW_CONFIG', bad);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(0);
+      await w.svc.adopts.finishDeferredAdopts();
+      expect(w.store.listAdoptPending()[0]?.agentId).toBe(id);
+      vi.setSystemTime(24 * 3_600_000);
+      await w.svc.adopts.finishDeferredAdopts();
+      expect(w.store.listAdoptPending()).toEqual([]);
+      expect(w.notes).toEqual([expect.stringMatching(/Adopt again/)]);
+    } finally { vi.useRealTimers(); vi.unstubAllEnvs(); }
+  });
+
+  it('keeps a busy refusal across expiry and completes on release (HB-1504)', async () => {
+    const w = world();
+    const id = await putOffThenStarted(w);
+    const free = filesTurnHeld(w, id);
+    const pending = w.store.listAdoptPending();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(0);
+      await w.svc.adopts.finishDeferredAdopts();
+      vi.setSystemTime(25 * 3_600_000);
+      await w.svc.adopts.finishDeferredAdopts();
+      expect(w.store.listAdoptPending()).toEqual(pending);
+      expect(w.notes).toEqual([]);
+      await free();
+      await w.svc.adopts.finishDeferredAdopts();
+      expect(w.store.listAdoptPending()).toEqual([]);
+      expect(adds(w)[0]).toContain('Morning note');
+    } finally { await free(); vi.useRealTimers(); }
+  });
+
+  it('reports a migration exception and rolls back expiry when the event cannot be saved (HB-1504)', async () => {
+    const w = world();
+    const id = await putOffThenStarted(w);
+    vi.spyOn(w.store, 'mayHoldUnrecordedCarriedTasks').mockImplementation(() => { throw new Error('migration interrupted'); });
+    const record = w.store.recordEvent.bind(w.store);
+    let refuse = true;
+    w.store.recordEvent = (...args) => {
+      if (args[1] === 'adopt.deferred_failed' && refuse) throw new Error('timeline unavailable');
+      record(...args);
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(0);
+      await w.svc.adopts.finishDeferredAdopts();
+      expect(w.store.listAdoptPending()[0]?.agentId).toBe(id);
+      vi.setSystemTime(24 * 3_600_000);
+      await w.svc.adopts.finishDeferredAdopts();
+      expect(w.store.listAdoptPending()[0]?.agentId).toBe(id);
+      expect(w.notes).toEqual([]);
+      refuse = false;
+      vi.setSystemTime(25 * 3_600_000);
+      await w.svc.adopts.finishDeferredAdopts();
+      expect(w.store.listAdoptPending()).toEqual([]);
+      expect(w.notes).toEqual([expect.stringContaining('Morning note')]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([1, 80])('names failed tasks and keeps the recovery action for %i failures (HB-1504)', async (count) => {
+    const w = world();
+    const id = await putOffThenStarted(w);
+    const db = new Database(process.env.OPENCLAW_STATE_DB!);
+    const names = Array.from({ length: count }, (_, i) => 'Unmapped task ' + i + ' ' + 'x'.repeat(45));
+    try {
+      const add = db.prepare("INSERT INTO cron_jobs (agent_id, name, schedule_kind, sort_order, created_at_ms) VALUES ('made', ?, 'unknown', 1, 1)");
+      for (const name of names) add.run(name);
+      await w.svc.adopts.finishDeferredAdopts();
+      const event = w.store.listEvents([id]).find((e) => e.event === 'adopt.deferred_failed')!;
+      const message = eventLabel(event.event, event.detail);
+      expect(message).toContain(names[0]);
+      expect(message).not.toContain('Morning note');
+      if (count > 1) {
+        const shown = names.filter((name) => message.includes(name)).length;
+        expect(message).toContain('and ' + (count - shown) + ' more');
+      }
+      expect(message).toContain('Tasks page');
+      expect(w.notes).toEqual([message]);
+    } finally { db.prepare("DELETE FROM cron_jobs WHERE schedule_kind = 'unknown'").run(); db.close(); }
+  });
+
+  it('ends a throwing deferred re-point after its running day with one actionable timeline entry (HB-1504)', async () => {
+    const w = world();
+    const id = await putOffThenStarted(w);
+    const fail = vi.fn(async () => { throw new Error('made-up failure'); });
+    w.turns = { ...w.turns, withCoreFilesTurn: fail };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const pass = async (hours: number) => {
+        vi.setSystemTime(Date.UTC(2026, 10, 20) + hours * 3_600_000);
+        await w.svc.adopts.finishDeferredAdopts();
+      };
+      await pass(0);
+      await pass(23);
+      expect(fail).toHaveBeenCalledTimes(2);
+      expect(w.store.listAdoptPending()).toEqual([expect.objectContaining({ agentId: id, path: ws })]);
+      await pass(24);
+      expect(w.store.listAdoptPending()).toEqual([]);
+      expect(fail).toHaveBeenCalledTimes(3);
+      await pass(26);
+      expect(fail).toHaveBeenCalledTimes(3);
+      const terminal = w.store.listEvents([id]).filter((e) => e.event === 'adopt.deferred_failed');
+      expect(terminal.map((e) => eventLabel(e.event, e.detail))).toEqual([
+        'Could not finish bringing the scheduled tasks from made into Kitchen after a day (Morning note). Adopt again, or add the missing tasks in its Tasks page.',
+      ]);
+      expect(w.notes).toEqual([eventLabel(terminal[0]!.event, terminal[0]!.detail)]);
+    } finally { vi.useRealTimers(); }
   });
 
   it('a re-point that keeps failing is said once on the timeline, not every hour (HB-1476)', async () => {

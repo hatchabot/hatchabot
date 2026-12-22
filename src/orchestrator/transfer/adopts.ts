@@ -16,9 +16,12 @@ import {
   readOpenclawCronStore,
   rewriteWorkspaceFiles,
   selfPathReplacements,
+  type SkippedWorkspaceFile,
 } from './cronImport.js';
 import { scanWorkspacePaths } from './dataPaths.js';
 import { NO_OPS_DOOR } from '../../ops/opsServer.js';
+
+type PartialPaths = { partial: true; skipped: SkippedWorkspaceFile[] };
 
 /**
  * What an adopt says about the source's scheduled tasks. `changed`: carried
@@ -28,6 +31,31 @@ export type AdoptCrons = { total: number; carried: number; failed: number; defer
 /** How long a deferred adopt waits for its agent's gateway to answer, from the first pass that
  *  found the agent running, before its tasks count as failed. */
 const ADOPT_WAIT_MS = 24 * 3600_000;
+/** Bound the stored JSON size, including quotes, control characters and lone surrogates. */
+function summaryField(value: string, limit: number): string {
+  let short = '';
+  for (const char of value) {
+    limit -= JSON.stringify(char).length - 2;
+    if (limit < 0) return short + '…';
+    short += char;
+  }
+  return short;
+}
+
+/** Keep room for recovery instructions and JSON escaping in the 2,000-character timeline detail. */
+function taskNames(names: string[]): string {
+  const shown: string[] = [];
+  let used = 0;
+  for (const name of names) {
+    const short = summaryField(name, 120);
+    used += JSON.stringify(short).length + 2;
+    if (used > 850) break;
+    shown.push(short);
+  }
+  if (shown.length < names.length) shown.push(`and ${names.length - shown.length} more`);
+  return shown.length ? ` (${shown.join(', ')})` : '';
+}
+
 /** A deferred adopt whose gateway did not answer is looked at again this often, not every pass. */
 const ADOPT_RETRY_MS = 3600_000;
 /**
@@ -76,7 +104,7 @@ export interface Adopts {
    */
   snapshotBefore(agent: Agent): Promise<void>;
   /** Copy the workspace into the agent, then point its own paths and tasks at the copy (now, or once it runs). */
-  adoptInto(agent: Agent, path: string): Promise<{ files: number; bytes: number; crons: AdoptCrons }>;
+  adoptInto(agent: Agent, path: string): Promise<{ files: number; bytes: number; crons: AdoptCrons; paths?: PartialPaths }>;
   /**
    * Point an adopted workspace's own absolute paths at the container copy, in
    * its files and its tasks. Undefined when another operation held the agent,
@@ -135,6 +163,14 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
    */
   const adoptFailSaid = new Set<string>();
 
+  // Tasks still owed according to this agent's carried records. When its
+  // gateway is unavailable, a recorded copy cannot be checked for deletion.
+  const pendingTasks = (agentId: string, sourceId: string) => {
+    const read = readOpenclawCronStore(sourceId);
+    const carried = new Set(store.carriedTasks(agentId).filter((k) => k.sourceAgent === sourceId && k.copyId).map((k) => k.sourceId));
+    return { read, pending: read.crons.filter((c) => !c.sourceId || !carried.has(c.sourceId)) };
+  };
+
   /**
    * Point an adopted workspace's OWN absolute paths (its old workspace and
    * agentDir) at the container copy, in both its files and its crons, so
@@ -159,32 +195,59 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
    * list it waits ADOPT_PASS_TURN_WAIT_MS for the turn, not the full limit:
    * it holds the busy flag while it waits.
    */
-  const repoint = async (agent: Agent, path: string, deferred = false, wait = false): Promise<{ crons?: AdoptCrons; refused: boolean }> => {
+  const repoint = async (agent: Agent, path: string, deferred = false, wait = false, pendingAt?: string): Promise<{ crons?: AdoptCrons; refused: boolean; paths?: PartialPaths }> => {
     let crons: AdoptCrons = { total: 0, carried: 0, failed: 0 };
-    const selfEntry = openclawAgentEntryForWorkspace(path);
+    const agentName = summaryField(agent.name, 100);
+    let selfEntry: ReturnType<typeof openclawAgentEntryForWorkspace>;
     const pendingRow = () => store.listAdoptPending().find((r) => r.agentId === agent.id && r.path === path);
+    const at = pendingAt ?? pendingRow()?.at;
+    const names: string[] = [];
+    let paths: PartialPaths | undefined;
+    // A terminal line and the right generation go together. A failed timeline
+    // write rolls the deletion back and leaves the next pass to try again.
+    const finish = (message?: string) => {
+      if (at === undefined) return;
+      let ended: boolean;
+      try {
+        ended = store.transact(() => {
+          if (!store.clearAdoptPending(agent.id, path, at)) return false;
+          if (deferred) store.recordEvent(agent.id, message ? 'adopt.deferred_failed' : 'adopt.deferred_done',
+            message ? { message, total: crons.total, failed: crons.failed } : { ...crons, ...(paths ? { pathsPartial: true } : {}) });
+          return true;
+        });
+      } catch (err) {
+        trace(agent.id)('adopt.repoint_failed', { error: String(err).slice(0, 200) });
+        return;
+      }
+      if (ended && message) deps.notify(agent.ownerId, message);
+    };
     let stale = false;
     let refused = false;
     const ran = await whileBusy(agent.id, 'adopt-repoint', async () => {
-      if (deferred && !pendingRow()) { stale = true; return true; }
+      if (deferred && (at === undefined || pendingRow()?.at !== at)) { stale = true; return true; }
       // Where it runs, read under the flag: the caller's copy was read before
       // a wait (the quick pass's look at its gateway), and an agent moved to
       // another machine meanwhile had its files and tasks written through the
       // old one (HB-0978). Not running now: the record waits for the next pass.
       const now = store.getAgent(agent.id);
       if (!now?.runtimeRef || now.state !== 'RUNNING') { stale = true; return true; }
+      selfEntry = openclawAgentEntryForWorkspace(path);
+      if (deferred && !selfEntry) throw new Error('The OpenClaw source config or workspace entry is unavailable.');
       const provider = providerFor(now.hostId);
       if (selfEntry) {
         const runtimeRef = now.runtimeRef;
+        const pairs = selfPathReplacements(selfEntry, now.slug);
         await deps.withCoreFilesTurn(agent.id, async () => {
           try {
-            await rewriteWorkspaceFiles(
+            const rewrite = await rewriteWorkspaceFiles(
               { provider, log: trace(agent.id) },
               runtimeRef,
               now.slug,
-              selfPathReplacements(selfEntry, now.slug),
+              pairs,
             );
+            if (pairs.length && !rewrite.rewrote) paths = { partial: true, skipped: rewrite.skipped ?? [] };
           } catch (err) {
+            paths = { partial: true, skipped: [] };
             trace(agent.id)('adopt.path_rewrite_skipped', { error: String(err).slice(0, 200) });
           }
         }, deferred ? ADOPT_PASS_TURN_WAIT_MS : undefined);
@@ -194,9 +257,10 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
           { store, provider, log: trace(agent.id) },
           agent.id,
           path,
-          deferred ? { readyTries: 2 } : {},
+          { entry: selfEntry, ...(deferred ? { readyTries: 2, onFailedTask: (name: string) => names.push(name) } : {}) },
         );
       } catch (err) {
+        if (deferred) throw err;
         trace(agent.id)('cron.migrate_skipped', { error: String(err).slice(0, 200) });
       }
       // The source's task store could not be read at all (locked by its
@@ -214,18 +278,18 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
         return true;
       }
       adoptWaitSaid.delete(`${agent.id}\n${path}`);
-      store.clearAdoptPending(agent.id, path);
       // Deferred tasks that did not come after all: the answer had said "deferred".
+      let message: string | undefined;
       if (deferred && (crons.failed > 0 || crons.error)) {
-        trace(agent.id)('adopt.deferred_failed', { total: crons.total, failed: crons.failed, ...(crons.notReady ? { notReady: true } : {}), ...(crons.error ? { error: crons.error } : {}) });
         const failed = crons.failed > 0
-          ? `${crons.failed} of the ${crons.total} scheduled task${crons.total === 1 ? '' : 's'} adopted into ${agent.name} could not be brought over${crons.notReady ? ' (its gateway did not answer for a day)' : ''}.`
+          ? `${crons.failed} of the ${crons.total} scheduled task${crons.total === 1 ? '' : 's'} adopted into ${agentName} could not be brought over${crons.notReady ? ' (its gateway did not answer for a day)' : ''}.`
           : '';
         const unreadable = crons.error
-          ? `${failed ? ' ' : ''}The scheduled tasks of the OpenClaw agent adopted into ${agent.name} could not ${unread ? 'be read' : 'all be read'} (${crons.error}), so ${unread ? 'none of them' : 'not all of them'} came over.`
+          ? `${failed ? ' ' : ''}The scheduled tasks of the OpenClaw agent adopted into ${agentName} could not ${unread ? 'be read' : 'all be read'} (${summaryField(crons.error, 160)}), so ${unread ? 'none of them' : 'not all of them'} came over.`
           : '';
-        deps.notify(agent.ownerId, `${failed}${unreadable} Add them again in its Tasks page.`);
+        message = `${failed}${unreadable}${names.length ? ' Missing tasks' + taskNames(names) + '.' : ''} Add them again in its Tasks page.`;
       }
+      finish(message);
       return true;
     }).catch((err) => {
       // A concurrent op holds the flag, or its files turn did not come (both
@@ -233,7 +297,19 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
       // them. Anything else failed it: said each time, and its record waits
       // for the hourly try (HB-1466). Neither is fatal.
       refused = err instanceof AgentBusyError;
-      if (!refused) {
+      if (!refused && pendingAt !== undefined && !wait) {
+        // The hourly retry was for this particular adopt. A newer adopt of
+        // the same folder, or one already completed, has no failure to report.
+        if (pendingRow()?.at === pendingAt) {
+          const source = summaryField(selfEntry?.id ?? path, 120);
+          let missing = names;
+          if (selfEntry) {
+            try { missing = pendingTasks(agent.id, selfEntry.id).pending.map((c) => c.name || c.sourceId || '(unnamed)'); }
+            catch { /* The source or its carried records are unavailable. */ }
+          }
+          finish(`Could not finish bringing the scheduled tasks from ${source} into ${agentName} after a day${taskNames(missing)}. Adopt again, or add the missing tasks in its Tasks page.`);
+        }
+      } else if (!refused) {
         if (!deferred || !adoptFailSaid.has(`${agent.id}\n${path}`)) trace(agent.id)('adopt.repoint_failed', { error: String(err).slice(0, 200) });
         if (deferred) adoptFailSaid.add(`${agent.id}\n${path}`);
       } else if (!adoptRefused.has(`${agent.id}\n${path}`)) {
@@ -244,7 +320,7 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
     });
     if (!refused) adoptRefused.delete(`${agent.id}\n${path}`);
     if (ran) adoptFailSaid.delete(`${agent.id}\n${path}`);
-    return { crons: ran && !stale ? crons : undefined, refused };
+    return { crons: ran && !stale ? crons : undefined, refused, paths };
   };
   const repointAdopted = async (agent: Agent, path: string, deferred = false, wait = false): Promise<AdoptCrons | undefined> =>
     (await repoint(agent, path, deferred, wait)).crons;
@@ -263,7 +339,7 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
       const key = `${agentId}\n${path}`;
       live.add(key);
       const a = store.getAgent(agentId);
-      if (!a || a.state === 'DELETED' || a.state === 'ARCHIVED') { store.clearAdoptPending(agentId, path); continue; }
+      if (!a || a.state === 'DELETED' || a.state === 'ARCHIVED') { store.clearAdoptPending(agentId, path, at); continue; }
       // The same folder adopted again since: a new adopt, with its own first
       // look, its own day and its own words, not the older one's (HB-1476).
       if (adoptRan.has(key) && adoptRan.get(key)!.at !== at) {
@@ -304,15 +380,13 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
           continue;
         }
       }
-      const { crons, refused } = await repoint(a, path, true, wait);
+      const { refused } = await repoint(a, path, true, wait, at);
       // Refused (another operation held it, or its files turn did not come in
       // time): the next pass tries again. The hour is for a gateway that did
       // not answer and a re-point that failed; a refusal waited it too
       // (HB-1466).
       if (refused) adoptLastTry.delete(key);
-      if (crons && !store.listAdoptPending().some((r) => r.agentId === agentId && r.path === path)) {
-        trace(a.id)('adopt.deferred_done', { total: crons.total, carried: crons.carried, failed: crons.failed, ...(crons.changed ? { changed: crons.changed } : {}), ...(crons.error ? { error: crons.error } : {}) });
-      }
+
     }
     for (const k of [...adoptRan.keys()]) if (!live.has(k)) { adoptRan.delete(k); adoptLastTry.delete(k); }
     // And what was said of an adopt whose record went another way (its agent
@@ -398,15 +472,16 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
        * record names no copy, is.
        */
       const putOff = (entry: NonNullable<typeof selfEntry>): AdoptCrons => {
-        const read = readOpenclawCronStore(entry.id);
-        const kept = new Map(store.carriedTasks(agent.id).filter((k) => k.sourceAgent === entry.id).map((k) => [k.sourceId, k]));
-        const pending = read.crons.filter((c) => !c.sourceId || !kept.get(c.sourceId)?.copyId).length;
-        let later: AdoptCrons = { total: read.crons.length, carried: 0, failed: 0, ...(pending > 0 ? { deferred: pending } : {}) };
+        const { read, pending } = pendingTasks(agent.id, entry.id);
+        let later: AdoptCrons = { total: read.crons.length, carried: 0, failed: 0, ...(pending.length ? { deferred: pending.length } : {}) };
         if (read.error) later = { ...later, error: read.error };
         return later;
       };
+      let paths: PartialPaths | undefined;
       if (freshAgent.runtimeRef && freshAgent.state === 'RUNNING') {
-        const done = await repointAdopted(freshAgent, path);
+        const result = await repoint(freshAgent, path);
+        const done = result.crons;
+        paths = result.paths;
         // Not re-pointed, its record kept (another operation held the agent,
         // its files turn did not come in time, or it stopped meanwhile): put
         // off as into a stopped agent, and said so. It answered no tasks at
@@ -418,7 +493,7 @@ export function createAdopts(deps: AdoptsDeps): Adopts {
         // rather than attempt them against a down gateway. Report honestly.
         crons = putOff(selfEntry);
       }
-      return { ...res, crons };
+      return { ...res, crons, ...(paths ? { paths } : {}) };
     },
 
     repointAdopted,

@@ -8,7 +8,7 @@ import type { CronMarkStore } from '../../store/cronMarkStore.js';
 import type { Store } from '../../store/store.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import type { Trace } from '../coordination/trace.js';
-import { CRON_QUICK_CHECK_MS, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type Cron, type CronTargetStore } from './crons.js';
+import { CRON_QUICK_CHECK_MS, legacyTaskFingerprint, cronTargetFor, readCronStore, retargetDue, retargetImplicitCrons, type Cron, type CronTargetStore } from './crons.js';
 import { commandOwnersFor } from '../members/commandOwners.js';
 import { agentTimeZone } from './timezone.js';
 import { dueTaskNotes, taskNoteText } from './taskNotes.js';
@@ -36,7 +36,7 @@ export interface TaskSweeps {
  * (test/cronMarkStore.test.ts holds the type).
  */
 export type SweepsStore = {
-  cronMarks: Pick<CronMarkStore, 'quietedCrons' | 'addQuietedCron' | 'setQuietedCrons' | 'cronNotes' | 'agentsWithCronNotes' | 'forgetCronNote' | 'markCronNoted'>;
+  cronMarks: Pick<CronMarkStore, 'quietedCrons' | 'addQuietedCron' | 'setQuietedCrons' | 'cronNotes' | 'agentsWithCronNotes' | 'forgetCronNote' | 'markCronNoted' | 'rememberAdoptFingerprint' | 'adoptFingerprints' | 'forgetAdoptFingerprint'>;
 } & Pick<Store, 'listAllActiveAgents' | 'getAgent' | 'getHost' | 'listAdoptPending'> & CronTargetStore;
 
 export interface TaskSweepsDeps {
@@ -98,7 +98,13 @@ export function createTaskSweeps(deps: TaskSweepsDeps): TaskSweeps {
     // results go, or a restart) used to forget it, and it stayed quiet.
     const marked: string[] = [];
     const willQuiet = (jobId: string) => { marked.push(jobId); store.cronMarks.addQuietedCron(a.id, jobId, new Date().toISOString()); };
-    const r = await retargetImplicitCrons(context.provider, a.runtimeRef, a.slug, target, held, attached, current, willQuiet);
+    const prior = store.cronMarks.adoptFingerprints(a.id);
+    const forgetMissing = (jobs: Cron[]) => {
+      const live = new Set(jobs.map((j) => j.id));
+      for (const id of prior.keys()) if (!live.has(id)) store.cronMarks.forgetAdoptFingerprint(a.id, id);
+    };
+    const remember = (job: Cron) => store.cronMarks.rememberAdoptFingerprint(a.id, job.id, legacyTaskFingerprint(job));
+    const r = await retargetImplicitCrons(context.provider, a.runtimeRef, a.slug, target, held, attached, current, willQuiet, remember, forgetMissing);
     if (!current()) return;
     if (held.length || r.held.length || marked.length) store.cronMarks.setQuietedCrons(a.id, r.held, new Date().toISOString(), [...held, ...marked]);
     if (r.changed || r.failed) trace(a.id)('cron.retargeted', { changed: r.changed, failed: r.failed, ...(r.held.length ? { waiting: r.held.length } : {}), ...(why === 'quick' ? { quick: true } : {}) });

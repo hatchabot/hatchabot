@@ -355,7 +355,11 @@ async function faApplySelection(action, ids) {
       const todo = (r.needRebuild || []).filter(a => a.state === 'RUNNING');
       if ($('faPeersRebuild').checked) {
         for (const a of todo) {
-          try { const r2 = await api(`/v1/agents/${a.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } }); if (!r2?.atNextStart) rebuilt++; }
+          try {
+            const r2 = await api(`/v1/agents/${a.id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
+            if (r2?.conditionalStart) bits.push(a.name + ': ' + conditionalRebuildMessage(r2));
+            else if (!r2?.atNextStart) rebuilt++;
+          }
           catch (e) { $('faErr').textContent = `${a.name}: ${e.message}`; }
         }
         if (rebuilt) bits.push(`rebuilding ${rebuilt} (a few at a time)`);
@@ -377,7 +381,7 @@ async function faApplySelection(action, ids) {
   // Saved is not applied: each answer read as the agent's own AI tab and Class menu read it,
   // so one whose runtime refused the change is not counted done (HB-0595). Each is named, all
   // of them, with its own reason: not among the failures' first three, which are others'.
-  const notApplied = [];
+  const notApplied = [], conditional = [];
   const refused = (a, id, why) => { notApplied.push({ name: a?.name || id, why }); };
   $('faErr').textContent = '';
   $('faResults').innerHTML = html`Working on ${ids.length}…`;
@@ -415,6 +419,7 @@ async function faApplySelection(action, ids) {
         const r = await rebuildOrMark(a);
         if (r === 'busy') { busy++; continue; } // as Rebuild all counts it: skipped, busy or already changing
         if (r === 'not needed') { skipped++; continue; }
+        if (r?.conditionalStart) { conditional.push(a.name + ': ' + conditionalRebuildMessage(r)); continue; }
         if (r === 'next start') { marked++; continue; }
       } else if (action === 'image') {
         if ((a?.image ?? null) === image) { skipped++; continue; } // already there
@@ -424,6 +429,7 @@ async function faApplySelection(action, ids) {
         if (!r.sameImage && a?.runtimeRef) {
           try {
             const r2 = await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
+            if (r2?.conditionalStart) { conditional.push(a.name + ': ' + conditionalRebuildMessage(r2)); continue; }
             if (r2?.atNextStart) { nextStart++; continue; }
           } catch (e) {
             // The pin is saved: not a failure of the pin.
@@ -450,7 +456,7 @@ async function faApplySelection(action, ids) {
     } catch (e) { failed++; if (action === 'detach' || reasons.length < 3) reasons.push(reasonFor(a?.name || id, e)); }
   }
   $('faErr').textContent = reasonsSaid(reasons, failed + notRebuilt);
-  $('faResults').innerHTML = html`${faResultLine({ ok, memoryLater, skipped, busy, partial, unconfirmed, atRebuild, notApplied, nothingNew, nextStart, marked, notRebuilt, notSaved, failed })}`;
+  $('faResults').innerHTML = html`${faResultLine({ ok, conditional, memoryLater, skipped, busy, partial, unconfirmed, atRebuild, notApplied, nothingNew, nextStart, marked, notRebuilt, notSaved, failed })}`;
   await refresh(false);
   if ($('classList').childElementCount) renderClassList(); // Settings may still be open: keep its counts honest
 }
@@ -476,7 +482,7 @@ function faResultLine(n) {
   const notRebuilt = n.notRebuilt && warn(`${n.notRebuilt} pinned, but not rebuilt yet`);
   const notSaved = n.notSaved && warn(`${n.notSaved} not saved (AI source didn't respond)`);
   const failed = n.failed && html`<span style="color:var(--bad)">${n.failed} failed</span>`;
-  return html`${[done, skipped, busy, partial, unconfirmed, atRebuild, notApplied, nothingNew, nextStart, marked, notRebuilt, notSaved, failed].filter(Boolean).map((part, i) => html`${i ? ' · ' : ''}${part}`)}.`;
+  return html`${[done, skipped, busy, partial, unconfirmed, atRebuild, notApplied, nothingNew, nextStart, marked, ...(n.conditional ?? []), notRebuilt, notSaved, failed].filter(Boolean).map((part, i) => html`${i ? ' · ' : ''}${part}`)}.`;
 }
 
 registerActions({

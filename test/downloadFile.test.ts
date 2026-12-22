@@ -83,6 +83,10 @@ it.each(['finish', 'disconnect after header', 'disconnect after volume'])('strea
     return h;
   });
   let closed!: Promise<void>;
+  // The route must hand its reply back as done whichever way the file ends:
+  // otherwise its handler, and closing the app, wait on it.
+  let served!: { sent: boolean };
+  w.f.addHook('onRequest', async (_req, reply) => { served = reply; });
   w.f.addHook('onSend', async (_req, _reply, payload) => {
     if (payload instanceof Readable) closed = new Promise(resolve => payload.once('close', resolve));
     return payload;
@@ -127,6 +131,7 @@ it.each(['finish', 'disconnect after header', 'disconnect after volume'])('strea
   await closed;
   await until('the actual archive descriptor to close', () => handle.fd === -1);
   await until('the download stop to settle', () => w.store.agentHold(id, 'download-stop') === undefined);
+  await until('the route to hand back its reply', () => served.sent);
   expect(w.store.getAgent(id)?.state).toBe(end === 'finish' ? 'STOPPED' : 'RUNNING');
   expect((await w.provider.status(ref)).phase).toBe(end === 'finish' ? 'stopped' : 'running');
   if (end === 'finish') expect(disk.bytesRead).toBe(size);

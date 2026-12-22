@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync, chmodSync, symlinkSync, lstatSync, readdirSync } from 'node:fs';
@@ -12,7 +13,7 @@ import {
   restartOpenclawGateway,
 } from '../src/orchestrator/transfer/openclawImport.js';
 import { openclawAgentIdForWorkspace } from '../src/orchestrator/transfer/cronImport.js';
-import { readerHome, shellWord } from './helpers/scriptEnv.js';
+import { readerHome, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { until } from './helpers/until.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
@@ -197,6 +198,88 @@ describe('quiesceOpenclawBots', () => {
     expect(after.channels.telegram.accounts.adoptedbot.enabled).toBe(false);
   });
 
+  it.each(['a1bot', 'adoptedbot'])('concurrent hand-over of %s waits for the restart already running (HB-1503)', async (secondId) => {
+    const cfg = join(root, `concurrent-${secondId}.json`);
+    writeConfig(cfg);
+    let started!: () => void, release!: () => void;
+    const starting = new Promise<void>((resolve) => { started = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const calls: string[] = [];
+    const opts = {
+      configPath: cfg, settleMs: 0, pollGapMs: 0,
+      fetchImpl: async () => new Response(JSON.stringify({ ok: true })),
+    };
+    const first = quiesceOpenclawBots(['a1bot'], { ...opts, restart: async () => {
+      calls.push('first started'); started(); await held; calls.push('first finished');
+    } });
+    await starting;
+    const secondPoll = vi.fn(opts.fetchImpl);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const second = quiesceOpenclawBots([secondId], { ...opts, fetchImpl: secondPoll, restart: async () => { calls.push('second restarted'); } });
+    try {
+      await vi.runAllTimersAsync();
+      expect(secondPoll).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      release();
+    }
+    const results = await Promise.all([first, second]);
+    expect(results.map((r) => r.quiet)).toEqual([['a1bot'], [secondId]]);
+    expect(calls).toEqual(secondId === 'a1bot'
+      ? ['first started', 'first finished']
+      : ['first started', 'first finished', 'second restarted']);
+  });
+
+  it('a caller arriving during confirmation waits for the quiet check and uses the loaded config (HB-1503)', async () => {
+    const cfg = join(root, 'quiet-check.json');
+    writeConfig(cfg);
+    let polling!: () => void, release!: () => void;
+    const started = new Promise<void>((resolve) => { polling = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const order: string[] = [];
+    const opts = { configPath: cfg, settleMs: 0, pollGapMs: 0, restart: async () => { order.push('restart'); } };
+    const first = quiesceOpenclawBots(['a1bot'], { ...opts, fetchImpl: async () => {
+      polling();
+      await held;
+      order.push('first');
+      return new Response(JSON.stringify({ ok: true }));
+    } });
+    await started;
+    const second = quiesceOpenclawBots(['a1bot'], { ...opts, fetchImpl: async () => {
+      order.push('second');
+      return new Response(JSON.stringify({ ok: true }));
+    } });
+    release();
+    await Promise.all([first, second]);
+    expect(order).toEqual(['restart', ...Array(4).fill('first'), ...Array(4).fill('second')]);
+  });
+
+  it('leaves a waiting bot enabled until its turn even when the first restart rejects (HB-1503)', async () => {
+    const cfg = join(root, 'failed-first.json');
+    writeConfig(cfg);
+    const snapshot = () => Object.values(JSON.parse(readFileSync(cfg, 'utf8')).channels.telegram.accounts)
+      .map((a) => (a as { enabled: boolean }).enabled);
+    const loads: boolean[][] = [];
+    let started!: () => void, reject!: (err: Error) => void;
+    const start = new Promise<void>((r) => { started = r; });
+    const gate = new Promise<void>((_, r) => { reject = r; });
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ ok: true })));
+    const opts = { configPath: cfg, settleMs: 0, pollGapMs: 0, fetchImpl };
+    const first = quiesceOpenclawBots(['a1bot'], { ...opts, restart: () => { loads.push(snapshot()); started(); return gate; } });
+    await start;
+    const restart = async () => { loads.push(snapshot()); };
+    const retry = quiesceOpenclawBots(['a1bot'], { ...opts, restart });
+    const next = quiesceOpenclawBots(['adoptedbot'], { ...opts, restart });
+    const waiting = snapshot();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    reject(new Error('restart refused'));
+    await expect(first).rejects.toThrow('restart refused');
+    expect((await retry).quiet).toEqual(['a1bot']);
+    expect((await next).quiet).toEqual(['adoptedbot']);
+    expect(waiting).toEqual([false, true]);
+    expect(loads).toEqual([[false, true], [false, true], [false, false]]);
+  });
+
   it('a bot Telegram did not answer for is unconfirmed, not quiet (C065)', async () => {
     const cfg = join(root, 'quiesce-unknown.json');
     writeConfig(cfg);
@@ -236,7 +319,7 @@ describe('the gateway restart on each platform (HB-0981)', () => {
     const bin = join(box, 'bin');
     mkdirSync(bin);
     const log = join(box, 'calls.log');
-    const shim = '#!/bin/sh\nprintf \'%s %s\\n\' "${0##*/}" "$*" >> "$HB_SHIM_LOG"\n';
+    const shim = '#!/bin/sh\nprintf \'%s\\n\' "${0##*/}" "$@" >> "$HB_SHIM_LOG"\n';
     for (const name of ['systemctl', ...(o.openclaw ? ['openclaw'] : [])]) {
       writeFileSync(join(bin, name), shim);
       chmodSync(join(bin, name), 0o755);
@@ -257,7 +340,7 @@ describe('the gateway restart on each platform (HB-0981)', () => {
   it('on a Mac, OpenClaw\'s own command restarts its gateway, not systemctl', async () => {
     const { res, calls, enabled } = await sandboxed({ openclaw: true, platform: 'darwin' });
     expect(res).toEqual({ quiet: ['a1bot'], stillBusy: [], unconfirmed: [] });
-    expect(calls).toEqual(['openclaw gateway restart']);
+    expect(calls).toEqual(['openclaw', 'gateway', 'restart']);
     expect(enabled).toBe(false);
   });
 
@@ -269,22 +352,38 @@ describe('the gateway restart on each platform (HB-0981)', () => {
     expect(enabled).toBe(true);
   });
 
-  it('on Linux, its systemd unit is restarted, as before', async () => {
-    const { res, calls, enabled } = await sandboxed({ openclaw: true, platform: 'linux' });
-    expect(res).toEqual({ quiet: ['a1bot'], stillBusy: [], unconfirmed: [] });
-    expect(calls).toEqual(['systemctl --user restart openclaw-gateway']);
-    expect(enabled).toBe(false);
+  it.each(['openclaw-gateway.service', 'my\\x2dgateway.service', 'a b.service', "it's.service"])('on Linux the automatic restart receives %s literally', async (unit) => {
+    vi.stubEnv('HATCHABOT_OPENCLAW_GATEWAY_UNIT', unit);
+    try {
+      const { res, calls, enabled } = await sandboxed({ openclaw: true, platform: 'linux' });
+      expect(res).toEqual({ quiet: ['a1bot'], stillBusy: [], unconfirmed: [] });
+      expect(calls).toEqual(['systemctl', '--user', 'restart', unit]);
+      expect(enabled).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('the restart as the owner types it is the one the hand-over runs, with the gateway unit the server is set to (HB-1282)', () => {
     vi.stubEnv('HATCHABOT_OPENCLAW_GATEWAY_UNIT', 'made-up-gateway');
     try {
-      expect(restartByHand(gatewayRestart('linux', { PATH: '' }))).toBe('systemctl --user restart made-up-gateway');
+      expect(restartByHand(gatewayRestart('linux', { PATH: '' }))).toBe("systemctl --user restart 'made-up-gateway'");
     } finally { vi.unstubAllEnvs(); }
-    expect(restartByHand(gatewayRestart('linux', { PATH: '' }))).toBe('systemctl --user restart openclaw-gateway');
+    expect(restartByHand(gatewayRestart('linux', { PATH: '' }))).toBe("systemctl --user restart 'openclaw-gateway'");
     // Elsewhere OpenClaw's own command, found or not.
     expect(restartByHand(gatewayRestart('darwin', { PATH: '' }))).toBe('openclaw gateway restart');
   });
+
+  it.each(['openclaw-gateway.service', 'my\\x2dgateway.service', 'a b.service', "it's.service"])(
+    'pasting the restart command passes %s as one unchanged argument (HB-1537)', (unit) => {
+      const box = mkdtempSync(join(root, 'paste-'));
+      writeFileSync(join(box, 'systemctl'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
+      vi.stubEnv('HATCHABOT_OPENCLAW_GATEWAY_UNIT', unit);
+      try {
+        const command = restartByHand(gatewayRestart('linux'));
+        const args = execFileSync('/bin/sh', ['-c', command], { cwd: box, env: scriptEnv(box, box), encoding: 'utf8' });
+        expect(args.split('\n')).toEqual(['--user', 'restart', unit, '']);
+      } finally { vi.unstubAllEnvs(); }
+    },
+  );
 
   it('on Linux too, a restart that does not end is stopped, and a failed one says the bots are already off and how to finish (HB-1028)', async () => {
     // Bounded as on a Mac: a stuck service stop held the request for good.
@@ -315,7 +414,7 @@ describe('the gateway restart on each platform (HB-0981)', () => {
     const failed = await quiesceOpenclawBots(['a1bot'], { configPath: cfg, settleMs: 0, platform: 'linux', env: { PATH: '' },
       restart: async () => { throw new Error("Couldn't restart openclaw-gateway (exit 1): unit not found"); } }).catch((e: Error) => e);
     expect((failed as Error).message).toBe("Couldn't restart openclaw-gateway (exit 1): unit not found. OpenClaw's Telegram account \"a1bot\" is already switched off in its config: "
-      + 'restart its gateway yourself (systemctl --user restart openclaw-gateway), then try again.');
+      + "restart its gateway yourself (systemctl --user restart 'openclaw-gateway'), then try again.");
     expect(JSON.parse(readFileSync(cfg, 'utf8')).channels.telegram.accounts.a1bot.enabled).toBe(false);
     // A failure that ends in a full stop gets one, not two; the accounts are named as the config names them, not as @handles.
     writeConfig(cfg);
@@ -323,6 +422,6 @@ describe('the gateway restart on each platform (HB-0981)', () => {
       restart: async () => { throw new Error("Couldn't restart openclaw-gateway (exit 5): Unit openclaw-gateway.service not found."); } }).catch((e: Error) => e);
     expect((two as Error).message).toBe("Couldn't restart openclaw-gateway (exit 5): Unit openclaw-gateway.service not found. "
       + "OpenClaw's Telegram accounts \"a1bot\", \"adoptedbot\" are already switched off in its config: "
-      + 'restart its gateway yourself (systemctl --user restart openclaw-gateway), then try again.');
+      + "restart its gateway yourself (systemctl --user restart 'openclaw-gateway'), then try again.");
   });
 });

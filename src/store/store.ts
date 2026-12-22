@@ -1,3 +1,4 @@
+import { readDerivedImage, readDerivedImages } from './derivedImageReads.js';
 import { forgetClassesOfOwner } from './classMembership.js';
 import { fenceServingWrites } from '../util/servingWriteFence.js';
 import type { SecretStore } from '../secrets/secretStore.js';
@@ -21,13 +22,14 @@ import { hashToken } from './tokenHash.js';
 export type { ModelChangeRow } from './modelLedgerStore.js';
 import { CommitEffects } from './commitEffects.js';
 import { AiSourceStore } from './aiSourceStore.js';
-import { expectedHandle, MemberStore, pairingSeat } from './memberStore.js';
+import { expectedHandle, MEMBER_ACCESS_SCHEMA, MemberStore, pairingSeat } from './memberStore.js';
 export { expectedHandle, handleText, HANDLE_MAX, NAMES_NOBODY, normalizeHandle } from './memberStore.js';
 import { BudgetStore, type BudgetPauseRow } from './budgetStore.js';
 export type { BudgetPauseRow } from './budgetStore.js';
 import { AccountStore, rowToLocalAccount, rowToSecondFactor, type LocalAccountRow, type SecondFactorRow } from './accountStore.js';
 export type { SecondFactorKind, SecondFactorRow } from './accountStore.js';
 import { ConsoleImageDigests } from './consoleImageDigests.js';
+import { readHibernateRecord, writeHibernateRecord } from './hibernateMark.js';
 import { PublicCleanupStore } from './publicCleanupStore.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { holdInstanceLock, type InstanceLock } from './instanceLock.js';
@@ -579,6 +581,12 @@ export class Store {
       CREATE TABLE IF NOT EXISTS adopt_pending (
         agent_id TEXT PRIMARY KEY, path TEXT NOT NULL, at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS adopt_task_routes (
+        agent_id TEXT NOT NULL, job_id TEXT NOT NULL, route TEXT NOT NULL,
+        PRIMARY KEY (agent_id, job_id)
+      );
+      -- Discard route JSON from pre-release builds. Only a complete task can supply a fingerprint.
+      DELETE FROM adopt_task_routes WHERE length(route) != 64 OR route GLOB '*[^0-9a-f]*';
       CREATE TABLE IF NOT EXISTS cron_quieted (
         agent_id TEXT NOT NULL, job_id TEXT NOT NULL, at TEXT NOT NULL,
         PRIMARY KEY (agent_id, job_id)
@@ -969,14 +977,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS mgmt_proposals_owner ON mgmt_proposals (owner_id, status);
       -- A member's identity on a channel other than Telegram (Telegram's stays
       -- on memberships.channel_user_id, unchanged). One per member per kind.
-      CREATE TABLE IF NOT EXISTS member_identities (
-        agent_id TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        channel_user_id TEXT NOT NULL,
-        bound_at TEXT NOT NULL,
-        PRIMARY KEY (agent_id, user_id, kind)
-      );
+      ${MEMBER_ACCESS_SCHEMA}
       CREATE TABLE IF NOT EXISTS agent_seen (
         owner_id TEXT NOT NULL,
         agent_id TEXT NOT NULL,
@@ -1178,16 +1179,6 @@ export class Store {
         done_at TEXT
       );
     `);
-    // Windows that were open when this version arrived move to the per-seat
-    // table once; the old table is then left empty (its schema step still applies to it).
-    try {
-      const old = this.db.prepare(`SELECT agent_id, until, opened_for, expect FROM pairing_window`).all() as Array<{ agent_id: string; until: string; opened_for: string | null; expect: string | null }>;
-      for (const r of old) {
-        this.db.prepare(`INSERT OR IGNORE INTO pairing_windows (agent_id, seat, until, opened_for, expect) VALUES (?, ?, ?, ?, ?)`)
-          .run(r.agent_id, `telegram:${r.opened_for ?? 'owner'}`, r.until, r.opened_for, r.expect);
-      }
-      if (old.length) this.db.prepare(`DELETE FROM pairing_window`).run();
-    } catch { /* a database from before the expect column: its schema step below adds it and the next boot moves the rows */ }
     // Columns added to tables that already existed: the numbered steps in
     // schemaVersion.ts, each run once (HB-0813). A new column gets a step
     // there, appended; before, they were a list of ALTERs here that ran on
@@ -1196,6 +1187,13 @@ export class Store {
       work?.doing('running the schema steps');
       applySchemaSteps(this.db, steps);
     }
+    // Step 73 supplies expect (NULL for windows opened before handles).
+    // Copy and retire the old rows together, preserving any newer seat.
+    if (this.db.prepare('SELECT 1 FROM pairing_window LIMIT 1').get()) this.db.transaction(() => {
+      this.db.exec(`INSERT OR IGNORE INTO pairing_windows (agent_id, seat, until, opened_for, expect)
+        SELECT agent_id, 'telegram:' || COALESCE(opened_for, 'owner'), until, opened_for, expect FROM pairing_window;
+        DELETE FROM pairing_window`);
+    })();
     // token_samples held context sizes until 2026-09-28: dropped once, so the
     // first real reading does not count the whole history as that moment's use.
     // 'transcripts-archives' (v2.104.0): the counter also holds deleted and
@@ -2179,6 +2177,7 @@ export class Store {
   // ---- Memberships -------------------------------------------------------
 
   insertMembership(m: Membership): void {
+    if (m.channelUserId && this.members.scrubbingTarget(m.agentId, 'telegram', m.channelUserId)) throw new Error("A member's access is still being settled.");
     this.db
       .prepare(
         `INSERT INTO memberships (id, agent_id, user_id, role, display_name, channel_user_id,
@@ -2884,7 +2883,7 @@ export class Store {
     if (!state || state === 'DELETED') return;
     // Mark new operation outcomes so the legacy fragment rule only applies to older copies.
     // Mask complete details before wrapping oversized ones as a valid JSON excerpt.
-    const stored = event.startsWith('op.') && typeof detail?.outcome === 'string' ? { ...detail, outcomeMasked: true } : detail;
+    const stored = event.startsWith('op.') && typeof detail?.outcome === 'string' ? { ...detail, outcomeMasked: 2 } : detail;
     let safe = stored ? redactConsoleIdentities(JSON.stringify(stored)) : null;
     if (safe && safe.length > 2000) {
       // Slice conservatively: wrapping the sliced JSON as a string value
@@ -3016,7 +3015,7 @@ export class Store {
         `INSERT INTO operations (id, agent_id, host_id, kind, requested_by, requested_at, params, step, step_at,
            status, outcome, outcome_masked, recovery, boot_id, updated_at, finished_at)
          VALUES (@id, @agentId, @hostId, @kind, @requestedBy, @requestedAt, @params, @step, @stepAt,
-           @status, @outcome, 1, @recovery, @bootId, @updatedAt, @finishedAt)`).run({
+           @status, @outcome, CASE WHEN @outcome IS NULL THEN 0 ELSE 2 END, @recovery, @bootId, @updatedAt, @finishedAt)`).run({
         ...op,
         agentId: op.agentId ?? null, hostId: op.hostId ?? null, requestedBy: op.requestedBy ?? null,
         params: JSON.stringify(op.params ?? {}), step: op.step ?? null, stepAt: op.stepAt ?? null,
@@ -3043,7 +3042,7 @@ export class Store {
     if ('status' in patch) set('status', patch.status);
     if ('outcome' in patch) {
       set('outcome', patch.outcome == null ? null : redactConsoleIdentities(patch.outcome));
-      set('outcome_masked', 1);
+      set('outcome_masked', patch.outcome == null ? 0 : 3); // Step 151 consumes this write's stamp.
     }
     if ('recovery' in patch) set('recovery', patch.recovery ? JSON.stringify(patch.recovery) : null);
     if ('params' in patch) set('params', JSON.stringify(patch.params ?? {}));
@@ -3366,7 +3365,7 @@ export class Store {
         label: r.label,
         reason: r.reason,
         createdAt: r.created_at,
-        bytes: Object.values(files).reduce((n, v) => n + v.length, 0),
+        bytes: Object.values(files).reduce((n, v) => n + Buffer.byteLength(v, 'utf8'), 0),
         files: Object.keys(files),
       };
     });
@@ -3974,9 +3973,9 @@ export class Store {
   dropAdoptPending(agentId: string): void {
     this.db.prepare(`DELETE FROM adopt_pending WHERE agent_id = ?`).run(agentId);
   }
-  /** Done: only for that path, so a newer adopt made meanwhile stays. */
-  clearAdoptPending(agentId: string, path: string): void {
-    this.db.prepare(`DELETE FROM adopt_pending WHERE agent_id = ? AND path = ?`).run(agentId, path);
+  /** Finish only the generation this pass started with, including when a folder was adopted again. */
+  clearAdoptPending(agentId: string, path: string, at: string): boolean {
+    return this.db.prepare(`DELETE FROM adopt_pending WHERE agent_id = ? AND path = ? AND at = ?`).run(agentId, path, at).changes > 0;
   }
   listAdoptPending(): Array<{ agentId: string; path: string; at: string }> {
     return (this.db.prepare(`SELECT agent_id, path, at FROM adopt_pending ORDER BY at`).all() as Array<{ agent_id: string; path: string; at: string }>)
@@ -4797,19 +4796,6 @@ export class Store {
 
   // --- Derived runtime images (docs/embedding-and-images.md → derived images) ---
 
-  #mapDerivedImage = (r: any): DerivedImage => ({
-    name: r.name,
-    tag: r.tag,
-    base: r.base,
-    basePackages: String(r.base_packages ?? '').split(' ').filter(Boolean),
-    dockerfile: r.dockerfile,
-    status: r.status as DerivedImageStatus,
-    error: r.error ?? null,
-    createdBy: r.created_by,
-    createdAt: r.created_at,
-    builtAt: r.built_at ?? null,
-  });
-
   /**
    * Create or replace a derived image record, resetting it to BUILDING. Same
    * name = same tag, so a re-derive under an existing name rebuilds in place
@@ -4817,6 +4803,7 @@ export class Store {
    * `basePackages` left out: a new record has none, a replaced one keeps its own.
    */
   upsertDerivedImage(rec: {
+    buildId?: string;
     name: string;
     tag: string;
     base: string;
@@ -4826,14 +4813,14 @@ export class Store {
   }): void {
     this.db
       .prepare(
-        `INSERT INTO derived_images (name, tag, base, base_packages, dockerfile, status, error, created_by, created_at, built_at)
-         VALUES (@name, @tag, @base, COALESCE(@basePackages, ''), @dockerfile, 'BUILDING', NULL, @createdBy, @now, NULL)
+        `INSERT INTO derived_images (name, build_id, tag, base, base_packages, dockerfile, status, error, created_by, created_at, built_at)
+         VALUES (@name, @buildId, @tag, @base, COALESCE(@basePackages, ''), @dockerfile, 'BUILDING', NULL, @createdBy, @now, NULL)
          ON CONFLICT(name) DO UPDATE SET
-           tag = excluded.tag, base = excluded.base, dockerfile = excluded.dockerfile,
+           build_id = excluded.build_id, tag = excluded.tag, base = excluded.base, dockerfile = excluded.dockerfile,
            base_packages = COALESCE(@basePackages, derived_images.base_packages),
            status = 'BUILDING', error = NULL`,
       )
-      .run({ ...rec, basePackages: rec.basePackages ? rec.basePackages.join(' ') : null, now: new Date().toISOString() });
+      .run({ ...rec, buildId: rec.buildId ?? null, basePackages: rec.basePackages ? rec.basePackages.join(' ') : null, now: new Date().toISOString() });
   }
 
   /** The image a derived image was built on here, and the packages laid on it before its lines (an import's build, HB-0986). */
@@ -4842,8 +4829,7 @@ export class Store {
   }
 
   getDerivedImage(name: string): DerivedImage | undefined {
-    const r = this.db.prepare(`SELECT * FROM derived_images WHERE name = ?`).get(name);
-    return r ? this.#mapDerivedImage(r) : undefined;
+    return readDerivedImage(this.db, name);
   }
 
   /** At service start: a build that was running when the process ended never finishes. */
@@ -4852,19 +4838,18 @@ export class Store {
   }
 
   listDerivedImages(): DerivedImage[] {
-    return this.db
-      .prepare(`SELECT * FROM derived_images ORDER BY name`)
-      .all()
-      .map(this.#mapDerivedImage);
+    return readDerivedImages(this.db);
   }
 
-  /** Mark a build's outcome. On READY, stamp built_at; on FAILED, keep the error. */
-  setDerivedImageStatus(name: string, status: DerivedImageStatus, error?: string | null): void {
-    this.db
+  /** BUILDING claims an existing image for an import. A late outcome from a named build only updates its own row. */
+  setDerivedImageStatus(name: string, status: DerivedImageStatus, error?: string | null, expectedBuild?: string): boolean {
+    return this.db
       .prepare(
-        `UPDATE derived_images SET status = ?, error = ?, built_at = CASE WHEN ? = 'READY' THEN ? ELSE built_at END WHERE name = ?`,
+        `UPDATE derived_images SET status = @status, error = @error,
+         build_id = CASE WHEN @status = 'BUILDING' THEN NULL ELSE build_id END,
+         built_at = CASE WHEN @status = 'READY' THEN @now ELSE built_at END WHERE name = @name AND (@expectedBuild IS NULL OR build_id = @expectedBuild)`,
       )
-      .run(status, error ?? null, status, new Date().toISOString(), name);
+      .run({ status, error: error ?? null, now: new Date().toISOString(), name, expectedBuild: expectedBuild ?? null }).changes > 0;
   }
 
   deleteDerivedImage(name: string): boolean {
@@ -5035,15 +5020,8 @@ export class Store {
       .map((r) => ({ sourceAgent: r.source_agent, sourceId: r.source_id, ...(r.copy_id ? { copyId: r.copy_id } : {}), ...(r.fingerprint ? { fingerprint: r.fingerprint } : {}) }));
   }
 
-  /**
-   * An adopt gave this agent that source task, as `copyId` (undefined: the
-   * gateway did not say), holding what `fingerprint` says. The newest copy
-   * replaces an older one, its fingerprint with it.
-   */
-  recordCarriedTask(agentId: string, sourceAgent: string, sourceId: string, copyId: string | undefined, fingerprint?: string): void {
-    this.db.prepare(`INSERT INTO adopt_carried_tasks (agent_id, source_agent, source_id, copy_id, at, fingerprint) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(agent_id, source_agent, source_id) DO UPDATE SET copy_id = excluded.copy_id, at = excluded.at, fingerprint = excluded.fingerprint`)
-      .run(agentId, sourceAgent, sourceId, copyId ?? null, new Date().toISOString(), fingerprint ?? null);
+  recordCarriedTask(...args: Parameters<CronMarkStore['recordCarriedTask']>): void {
+    this.cronMarks.recordCarriedTask(...args);
   }
 
   /** An adopt's copies may be on this agent unrecorded: an older release made it, or an adopt carried tasks that had no ids. */
@@ -5414,8 +5392,7 @@ export class Store {
   }
 
   setHibernated(agentId: string, at: string | null, mark?: number): void {
-    if (at) this.db.prepare(`UPDATE agents SET hibernated_at = ?, hibernate_mark = ? WHERE id = ?`).run(at, mark ?? null, agentId);
-    else this.db.prepare(`UPDATE agents SET hibernated_at = NULL, hibernate_mark = NULL, woken_at = ? WHERE id = ?`).run(new Date().toISOString(), agentId);
+    writeHibernateRecord(this, agentId, at, mark);
   }
   setHibernatePolicy(agentId: string, policy: 'never' | null): void {
     this.db.prepare(`UPDATE agents SET hibernate = ? WHERE id = ?`).run(policy, agentId);
@@ -5524,6 +5501,7 @@ export class Store {
    * actually made the binding.
    */
   bindMembershipChannelUser(agentId: string, userId: string, channelUserId: string): boolean {
+    if (this.members.scrubbingTarget(agentId, 'telegram', channelUserId)) return false;
     const holder = this.getActiveMembershipByChannelUser(agentId, channelUserId);
     if (holder && holder.userId !== userId) return false; // belongs to someone else
     const res = this.db
@@ -5653,7 +5631,8 @@ export class Store {
    * Telegram binding: never overwrite a different identity already bound to
    * this member, never take one that belongs to another active member.
    */
-  bindMemberIdentity(agentId: string, userId: string, kind: Exclude<ChannelKind, 'telegram'>, channelUserId: string): boolean {
+  bindMemberIdentity(agentId: string, userId: string, kind: Exclude<ChannelKind, 'telegram'>, channelUserId: string, sourceUserId?: string): boolean {
+    if (this.members.scrubbingTarget(agentId, kind, channelUserId)) return false;
     const holder = this.getMemberByIdentity(agentId, kind, channelUserId);
     if (holder && holder.userId !== userId) return false;
     const active = this.db
@@ -5662,11 +5641,13 @@ export class Store {
     if (!active) return false;
     const res = this.db
       .prepare(
-        `INSERT INTO member_identities (agent_id, user_id, kind, channel_user_id, bound_at) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO member_identities (agent_id, user_id, kind, channel_user_id, bound_at, source_user_id)
+         SELECT ?, ?, ?, ?, ?, ? WHERE ? != 'discord' OR NOT EXISTS
+           (SELECT 1 FROM member_unlink_epochs WHERE kind = 'discord' AND user_id IN (?, ?) AND epoch % 2 = 1)
          ON CONFLICT(agent_id, user_id, kind) DO UPDATE SET bound_at = bound_at
          WHERE member_identities.channel_user_id = excluded.channel_user_id`,
       )
-      .run(agentId, userId, kind, channelUserId, new Date().toISOString());
+      .run(agentId, userId, kind, channelUserId, new Date().toISOString(), sourceUserId ?? null, kind, userId, sourceUserId ?? userId);
     return res.changes > 0;
   }
 
@@ -5801,7 +5782,7 @@ function operationFromRow(r: any): OperationRow {
     ...(r.rebuild_predecessor ? { rebuildPredecessor: r.rebuild_predecessor } : {}),
     requestedBy: r.requested_by ?? null, requestedAt: r.requested_at,
     params: parse(r.params) ?? {}, step: r.step ?? null, stepAt: r.step_at ?? null,
-    status: r.status, outcome: r.outcome == null ? null : redactOperationOutcome(r.outcome, !!r.outcome_masked), recovery: parse(r.recovery) ?? null,
+    status: r.status, outcome: r.outcome == null ? null : redactOperationOutcome(r.outcome, r.outcome_masked === 2), recovery: parse(r.recovery) ?? null,
     bootId: r.boot_id, updatedAt: r.updated_at, finishedAt: r.finished_at ?? null,
   };
 }
@@ -5947,14 +5928,13 @@ function rowToAgent(r: any): Agent {
     swapAllowance: r.swap_allowance ?? undefined,
     memoryPeakSince: r.memory_peak_since ?? undefined,
     memoryPeakClearedAt: r.memory_peak_cleared_at ?? undefined,
-    hibernatedAt: r.hibernated_at ?? undefined,
+    ...readHibernateRecord(r),
     exportedAt: r.exported_at ?? undefined,
     rebuildHookDue: r.rebuild_hook_due ?? undefined,
     rebuildOnStart: r.rebuild_on_start ?? undefined,
     webOnlyIfNoBot: r.web_only_if_no_bot ? true : undefined,
     hibernate: r.hibernate === 'never' ? 'never' : undefined,
     wokenAt: r.woken_at ?? undefined,
-    hibernateMark: typeof r.hibernate_mark === 'number' ? r.hibernate_mark : undefined,
     embedMode: r.embed_mode === 'shared' ? 'shared' : undefined,
     appliedEmbedMode: r.applied_embed_mode === 'shared' ? 'shared' : r.applied_embed_mode === 'baked' ? 'baked' : undefined,
     embedIndexedAt: r.embed_indexed_at ?? undefined,

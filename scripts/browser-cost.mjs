@@ -115,7 +115,7 @@ async function main() {
   const modes = MODES.filter((m) => !onlyModes || onlyModes.includes(m.key));
   if (!modes.length) throw new Error(`--modes names no mode (${MODES.map((m) => m.key).join(', ')})`);
   const existing = (await api('/v1/agents')).json.filter((a) => a.name?.startsWith(PREFIX));
-  if (existing.length) throw new Error(`An agent from an earlier run is still there: ${existing.map((a) => a.name).join(', ')}. Delete it first.`);
+  if (existing.length) throw new Error(`An existing agent uses this scenario’s name prefix: ${existing.map((a) => a.name).join(', ')}. Check its identity before running this scenario.`);
   await requireRoom(1);
   log(`${tasks.length} task(s) × ${modes.length} mode(s) × ${runs} run(s) = ${tasks.length * modes.length * runs} AI turns on the default AI source`);
   let agent = await createAgent(`${PREFIX} ${Date.now().toString(36)}`);
@@ -188,7 +188,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   main()
     .catch((err) => { failed = true; log(`✗ ${err.message || err}`); })
     .finally(async () => {
-      if (!keep) await cleanupAgents(PREFIX);
+      if (!keep) await cleanupAgents();
       process.exitCode = failed ? 1 : 0;
     });
 }

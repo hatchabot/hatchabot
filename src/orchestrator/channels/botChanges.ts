@@ -4,6 +4,7 @@ import { ChannelSetupRequired, type ProvisionedChannel } from '../../channels/ch
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { ConnectorError, type ConnectorKind } from '../../channels/connector.js';
 import { InvalidBotTokenError, verifyBotToken } from '../../channels/telegramManual.js';
+import { pendingRebuildReply, type RebuildTiming } from '../../domain/rebuildPolicy.js';
 import { filesMb } from '../../domain/filesLimit.js';
 import { wearerViewer, wearerWords } from '../../domain/botWearer.js';
 import type { Agent, Channel } from '../../domain/types.js';
@@ -121,7 +122,7 @@ export interface BotChangesDeps {
    * services are built): a change only a new container picks up, now or at
    * its next start; and a rebuild now.
    */
-  rebuildOrOwe: (was: Agent, opts?: { handover?: boolean }) => 'rebuilding' | 'next-start' | 'not-started';
+  rebuildOrOwe: (was: Agent, opts?: { handover?: boolean }) => RebuildTiming;
   kickRebuild: (agentId: string, opts?: { checkpoint?: boolean; recoverOn?: string; resume?: { opId: string; was: Agent } }) => boolean;
   /** Telegram's Bot API, as the routes hand it in (the global fetch without one; a test's stand-in with one). */
   telegramFetch?: typeof fetch;
@@ -390,7 +391,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
         { agentId: agent.id, runtimeRef: agent.runtimeRef, accountId: result.accountId, forUserId: agent.ownerId, timeoutMs: 30 * 60_000, excludeIds: priorChatIdsOf(result.accountId) },
       ).catch((err) => deps.error({ err, agentId: agent.id }, 'owner claim after attach failed'));
     }
-    return answer(202, { username: result.accountId, deepLink: result.deepLink, ownerKnown, ...(applied === 'next-start' ? { atNextStart: true } : {}) });
+    return answer(202, { username: result.accountId, deepLink: result.deepLink, ownerKnown, ...pendingRebuildReply(applied) });
   };
 
   const removeTelegram = async (agent: Agent): Promise<ChangeAnswer> => {
@@ -457,7 +458,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     ).catch(() => false);
     // `agent` as it was before the stop above: stopped by its owner, it stays so.
     const applied = rebuildOrOwe(agent, { handover: true });
-    return answer(202, { released: row.accountId, parked, ...(applied === 'next-start' ? { atNextStart: true } : {}) });
+    return answer(202, { released: row.accountId, parked, ...pendingRebuildReply(applied) });
   };
 
   // ---- Slack and Discord (docs/channels-slack-discord-design.md) ----------
@@ -627,11 +628,11 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     // so "the first person to write wins the owner's seat" is no rule for it
     // (2026-09-25). Telegram keeps its claim window: a new bot's username is
     // known to its owner alone.
-    let ownerKnown = !!store.memberIdentities(agent.id, agent.ownerId)[kind];
-    if (!ownerKnown) {
+    const ownerKnown = store.transact(() => {
+      if (store.memberIdentities(agent.id, agent.ownerId)[kind]) return true;
       const elsewhere = store.identityOfUserAnywhere(agent.ownerId, kind);
-      if (elsewhere) ownerKnown = store.bindMemberIdentity(agent.id, agent.ownerId, kind, elsewhere);
-    }
+      return !!elsewhere && store.bindMemberIdentity(agent.id, agent.ownerId, kind, elsewhere);
+    }, 'immediate');
     trace(agent.id)('channel.attached', { kind, accountId: verified.accountId, fromPool: !!pooled, ownerKnown });
     // A pool bot is ours, serving one agent after another: named for the
     // agent it now serves, like a Telegram pool bot on lease. A bot the owner
@@ -648,7 +649,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     // up now, as the connect dialog says. Stopped by its owner, it stays so.
     const nowAgent = store.getAgent(agent.id) ?? agent;
     const applied = nowAgent.hibernatedAt ? (kickRebuild(agent.id) ? 'rebuilding' : 'not-started') : rebuildOrOwe(nowAgent);
-    return answer(202, { ...publicChannel(store.getChannelForAgent(agent.id, kind)!), ...(applied === 'next-start' ? { atNextStart: true } : {}) });
+    return answer(202, { ...publicChannel(store.getChannelForAgent(agent.id, kind)!), ...pendingRebuildReply(applied) });
   };
 
   const setAppRooms = async (agent: Agent, kindAsked: string, ask: { mode: unknown; roomId: unknown }): Promise<ChangeAnswer> => {
@@ -680,7 +681,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     trace(agent.id)('channel.rooms', { kind: conn.kind, mode });
     const fresh = store.getAgent(agent.id) ?? agent;
     const applied = fresh.state === 'RUNNING' || fresh.state === 'STOPPED' ? rebuildOrOwe(fresh) : undefined;
-    return answer(200, { ...publicChannel(store.getChannelForAgent(agent.id, conn.kind)!), ...(applied === 'next-start' ? { atNextStart: true } : {}) });
+    return answer(200, { ...publicChannel(store.getChannelForAgent(agent.id, conn.kind)!), ...pendingRebuildReply(applied) });
   };
 
   const removeApp = async (agent: Agent, kindAsked: string): Promise<ChangeAnswer> => {
@@ -736,7 +737,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
       ).catch(() => false);
       applied = rebuildOrOwe(agent, { handover: true });
     }
-    return answer(202, { removed: conn.kind, parked, ...(applied === 'next-start' ? { atNextStart: true } : {}) });
+    return answer(202, { removed: conn.kind, parked, ...pendingRebuildReply(applied) });
   };
 
   /**
@@ -978,7 +979,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     return answer(200, {
       swapped: true, from: old.accountId, to: fresh.accountId,
       deepLink: fresh.deepLink, told, rebuilding: applied === 'rebuilding',
-      ...(applied === 'next-start' ? { atNextStart: true } : {}),
+      ...pendingRebuildReply(applied),
     });
   };
 
@@ -1154,7 +1155,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
       trace(agent.id)('channel.reassigned_marked', { kind, told: marked });
     }
     const applied = rebuildOrOwe(agent, { handover: true });
-    return answer(200, { swapped: true, from: old.accountId, to: verified.accountId, told, parked, rebuilding: applied === 'rebuilding', ...(applied === 'next-start' ? { atNextStart: true } : {}), channel: publicChannel(store.getChannelForAgent(agent.id, kind)!) });
+    return answer(200, { swapped: true, from: old.accountId, to: verified.accountId, told, parked, rebuilding: applied === 'rebuilding', ...pendingRebuildReply(applied), channel: publicChannel(store.getChannelForAgent(agent.id, kind)!) });
   };
 
   /** A bot this caller could otherwise take by name, kept for its archived agent's restore alone (restoreOnly): refused in its own words. */

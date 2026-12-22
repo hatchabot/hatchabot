@@ -17,7 +17,7 @@ const pluginNames: Record<string, string> = {
   'llama-cpp': 'The built-in memory engine', browser: 'The browser',
 };
 
-type SettingsStore = Pick<Store, 'appliedSearchKey' | 'listChannelsForAgent' | 'listAgentPeers' | 'listAgentConnections' | 'getOwnerPref' | 'listAgentEnv'>;
+type SettingsStore = Pick<Store, 'listChannelsForAgent' | 'listAgentPeers' | 'listAgentConnections' | 'getOwnerPref' | 'listAgentEnv'>;
 type CapabilityStore = SettingsStore & Pick<Store, 'getAgent' | 'agentHold' | 'setAgentHold' | 'clearAgentHold' | 'transact' | 'recordEvent' | 'dropAttentionAckKeys'>;
 
 interface CapabilityResult {
@@ -40,7 +40,6 @@ export function savedCapabilityAlerts(raw: string | undefined): Record<string, s
 }
 
 export function capabilitySettings(store: SettingsStore, agent: Agent, fleetKey: string | null | undefined): CapabilitySettings {
-  const built = store.appliedSearchKey(agent.id);
   const channels = store.listChannelsForAgent(agent.id).map(({ kind, accountId }) => ({
     kind, identity: accountId, accountId: kind === 'telegram' ? accountId : CHANNEL_ACCOUNT,
   }));
@@ -50,9 +49,12 @@ export function capabilitySettings(store: SettingsStore, agent: Agent, fleetKey:
   const local = agent.embedMode !== 'shared';
   const settings: CapabilitySettings = { slug: agent.slug, channels, memory: local ? 'local' : 'openai-compatible', tools,
     plugins: ['active-memory', 'memory-core', ...(local ? ['llama-cpp'] : []), ...(agent.browser && !agent.ops ? ['browser'] : []), ...channels.map(c => c.kind)] };
-  if (!agent.ops && built) {
+  if (!agent.ops) {
     const fleet = readWebSearch(store);
-    settings.searchPolicy = { own: ownSearchKeys(store.listAgentEnv(agent.id)), fleetOn: fleet.active === 'brave', fleetKey: fleetKey ?? undefined,
+    const own = ownSearchKeys(store.listAgentEnv(agent.id));
+    // The seed installs Brave for either key, independently of live provider selection.
+    settings.needsBrave = !!fleetKey || own.includes('BRAVE_API_KEY');
+    settings.searchPolicy = { own, fleetOn: fleet.active === 'brave', fleetKey: fleetKey ?? undefined,
       awaitingFleetKey: fleetKey === undefined };
   }
   return settings;
@@ -92,9 +94,12 @@ async function checkCapabilitiesInTurn(store: CapabilityStore, secrets: Pick<Sec
   if (!start) return;
   // null is a confirmed keyless fleet. An unreadable secret leaves automatic selection unknown.
   const fingerprint = () => currentSearchKey(secrets).then(key => key ? searchKeyHash(key) : null, () => undefined);
-  const fleetKey = !start.ops && store.appliedSearchKey(agent.id) ? await fingerprint() : undefined;
+  const fleetKey = !start.ops ? await fingerprint() : undefined;
   const settings = capabilitySettings(store, start, fleetKey);
-  const pieces = await readCapabilities(provider, ref, settings, mode === 'doctor');
+  // If the fleet key cannot be read, fresh installation evidence can still clear a saved finding.
+  const recheckBrave = settings.searchPolicy?.awaitingFleetKey &&
+    !!savedCapabilityAlerts(store.agentHold(agent.id, 'capability-alerts')).braveInstalled;
+  const pieces = await readCapabilities(provider, ref, recheckBrave ? { ...settings, needsBrave: true } : settings, mode === 'doctor');
   const latestKey = settings.searchPolicy ? await fingerprint() : undefined;
   const health = mode === 'doctor' ? pieces.health as AgentHealth | undefined : undefined;
   try {
@@ -120,6 +125,9 @@ function compareCapabilities(store: CapabilityStore, agent: Agent, settings: Cap
   const expected = pieces.expectedSearch;
   const search = expected === 'brave' || expected === 'duckduckgo' ? expected : undefined;
   const labels = capabilityLabels({ ...settings, search, tools: [...settings.tools, ...added] });
+  const braveMissing = "Brave search isn't installed";
+  const checkBrave = settings.needsBrave || (settings.searchPolicy?.awaitingFleetKey && prior.braveInstalled === braveMissing);
+  if (checkBrave && search !== 'brave') labels.braveInstalled = braveMissing;
   if (preview) {
     const checks: Record<string, boolean | null> = {};
     for (const key of Object.keys(labels)) checks[key] = typeof pieces[key] === 'boolean' ? pieces[key] : null;
@@ -130,6 +138,17 @@ function compareCapabilities(store: CapabilityStore, agent: Agent, settings: Cap
   }
   if (settings.searchPolicy && expected === undefined) {
     for (const key of ['search', 'searchInstalled']) if (prior[key]) labels[key] = prior[key];
+  }
+  // A switch of live provider must keep the same installation finding and acknowledgment.
+  if (checkBrave) {
+    if (prior.searchInstalled === braveMissing) {
+      prior.braveInstalled = braveMissing;
+      delete prior.searchInstalled;
+    }
+    if (labels.searchInstalled === braveMissing) {
+      labels.braveInstalled = braveMissing;
+      delete labels.searchInstalled;
+    }
   }
   const next: Record<string, string> = {};
   for (const [key, label] of Object.entries(labels)) {

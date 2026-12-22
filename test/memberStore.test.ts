@@ -291,7 +291,9 @@ type Shape<T> = { [K in keyof T]: K extends 'store' | 'members' | 'consoleAccess
 type Data<M extends keyof MemberStore, S extends keyof Store> = Pick<Store, S> & { members: Pick<MemberStore, M> };
 type Log = (event: string, detail: Record<string, unknown>) => void;
 type Runtime<S> = { store: S; provider: RuntimeProvider; log?: Log };
-type ClaimMethods = 'channelUserBoundAnywhere' | 'getMemberByIdentity' | 'openPairingWindow' | 'renewPairingWindow';
+type AccessMethods = 'reserveAccess' | 'seatToken' | 'discordEpoch' | 'epochOpen' | 'applying' | 'accessIntents'
+  | 'oweScrub' | 'forgetAccess' | 'undoJoin' | 'retireClaim' | 'getMemberByIdentity' | 'unbindMemberIdentity';
+type ClaimMethods = AccessMethods | 'redeemedFor' | 'channelUserBoundAnywhere' | 'getMemberByIdentity' | 'openPairingWindow' | 'renewPairingWindow';
 type ClaimSupport = 'adoption' | 'activeOperationFor' | 'agentHold' | 'bindMemberIdentity' | 'bindMembershipChannelUser'
   | 'clearAgentHold' | 'closePairingWindow' | 'getActiveMembershipByChannelUser' | 'getAgent' | 'getChannelForAgent'
   | 'getMembership' | 'listAllowedChannelUserIds' | 'listMemberships' | 'memberIdentities' | 'pairingWindows'
@@ -311,7 +313,7 @@ type Redemption = Data<'getInviteByCode' | 'markInviteRedeemed' | 'reactivateMem
 type Invites = Common & {
   store: Redemption & Data<ClaimMethods | 'insertInvite' | 'setInviteRedeemedVia' | 'inviteJoinFor',
     ClaimSupport | 'agentHolds' | 'identityOfUserAnywhere' | 'knownChannelUserId' | 'listAgents'
-    | 'listChannelsForAgent' | 'replaceAgentHold'>;
+    | 'listChannelsForAgent' | 'recordEvent' | 'replaceAgentHold'>;
   consoleAccess: Pick<ConsoleAccess, 'ensureReady'>;
   secrets: Pick<SecretStore, 'get'>;
   forgetKnocks: (agentId: string) => void;
@@ -322,7 +324,7 @@ type Invites = Common & {
   handleLookMs?: number;
 };
 type Roster = Common & {
-  store: Data<ClaimMethods | 'agentsWithIdentity' | 'inviteIdsRedeemedBy' | 'inviteJoinFor' | 'knownPeopleFor'
+  store: Data<ClaimMethods | 'suppliesDiscord' | 'beginUnlink' | 'finishUnlink' | 'discordWork' | 'inviteIdsRedeemedBy' | 'inviteJoinFor' | 'knownPeopleFor'
     | 'reactivateMembership' | 'revokeMembership' | 'setMembershipWebChat' | 'unbindMemberIdentity',
     ClaimSupport | 'emailForOwner' | 'insertMembership' | 'listAgents' | 'listChannelsForAgent' | 'listRelatedAccounts'
     | 'listSignInAccounts' | 'localAccount' | 'machineOwners'>;
@@ -343,8 +345,8 @@ it('claim, recovery, admission and revocation receive only their operations and 
   type Claim = Runtime<Data<ClaimMethods, ClaimSupport>> & { providerFor?: ProviderFor; sleep?: Sleep };
   type Recovery = { store: Data<ClaimMethods, ClaimSupport | 'agentHolds'>; providerFor: ProviderFor;
     trace: (id: string) => Log; logError: LogError; sleep?: Sleep };
-  type Admit = Runtime<Data<'absorbOwnerTelegram' | 'canBindMemberIdentity' | 'getMemberByIdentity' | 'telegramBoundOutside',
-    'bindMemberIdentity' | 'bindMembershipChannelUser' | 'closePairingWindow' | 'getActiveMembershipByChannelUser'
+  type Admit = Runtime<Data<AccessMethods | 'discordAttributions' | 'discordHolders' | 'absorbOwnerTelegram' | 'canBindMemberIdentity' | 'getMemberByIdentity' | 'telegramBoundOutside',
+    'getChannelForAgent' | 'bindMemberIdentity' | 'bindMembershipChannelUser' | 'closePairingWindow' | 'getActiveMembershipByChannelUser'
     | 'getAgent' | 'getMembership' | 'insertMembership' | 'knownChannelUserId' | 'listMemberships' | 'memberIdentities'
     | 'adoptionRecovery' | 'pairingWindows' | 'setAccountTelegram' | 'transact'>>;
   type Revoke = Runtime<Data<'revokeMembership', 'getAgent' | 'getChannelForAgent' | 'getMembership' | 'memberIdentities'>>;

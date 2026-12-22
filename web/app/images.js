@@ -182,6 +182,7 @@ async function runTryOnAgents() {
   if (!await askConfirm(`Pin ${ids.length} agent${ids.length === 1 ? '' : 's'} to ${tag}?\n\n${shown}\n\n${what} Discard a trial later with ✕ next to the agent's name.`)) return;
   $('tryBtn').disabled = true;
   const failed = [];
+  const conditional = [];
   let rebuilding = 0, waiting = 0, same = 0, held = 0;
   for (const id of ids) {
     const a = agents.find(x => x.id === id);
@@ -197,7 +198,8 @@ async function runTryOnAgents() {
       // and skipping it left it on the old image (review of HB-0469). The
       // confirm promises Chat → Memory first: the rebuild asks for it.
       const r2 = await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { checkpoint: true, stoppedWaits: true } });
-      if (r2?.atNextStart) waiting++; else rebuilding++;
+      if (r2?.conditionalStart) conditional.push(name + ': ' + conditionalRebuildMessage(r2));
+      else if (r2?.atNextStart) waiting++; else rebuilding++;
     } catch (e) {
       // The pin is saved: say so, not "failed" (a stopped one still moves at its next start).
       held++;
@@ -209,6 +211,7 @@ async function runTryOnAgents() {
   updateTryBtn();
   const said = [
     rebuilding ? `${rebuilding} agent${rebuilding === 1 ? '' : 's'} rebuilding on ${tag}${rebuilding > 1 ? ' (a few at a time)' : ''}. The spinning ring on the home screen clears when each is back.` : '',
+    ...conditional,
     waiting ? `${waiting} not running: ${waiting === 1 ? 'it stays' : 'they stay'} that way and ${waiting === 1 ? 'moves' : 'move'} onto ${tag} when ${waiting === 1 ? 'it next starts' : 'each next starts'}.` : '',
     same ? `${same} already ${same === 1 ? 'runs' : 'run'} that image, so no rebuild.` : '',
     held ? `${held} pinned, but not rebuilt yet (the reason is in the list).` : '',
@@ -233,7 +236,7 @@ async function discardTrial(id, name) {
       // The server decides, not the page's old view (as in runTryOnAgents): with
       // the pin gone, nothing else would ever move a woken agent back.
       const r2 = await api(`/v1/agents/${id}/rebuild`, { method: 'POST', body: { stoppedWaits: true } });
-      toast(r2?.atNextStart ? `"${name}" is unpinned — it stays stopped and moves onto the fleet default when it next starts.` : `"${name}" is rebuilding on the fleet default.`, 6000);
+      toast(r2?.rebuildMessage ? `"${name}" is unpinned. ${r2.rebuildMessage}` : r2?.atNextStart ? `"${name}" is unpinned — it stays stopped and moves onto the fleet default when it next starts.` : `"${name}" is rebuilding on the fleet default.`, 6000);
     }
   } catch (e) {
     // Unpinned all the same: say so, and show it unpinned (review of HB-0469).

@@ -10,7 +10,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a removal takes the person's id out of the agent's allowlists on its volume, then marks them removed. Other writes of the same files ran at the same time, each reading the file, changing it and writing it all back: the door put back to rest read the person as still a member and wrote their id back once the scrub was done, and a write that had read the file before the scrub and landed after it (the door opened for an invite, a room grant for someone else, a restore's clean-up) wrote back the copy it had read, with them in it.
 - **Fix:** before upgrading, rebuild the agent: its build writes `openclaw.json` from the members again, and leaves them out; then **Verify now**. Removing them again does nothing once they are listed as removed. On OpenClaw 2026.7 their id can also have been written back into the approvals file (`credentials/<app>-<account>-allowFrom.json`), which a rebuild keeps: add them again (an invite, or **Add** beside their name under Members, for someone who uses another of your agents) and remove them again. After upgrading, a removal and Hatchabot's writes of who may reach the agent on its volume (its door, grants, removals and scrubs, a file size limit, a restore's clean-up) run one at a time, in the order asked for, the door is written with who the members are at that moment, and a grant for someone being removed, or whose chat id was unlinked meanwhile, writes nothing.
 - **Fixed in:** `v2.193.0` (HB-1554).
-- **Code:** `src/orchestrator/members/members.ts` — `inChannelConfigTurn`, `writeDmPolicy`, `revokeMember`; `src/orchestrator/channels/knocks.ts` — `restDoor`; `src/orchestrator/members/claim.ts` — `scrubApproval`
+- **Code:** `src/orchestrator/members/members.ts` — `inChannelConfigTurn`, `writeDmPolicy`, `revokeMember`; `src/orchestrator/channels/knocks.ts` — `restDoor`; `src/orchestrator/members/members.ts` — `settleAccessInTurn`
 
 ### Anyone can knock reports enabled but returns to invite only after overlapping changes
 - **Symptom:** two enable requests overlap; one fails and the other reports success, but the saved setting is off.
@@ -26,7 +26,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a claim checked whether that Telegram id was anyone's on the machine before it asked OpenClaw to approve it, and after the approval bound it checking only its own agent. A claim on the other agent that approved the same id meanwhile found it nobody's too.
 - **Fix:** upgrade. The claim now checks again after the approval, in the same write as its binding: the one that comes second binds nothing, takes back the approval it gave and keeps waiting for its person (`claim.approve_failed`; its activity says "letting someone in failed: that chat account was linked on this machine at the same moment"). An id bound meanwhile to the very seat the window was for (its person's own "That's me") is theirs: bound, and greeted. For a member seat already taken this way, remove them under Members and invite the right person again. Members cannot remove an agent's owner: for an owner seat, use **Report a problem**.
 - **Fixed in:** — (unreleased, HB-1708).
-- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `scrubApproval`; `test/memberRaces.test.ts`
+- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`; `src/orchestrator/members/members.ts` — `settleAccessInTurn`; `test/memberRaces.test.ts`
 
 ### Someone the app never let in can talk to an agent after a full disk or a busy moment; Members does not list them
 - **Symptom:** a bot was waiting for a first message (a new agent's owner, or an invite), or its owner pressed "That's me" or let someone in from their knock and got an error, at a moment the database could not be written (a full disk, or another write holding it past its wait). The person who wrote is answered by the agent, but Members does not list them and the agent's owner seat or invite is still waiting.
@@ -34,7 +34,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** each asks OpenClaw to approve the person first and then writes who they are. The approval was taken back when that write answered no (the id someone else's, the window gone), but not when the write itself failed: it stayed in the agent's approvals with no member row to remove it by.
 - **Fix:** upgrade, and free the disk. A deciding write that fails now takes the approval back (unless a member of that agent has the id), and the failure is reported as before. For someone let in this way before the upgrade, Members has nothing to remove: use **Report a problem**.
 - **Fixed in:** — (unreleased, HB-1708 review).
-- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`, `scrubApproval`; `src/orchestrator/members/members.ts` — `admitMember`, `removeUnboundChannelAccess`; `test/memberRaces.test.ts`
+- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`; `src/orchestrator/members/members.ts` — `admitMember`, `settleAccessInTurn`; `test/memberRaces.test.ts`
 
 ### Connecting Discord or Slack with a pasted token says "That bot is already parked."
 - **Symptom:** an agent's Discord or Slack Set up…, with the bot's token (or the Slack app's tokens) pasted, answers `That bot is already parked.`, and nothing is connected.
@@ -220,3 +220,32 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** retry after Discord recovers. On an older release, a spent token-check allowance must also expire.
 - **Fixed in:** `v2.208.0` (HB-1879).
 - **Code:** `src/channels/discord.ts` — `discordConnector`.
+
+### A member's access is still being settled
+
+- **Symptom:** Moving an agent or downloading its full backup reports “A member's access is still being settled.”
+- **Check:** Look for an interrupted join, pairing approval or Discord unlink for that agent. Check that its runner can reach the agent's stored files.
+- **Cause:** Hatchabot recorded a change to chat access before writing the agent's files. Copying those files while cleanup is pending could carry an unfinished approval to the copy.
+- **Fix:** Let an active approval finish. If the runner was offline, bring it back and start or wake the agent, then retry the move or download. Hatchabot also retries cleanup when it starts. After a failed join, use a fresh invitation if prompted. A member who already has web chat can use it or ask the owner to open **Sharing → Members → Let them in again**.
+- An upgrade after rollback also preserves a seat re-opened on the older release while removing the previous admission’s grant.
+- **Fixed in:** — (unreleased, HB-1921, HB-1934, HB-1935, HB-1936).
+- **Code:** `src/orchestrator/members/members.ts` — `applyAccess`, `recoverMemberAccess`; `src/orchestrator/transfer/transfer.ts` — `requireSettledMemberAccess`.
+
+### The join page accepted an invitation, but the bot did not let the person in
+
+- **Check:** Look in the agent’s timeline for “The invitation could not finish approving a chat account.” The owner also gets the instructions through their linked manager bot when available.
+- **Cause:** The app accepted the invitation before the chat service finished approving the first message or adding room access.
+- **Fix:** Hatchabot retries a request that still matches the invitation after cleanup. If the timeline asks for a new invitation, send one and ask the person to message the bot again. For an independently active seat, use **Sharing → Members → Let them in again**. If cleanup is still pending, bring the runner online and start the agent first.
+- A bot status refresh can interrupt manual approval or Add known on affected builds. Retry after refreshing the page. In v2.209.0 both actions recheck the bot identity independently of its last status check.
+- On upgrade, a timeline notice names the affected members when an old first-message window has to close. Open Sharing → Members → Let them in again.
+- **Fixed in:** — (unreleased, HB-1934, HB-1936).
+- **Code:** `src/orchestrator/members/claim.ts` — `claimFirstContact`. `src/orchestrator/members/invitations.ts` — `watchJoin`.
+
+### Discord unlink reports that an agent still knows the account
+
+- **Symptom:** Unlink Discord names one or more agents and says the unlink is incomplete.
+- **Check:** Read the reason beside each agent. A busy agent may be finishing an admission. A runner may be offline, or its stored volume may be missing.
+- **Cause:** Unlink must remove the saved approvals from every affected agent, including an agent that was still granting access when unlink began.
+- **Fix:** Let any active operation finish and bring the named runner back online. If the volume is missing, restore access to the agent's files. Choose **Unlink Discord** again. Hatchabot keeps the unfinished work across restarts. Once unlink succeeds, a new explicit pairing can link the account again. For an Add known alias copied before this upgrade, unlink Discord from the account that received the alias. Older bindings did not record who supplied it.
+- **Fixed in:** — (unreleased, HB-1933).
+- **Code:** `src/orchestrator/members/roster.ts` — `forgetDiscord`; `src/store/memberStore.ts` — `beginUnlink`, `finishUnlink`.

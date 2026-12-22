@@ -250,3 +250,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Use the corrected register to check what is due, then run and record the listed install tests for the target release.
 - **Fixed in:** — (HB-1682, unreleased)
 - **Code:** `scripts/live.mjs` — `dueFor`, `LIVE_TESTS`; `test/liveTests.test.ts`
+
+### A household agent disappears after a live scenario fails before creating its test agent
+
+- **Check:** Compare the missing agent's name with the name prefix in the scenario's cleanup log. A failed preflight followed by a deletion identifies the older cleanup behavior.
+- **Cause:** Older scenario scripts treated a shared name prefix as proof that an agent belonged to the test.
+- **Fix:** Use the updated live harness. It records agent IDs before waiting for provisioning, follows transfer operation receipts, and deletes only IDs created by the run. To recover a deleted agent, restore its saved backup.
+- **Fixed in:** — updated live harness (HB-1919, pending integration).
+- **Code:** `scripts/live-lib.mjs` — `createAgent`, `cleanupAgents`; `scripts/transfer-scenarios.mjs` — `largeRoundTrip`
+
+### Transfer refuses the large payload before writing it
+
+- **Check:** The transfer preflight reports insufficient space or identifies a disk it could not measure. The default 200 MiB payload requires room for four simultaneous copies and a 1 GiB reserve.
+- **Cause:** The server stage, downloaded file, import helper's scratch archive and restored volume can share one disk. The agent count limit measures slots only.
+- **Fix:** Run at the local systemd listener with a running local agent on a standard Docker volume. Free space on the Docker, server staging and download filesystems or reduce the requested size to its reported limit. A framed transfer requires more than 192 MiB.
+- **Fixed in:** — updated live harness (HB-0066, pending integration).
+- **Code:** `scripts/transfer-space.mjs` — `checkTransferSpace`; `scripts/transfer-scenarios.mjs` — `largeRoundTrip`

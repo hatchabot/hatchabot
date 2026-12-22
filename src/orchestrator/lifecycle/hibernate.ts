@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
+import { finishHibernateMark, writeHibernateRecord } from '../../store/hibernateMark.js';
 import type { Store } from '../../store/store.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { agentMemoryLimits } from '../../domain/swap.js';
@@ -104,8 +105,7 @@ export class NoLongerSleepy extends Error {}
  * leaves their placeholder alone. The read comes after the sleep's
  * reservation (whileBusy) is let go, so two sleeps of one agent can read at
  * once (woken and put to sleep again while the first's read is still out):
- * a hold per read (`enter`, counted), and the agent is left alone until the
- * last of them has read.
+ * the mark belongs to the agent and its particular sleep ID.
  */
 const markPending = underWay();
 
@@ -144,6 +144,8 @@ export async function hibernateAgent(deps: HibernateDeps, a: Agent, why: string,
   // recovers it by this record's time (telegramHasMail, #218).
   let bedtime = 0;
   let sleptAt = '';
+  let sleepId!: string;
+  let endRead!: () => void;
   await whileBusy(a.id, 'sleep', async () => {
     // The sweep read the settings before its awaits: "Never sleep" chosen
     // meanwhile used to lose to it and the agent was stopped anyway (#219).
@@ -170,10 +172,12 @@ export async function hibernateAgent(deps: HibernateDeps, a: Agent, why: string,
     bedtime = Math.floor(t / 1000);
     sleptAt = new Date(t).toISOString();
     deps.store.setAgentState(a.id, 'STOPPED');
-    deps.store.setHibernated(a.id, sleptAt, Number.MAX_SAFE_INTEGER);
+    sleepId = writeHibernateRecord(deps.store, a.id, sleptAt, Number.MAX_SAFE_INTEGER);
+    endRead = markPending.enter(sleepId);
     try {
       await provider.stop(now.runtimeRef!);
     } catch (err) {
+      endRead();
       deps.store.setAgentState(a.id, 'RUNNING');
       deps.store.setHibernated(a.id, null);
       throw err;
@@ -186,20 +190,15 @@ export async function hibernateAgent(deps: HibernateDeps, a: Agent, why: string,
   // Until the real mark is known, nothing counts as mail: a wake poll in
   // this gap saw the unconfirmed update as new, woke the agent, and the
   // write below then marked a RUNNING agent asleep (night review).
-  deps.store.setHibernated(a.id, sleptAt, Number.MAX_SAFE_INTEGER);
   // A message that came in between the stop and this read used to become the
   // mark, "already handled", and could not wake the agent. Only what was sent
   // before bedtime counts as the gateway's unconfirmed batch; an update with
   // no date of its own (a button press) is taken to be part of it.
-  const reading = markPending.enter(a.id);
   let waiting: Array<{ id: number; date?: number }> | undefined;
-  try { waiting = await telegramWaitingUpdates(deps, a); } finally { reading(); }
+  try { waiting = await telegramWaitingUpdates(deps, a); } finally { endRead(); }
   const mark = markBefore(waiting, bedtime);
-  const still = deps.store.getAgent(a.id);
-  if (still?.state !== 'STOPPED' || !still.hibernatedAt) return still ?? a;
-  deps.store.setHibernated(a.id, sleptAt, mark);
-  deps.log(a.id)('agent.hibernated', { why });
-  return deps.store.getAgent(a.id)!;
+  if (finishHibernateMark(deps.store, a.id, sleptAt, sleepId, mark)) deps.log(a.id)('agent.hibernated', { why });
+  return deps.store.getAgent(a.id) ?? a;
 }
 
 /** The idle sweep: every eligible agent goes to sleep. Returns who did. */
@@ -254,7 +253,7 @@ export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Pro
   // Settlement clears the hold and sleep together. After finding no hold,
   // check that the sleep for which we polled still authorizes a wake.
   const sleeper = deps.store.getAgent(a.id);
-  if (sleeper?.hibernatedAt !== a.hibernatedAt || sleeper.state !== 'STOPPED' || sleeper.migratedTo) return sleeper ?? a;
+  if (sleeper?.hibernatedAt !== a.hibernatedAt || sleeper.hibernateSleepId !== a.hibernateSleepId || sleeper.state !== 'STOPPED' || sleeper.migratedTo) return sleeper ?? a;
   const inFlight = waking.get(a.id);
   if (inFlight) return inFlight;
   // Its old container does not have a change made while it slept (a source, a
@@ -272,7 +271,7 @@ export async function wakeAgent(deps: HibernateDeps, a: Agent, why: string): Pro
     try {
       woken = await whileBusy(a.id, 'wake', async () => {
         const now = deps.store.getAgent(a.id);
-        if (!now?.hibernatedAt || now.state !== 'STOPPED' || now.migratedTo) return undefined;
+        if (!now || now.hibernatedAt !== a.hibernatedAt || now.hibernateSleepId !== a.hibernateSleepId || now.state !== 'STOPPED' || now.migratedTo) return undefined;
         // Owed since the look above: left for the next wake, which rebuilds it.
         if (deps.rebuildOnWake && now.rebuildOnStart) return undefined;
         const provider = deps.providerFor(now.hostId);
@@ -398,7 +397,7 @@ const MARK_BATCH = 100;
  */
 export async function telegramHasMail(deps: HibernateDeps, a: Agent): Promise<boolean> {
   // While hibernateAgent reads the mark nothing is mail (it writes the mark).
-  if (a.hibernateMark === Number.MAX_SAFE_INTEGER && markPending.has(a.id)) return false;
+  if (a.hibernateMark === Number.MAX_SAFE_INTEGER && a.hibernateSleepId && markPending.has(a.hibernateSleepId)) return false;
   const updates = await telegramWaitingUpdates(deps, a);
   const ids = updates?.map((u) => u.id);
   // The placeholder mark outlived its sleep (a restart between it and the
@@ -408,11 +407,10 @@ export async function telegramHasMail(deps: HibernateDeps, a: Agent): Promise<bo
   // first message sent after bedtime was taken as handled and woke nothing
   // (#218): one sent after the recorded time is mail now.
   if (a.hibernateMark === Number.MAX_SAFE_INTEGER) {
-    const now = deps.store.getAgent(a.id);
-    if (!now?.hibernatedAt || now.hibernateMark !== Number.MAX_SAFE_INTEGER) return false;
+    if (!a.hibernatedAt) return false;
     // An unreadable time: every dated update is mail (wake rather than miss one).
-    const bedtime = Math.floor((Date.parse(now.hibernatedAt) || 0) / 1000);
-    deps.store.setHibernated(a.id, now.hibernatedAt, markBefore(updates, bedtime));
+    const bedtime = Math.floor((Date.parse(a.hibernatedAt) || 0) / 1000);
+    if (!finishHibernateMark(deps.store, a.id, a.hibernatedAt, a.hibernateSleepId, markBefore(updates, bedtime))) return false;
     return (updates ?? []).some((u) => u.date !== undefined && u.date >= bedtime);
   }
   if (!ids?.length) return false;

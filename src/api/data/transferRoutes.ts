@@ -398,10 +398,13 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       if (purpose === 'run-elsewhere') await deliver(file);
       return reply;
     } catch (err) {
-      // Once the file is being sent, Fastify finishes that reply. Otherwise answer
-      // even a closed socket: a reply returned unsent stays in flight, and
-      // closing the app waits on it.
-      if (sending || reply.sent) return reply;
+      if (reply.sent) return reply;
+      // The client left during the file: that response is over. Hand it back as
+      // done, or the handler waits on a reply that can no longer finish (an
+      // in-process request's), and closing the app waits on the handler.
+      if (sending) { reply.hijack(); return reply; }
+      // Before the file, answer even a closed socket: a reply returned unsent
+      // stays in flight, and closing the app waits on it.
       if (!ownedAgent(req, agent.id)) return reply.code(404).send({ error: 'Not found' });
       if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
       if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage });
@@ -541,7 +544,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         if (!entered) await receipt.finished('failed');
         if (err instanceof ImageDecisionNeeded) return reply.code(409).send(imageDecisionBody(err));
         if (err instanceof ImportCleanupPending) return reply.code(503).send({ error: err.message, operation });
-        if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage, operation });
+        if (err instanceof TransferError) return reply.code(err.statusCode).send({ error: err.userMessage, operation });
         if (err instanceof SourceGoneError) return reply.code(409).send({ error: err.userMessage, operation });
         throw err;
       }
@@ -585,11 +588,11 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       if (agent.ops) return reply.code(409).send({ error: OPS_STAYS_HERE });
       if (refuseAgentWork(agent, reply)) return reply;
       try {
-        const { filename, data, personal, edited } = await copies.template(agent, req.query.excludeMemory === undefined);
+        const { filename, data, personal, edited, filesNotCopied } = await copies.template(agent, req.query.excludeMemory === undefined);
         // Header-sized: the first 20 places, the rest counted. `edited`: the
         // files changed outside the Files editor, which the copy carries
         // without those changes (HB-0117).
-        const brief = { ...personal, hits: personal.hits.slice(0, 20), more: personal.more + Math.max(0, personal.hits.length - 20), edited };
+        const brief = { ...personal, hits: personal.hits.slice(0, 20), more: personal.more + Math.max(0, personal.hits.length - 20), edited, ...(filesNotCopied && { filesNotCopied }) };
         return reply
           .type('application/octet-stream')
           .header('content-disposition', `attachment; filename="${filename}"`)
@@ -614,8 +617,8 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       if (agent.ops) return reply.code(409).send({ error: OPS_STAYS_HERE });
       if (refuseAgentWork(agent, reply)) return reply;
       try {
-        const { personal, edited } = await copies.scan(agent, req.query.excludeMemory === undefined);
-        return { ...personal, edited };
+        const { personal, edited, filesNotCopied } = await copies.scan(agent, req.query.excludeMemory === undefined);
+        return { ...personal, edited, ...(filesNotCopied && { filesNotCopied }) };
       } catch (err) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
         if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage });
@@ -660,10 +663,11 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         return reply.code(400).send({ error: "That's your own address — use Clone to copy an agent to yourself." });
       }
       try {
-        if ((await inbox.send(agent, me, toEmail, message)) === 'too-large') {
+        const result = await inbox.send(agent, me, toEmail, message);
+        if (result === 'too-large') {
           return reply.code(413).send({ error: 'That agent is too large to send in-app — use Share to a file instead.' });
         }
-        return reply.code(201).send({ sent: true, to: toEmail });
+        return reply.code(201).send({ sent: true, to: toEmail, ...(result !== 'sent' && result) });
       } catch (err) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
         if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage });
@@ -799,7 +803,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
         const child = await copies.derive(agent, { ownerId: ownerIdOf(req), name, values: vals.data, onRow: () => capRowMade(req) });
         const current = ownedAgent(req, child.id);
         if (!current) return reply.code(404).send({ error: 'Not found' });
-        return reply.code(201).send(publicAgent(current, ownerIdOf(req)));
+        return reply.code(201).send({ ...publicAgent(current, ownerIdOf(req)), ...(child.filesNotCopied && { filesNotCopied: child.filesNotCopied }) });
       } catch (err) {
         if (err instanceof AgentBusyError) return reply.code(409).send({ error: err.userMessage });
         if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage });
@@ -898,7 +902,7 @@ export function registerTransferRoutes(app: FastifyInstance, ctx: RouteContext):
       } catch (err) {
         if (err instanceof ImageDecisionNeeded) return reply.code(409).send(imageDecisionBody(err));
         if (err instanceof ImportCleanupPending) return reply.code(503).send({ error: err.message, operation });
-        if (err instanceof TransferError) return reply.code(400).send({ error: err.userMessage, operation });
+        if (err instanceof TransferError) return reply.code(err.statusCode).send({ error: err.userMessage, operation });
         if (err instanceof SourceGoneError) return reply.code(409).send({ error: err.userMessage, operation });
         throw err;
       }

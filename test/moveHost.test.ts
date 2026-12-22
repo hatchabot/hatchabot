@@ -624,3 +624,64 @@ describe('moving between machines on this Hatchabot (audit #081, #085, #086, #08
     expect(w.store.getAgent(id)?.rebuildHookDue).toBeUndefined();
   });
 });
+
+it('refuses a host move and full export before copying until member access cleanup settles', async () => {
+  const { w, target } = await crossDaemonWorld();
+  try {
+    w.providers.set('runner-fixture', target);
+    w.store.rawDb().prepare("UPDATE hosts SET provider = 'runner-fixture' WHERE id = 'h2'").run();
+    const id = await seedRunningAgent(w);
+    w.store.members.reserveAccess('grant', { agent_id: id, kind: 'telegram', bot_account: 'kitchenbot', sender_id: '50942',
+      user_id: 'pending-guest', seat_id: 'pending-seat', generation: 0, source_user_id: null });
+    const move = () => w.f.inject({ method: 'POST', headers: as(), url: `/v1/agents/${id}/move-host?wait=1`, payload: { hostId: 'h2' } });
+    const download = () => w.f.inject({ method: 'GET', headers: as(), url: `/v1/agents/${id}/backup` });
+    const copy = vi.spyOn(w.provider, 'exportStateToFile');
+    for (const operation of [move, download]) {
+      const answer = await operation();
+      expect(answer.statusCode, answer.body).toBe(409);
+      expect(answer.json().error).toMatch(/member's access is still being settled/);
+      expect(w.store.getAgent(id)?.state).toBe('RUNNING');
+      expect(copy).not.toHaveBeenCalled();
+    }
+    await w.routes!.resumeOperations();
+    expect((await download()).statusCode).toBe(200);
+    const moved = await move();
+    expect(moved.statusCode, moved.body).toBe(200);
+    expect(w.store.getAgent(id)?.hostId).toBe('h2');
+  } finally { await w.f.close(); }
+});
+
+it.each(['host stop', 'host target copy', 'host commit', 'backup volume copy'])('%s refuses unlink during volume copy or stop with the source intact', async boundary => {
+  const { w, target } = await crossDaemonWorld();
+  try {
+    w.providers.set('runner-fixture', target);
+    w.store.rawDb().prepare("UPDATE hosts SET provider = 'runner-fixture' WHERE id = 'h2'").run();
+    const id = await seedRunningAgent(w);
+    const before = w.store.getAgent(id)!;
+    const sender = '3000000000000000001';
+    w.store.bindMemberIdentity(id, w.owner, 'discord', sender);
+    const unlink = () => w.store.members.beginUnlink(w.owner, 'hatchabot');
+    if (boundary === 'host commit') {
+      setStepHookForTests((_op, step) => { if (step === 'target-started') unlink(); });
+    } else if (boundary === 'host stop') {
+      const stop = w.provider.stop.bind(w.provider);
+      vi.spyOn(w.provider, 'stop').mockImplementationOnce(async (...args) => { await stop(...args); unlink(); });
+    } else if (boundary === 'host target copy') {
+      const copy = target.importStateFromFile.bind(target);
+      vi.spyOn(target, 'importStateFromFile').mockImplementationOnce(async (...args) => { await copy(...args); unlink(); });
+    } else {
+      const copy = w.provider.exportStateToFile.bind(w.provider);
+      vi.spyOn(w.provider, 'exportStateToFile').mockImplementationOnce(async (...args) => { await copy(...args); unlink(); });
+    }
+    const res = boundary.startsWith('host')
+      ? await w.f.inject({ method: 'POST', headers: as(), url: `/v1/agents/${id}/move-host?wait=1`, payload: { hostId: 'h2' } })
+      : await w.f.inject({ method: 'GET', headers: as(), url: `/v1/agents/${id}/backup` });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json().error).toMatch(/member's access is still being settled/);
+    expect(w.store.getAgent(id)).toMatchObject({ state: before.state, hostId: before.hostId, runtimeRef: before.runtimeRef });
+    expect((await w.provider.status(before.runtimeRef!)).phase).toBe('running');
+    expect(w.store.agentHold(id, 'download-stop')).toBeUndefined();
+    expect(w.store.activeOperationFor(id)).toBeUndefined();
+    if (boundary.startsWith('host')) expect(w.store.listOperations([id])[0]?.status).toBe('rolled_back');
+  } finally { await w.f.close(); }
+});

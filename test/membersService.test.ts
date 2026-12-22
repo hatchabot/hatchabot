@@ -1,3 +1,4 @@
+import { AgentBusyError } from '../src/orchestrator/coordination/busy.js';
 import { provisionRunning } from './helpers/provisionRunning.js';
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
@@ -466,48 +467,29 @@ describe('the members', () => {
     expect(w.store.pairingWindows(a.id)).toEqual([]);
   });
 
-  it('a room grant asked for during the removal\'s scrub writes nothing once they are removed, and the watch takes its approval back: their id is left in no room (HB-1522 review, HB-1554)', async () => {
-    const { w, provider, a, runtimeRef, release, knocking } = await removalRace();
-    // What lands on the volume, in order; the watch's door write and room grant are held.
-    const landed: string[] = [];
-    const base = provider.execShellOnVolume.bind(provider);
-    let letGrantGo!: () => void;
-    const grantHeld = new Promise<void>((r) => { letGrantGo = r; });
-    let letDoorGo!: () => void;
-    const doorHeld = new Promise<void>((r) => { letDoorGo = r; });
-    let granting = false;
-    let resting = false;
-    provider.execShellOnVolume = (async (ref: string, script: string, o?: { readOnly?: boolean }) => {
-      if (script.includes('r.users.push(t.id)')) { granting = true; await grantHeld; landed.push('grant'); return { code: 0, stdout: 'added\n', stderr: '' }; }
-      if (script.includes('"policy":"allowlist"')) { resting = true; await doorHeld; landed.push('door'); return { code: 0, stdout: 'set\n', stderr: '' }; }
-      const r = await base(ref, script, o);
-      if (script.includes('-allowFrom.json')) landed.push(['scrub', script.includes('41001') ? 'telegram' : '', script.includes(DISCORD_ID) ? 'discord' : ''].filter(Boolean).join(' '));
-      return r;
-    }) as never;
-    // Sam's first message on Discord is approved and bound, their seat active; the watch puts the door back to rest.
-    knocking(DISCORD_ID, 'DSCCODE1');
-    const watch = claimFirstContact(
-      { store: w.store, provider, sleep: async () => {} },
-      { agentId: a.id, runtimeRef, accountId: 'hatchabot', forUserId: SAM, kind: 'discord', timeoutMs: 30 * 60_000 },
-    );
-    await until("the watch's door back to rest, held", () => resting);
-    expect(Object.keys(w.store.memberIdentities(a.id, SAM)).sort()).toEqual(['discord', 'telegram']);
-    // Removed while that write is on its way: the scrub waits for it, and the room grant for the scrub (HB-1554).
-    const removing = w.members.roster.remove(a, SAM);
+  it('holds the claim through its room grant and binding, then removal scrubs both apps', async () => {
+    const { w, provider, a, runtimeRef, release, knocking, scrubs } = await removalRace();
     release();
-    await new Promise((r) => setTimeout(r, 20));
-    letDoorGo();
-    expect(await removing).toEqual({ revoked: true });
-    expect(landed).toEqual(['door', 'scrub telegram discord']);
-    letGrantGo();
-    expect(await watch).toBeNull();
-    // Was: the grant waited for the scrub and landed after the flip, their id back in the rooms' users lists until
-    // the watch's scrub took it out again (and until the next build when that failed). Its seat looked at in its turn,
-    // nothing is written.
-    expect(granting).toBe(false);
-    expect(landed).toEqual(['door', 'scrub telegram discord', 'scrub discord']);
-    // No greeting for someone removed.
-    expect(provider.execLog.some((x) => x[0] === 'message' && x[1] === 'send')).toBe(false);
+    const base = provider.execShellOnVolume.bind(provider);
+    let granting = false;
+    let finishRoom!: () => void;
+    const held = new Promise<void>(r => { finishRoom = r; });
+    provider.execShellOnVolume = async (ref, script, opts) => {
+      if (script.includes('r.users.push(t.id)')) { granting = true; await held; }
+      return base(ref, script, opts);
+    };
+    knocking(DISCORD_ID, 'DSCCODE1');
+    const watch = claimFirstContact({ store: w.store, provider },
+      { agentId: a.id, runtimeRef, accountId: 'hatchabot', forUserId: SAM, kind: 'discord' });
+    await until('the Discord room grant', () => granting);
+    try {
+      expect(w.store.memberIdentities(a.id, SAM).discord).toBeUndefined();
+      await expect(w.members.roster.remove(a, SAM)).rejects.toBeInstanceOf(AgentBusyError);
+    } finally { finishRoom(); }
+    expect(await watch).toBe(DISCORD_ID);
+    expect(await w.members.roster.remove(a, SAM)).toEqual({ revoked: true });
+    expect(scrubs.at(-1)).toContain(DISCORD_ID);
+    expect(scrubs.at(-1)).toContain('41001');
   });
 
   it('a removal whose scrub fails still puts the door back to rest for the windows it closed (HB-1522 review)', async () => {
@@ -906,22 +888,23 @@ describe('a removal and the writes of the door, in order (HB-1554)', () => {
       t.writeConfig(cfg);
       t.store.insertMembership({ id: `pat-${t.id}`, agentId: t.id, userId: 'user-pat', role: 'user', displayName: 'Pat', status: 'active' });
       t.requests.requests = [{ id: PAT_DISCORD, code: 'PATCODE1' }];
-      let removing: Promise<void> | undefined;
-      t.requests.onApprove = async () => {
-        // Sam is removed while the approve runs, and Pat too: the approval binds nobody, and the watch takes it back.
-        t.hold.landing = true;
-        removing = revokeMember(t.deps, t.id, SAM);
-        await t.onVolume('scrub');
-        t.store.revokeMembership(t.id, 'user-pat');
-        setTimeout(() => { t.hold.landing = false; }, 40);
-      };
+      // A removal asked for outside the claim's own async context queues behind its turn.
+      let approved!: () => void, proceed!: () => void;
+      const approving = new Promise<void>(r => { approved = r; });
+      const approvedMayReturn = new Promise<void>(r => { proceed = r; });
+      t.requests.onApprove = async () => { approved(); await approvedMayReturn; };
       const watch = claimFirstContact(
         { store: t.store, provider: t.provider as never, sleep: () => new Promise((r) => setTimeout(r, 2)) },
         { agentId: t.id, runtimeRef: `rt-${t.id}`, accountId: 'hatchabot', forUserId: 'user-pat', kind: 'discord', timeoutMs: 30 * 60_000 },
       );
-      await t.landAll(watch);
+      const removing = approving.then(() => {
+        t.store.revokeMembership(t.id, 'user-pat');
+        const removal = revokeMember(t.deps, t.id, SAM);
+        proceed();
+        return removal;
+      });
+      await t.landAll(watch, removing);
       expect(await watch).toBeNull();
-      await removing;
       expect(t.store.getMembership(t.id, SAM)?.status).toBe('revoked');
       const after = t.config();
       // Was: the take-back read the config before the removal's scrub landed and wrote it back after: Sam let in again.

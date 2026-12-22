@@ -106,3 +106,18 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **When an alert looks wrong:** an earlier finding stays visible until the gateway can answer again. An unreadable plugin list, config reply, route list or tool directory gives no new finding. A complete plugin list can establish that Brave is missing. Reinstalling it clears the installation alert as soon as the package is listed. A gateway-reported load error has a separate alert. OpenClaw 2026.9.8 omits search providers from its loaded list even when searches work, so activation stays unknown and an earlier load error can remain visible. Competing keys leave the automatic provider unknown. A partial tool inventory also keeps prior tool findings. This check spends no query. Memory compares the configured provider for this agent. It does not probe embedding readiness.
 - **Fixed in:** `v2.205.0` (HB-1602).
 - **Code:** `src/orchestrator/health/capabilities.ts` — `checkCapabilities`; `src/openclaw/capabilityProbe.cjs` — `observe`; `web/app/operations.js` — `agentAttention`.
+
+### An older agent uses DuckDuckGo despite its Brave key
+
+- **Check:** Check the agent’s search findings after Start. A saved Brave key requires the package even when the container predates the key. If the gateway reports Brave loaded, selecting DuckDuckGo alone produces no Brave load finding.
+- **Cause:** Older containers had no applied-key record, so the capability check skipped search.
+- **Fix:** Upgrade and start the agent, then rebuild it if the Brave package is missing.
+- **Fixed in:** — (unreleased).
+- **Code:** `src/orchestrator/health/capabilities.ts` (`capabilitySettings`), `src/orchestrator/lifecycle/afterStart.ts`.
+
+### A Brave installation warning persists while DuckDuckGo is selected
+- **Check:** The gateway reports Brave loaded or the plugin list contains Brave, but the agent still says Brave search isn't installed.
+- **Cause:** The installation check depended on the plugin list even when gateway health had confirmed the plugin was loaded.
+- **Fix:** Upgrade and let the agent's capability check run again.
+- **Fixed in:** — unreleased (HB-1606).
+- **Code:** `src/openclaw/capabilityProbe.cjs`, `src/orchestrator/health/capabilities.ts`.

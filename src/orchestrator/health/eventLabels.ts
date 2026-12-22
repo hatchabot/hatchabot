@@ -168,6 +168,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'console.names_synced': 'the people who may use its console were brought up to date on its gateway',
   'console.owner_role': "its owner was given the owner role on its console",
   'console.unavailable': 'its console could not be opened with names (see the reason)',
+  'invite.approval_failed': (d) => `The invitation could not finish approving a chat account. ${String(d.detail ?? '')}`.trim(),
   'invite.web_chat': 'a web chat invite was made',
   'invite.handle_unchecked': 'a join could not ask Telegram whose handle a known member has: their first message is checked instead',
   'invite.waiting_unread': 'a join to a sleeping agent could not learn from Telegram everyone who had written to its bot (no answer, or more waiting than one look shows): its window lets in the first message, as before',
@@ -193,14 +194,16 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   // `carried` counts the ones changed in the old workspace too (their copies are there), said apart (HB-1200).
   'adopt.deferred_done': (d) => {
     const changed = Number(d.changed) > 0 ? Number(d.changed) : 0;
-    return `the adopted workspace's paths and tasks were brought over once it was running (${Math.max(0, Number(d.carried ?? 0) - changed)} of ${Number(d.total ?? 0)} tasks${changed ? `; ${changed} changed in the old workspace since ${changed > 1 ? 'they were' : 'it was'} carried — not brought` : ''})`;
+    const outcome = d.pathsPartial ? "the adopted workspace's paths came over only in part; scheduled tasks were processed"
+      : "the adopted workspace's paths and tasks were brought over once it was running";
+    return `${outcome} (${Math.max(0, Number(d.carried ?? 0) - changed)} of ${Number(d.total ?? 0)} tasks${changed ? `; ${changed} changed in the old workspace since ${changed > 1 ? 'they were' : 'it was'} carried — not brought` : ''})`;
   },
   'adopt.deferred_waiting': 'the adopted tasks wait for the agent\'s gateway to answer; it is tried again within the hour, for a day',
-  'adopt.deferred_failed': (d) => `${Number(d.failed ?? 0)} of ${Number(d.total ?? 0)} adopted tasks could not be brought over${d.notReady ? ' (the gateway did not answer for a day)' : ''}`,
+  'adopt.deferred_failed': (d) => typeof d.message === 'string' ? d.message : `${Number(d.failed ?? 0)} of ${Number(d.total ?? 0)} adopted tasks could not be brought over${d.notReady ? ' (the gateway did not answer for a day)' : ''}`,
   'adopt.import_failed': (d) => `adopting the workspace failed: ${String(d.error ?? '')}`.trim(),
   'adopt.path_rewrite_error': 'a task path could not be rewritten for the container',
   'adopt.path_rewrite_failed': 'a task path could not be rewritten for the container',
-  'adopt.path_rewrite_skipped': 'task paths left as they were',
+  'adopt.path_rewrite_skipped': (d) => d.path ? `Workspace paths left unchanged in ${d.path} (${d.reason})` : 'task paths left as they were',
   'adopt.repoint_busy': 'workspace re-point waits — the agent is busy; it runs on a later pass',
   'adopt.repoint_failed': (d) => `workspace re-point failed${d.error ? `: ${String(d.error)}` : ''}; it is tried again within the hour`,
   'agent.adopted_workspace': 'workspace adopted',
@@ -280,6 +283,7 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
     }
     return `AGENTS.md: ${h} left as it was, since a code fence above it does not close the way it opens. Close that fence (the same backticks on a line of their own), then rebuild`;
   },
+  'claim.upgrade_window_closed': d => String(d.message ?? 'The upgrade closed a first-message window. Open Sharing → Members → Let them in again.'),
   'claim.window_closed': 'the first-contact window closed',
   'claim.window_gone': 'the first-contact window was closed elsewhere while the agent was stopped: nothing left to wait for',
   'claim.window_superseded': 'the first-contact window was reopened meanwhile: the later window owns it',
@@ -336,6 +340,9 @@ const LABELS: Record<string, string | ((d: Record<string, unknown>) => string)> 
   'member.admitted': (d) => `${String(d.displayName ?? d.name ?? 'someone')} let in`,
   'member.allowlist_granted': 'someone was allowed on the door',
   'member.allowlist_scrubbed': 'old approvals cleared from the door',
+  'member.unbound_approval_scrubbed': 'an approval with no seat taken back from the door',
+  'member.unbound_approval_scrub_failed': 'an approval with no seat could not be taken back yet: it is tried again at the next start or wake',
+  'member.scrub_phase_failed': 'the record of a chat approval to take back could not be updated: the approval is taken back anyway',
   'member.door_reopened': 'the door reopened for a returning member',
   'member.web_chat_joined': 'someone joined to chat on the web',
   'member.web_chat_on': 'web chat turned on for a member',

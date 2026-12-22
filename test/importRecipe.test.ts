@@ -7,6 +7,8 @@ import { Store } from '../src/store/store.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { chainId, formatBuildInputs, type BuildInputs } from '../src/orchestrator/machines/buildInputs.js';
 import { derivedByTag, ensureImageOn, recipeProblem } from '../src/orchestrator/machines/imageRecipe.js';
+import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
+import { until } from './helpers/until.js';
 import { recipeStamp } from '../src/orchestrator/machines/derivedImage.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { MemSecrets } from './helpers/memSecrets.js';
@@ -92,6 +94,36 @@ describe('a pinned image in a downloaded copy', () => {
     expect(e.recipe?.lines).toContain('ffmpeg');
     expect(dst.store.listAgents('me')).toEqual([]);
     expect(dst.provider.built).toEqual([]);
+  });
+
+  it.each(['ready', 'failed', 'threw'])('suppresses a late %s notice after an import claims the named build', async outcome => {
+    const dst = await installation('me');
+    dst.provider.publishedBases.add(BASE);
+    const file = await derivedFile();
+    const notices: string[] = [];
+    let finish!: () => void;
+    const images = createRuntimeImages({ ...dst.deps, providerFor: () => dst.provider, defaultBase: BASE, dataDir: ':unused:',
+      log: { info() {}, error() {} }, notify: async (_owner, body) => { notices.push(body); },
+      buildImage: opts => new Promise((resolve, reject) => {
+        opts.onOutcome!({ ok: true });
+        finish = () => outcome === 'threw' ? reject(new Error('late error')) : resolve({ ok: outcome === 'ready', error: 'late outcome' });
+      }),
+    });
+    const tag = 'hatchabot-runtime:derived-media';
+    const id = images.buildDerived({ name: 'media', tag, base: BASE, dockerfile: 'RUN apt-get update && apt-get install -y ffmpeg', createdBy: 'me' });
+    // The build starts in its tag's turn (imageTagTurn), a tick after buildDerived returns.
+    await until('the build to say it is ready', () => dst.store.getDerivedImage('media')?.status === 'READY');
+    expect(dst.store.getDerivedImage('media')).toMatchObject({ buildId: id, status: 'READY' });
+    // The import claims the row at once, then waits its turn for the tag behind the old build (imageTagTurn).
+    const importing = importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
+    await until('the import to claim the named build', () => dst.store.getDerivedImage('media')?.buildId === undefined);
+    finish();
+    const imported = await importing;
+    expect(imported.image).toBe(tag);
+    expect(dst.store.getDerivedImage('media')?.buildId).toBeUndefined();
+    await until('old build to finish its log grace', () => !images.isBuilding('media'));
+    expect(dst.store.getDerivedImage('media')?.status).toBe('READY');
+    expect(notices).toEqual([]);
   });
 
   it('the owner says build: built here, pinned, and listed among this machine\'s images', async () => {

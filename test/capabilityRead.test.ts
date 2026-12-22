@@ -124,7 +124,8 @@ it('keeps automatic search unknown with competing keys but detects an absent Bra
       'plugins list --json': [{ id: 'brave', enabled: true, status: 'loaded' }],
     }, Object.fromEntries(keys.map(key => [key, 'fixture'])));
     expect(JSON.parse(out.stdout).search, competing).toBeUndefined();
-    expect(run(snapshot, health, { plugins: [] }, settings, keys).searchInstalled).toBe(false);
+    expect(run(snapshot, {}, { plugins: [] }, settings, keys).searchInstalled).toBe(false);
+    expect(run(snapshot, health, { plugins: [] }, settings, keys).searchInstalled).toBe(true);
   }
 });
 
@@ -174,6 +175,13 @@ it('uses only executable files on PATH, and treats an unread PATH as unknown', (
     vi.stubEnv('PATH', undefined);
     expect(toolPaths(['call-agent'])['tool.call-agent']).toBeUndefined();
   } finally { vi.unstubAllEnvs(); }
+});
+
+it('a live DuckDuckGo choice alone gives no Brave load verdict (HB-1606)', () => {
+  const { run } = fixture();
+  const config = { valid: true, config: { tools: { web: { search: { provider: 'duckduckgo' } } } } };
+  expect(run(config, {}, [{ id: 'brave' }]).search).toBeUndefined();
+  expect(run(config, { plugins: { errors: ['brave: failed'] } }, [{ id: 'brave' }]).search).toBe(false);
 });
 
 it('requires gateway evidence of activation and respects its error even beside a loaded registry entry', () => {
