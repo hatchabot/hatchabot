@@ -391,6 +391,36 @@ it('a guest setting staged before the deadline cannot replace the settings file 
   expect(copiesBeside(settings)).toEqual([]);
 });
 
+it('releases both signal listeners after every failed embedded start (HB-1870)', async () => {
+  const hostListener = () => {};
+  const signalNames = ['SIGTERM', 'SIGINT'] as const;
+  for (const signal of signalNames) signals.on(signal, hostListener);
+  const createProviders = () => { throw new Error('fixture provider failed'); };
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await expect(start({ ...deps, createProviders })).rejects.toThrow('fixture provider failed');
+    for (const signal of signalNames) expect(signals.listeners(signal)).toEqual([hostListener]);
+  }
+});
+
+it('removes SIGTERM if registering SIGINT fails during embedded start (HB-1870)', async () => {
+  const term = () => {}, interrupt = () => {};
+  signals.on('SIGTERM', term);
+  signals.on('SIGINT', interrupt);
+  const register = signals.on.bind(signals);
+  vi.spyOn(signals, 'on').mockImplementation((signal, listener) => {
+    if (signal === 'SIGINT') {
+      expect(signals.listeners('SIGTERM')).toHaveLength(2);
+      throw new Error('fixture refused SIGINT');
+    }
+    return register(signal, listener);
+  });
+
+  await expect(start(deps)).rejects.toThrow('fixture refused SIGINT');
+  expect(signals.listeners('SIGTERM')).toEqual([term]);
+  expect(signals.listeners('SIGINT')).toEqual([interrupt]);
+});
+
 it('refuses the retired providers option before acquiring the install or contacting Docker', async () => {
   const acquire = vi.spyOn(lock, 'holdInstanceLock');
   const daemonCalls = join(dir, 'docker-calls');
@@ -4753,6 +4783,12 @@ it.each(['settle first', 'refresh first', 'status after deadline', 'budget after
       await running!.stop();
       expect(m.calls()).toEqual(expected);
       expect(limits.mock.calls.filter(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['manager'] }))).toHaveLength(closed ? 2 : 1);
+      if (closed) {
+        const firstCheck = limits.mock.calls.findIndex(([o]) => JSON.stringify(o) === JSON.stringify({ agentIds: ['manager'] }));
+        const stop = vi.mocked(provider.stop).mock;
+        const managerStop = stop.calls.findIndex(([ref]) => ref === m.runtimeRef);
+        expect(limits.mock.invocationCallOrder[firstCheck]).toBeLessThan(stop.invocationCallOrder[managerStop]!);
+      }
     } finally { reconcileRead.release(); settleRead.release(); unrelated.release(); open.release(); }
   });
 

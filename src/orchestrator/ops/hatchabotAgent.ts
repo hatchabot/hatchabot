@@ -71,7 +71,7 @@ export interface HatchabotAgent {
    * Make the account's manager, after the route's own checks (one request at
    * a time, none yet, the agent cap). `wanted`: the AI source asked for.
    */
-  create(ownerId: string, wanted: string | null | undefined): Promise<OpsRefusal | { agent: Agent }>;
+  create(ownerId: string, wanted: string | null | undefined, rowMade?: () => void): Promise<OpsRefusal | { agent: Agent }>;
   /** Save the operator's profile and push it into their running agents, waiting for busy ones; how many are owed it. */
   setOperatorProfile(ownerId: string, content: string): { pushing: number };
   /** End the lockdown check's timer: at shutdown. */
@@ -230,7 +230,7 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps,
   // The account's management agent (docs/ops-agent-design.md): an OpenClaw
   // agent in a network jail, with locked-down tools and a propose-only key.
   // One per account, on this machine, web-only until a bot is added.
-  const create = async (ownerId: string, wanted: string | null | undefined): Promise<OpsRefusal | { agent: Agent }> => {
+  const create = async (ownerId: string, wanted: string | null | undefined, rowMade?: () => void): Promise<OpsRefusal | { agent: Agent }> => {
     const sources = store.listAIProfiles(ownerId);
     // Not a local model: the manager's jail reaches only the internet AI
     // services (through its door), so a local server is unreachable from it
@@ -285,6 +285,7 @@ export function createHatchabotAgent(deps: HatchabotAgentDeps,
       return { agent };
     }, 'immediate');
     if ('refusal' in made) return made;
+    rowMade?.(); // Its committed row now occupies the reserved slot.
     const { agent } = made;
     // Pinned to the version it was born on: it never follows a promote or a
     // candidate, so a bad OpenClaw upgrade can't take the manager down with it.

@@ -46,7 +46,8 @@ function renderRuntimeList() {
       ? html`<b>${t.openclawVersion}</b>${defV && t.openclawVersion !== defV && !t.isDefault ? html`<div class="sub">default: ${defV}</div>` : ''}`
       : html`<span class="sub">unknown</span>`;
     const built = !t.exists ? '' : [t.size || '', t.createdAt ? `built ${t.createdAt.slice(0, 10)}` : ''].filter(Boolean).join(' · ');
-    const kind = t.isDefault ? html`⭐ <b>default on this machine</b>${d.defaultInfo?.resolvesTo?.length ? html`<div class="sub">also tagged ${d.defaultInfo.resolvesTo.map((x, i) => html`${i ? ', ' : ''}<code>${imageTagOf(x)}</code>`)}</div>` : ''}`
+    const kind = t.checkOnly ? html`<b>interrupted build</b><div class="sub">Only its temporary tag remains.</div>`
+      : t.isDefault ? html`⭐ <b>default on this machine</b>${d.defaultInfo?.resolvesTo?.length ? html`<div class="sub">also tagged ${d.defaultInfo.resolvesTo.map((x, i) => html`${i ? ', ' : ''}<code>${imageTagOf(x)}</code>`)}</div>` : ''}`
       : t.derived ? html`<b>derived</b> · ${t.derived.status.toLowerCase()}<div class="sub">FROM ${imageTagOf(t.derived.base)}</div>`
       : t.relation === 'same' ? html`<b>= local default</b><div class="sub">same image, another name</div>`
       : t.tag.includes(':derived-') ? html`<b>leftover</b><div class="sub">a derived image whose record is gone — safe to delete</div>`
@@ -63,21 +64,21 @@ function renderRuntimeList() {
     const unchecked = d.containersChecked === false && t.exists ? html`<div class="sub">Containers could not be checked: Docker did not answer.</div>` : '';
     // Every chip, a space between each.
     const holders = [...pins, ...cls, ...held].map((chip, i) => html`${i ? ' ' : ''}${chip}`);
-    const who = t.isDefault ? html`<b>${d.unpinned.length}</b> agent${d.unpinned.length === 1 ? '' : 's'} <span class="sub">with no pin</span>` : holders.length ? html`${holders}${fixes}${unchecked}` : unchecked || html`<span class="sub">nothing</span>`;
+    const who = t.isDefault && !t.checkOnly ? html`<b>${d.unpinned.length}</b> agent${d.unpinned.length === 1 ? '' : 's'} <span class="sub">with no pin</span>` : holders.length ? html`${holders}${fixes}${unchecked}` : unchecked || html`<span class="sub">nothing</span>`;
     const canPromote = t.exists && !t.isDefault && !t.isLatest && !t.derived;
-    const canDelete = t.exists && !t.isDefault && !t.derived;
+    const canDelete = t.checkOnly || (t.exists && !t.isDefault && !t.derived);
     const key = t.tag.replace(/[^a-z0-9]/gi, '_');
     const acts = [
       t.exists ? html`<button ${onAction('click', 'toggleImageDetails', [`${t.tag ?? ''}`, `${key}`])} title="What is baked into this image (its build steps)">🔎</button>` : '',
       t.exists && !t.isDefault ? html`<button ${onAction('click', 'tryOnAgent', [`${t.tag ?? ''}`])} title="Try it on one agent: pin that agent to this image and rebuild it (memory kept)">🧪</button>` : '',
       canPromote ? html`<button class="primary" ${onAction('click', 'promoteImage', [`${t.tag ?? ''}`])} title="${d.promoteRefused || 'Set the default on this machine and update its runners'}">⬆ Promote</button>` : '',
-      t.derived ? html`<button ${onAction('click', 'rebuildDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻</button><button ${onAction('click', 'showDerivedLogFromList', [`${t.derived.name ?? ''}`])}>Log</button><button class="danger" ${onAction('click', 'deleteDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Delete this derived image">🗑</button>` : '',
-      canDelete ? html`<button class="danger" ${onAction('click', 'deleteImageTag', [`${t.tag ?? ''}`])} title="Delete this tag (refused while Used by lists anything)">🗑</button>` : '',
+      t.derived && !t.checkOnly ? html`<button ${onAction('click', 'rebuildDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Build it again from its Dockerfile lines">↻</button><button ${onAction('click', 'showDerivedLogFromList', [`${t.derived.name ?? ''}`])}>Log</button><button class="danger" ${onAction('click', 'deleteDerivedImageAndList', [`${t.derived.name ?? ''}`])} title="Delete this derived image">🗑</button>` : '',
+      canDelete ? html`<button class="danger" ${onAction('click', 'deleteImageTag', [`${t.tag ?? ''}`, !!t.checkOnly])} title="Delete this tag (refused while Used by lists anything)">🗑</button>` : '',
     ];
     const under = [
       mislabelled,
       t.exists ? html`<pre id="rtHist_${key}" hidden style="margin:6px 0 0;max-height:260px;overflow:auto;font-size:11px;white-space:pre-wrap;background:#0b0b0b;color:#ddd;padding:8px;border-radius:8px"></pre>` : '',
-      t.isDefault ? html`<details class="rt-caps" id="rtCapsBox"${rtCapsOpen ? html` open` : ''} ${onAction('toggle', 'noteRtCapsOpen', [{ $: 'open' }])}><summary>What agents can do with this image</summary><div id="rtCapsSlot"></div></details>` : '',
+      t.isDefault && !t.checkOnly ? html`<details class="rt-caps" id="rtCapsBox"${rtCapsOpen ? html` open` : ''} ${onAction('toggle', 'noteRtCapsOpen', [{ $: 'open' }])}><summary>What agents can do with this image</summary><div id="rtCapsSlot"></div></details>` : '',
     ].filter(Boolean);
     return html`<tr>
         <td><code title="${t.tag}">${imageTagOf(t.tag)}</code>${built ? html`<div class="sub">${built}</div>` : ''}</td>
@@ -106,9 +107,9 @@ async function toggleImageDetails(tag, key) {
     pre.textContent = r.steps.length ? r.steps.map(h => `${h.size.padStart(7)}  ${h.step}`).join('\n') : '(no build history available)';
   } catch (e) { pre.textContent = e.message; }
 }
-async function deleteImageTag(tag) {
-  if (!await askConfirm(`Remove the tag ${tag} from this machine?\n\nRefused while anything under Used by holds it. Layers shared with other images are kept.`, { yes: 'Remove', danger: true })) return;
-  try { await api(`/v1/runtime/images/${encodeURIComponent(tag)}`, { method: 'DELETE' }); toast(`Removed ${tag}.`); await loadRuntimeImages(); }
+async function deleteImageTag(tag, checkOnly) {
+  if (!await askConfirm(checkOnly ? `Remove the temporary tag from the interrupted build of ${tag}?` : `Remove the tag ${tag} from this machine?\n\nRefused while anything under Used by holds it. Layers shared with other images are kept.`, { yes: 'Remove', danger: true })) return;
+  try { await api(`/v1/runtime/images/${encodeURIComponent(tag)}${checkOnly ? '?checkOnly=1' : ''}`, { method: 'DELETE' }); toast(`Removed ${tag}.`); await loadRuntimeImages(); }
   catch (e) { $('rtErr').textContent = e.message; }
 }
 /**

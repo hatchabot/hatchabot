@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 // @ts-expect-error — a plain .mjs script, no types
 import { jobsOf, stepsOf } from '../scripts/workflow-pins.mjs';
 import { ghProjection } from './helpers/ghProjection.js';
-import { readerHome, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
+import { readerHome, scriptEnv, shellWord, systemTool, systemPathWithout } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -219,6 +220,20 @@ describe('scripts/release.sh tags the version commit in the dev repo once everyt
     expect(r.stderr).toMatch(why);
     expect(w.originTag('v9.8.7')).toBe('');
   };
+
+  it('refuses a failed origin tag lookup after fetching main', () => {
+    const w = world();
+    w.landed('9.8.7');
+    writeFileSync(join(w.root, 'bin/git'), `#!/bin/sh
+if [ "$*" = "ls-remote --tags origin refs/tags/v9.8.7" ]; then exit 128; fi
+exec ${shellWord(systemTool('git'))} "$@"
+`, { mode: 0o755 });
+    const r = w.run('release-check.sh', ['9.8.7']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("Could not read origin's tags");
+    expect(r.stderr).not.toContain('the tag is free');
+    expect(r.stdout).toBe('');
+  });
 
   it('refuses a tag name the public repo already has, and a clone with no public remote', () => {
     const w = world();
@@ -530,7 +545,7 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     for (const ci of ['failure', 'cancelled', 'running:success']) {
       const r = w.run('release-check.sh', ['9.8.7', '--tagged', '--repo', 'example-owner/example'], { HB_CI: ci });
       expect(r.status, out(r)).toBe(0);
-      expect(r.stdout).toBe(`version=9.8.7\ntag=v9.8.7\ncommit=${sha}\nnewest=true\nprerelease=false\n`);
+      expect(r.stdout).toBe(`version=9.8.7\ntag=v9.8.7\ncommit=${sha}\nprerelease=false\n`);
       expect(r.stderr).toContain(`✓ v9.8.7: ${sha.slice(0, 9)} is on main, package.json and CHANGELOG say 9.8.7 (CI not asked: --wait-ci asks it)`);
     }
     expect(w.ghLog()).toBe('');
@@ -547,7 +562,7 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     expect(w.ghLog()).toBe('');
   });
 
-  it.each([['check', 'check'], ['publish', 'recheck']])('%s asks public CI on every attempt (HB-1640)', (jobName, id) => {
+  it.each([['check', 'check'], ['prepare', 'recheck']])('%s asks public CI on every attempt (HB-1640)', (jobName, id) => {
     // The repo has no YAML dependency. Use its job and step boundaries, and accept
     // only a literal run block and simple env mappings at their YAML indentation.
     const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
@@ -564,10 +579,10 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     const appear = Number(/HATCHABOT_CI_APPEAR_SECS:-(\d+)/.exec(script)?.[1]);
     const wait = Number(/HATCHABOT_CI_WAIT_SECS:-(\d+)/.exec(script)?.[1]);
     const minutes = Number(/^    timeout-minutes: (\d+)$/m.exec(job.join('\n'))?.[1]);
-    // check waits for CI; publish only asks, so its own budget is unchanged.
+    // check waits for CI; prepare only asks, so its own budget is unchanged.
     if (jobName === 'check') expect(minutes * 60).toBeGreaterThan(appear + wait + 300);
     else expect(minutes).toBe(40);
-    if (jobName === 'publish') {
+    if (jobName === 'prepare') {
       // The retry's CI check comes first, before any write, and the job checks out nothing.
       expect(steps.indexOf(step)).toBe(0);
       expect(job.join('\n')).not.toContain('actions/checkout');
@@ -583,7 +598,6 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
       '${{ github.ref_name }}': tag, '${{ github.token }}': 'fixture',
       '${{ needs.check.outputs.version }}': '9.8.7', '${{ needs.check.outputs.tag }}': tag,
       '${{ needs.check.outputs.commit }}': sha, '${{ needs.check.outputs.prerelease }}': 'false',
-      '${{ needs.check.outputs.newest }}': 'true',
     };
     const env: Record<string, string> = {};
     const jobEnv = block(job, '    env:');
@@ -607,11 +621,11 @@ describe('scripts/release-check.sh (the public repo\'s release workflow runs it 
     const ok = attempt('success');
     expect(ok.status, out(ok)).toBe(0);
     expect(readFileSync(output, 'utf8')).toBe(jobName === 'check'
-      ? `version=9.8.7\ntag=${tag}\ncommit=${sha}\nnewest=true\nprerelease=false\n` : `commit=${sha}\n`);
+      ? `version=9.8.7\ntag=${tag}\ncommit=${sha}\nprerelease=false\n` : `commit=${sha}\n`);
     if (jobName === 'check') expect(readFileSync(join(runnerTemp, 'notes.md'), 'utf8')).toBe('### Fixed\n- An agent no longer stalls.\n');
     expect(w.ghLog()).toContain(`gh run list --repo example-owner/example --workflow ci.yml --commit ${sha} --event push --branch main --limit 1 `);
     const short = sha.slice(0, 9);
-    // check waits for a run still going; publish, whose check already waited, refuses one at once.
+    // check waits for a run still going; prepare refuses one at once.
     const refusals = jobName === 'check' ? [
       ['cancelled', `CI failed on ${short} (cancelled)`],
       ['running:failure', `CI failed on ${short} (failure)`],
@@ -722,19 +736,150 @@ echo $(( $(cat "$HB_CLOCK") + $1 )) > "$HB_CLOCK"
     expect(going.stderr).toContain(`CI failed on ${vsha.slice(0, 9)} (failure)`);
   });
 
-  it('prints the outputs; newest only when above every release tag; a pre-release is never newest', () => {
+  it('publishes the lower passing tag as latest when the higher tag fails CI (HB-1924)', () => {
+    const w = world();
+    const tag = 'v9.8.7';
+    const sha = w.landed(tag.slice(1));
+    const higher = 'v9.10.0';
+    w.git(w.work, 'tag', tag, sha);
+    w.git(w.work, 'tag', higher, w.landed(higher.slice(1)));
+    w.git(w.work, 'push', '-q', 'origin', tag, higher);
+    const check = (name: string, ci: string) => w.run('release-check.sh', [name, '--tagged', '--wait-ci'], { HB_CI: ci });
+    expect(check(higher, 'failure').stderr).toContain('CI failed on');
+    expect(check(tag, 'success').status).toBe(0);
+
+    const jobs = jobsOf(readFileSync('.github/workflows/release.yml', 'utf8').split('\n'));
+    const prepare = jobs.get('prepare');
+    const publish = jobs.get('publish');
+    expect(prepare).not.toContain('    concurrency:');
+    for (const operation of ['actions/download-artifact@', 'skopeo copy', 'gh release upload']) {
+      expect(prepare.join('\n')).toContain(operation);
+      expect(publish.join('\n')).not.toContain(operation);
+    }
+    expect(block(prepare, '    outputs:')).toContain('draft: ${{ steps.draft.outputs.id }}');
+    expect(block(prepare, '    outputs:')).toContain('assets: ${{ steps.draft.outputs.assets }}');
+    expect(publish).toContain('          CHECKED_ASSETS: ${{ needs.prepare.outputs.assets }}');
+    expect(publish).toContain('    needs: [check, prepare]');
+    expect(block(publish, '    permissions:')).toContain('actions: read');
+    expect(block(publish, '    env:')).toContain('COMMIT: ${{ needs.check.outputs.commit }}');
+    expect(publish).toContain('          RID: ${{ needs.prepare.outputs.draft }}');
+    const step = stepsOf(publish).find((lines: string[]) => lines.includes('        id: publish'));
+    const run = block(step, '        run: |').join('\n');
+    const output = join(w.root, 'outputs'), patch = join(w.root, 'patch');
+    const repo = 'example/repo';
+    const recheck = stepsOf(prepare).find((lines: string[]) => lines[0] === '      - id: recheck');
+    const prewrite = w.bash(['-c', block(recheck, '        run: |').join('\n')], {
+      GITHUB_REPOSITORY: repo, COMMIT: sha, GITHUB_OUTPUT: output, HB_CI: 'success',
+    });
+    expect(prewrite.status, out(prewrite)).toBe(0);
+    expect(readFileSync(output, 'utf8')).toBe(`commit=${sha}\n`);
+
+    const gh = join(w.root, 'bin/gh');
+    renameSync(gh, gh + '-ci');
+    writeFileSync(gh, `#!/usr/bin/env bash
+set -euo pipefail
+${ghProjection}
+case "$1 $2" in
+  "run list") echo ci >> "$CALLS"; exec "$0-ci" "$@" ;;
+  "api repos/example/repo/releases/12/assets?per_page=100") echo "$ASSETS" | project "$@" ;;
+  "release upload") exit 0 ;;
+  "api repos/example/repo/releases/12") echo "$DRAFT" | project "$@" ;;
+  "api repos/example/repo/git/ref/tags/$TAG") echo "commit $COMMIT" ;;
+  "api repos/example/repo/releases?per_page=100")
+    [[ " $* " == *" --paginate "* ]] || exit 2
+    while IFS= read -r page; do
+      echo page >> "$CALLS"
+      if [ "$page" = unavailable ]; then exit 1; fi
+      printf '%s\n' "$page" | project "$@"
+    done <<< "$PAGES" ;;
+  "api -X")
+    if [ "$3" = POST ]; then echo 12; exit; fi
+    echo patch >> "$CALLS"
+    echo "$*" > "$PATCH_LOG"
+    [ "$REJECT_PATCH" != true ] ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+    const release = (tag_name: string, draft = false, prerelease = false) => ({ tag_name, draft, prerelease });
+    const calls = join(w.root, 'calls');
+    // Execute the real draft checks and pass their asset fingerprint across the job boundary.
+    const assetDir = join(w.root, 'assets');
+    mkdirSync(assetDir);
+    const upload = (name: string, body: string, id: number) => {
+      writeFileSync(join(assetDir, name), body);
+      return { name, id, size: Buffer.byteLength(body), digest: 'sha256:' + createHash('sha256').update(body).digest('hex') };
+    };
+    const bundle = upload('hatchabot-fixture', 'bundle', 40);
+    const manifest = upload('release-manifest.json', JSON.stringify({ assets: [
+      { name: bundle.name, size: bundle.size, sha256: bundle.digest.slice(7) },
+    ] }), 41);
+    const assets = [manifest, bundle];
+    const draft = stepsOf(prepare).find((lines: string[]) => lines.includes('        id: draft'));
+    writeFileSync(output, '');
+    const prepared = w.bash(['-c', block(draft, '        run: |').join('\n')], {
+      GITHUB_REPOSITORY: repo, TAG: tag, COMMIT: sha, PRERELEASE: 'false', RUNNER_TEMP: w.root,
+      GITHUB_OUTPUT: output, PAGES: '[]', CALLS: calls, ASSETS: JSON.stringify(assets), DRAFT: '{}',
+    });
+    expect(prepared.status, out(prepared)).toBe(0);
+    const preparedOutputs = readFileSync(output, 'utf8');
+    expect(preparedOutputs).toMatch(/^id=12\nassets=[a-f0-9]{64}\n$/);
+    const checkedAssets = preparedOutputs.split('assets=')[1]!.trim();
+    type Page = ReturnType<typeof release>[] | 'unavailable' | 'invalid API response';
+    const attempt = (pages: Page[], expected: boolean | 'refused', options: { candidate?: string; ci?: string; rejectPatch?: boolean; published?: boolean; replacedAsset?: boolean } = {}) => {
+      const { candidate = tag, ci = 'success', rejectPatch = false } = options;
+      writeFileSync(output, ''); writeFileSync(patch, ''); writeFileSync(calls, '');
+      const r = w.bash(['-c', run], {
+        GITHUB_REPOSITORY: repo, RID: '12', COMMIT: sha, TAG: candidate, VERSION: candidate.slice(1),
+        PRERELEASE: String(candidate.includes('-')), HB_CI: ci, REJECT_PATCH: String(rejectPatch),
+        CHECKED_ASSETS: checkedAssets,
+        ASSETS: JSON.stringify([bundle, options.replacedAsset ? { ...manifest, id: 42 } : manifest]),
+        DRAFT: JSON.stringify(release(candidate, !options.published, candidate.includes('-'))),
+        PAGES: pages.map(p => typeof p === 'string' ? p : JSON.stringify(p)).join('\n'),
+        PATCH_LOG: patch, CALLS: calls, GITHUB_OUTPUT: output,
+      });
+      if (expected === 'refused') {
+        expect(r.status).not.toBe(0);
+        expect(readFileSync(output, 'utf8')).toBe('');
+        if (rejectPatch) expect(readFileSync(patch, 'utf8')).toContain('-X PATCH repos/example/repo/releases/12');
+        else expect(readFileSync(patch, 'utf8')).toBe('');
+        if (ci !== 'success') expect(r.stderr).toContain(`CI for ${sha} does not read as passed now`);
+      } else {
+        expect(r.status, out(r)).toBe(0);
+        expect(readFileSync(patch, 'utf8')).toContain(`-X PATCH repos/example/repo/releases/12 -F draft=false -f make_latest=${expected} `);
+        expect(readFileSync(output, 'utf8')).toBe(`latest=${expected}\n`);
+      }
+      return readFileSync(calls, 'utf8').trim().split('\n');
+    };
+    const published = [release('v9.8.6'), release(tag, true), release('v10.0.0', false, true)];
+    attempt([published], true);
+    attempt([[release(higher, true)], published], true);
+    expect(attempt([[release(higher)], published], false)).toEqual(['page', 'page', 'ci', 'patch']);
+    expect(w.ghLog()).toContain(`gh run list --repo ${repo} --workflow ci.yml --commit ${sha} --event push --branch main --limit 1 --json headSha,status,conclusion`);
+    attempt([[]], false, { candidate: 'v10.1.0-rc.1' });
+    attempt(['invalid API response'], 'refused');
+    expect(attempt([published, 'unavailable'], 'refused')).toEqual(['page', 'page']);
+    attempt([published], 'refused', { rejectPatch: true });
+    attempt([published], 'refused', { published: true });
+    attempt([published], 'refused', { replacedAsset: true });
+    for (const ci of ['failure', 'wrong-commit', 'none', 'running:success']) {
+      expect(attempt([published], 'refused', { ci })).toEqual(['page', 'ci']);
+    }
+    expect(block(publish, '    concurrency:')).toEqual(['group: release-publication', 'queue: max']);
+    expect(block(publish, '    outputs:')).toContain('latest: ${{ steps.publish.outputs.latest }}');
+    expect(jobs.get('latest')).toContain("    if: ${{ needs.publish.outputs.latest == 'true' }}");
+  });
+
+  it('prints the checked version and identifies a pre-release', () => {
     const w = world();
     const sha = w.landed('9.8.7');
     const r = w.run('release-check.sh', ['9.8.7', '--repo', 'example-owner/example']);
     expect(r.status, out(r)).toBe(0);
-    expect(r.stdout).toBe(`version=9.8.7\ntag=v9.8.7\ncommit=${sha}\nnewest=true\nprerelease=false\n`);
-    w.git(w.work, 'tag', 'v9.10.0', 'HEAD~1'); w.git(w.work, 'push', '-q', 'origin', 'v9.10.0');
-    expect(w.run('release-check.sh', ['9.8.7']).stdout).toContain('newest=false');
+    expect(r.stdout).toBe(`version=9.8.7\ntag=v9.8.7\ncommit=${sha}\nprerelease=false\n`);
     const pre = world();
     pre.landed('9.9.0-rc.1');
     const p = pre.run('release-check.sh', ['9.9.0-rc.1']);
     expect(p.status, out(p)).toBe(0);
-    expect(p.stdout).toContain('newest=false\nprerelease=true');
+    expect(p.stdout).toContain('prerelease=true');
   });
 
   // Audit, 2026-10-22 (A04).

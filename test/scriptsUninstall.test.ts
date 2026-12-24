@@ -53,6 +53,30 @@ const run = (w: ReturnType<typeof world>, args: string[], extra: Record<string, 
     cwd: w.home, encoding: 'utf8', env: scriptEnv(w.home, w.path, { TMPDIR: w.home, ...extra }),
   });
 
+/** Files an early purge refusal must leave usable, including this install's launcher and channel. */
+function refusalFiles(w: ReturnType<typeof world>, db: string, manager = 'Linux') {
+  const unit = manager === 'Linux' ? join(w.home, '.config/systemd/user/hatchabot.service') :
+    join(w.home, 'Library/LaunchAgents/com.hatchabot.control-plane.plist');
+  mkdirSync(dirname(unit), { recursive: true });
+  writeFileSync(unit, manager === 'Linux' ? `[Service]\nWorkingDirectory=${w.repo}\n` : servicePlist(w, w.repo));
+  const target = join(w.repo, 'bin/hatchabot.mjs');
+  mkdirSync(dirname(target)); writeFileSync(target, 'fixture CLI');
+  const launcher = join(w.home, '.local/bin/hatchabot');
+  mkdirSync(dirname(launcher), { recursive: true }); symlinkSync(target, launcher);
+  const channel = join(w.repo, 'data/channel');
+  writeFileSync(channel, 'beta\n');
+  writeFileSync(db + '.from-fixture', 'recovery copy');
+  writeFileSync(db + '.docker-context', 'default\n');
+  const files = [unit, launcher, channel, join(w.home, '.config/hatchabot/env'), join(w.home, '.config/hatchabot/channel'), join(w.repo, '.env')];
+  const contents = files.map(f => readFileSync(f));
+  return (originalDb = db) => {
+    expect(files.map(f => readFileSync(f))).toEqual(contents);
+    expect(lstatSync(launcher).isSymbolicLink()).toBe(true);
+    expect(readFileSync(originalDb + '.from-fixture', 'utf8')).toBe('recovery copy');
+    expect(readFileSync(originalDb + '.docker-context', 'utf8')).toBe('default\n');
+  };
+}
+
 // On macOS use the system parser. The Linux fixture supplies its raw-string
 // extraction with plistlib, including the absence of an output newline (-n).
 function macPlistTools(w: ReturnType<typeof world>) {
@@ -142,6 +166,17 @@ describe('scripts/uninstall.sh', () => {
     expect(r.stdout).toMatch(/Cannot read the database/);
     expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
     expect(existsSync(w.log)).toBe(false); // nothing was stopped or removed
+  });
+
+  it('--purge refuses while HATCHABOT_ENV_FILE is set in the shell, and removes nothing: it is for tests only (HB-1906)', () => {
+    const w = purgeWorld();
+    const r = run(w, ['--purge', '--yes'], { HATCHABOT_ENV_FILE: join(w.home, 'other-settings') });
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stderr).toContain('HATCHABOT_ENV_FILE is set in this shell');
+    expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite'))).toBe(true);
+    expect(existsSync(w.log)).toBe(false); // nothing was stopped or removed
+    // Without the purge it is no danger: the install folder's .env decides, as before.
+    expect(run(world(), ['--yes'], { HATCHABOT_ENV_FILE: join(w.home, 'other-settings') }).status).toBe(0);
   });
 
   it('without --purge the user\'s CLI token and channel pin stay; the service is stopped, not the data', () => {
@@ -435,7 +470,7 @@ describe('scripts/uninstall.sh removes nothing while the service may still run (
     writeFileSync(join(w.bin, 'systemctl'), `#!/usr/bin/env bash
 echo "systemctl $*" >> ${shellWord(w.log)}
 case "$*" in
-  *"disable --now hatchabot.service") echo "Failed to stop hatchabot.service: Transport endpoint is not connected" >&2; exit 1 ;;
+  *"stop hatchabot.service") echo "Failed to stop hatchabot.service: Transport endpoint is not connected" >&2; exit 1 ;;
   *"is-active hatchabot.service") echo ${shellWord(state)}; [ ${shellWord(state)} = active ] && exit 0; exit 3 ;;
 esac
 exit 0
@@ -455,7 +490,7 @@ exit 0
     expect(readFileSync(w.log, 'utf8')).not.toMatch(/docker (stop|rm|volume rm)|npm unlink/);
   });
 
-  it('a failed disable whose service is stopped all the same goes on as usual', () => {
+  it('a failed stop whose service is inactive all the same goes on as usual', () => {
     const { w, unit, r } = failingStop('inactive');
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(existsSync(unit)).toBe(false);
@@ -659,7 +694,7 @@ describe('scripts/uninstall.sh acts on its own install (review, 2026-10-09)', ()
     const r = run(w, ['--purge', '--installed', '--yes']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain(`acting on the install the service runs from, ${prod}`);
-    expect(existsSync(join(prod, '.env'))).toBe(false);
+    expect(existsSync(join(prod, '.env'))).toBe(true);
     expect(existsSync(join(prod, 'data'))).toBe(false);
     expect(existsSync(join(w.repo, '.env'))).toBe(true); // the clone it ran from keeps its own
   });
@@ -1012,7 +1047,7 @@ describe('scripts/uninstall.sh and the backups (review, 2026-10-09)', () => {
       // A shell naming no database that is there: the purge goes on as before.
       const gone = run(w, ['--purge', '--yes'], { [`${p}DB`]: join(elsewhere, 'not-there.sqlite') });
       expect(gone.status, p + gone.stdout + gone.stderr).toBe(0);
-      expect(existsSync(join(w.repo, '.env')), p).toBe(false);
+      expect(existsSync(join(w.repo, '.env')), p).toBe(true);
     }
   });
 
@@ -1167,6 +1202,36 @@ describe('scripts/uninstall.sh and the backups (review, 2026-10-09)', () => {
       expect(existsSync(join(w.repo, 'data', 'hatchabot.sqlite')), label).toBe(named);
     }
   });
+
+  it.each(['loop', 'missing parent', 'dangling parent', 'dangling entry', 'missing parent without alternate'])(
+    'HB-1913 refuses before stopping or removing anything for a %s', (layout) => {
+      const w = purgeWorld();
+      writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+      dockerShim(w, VOLS);
+      const alternate = join(w.home, 'house');
+      const parent = alternate + '#archive';
+      mkdirSync(parent);
+      const primary = join(parent, 'one.sqlite');
+      renameSync(join(w.repo, 'data/hatchabot.sqlite'), primary);
+      const before = readFileSync(primary);
+      if (layout !== 'missing parent without alternate') copyFileSync(primary, alternate);
+      writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${primary}\n`);
+      const checkFiles = refusalFiles(w, primary);
+      const offline = parent + '.offline';
+      renameSync(parent, offline);
+      if (layout === 'loop') symlinkSync(parent, parent);
+      if (layout === 'dangling parent') symlinkSync(parent + '.missing', parent);
+      if (layout === 'dangling entry') { mkdirSync(parent); symlinkSync(primary + '.missing', primary); }
+      const r = run(w, ['--purge', '--yes']);
+      expect(r.status, r.stdout + r.stderr).not.toBe(0);
+      expect(r.stdout).toContain(primary);
+      expect(r.stdout).toMatch(/restore access/i);
+      checkFiles(join(offline, 'one.sqlite'));
+      expect(readFileSync(join(offline, 'one.sqlite'))).toEqual(before);
+      if (layout !== 'missing parent without alternate') expect(readFileSync(alternate)).toEqual(before);
+      if (layout === 'dangling entry') expect(lstatSync(primary).isSymbolicLink()).toBe(true);
+      expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '').not.toMatch(/systemctl --user (stop|disable)|unload|docker (rm|stop|volume rm|rmi|network rm)|npm unlink/);
+    });
 
   it('a database only Node\'s reading finds (a server started by hand) is still found', () => {
     const w = purgeWorld();
@@ -1397,7 +1462,7 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
       writeFileSync(db + '.from-v1', 'schema copy');
       const sidecars = ['-wal', '-journal', '.from-v1', '.docker-context'];
       const before = sidecars.map(suffix => readFileSync(db + suffix));
-      writeFileSync(join(w.bin, 'rm'), `#!/bin/sh\nfor f do\n  if [ "$f" = ${shellWord(db)} ]; then\n    ${unlink ? '/bin/rm "$@"' : ':'}\n    exit ${rc}\n  fi\ndone\nexec /bin/rm "$@"\n`, { mode: 0o755 });
+      writeFileSync(join(w.bin, 'rm'), `#!/bin/sh\nfor f do\n  if [ "$f" = ${shellWord(db)} ] || [ "$f" = ./one.sqlite ]; then\n    ${unlink ? '/bin/rm "$@"' : ':'}\n    exit ${rc}\n  fi\ndone\nexec /bin/rm "$@"\n`, { mode: 0o755 });
       const r = run(w, ['--purge', '--yes']);
       expect(r.status, r.stdout + r.stderr).toBe(1);
       expect(r.stdout).toContain(db);
@@ -1411,6 +1476,170 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
         finally { reader.close(); }
       }
     } finally { writer.close(); }
+  });
+
+  it.each(['empty mountpoint', 'different database', 'file only', 'database symlink', 'launchd stop'])('HB-1914 keeps everything when stopping the service exposes a different database (%s)', (layout) => {
+    const dir = folder('mounted');
+    const { w, db } = sharedWith(dir, 'house.sqlite');
+    const offline = dir + '.offline';
+    const underneath = dir + '.underneath';
+    mkdirSync(underneath);
+    if (layout === 'different database' || layout === 'file only') otherDb(join(underneath, 'house.sqlite'));
+    if (layout === 'database symlink') {
+      const link = join(w.repo, 'data', 'house.sqlite');
+      symlinkSync(db, link);
+      writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${link}\n`);
+    }
+    const mac = layout === 'launchd stop';
+    if (mac) macPlistTools(w);
+    else writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const checkFiles = refusalFiles(w, db, mac ? 'Darwin' : 'Linux');
+    const swap = layout === 'file only' ?
+      `/bin/mv ${shellWord(db)} ${shellWord(offline)} && /bin/mv ${shellWord(join(underneath, 'house.sqlite'))} ${shellWord(db)}` :
+      `/bin/mv ${shellWord(dir)} ${shellWord(offline)} && /bin/mv ${shellWord(underneath)} ${shellWord(dir)}`;
+    const manager = mac ? 'launchctl' : 'systemctl';
+    writeFileSync(join(w.bin, manager), `#!/bin/sh
+echo "${manager} $*" >> ${shellWord(w.log)}
+case "$*" in
+  "list "*) exit 1 ;;
+  *"stop hatchabot.service"|unload*) ${swap} || exit 1 ;;
+esac
+`, { mode: 0o755 });
+    const dbBytes = readFileSync(db);
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('Remount the original volume');
+    expect(r.stdout).toContain(mac ? 'launchctl load' : 'systemctl --user start hatchabot.service');
+    if (layout === 'different database' || layout === 'file only') expect(rowOf(db)).toEqual({ v: 'the other made-up one' });
+    else expect(existsSync(db)).toBe(false);
+    if (layout === 'database symlink') expect(lstatSync(join(w.repo, 'data', 'house.sqlite')).isSymbolicLink()).toBe(true);
+    const original = layout === 'file only' ? offline : join(offline, 'house.sqlite');
+    expect(readFileSync(original)).toEqual(dbBytes);
+    checkFiles(layout === 'file only' ? db : original);
+    expect(readFileSync(w.log, 'utf8')).not.toMatch(/launchctl unload -w|systemctl --user disable|docker (rm|stop|volume rm|rmi|network rm)|npm unlink/);
+    if (layout === 'empty mountpoint') {
+      writeFileSync(join(w.bin, manager), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const retry = run(w, ['--purge', '--yes']);
+      expect(retry.stdout).toContain(`Kept ${w.repo}/.env for the database key because no database was found`);
+      expect(readFileSync(original)).toEqual(dbBytes);
+      expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+    }
+  });
+
+  it.each(['Linux', 'Darwin'])('HB-1914 rechecks before stopping a service after confirmation on %s', async os => {
+    const dir = folder('mounted');
+    const { w, db } = sharedWith(dir);
+    if (os === 'Darwin') macPlistTools(w);
+    else writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const checkFiles = refusalFiles(w, db, os);
+    const child = childProcess.spawn('bash', [join(w.repo, 'scripts/uninstall.sh'), '--purge'], {
+      cwd: w.home, env: scriptEnv(w.home, w.path, { TMPDIR: w.home }),
+    });
+    const bytes = readFileSync(db);
+    let stdout = '', stderr = '', answered = false;
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+      if (!answered && stdout.includes('Type "purge" to confirm:')) {
+        answered = true;
+        renameSync(db, db + '.offline');
+        child.stdin.end('purge\n');
+      }
+    });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const status = await new Promise<number | null>((done, reject) => { child.on('error', reject); child.on('close', done); });
+    expect(answered, stdout + stderr).toBe(true);
+    expect(status, stdout + stderr).toBe(1);
+    expect(stdout).toContain('Remount the original volume');
+    expect(readFileSync(db + '.offline')).toEqual(bytes);
+    checkFiles();
+    expect(readFileSync(w.log, 'utf8')).not.toMatch(/launchctl unload|systemctl --user (stop|disable)|docker (stop|rm|volume rm)/);
+  });
+
+  it('HB-1914 keeps the key if the name disappears but the identified inode survives', () => {
+    const { w, db } = sharedWith(folder('mounted'));
+    const bytes = readFileSync(db);
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+case "\${2##*/}" in one.sqlite) exec /bin/mv "$2" "$2.saved" ;; esac
+exec /bin/rm "$@"\n`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('Could not confirm removal');
+    expect(readFileSync(db + '.saved')).toEqual(bytes);
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+  });
+
+  it.each(['Linux', 'Darwin'])('HB-1914 verified removal of an ordinary database also removes its key and installation state (%s)', os => {
+    const w = purgeWorld();
+    if (os === 'Darwin') {
+      macPlistTools(w);
+      writeFileSync(join(w.bin, 'launchctl'), '#!/bin/sh\n[ "$1" != list ]\n', { mode: 0o755 });
+    } else writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const db = join(w.repo, 'data/hatchabot.sqlite');
+    refusalFiles(w, db, os);
+    dockerShim(w, VOLS + '\n"context inspect"*) echo "$5" ;;');
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    for (const file of [db, join(w.repo, '.env'), join(w.repo, 'data'), join(w.home, '.local/bin/hatchabot'),
+      join(w.home, '.config/hatchabot/env'), join(w.home, '.config/hatchabot/channel'),
+      join(w.home, os === 'Linux' ? '.config/systemd/user/hatchabot.service' : 'Library/LaunchAgents/com.hatchabot.control-plane.plist')]) {
+      expect(existsSync(file), file).toBe(false);
+    }
+    expect(readFileSync(w.log, 'utf8')).toMatch(/docker volume rm hatchabot-leaky-11111111-vol/);
+  });
+
+  it.each(['unlink', 'Docker cleanup', 'after first query'])('HB-1914 keeps the key across a mount change at %s', stage => {
+    const dir = folder('mounted');
+    const { w, db } = sharedWith(dir);
+    const offline = dir + '.offline';
+    const replacement = dir + '.replacement';
+    mkdirSync(replacement); otherDb(join(replacement, 'one.sqlite'));
+    const original = readFileSync(db);
+    const checkFiles = refusalFiles(w, db);
+    writeFileSync(join(w.bin, 'uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 });
+    const backup = join(w.home, 'hatchabot-backups/2026-10-01/backup-status.json');
+    mkdirSync(dirname(backup), { recursive: true }); writeFileSync(backup, '{}');
+    const move = 'move-copies-' + createHash('sha256').update('one.sqlite').digest('hex').slice(0, 16);
+    mkdirSync(join(dir, move)); writeFileSync(join(dir, move, 'copy'), 'recovery');
+    const swap = `/bin/mv ${shellWord(dir)} ${shellWord(offline)} && /bin/mv ${shellWord(replacement)} ${shellWord(dir)} || exit 1`;
+    if (stage === 'after first query') {
+      rmSync(join(w.bin, 'node'));
+      writeFileSync(join(w.bin, 'node'), `#!/bin/sh
+case "$2" in *"SELECT * FROM agents"*) if [ ! -d ${shellWord(offline)} ]; then
+  ${shellWord(process.execPath)} "$@" || exit 1
+  ${swap}
+  exit 0
+fi ;; esac
+exec ${shellWord(process.execPath)} "$@"
+`, { mode: 0o755 });
+      // The second read still succeeds on the exposed file.
+      copyFileSync(db, join(replacement, 'one.sqlite'));
+    } else if (stage === 'Docker cleanup') {
+      dockerShim(w, `"volume rm"*) if [ ! -d ${shellWord(offline)} ]; then ${swap}; fi ;;
+"context inspect"*) echo "$5" ;;
+${VOLS}`);
+    } else {
+      writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+case "\${2##*/}" in one.sqlite) ${swap} ;; esac
+exec /bin/rm "$@"
+`, { mode: 0o755 });
+    }
+    const r = run(w, ['--purge', '--yes', '--backups']);
+    expect(r.status, r.stdout + r.stderr).not.toBe(0);
+    expect(r.stdout).toContain(w.repo + '/.env');
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+    expect(readFileSync(backup, 'utf8')).toBe('{}');
+    expect(readFileSync(join(offline, move, 'copy'), 'utf8')).toBe('recovery');
+    if (stage === 'after first query') {
+      checkFiles(join(offline, 'one.sqlite'));
+      expect(readFileSync(w.log, 'utf8')).not.toMatch(/systemctl --user stop|docker volume rm/);
+    } else expect(rowOf(db)).toEqual({ v: 'the other made-up one' });
+    if (stage === 'Docker cleanup') {
+      expect(r.stdout).toContain('removed volume hatchabot-leaky-11111111-vol');
+      expect(r.stdout).toContain("removed this install's channel");
+      expect(r.stdout).toContain('--purge-anyway');
+    }
+    if (stage !== 'unlink') expect(readFileSync(join(offline, 'one.sqlite'))).toEqual(original);
+    else expect(existsSync(join(offline, 'one.sqlite'))).toBe(false);
   });
 
   it.each([true, false])('HB-1888 keeps the key when the database parent cannot be searched, even if ls reports a missing library (Node: %s)', (node) => {
@@ -1438,7 +1667,7 @@ describe('scripts/uninstall.sh --purge and a data folder another database shares
       writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${db}\n`);
       const r = run(w, ['--purge', '--yes']);
       expect(r.status, r.stdout + r.stderr).toBe(status);
-      expect(existsSync(join(w.repo, '.env'))).toBe(status === 1);
+      expect(existsSync(join(w.repo, '.env'))).toBe(true);
     }
   });
 
@@ -2065,6 +2294,23 @@ describe('scripts/uninstall.sh --purge and a database reached through a link (HB
     writeFileSync(join(w.repo, '.env'), `HATCHABOT_SECRET_KEY=x\nHATCHABOT_DB=${link}\n`);
     return { w, db: join(realpathSync(real), 'hatchabot.sqlite'), link };
   }
+
+  it('HB-1914 keeps the key when the target goes offline just after unlinking the database symlink', () => {
+    const { w, db, link } = linkedWorld(w => join(w.repo, 'data'));
+    const offline = dirname(db) + '.offline';
+    const bytes = readFileSync(db);
+    writeFileSync(join(w.bin, 'rm'), `#!/bin/sh
+/bin/rm "$@" || exit 1
+case "\${2##*/}" in hatchabot.sqlite) /bin/mv ${shellWord(dirname(db))} ${shellWord(offline)} ;; esac
+`, { mode: 0o755 });
+    const r = run(w, ['--purge', '--yes']);
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stdout).toContain('only the link was removed');
+    expect(r.stdout).toContain(`Kept ${w.repo}/.env for the database key`);
+    expect(() => lstatSync(link)).toThrow();
+    expect(readFileSync(join(offline, 'hatchabot.sqlite'))).toEqual(bytes);
+    expect(readFileSync(join(w.repo, '.env'), 'utf8')).toContain('HATCHABOT_SECRET_KEY=x');
+  });
 
   it('the link goes and the database it leads to is named as kept, never said to be removed, in a folder of Hatchabot\'s or not', () => {
     for (const [where, linkDir] of [

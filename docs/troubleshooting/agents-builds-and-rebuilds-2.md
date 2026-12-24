@@ -30,7 +30,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the secret store refused a delete (often a busy or locked database). Before v2.160.0 the failure was ignored, the agent was marked deleted, and its env values, deploy keys or call token stayed stored with nothing naming them.
 - **Fix:** press Delete again. Keys an older version left behind are deleted at the next start of Hatchabot (`deleted orphaned agent secrets` in the log).
 - **Fixed in:** `v2.160.0`
-- **Code:** `src/api/routes.ts` — `/v1/agents/:id`; `src/store/store.ts` — `sweepOrphanAgentSecrets`
+- **Code:** `src/api/agents/lifecycleRoutes.ts` — `/v1/agents/:id`; `src/store/store.ts` — `sweepOrphanAgentSecrets`
 
 ### An agent's Health shows a new "core/doctor/security" finding after an upgrade
 - **Check:** the agent's Health → Config lint lists a `core/doctor/security` finding that mentions `gateway.auth.token` or `botToken`; `openclaw doctor --lint --json` in the agent's console shows it with its severity.
@@ -135,7 +135,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### An earlier copy of a file was lost when `hatchabot get` or `hatchabot backup` failed part-way
 - **Check:** the command ended with an error (a dropped connection, the agent's machine went to sleep, Ctrl-C), and the file named by `--out` that was there before is now short or empty.
 - **Cause:** the download was written straight over the destination, which was emptied before the first byte arrived.
-- **Fix:** upgrade; a download goes to a hidden `.<name>.<random>.part` file beside the destination and replaces it only once complete, so a failed one leaves the earlier copy as it was. In a folder you cannot add files to, a file there you may write waits as `hatchabot-<random>.part` in the temp folder and is copied over it once complete. A pipe or a device (`--out /dev/stdout`) has nothing to replace and is written directly. A `.part` file left by a killed command can be deleted.
+- **Fix:** upgrade; a download goes to a hidden `.<name>.<random>.part` file beside the destination and replaces it only once complete, so a failed one leaves the earlier copy as it was. Use a writable destination folder. Since HB-1926 the CLI refuses a folder where it cannot stage an atomic replacement before requesting the download. A pipe or device receives the archive after the CLI finishes staging it on its temporary disk. A `.part` file left by a killed command can be deleted.
 - **Fixed in:** `v2.171.0`
 - **Code:** `src/cli.ts` — `saveTarget`
 
@@ -824,6 +824,30 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** — (HB-1727, pending release)
 - **Code:** `src/domain/envPolicy.ts` — `CLIENT_READ_ENV`, `clientEnvProblem`, `keptFromClient`; `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`; `src/orchestrator/transfer/transfer.ts` — `importAgent`; `src/providers/localDockerProvider.ts` — `#withEnvFile`; `web/app/templates.js` — `importAgentFile`
 
+### Telegram cannot wake an agent after its runner lost the reply to Sleep
+
+- **Check:** Sleep reported a runner error. Once the runner is reachable, check whether the container stopped and the app shows the agent as stopped without a bedtime. Activity may show `reconcile.marked_stopped`.
+- **Cause:** The runner stopped the container, but Hatchabot cleared the sleep record when the stop reply failed. The Telegram wake poll then skipped the agent.
+- **Fix:** Choose **Start** to bring the agent back. After upgrading, Hatchabot waits for the runner before attempting a Telegram wake. If the container stopped, a message sent since the original bedtime wakes it. If the container is missing or reports an error, the app shows the failure reason and clears the bedtime.
+- **Fixed in:** — (unreleased).
+- **Code:** `src/orchestrator/lifecycle/hibernate.ts` (`hibernateAgent`, `wakeSweep`).
+
+### A Telegram message sent at bedtime waits unanswered after a button press
+
+- **Check:** The agent was going to sleep when you sent a Telegram message and then pressed a bot button. Check whether the agent is still asleep and answers the waiting message when you wake it by hand.
+- **Cause:** The button press had no timestamp. Hatchabot counted it as already handled at bedtime and skipped the message that came just before it.
+- **Fix:** Choose **Wake** to process the waiting message. The fix ends the bedtime batch at the first update dated at or after bedtime, so that message can wake the agent. If the agent was already asleep with its mark past the missed message when you upgraded, it wakes on the next new message.
+- **Fixed in:** — (unreleased).
+- **Code:** `src/orchestrator/lifecycle/hibernate.ts` (`markBefore`, `telegramHasMail`).
+
+### A Telegram agent wakes after sleep with only an old message waiting
+
+- **Check:** Activity shows a Telegram wake after a timeout contacting Telegram. The only queued message was sent before the recorded bedtime.
+- **Cause:** A failed queue read set the bedtime mark to zero. The next poll then counted the gateway’s last handled message as new.
+- **Fix:** Upgrade. Hatchabot retries the unread queue and uses the original bedtime to recognize old messages.
+- **Fixed in:** — (unreleased).
+- **Code:** `src/orchestrator/lifecycle/hibernate.ts` — `telegramWaitingUpdates`, `hibernateAgent`, `telegramHasMail`.
+
 ### Telegram wakes an agent on the wrong message after two sleeps
 
 - **Check:** Look for a wake and another sleep while Telegram was still answering the first sleep.
@@ -839,3 +863,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** A named Rebuild applies the saved setting and starts the agent. Image trials, peer changes and bulk actions name a queued budget resume in their results. A budget resume checks the budget again at its turn. If the pause is back, the agent stays stopped with the setting owed at its next start.
 - **Fixed in:** — (unreleased).
 - **Code:** `src/orchestrator/lifecycle/rebuildQueue.ts` (`rebuildOrOwe`), `src/orchestrator/lifecycle/agentEdits.ts`.
+
+### The security check shows room for agents but creation hits a limit
+
+- **Check:** Open the security check and compare the remaining slots with your member limit and the server-wide limit. The machine owner is exempt from the per-account cap and can still hit the server limit.
+- **Cause:** Older reports showed only account usage. The live-test preflight used that figure even when a tighter limit applied.
+- **Fix:** Upgrade. The security check shows how many more agents fit under all applicable limits, counting slots held by active creations. Live tests check this number before creating agents. Live preflight uses the account-only figures on releases through 2.209.0.
+- **Fixed in:** — (unreleased, HB-1931).
+- **Code:** `src/orchestrator/coordination/agentRoom.ts` — `agentRoom`. `src/orchestrator/health/posture.ts` — `computePosture`. `scripts/live-lib.mjs` — `requireRoom`.
+
+### A web-only agent says people can reach it on Telegram
+
+- **Check:** Confirm the agent has no Telegram bot attached. In its AGENTS.md, look under “Operating notes” for “You are reachable over Telegram.”
+- **Cause:** The default notes included that sentence even when setup finished with web chat alone.
+- **Fix:** For an existing agent, remove that sentence from its AGENTS.md. After upgrading, newly generated notes omit the claim. Existing files keep the owner’s edits.
+- **Fixed in:** — (unreleased, HB-1882).
+- **Code:** `src/openclaw/workspace.ts` — `buildWorkspaceSeed`. `src/orchestrator/provisioning/runtimeSpec.ts` — `buildRuntimeSpec`.

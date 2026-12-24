@@ -259,7 +259,12 @@ function rewrite(file, link) {
 }
 
 function walk(dir) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (err) {
+    skipped.push({ path: path.relative(root, dir) || ".", reason: err.code || err.message });
+    return;
+  }
+  for (const entry of entries) {
     const file = path.join(dir, entry.name);
     if (entry.isDirectory()) walk(file);
     else if (entry.isFile() && /^\.hb-[0-9a-f]{12}$/.test(entry.name)) {

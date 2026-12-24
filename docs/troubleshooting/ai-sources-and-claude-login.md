@@ -158,7 +158,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** usually the plan's limit was reached, often because one agent loops (a frequent scheduled task, two agents consulting each other, a huge conversation). A setup token can also expire.
 - **Fix:** find and calm the heaviest agent (pause its task, compact its conversation, move it to another source). An expired token: run `claude setup-token` again and paste it into the source. The exact plan percentage is only shown in the Claude app: setup tokens cannot read it.
 - **Fixed in:** —
-- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `user:profile`, `limitedSince`
+- **Code:** `src/orchestrator/usage/sourceUsage.ts` — `sampleAgentUsage`, `limitedSince`
 
 ### An AI source cannot be deleted: it says agents still use it
 - **Check:** the source's row counts your agents and other accounts' agents on it.

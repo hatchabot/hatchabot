@@ -23,7 +23,7 @@ import { X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { Readable } from 'node:stream';
+import { pipeline, Readable } from 'node:stream';
 import { checkServerIdentity, rootCertificates, type DetailedPeerCertificate, type PeerCertificate } from 'node:tls';
 import { activeValues, envValue } from './envFile.js';
 
@@ -95,7 +95,7 @@ export function ownTls(url: string, settings: { cert?: string; bind?: string }, 
 
 /**
  * A fetch over node:https with `tls`, for the bodies the CLI sends (none, a
- * string, bytes), answered as a Response (status, headers, a streamed body).
+ * string, bytes or a stream), answered as a Response (status, headers, a streamed body).
  * Its own connection each time, as doctor's probe: a TLS session kept from a
  * pinned handshake is never reused elsewhere. It fails as fetch fails: a
  * TypeError "fetch failed" with the socket's error as its cause, or the
@@ -119,7 +119,7 @@ export function pinnedFetch(url: string, init: RequestInit, tls: OwnTls | undefi
   const where = secure ? 'the install\'s own https address' : 'the install\'s own address';
   return new Promise((resolve, reject) => {
     const body = init.body;
-    if (body != null && typeof body !== 'string' && !(body instanceof Uint8Array)) {
+    if (body != null && typeof body !== 'string' && !(body instanceof Uint8Array) && !(body instanceof Readable)) {
       reject(new TypeError(`this request body cannot be sent to ${where}`));
       return;
     }
@@ -183,7 +183,8 @@ export function pinnedFetch(url: string, init: RequestInit, tls: OwnTls | undefi
       if (!answer) timer = setTimeout(() => req.destroy(late('no answer came', limit.headers, 'UND_ERR_HEADERS_TIMEOUT')), limit.headers);
     }));
     req.on('error', (err) => { done(); reject(signal?.aborted ? signal.reason : new TypeError('fetch failed', { cause: err })); });
-    req.end(body ?? undefined);
+    if (body instanceof Readable) pipeline(body, req, err => { if (err) { done(); reject(new TypeError('fetch failed', { cause: err })); } });
+    else req.end(body ?? undefined);
   });
 }
 

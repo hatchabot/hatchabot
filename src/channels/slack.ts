@@ -160,32 +160,44 @@ export function slackConnector(f: FetchLike = fetch): ChannelConnector {
       const teamId = String(auth.body.team_id ?? '');
       const botName = String(auth.body.user ?? 'the bot');
       // The channels the app has been invited to: the rooms of "every
-      // channel it is in", and the picker for one. Best effort — an app
-      // without channels:read simply lists none.
+      // channel it is in", and the picker for one.
       // Every page (the cursor); a listing that fails is "unknown", never
       // "none", so a Re-check keeps the channels it had (night review).
       let servers: Array<{ id: string; name: string }> | undefined = [];
+      let serversComplete = false;
+      const interrupted = () => {
+        if (servers?.length) warnings.push('The Slack room list is incomplete. Re-check when Slack is available.');
+        else servers = undefined;
+      };
       try {
-        for (let cursor = '', page = 0; page < 20; page++) {
+        const pageLimit = 20;
+        for (let cursor = '', page = 0; page < pageLimit; page++) {
           const chans = await callJson(f, 'Slack', `https://slack.com/api/users.conversations?types=public_channel%2Cprivate_channel&exclude_archived=true&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {
             method: 'GET', headers: { Authorization: `Bearer ${botToken}` },
           });
           if (!chans.body?.ok || !Array.isArray(chans.body.channels)) {
-            // An app without channels:read simply lists none; anything else is unknown.
-            if (chans.body?.error !== 'missing_scope') servers = undefined;
+            if (chans.body?.error === 'missing_scope') {
+              const needed = String(chans.body.needed ?? '').split(',').map(scope => scope.trim());
+              const scopes = ['channels:read', 'groups:read'].filter(scope => needed.includes(scope));
+              warnings.push(`The Slack room list is incomplete. Add ${scopes.join(' and ') || 'channels:read and groups:read'} under "OAuth & Permissions", then reinstall the app and Re-check.`);
+            } else interrupted();
             break;
           }
           servers.push(...chans.body.channels.map((c: any) => ({ id: String(c.id), name: String(c.name ?? c.id) })));
           cursor = String(chans.body.response_metadata?.next_cursor ?? '');
-          if (!cursor) break;
+          if (!cursor) { serversComplete = true; break; }
+          if (page + 1 === pageLimit) {
+            warnings.push(`The Slack room list is incomplete after ${pageLimit} pages. Any previously saved rooms have been kept.`);
+            break;
+          }
         }
-      } catch { servers = undefined; }
+      } catch { interrupted(); }
       return {
         accountId: String(auth.body.user_id),
         displayName: `@${botName} in ${team}`,
         deepLink: `https://slack.com/app_redirect?app=${encodeURIComponent(appId)}${teamId ? `&team=${encodeURIComponent(teamId)}` : ''}`,
         settings: { team, teamId, appId, botName, ...(servers ? { servers } : {}), checkedAt: new Date().toISOString() },
-        warnings,
+        serversComplete, warnings,
       };
     },
 

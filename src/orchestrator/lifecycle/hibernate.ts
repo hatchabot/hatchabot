@@ -15,10 +15,11 @@
  */
 import { createHash } from 'node:crypto';
 import type { Agent } from '../../domain/types.js';
-import type { RuntimeProvider } from '../../providers/provider.js';
+import { CommandNotStartedError, type RuntimeProvider } from '../../providers/provider.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
-import { finishHibernateMark, writeHibernateRecord } from '../../store/hibernateMark.js';
+import { confirmHibernateStop, finishHibernateMark, STOP_UNCONFIRMED, writeHibernateRecord } from '../../store/hibernateMark.js';
 import type { Store } from '../../store/store.js';
+import { markRuntimeFailure } from './reconcile.js';
 import { AgentBusyError, whileBusy } from '../coordination/busy.js';
 import { agentMemoryLimits } from '../../domain/swap.js';
 import { hibernateAfterMs } from '../../domain/hibernateAfter.js';
@@ -171,17 +172,32 @@ export async function hibernateAgent(deps: HibernateDeps, a: Agent, why: string,
     const t = Date.now();
     bedtime = Math.floor(t / 1000);
     sleptAt = new Date(t).toISOString();
-    deps.store.setAgentState(a.id, 'STOPPED');
-    sleepId = writeHibernateRecord(deps.store, a.id, sleptAt, Number.MAX_SAFE_INTEGER);
+    sleepId = deps.store.transact(() => {
+      deps.store.setAgentState(a.id, 'STOPPED');
+      return writeHibernateRecord(deps.store, a.id, sleptAt, STOP_UNCONFIRMED);
+    });
     endRead = markPending.enter(sleepId);
     try {
       await provider.stop(now.runtimeRef!);
     } catch (err) {
-      endRead();
-      deps.store.setAgentState(a.id, 'RUNNING');
-      deps.store.setHibernated(a.id, null);
-      throw err;
+      // A runner may lose its reply after stopping the container. Finish a
+      // confirmed sleep normally; leave an uncertain one for reconcile.
+      const status = await provider.status(now.runtimeRef!).catch(() => undefined);
+      if (status?.phase !== 'stopped') {
+        endRead();
+        if (status?.phase === 'absent' || status?.phase === 'error') {
+          markRuntimeFailure(deps.store, a.id, status);
+        } else if (status?.phase === 'running' && err instanceof CommandNotStartedError) {
+          deps.store.setAgentState(a.id, 'RUNNING');
+        } else {
+          // Date the inconclusive check for reconcile. Docker may still be
+          // stopping the container, even when inspect says running.
+          deps.store.setAgentState(a.id, 'STOPPED');
+        }
+        throw err;
+      }
     }
+    confirmHibernateStop(deps.store, a.id, sleepId);
   });
   // The gateway confirms an update only on its NEXT poll: the last message it
   // handled is still "waiting" once the container is stopped, and it woke the
@@ -191,12 +207,11 @@ export async function hibernateAgent(deps: HibernateDeps, a: Agent, why: string,
   // this gap saw the unconfirmed update as new, woke the agent, and the
   // write below then marked a RUNNING agent asleep (night review).
   // A message that came in between the stop and this read used to become the
-  // mark, "already handled", and could not wake the agent. Only what was sent
-  // before bedtime counts as the gateway's unconfirmed batch; an update with
-  // no date of its own (a button press) is taken to be part of it.
+  // mark, "already handled", and could not wake the agent. The gateway's
+  // unconfirmed batch ends before the first update dated at or after bedtime.
   let waiting: Array<{ id: number; date?: number }> | undefined;
   try { waiting = await telegramWaitingUpdates(deps, a); } finally { endRead(); }
-  const mark = markBefore(waiting, bedtime);
+  const mark = waiting === undefined ? Number.MAX_SAFE_INTEGER : markBefore(waiting, bedtime);
   if (finishHibernateMark(deps.store, a.id, sleptAt, sleepId, mark)) deps.log(a.id)('agent.hibernated', { why });
   return deps.store.getAgent(a.id) ?? a;
 }
@@ -352,14 +367,14 @@ function updateDate(u: Record<string, unknown>): number | undefined {
   }
   return undefined;
 }
-/** The updates waiting for the agent (up to a page), or undefined when none or unreadable. */
+/** The updates waiting (empty for no active bot), or undefined when the read should be retried. */
 async function telegramWaitingUpdates(deps: HibernateDeps, a: Agent): Promise<Array<{ id: number; date?: number }> | undefined> {
   const ch = deps.store.listChannelsForAgent(a.id).find((c) => c.kind === 'telegram');
-  if (!ch) return undefined;
+  if (!ch) return [];
   let token: string;
   try { token = await deps.secrets.get(ch.secretRef); } catch { return undefined; }
   const print = tokenPrint(token);
-  if (refusedTokens.get(ch.secretRef) === print) return undefined;
+  if (refusedTokens.get(ch.secretRef) === print) return [];
   const f = deps.fetchImpl ?? fetch;
   try {
     const res = await f(`https://api.telegram.org/bot${token}/getUpdates?limit=${PAGE}&timeout=0`, { signal: AbortSignal.timeout(8000) });
@@ -369,19 +384,24 @@ async function telegramWaitingUpdates(deps: HibernateDeps, a: Agent): Promise<Ar
         refusedTokens.set(ch.secretRef, print);
         deps.log(a.id)('hibernate.token_refused', { kind: 'telegram' });
       }
-      return undefined;
+      return body.error_code === 401 ? [] : undefined;
     }
     if (refusedTokens.get(ch.secretRef) !== undefined) refusedTokens.delete(ch.secretRef);
-    if (!Array.isArray(body.result) || !body.result.length) return undefined;
+    if (!Array.isArray(body.result)) return undefined;
     return body.result.map((u) => ({ id: Number(u?.update_id) || 0, date: u && typeof u === 'object' ? updateDate(u) : undefined }));
   } catch {
     return undefined;
   }
 }
-/** The bedtime mark: the newest update sent before bedtime (or with no date), 0 when none. */
-function markBefore(waiting: Array<{ id: number; date?: number }> | undefined, bedtime: number): number {
-  const before = (waiting ?? []).filter((u) => u.date === undefined || u.date < bedtime);
-  return before.length ? Math.max(0, ...before.map((u) => u.id)) : 0;
+/** Telegram returns the oldest updates first. An undated button press belongs
+ * to the bedtime batch only until the first dated new message. */
+function markBefore(waiting: Array<{ id: number; date?: number }>, bedtime: number): number {
+  let mark = 0;
+  for (const u of waiting) {
+    if (u.date !== undefined && u.date >= bedtime) break;
+    mark = Math.max(mark, u.id);
+  }
+  return mark;
 }
 /**
  * How far below the bedtime mark an update may sit and still be one that was
@@ -396,10 +416,11 @@ const MARK_BATCH = 100;
  * can sit BELOW the mark — and a sleeper waited for it forever (2026-09-30).
  */
 export async function telegramHasMail(deps: HibernateDeps, a: Agent): Promise<boolean> {
+  if (a.hibernateMark === STOP_UNCONFIRMED) return false;
   // While hibernateAgent reads the mark nothing is mail (it writes the mark).
   if (a.hibernateMark === Number.MAX_SAFE_INTEGER && a.hibernateSleepId && markPending.has(a.hibernateSleepId)) return false;
   const updates = await telegramWaitingUpdates(deps, a);
-  const ids = updates?.map((u) => u.id);
+  if (updates === undefined) return false;
   // The placeholder mark outlived its sleep (a restart between it and the
   // real mark): the mark is found as bedtime finds it, by the sleep's
   // recorded time, or the agent never woke on a message again (regression
@@ -411,15 +432,14 @@ export async function telegramHasMail(deps: HibernateDeps, a: Agent): Promise<bo
     // An unreadable time: every dated update is mail (wake rather than miss one).
     const bedtime = Math.floor((Date.parse(a.hibernatedAt) || 0) / 1000);
     if (!finishHibernateMark(deps.store, a.id, a.hibernatedAt, a.hibernateSleepId, markBefore(updates, bedtime))) return false;
-    return (updates ?? []).some((u) => u.date !== undefined && u.date >= bedtime);
+    return updates.some((u) => u.date !== undefined && u.date >= bedtime);
   }
-  if (!ids?.length) return false;
   // A full page may hide newer mail behind it: the page always starts at the
   // oldest unconfirmed update, and a hundred left from bedtime filled it for
   // good (#63). Waking is the safe answer; the gateway works through the queue.
-  if (ids.length >= PAGE) return true;
+  if (updates.length >= PAGE) return true;
   const mark = a.hibernateMark ?? 0;
-  return ids.some((id) => id > mark || id < mark - MARK_BATCH);
+  return updates.some(({ id }) => id > mark || id < mark - MARK_BATCH);
 }
 
 /**

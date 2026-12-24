@@ -342,7 +342,7 @@ describe('a reservation held when the process ends', () => {
     const soul = workspacePath(w.store.getAgent(id)!.slug, 'SOUL.md');
     disk.set(soul, 'You help cook.');
     const READ = /^head -c \d+ "([^"]+)"/;
-    const WRITE = /echo "([A-Za-z0-9+/=]*)" \| base64 -d > \S+ && mv -fT -- \S+ "([^"]+)"$/;
+    const WRITE = /echo "([A-Za-z0-9+/=]*)" \| base64 -d >&3; ours "\$T"; mv -fT -- \S+ "([^"]+)"/;
     let cut: (() => void) | undefined;
     const shell = w.provider.execShell.bind(w.provider);
     w.provider.execShell = async (ref, script, opts) => {

@@ -1,12 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { Broker, type AgentSummary, type ApiClient } from '../src/mgmt/broker.js';
+import { toolDef } from '../src/mgmt/tools.js';
 import { FilingRefused, PendingStore, type PendingConfirm } from '../src/mgmt/pendingStore.js';
 import { Store } from '../src/store/store.js';
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { registerMgmtChat } from '../src/api/ops/mgmtChat.js';
 import { createMgmtCards } from '../src/orchestrator/ops/mgmtCards.js';
-import { MemSecrets, as } from './support/world.js';
+import { MemSecrets, as, makeWorld, seedRunningAgent } from './support/world.js';
 
 /** A fake owner-scoped /v1 client that records the mutations it's asked to do. */
 class FakeApi implements ApiClient {
@@ -840,6 +841,61 @@ describe('one-call tools (restTools.ts) — resolved at propose time, replayed o
     expect(a).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     const d = await broker.handleTool('delete_base_image', { tag: 'hatchabot-runtime:latest' }, WHO);
     expect(d).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+  });
+
+  it('add_cron publishes the interval bounds enforced at creation', () => {
+    expect(toolDef('add_cron')?.input_schema.properties.every_minutes)
+      .toMatchObject({ type: 'number', minimum: 0.25, maximum: 43_200 });
+  });
+
+  it('add_cron refuses mixed and out-of-range schedules before filing or sending anything', async () => {
+    const { broker, api, pending } = make({ rw: true });
+    const file = vi.spyOn(pending, 'create');
+    const task = { agent: 'a1', name: 'Update', message: 'Check the garden' };
+    for (const schedule of [{ cron: '@daily', every_minutes: 0.25 }, { every_minutes: 0.24 }, { every_minutes: 43_201 }]) {
+      const result = await broker.handleTool('add_cron', { ...task, ...schedule }, WHO);
+      expect(result).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+      expect(file).not.toHaveBeenCalled();
+      expect(api.calls).toEqual([]);
+    }
+  });
+
+  it.each([
+    [{ every_minutes: 0.25 }, '--every', '15s'],
+    [{ every_minutes: 0.26 }, '--every', '16s'],
+    [{ every_minutes: 43_200 }, '--every', '720h'],
+    [{ cron: ' @daily ' }, '--cron', '@daily'],
+    [{ cron: '@daily', tz: null }, '--cron', '@daily'],
+    [{ cron: null, every_minutes: 1 }, '--every', '1m'],
+    [{ cron: '@daily', every_minutes: null }, '--cron', '@daily'],
+  ] as const)('add_cron installs the schedule shown on the card for %j', async (input, flag, value) => {
+    const { broker, api } = make({ rw: true });
+    const world = await makeWorld(WHO.ownerId);
+    onTestFinished(() => world.f.close());
+    await seedRunningAgent(world);
+    let createStatus: number | undefined;
+    const send = vi.spyOn(api, 'raw').mockImplementation(async (method, path, body) => {
+      if (method !== 'POST') throw new Error('Expected a task creation');
+      const response = await world.f.inject({
+        method, url: path, headers: { ...as(WHO.ownerId), 'content-type': 'application/json' }, payload: JSON.stringify(body),
+      });
+      createStatus = response.statusCode;
+      if (response.statusCode >= 400) throw new Error(response.body);
+      return response.json();
+    });
+    const task = { name: 'Update', message: 'Check the garden' };
+    const proposal = await broker.handleTool('add_cron', { agent: 'a1', ...task, ...input }, WHO);
+    const shown = flag === '--cron' ? 'on cron ' + value : 'every ' + value;
+    expect(proposal).toMatchObject({ pending: { summary: expect.stringContaining(shown + '\n') } });
+    expect(send).not.toHaveBeenCalled();
+    const confirmed = await confirm(broker, proposal);
+    expect(createStatus).toBe(201);
+    expect(confirmed).toMatchObject({ ok: true, done: true, text: expect.stringMatching(/^✅/) });
+    const schedule = 'every_minutes' in input && input.every_minutes !== null ? { everyMinutes: input.every_minutes } : { cron: '@daily' };
+    expect(send).toHaveBeenCalledExactlyOnceWith('POST', '/v1/agents/a1/crons', { ...task, ...schedule });
+    const add = world.provider.execLog.find(cmd => cmd[0] === 'cron' && cmd[1] === 'add')!;
+    expect(add.slice(add.indexOf(flag), add.indexOf(flag) + 2)).toEqual([flag, value]);
+    expect(add).not.toContain('--tz');
   });
 
   it('changes are still refused in read-only mode', async () => {

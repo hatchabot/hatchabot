@@ -144,6 +144,32 @@ export function overdueByAge(createdAt: string | undefined, now: Date, days = re
   return days > 0 && age !== undefined && age >= days;
 }
 
+/**
+ * When the sweep first rebuilds a container made at `createdAt` for its age
+ * (HB-1611): the start of the first quiet hours at or after the moment
+ * overdueByAge turns true (the moment itself when that falls inside them),
+ * as `pickAutoRebuilds` waits for them. None under the manual policy, with
+ * no limit, or when its age is not known. A running agent's only: the sweep
+ * passes over one stopped or asleep.
+ */
+export function rebuildDueAt(createdAt: string | undefined, env?: NodeJS.ProcessEnv, quiet?: string): string | undefined {
+  const built = createdAt ? Date.parse(createdAt) : NaN;
+  const days = rebuildMaxAgeDays(env);
+  if (Number.isNaN(built) || days <= 0 || rebuildPolicy(env) === 'manual') return undefined;
+  return firstQuietAt(new Date(built + days * 86_400_000), quiet).toISOString();
+}
+
+/** `from` when it is in the quiet hours, else the start of the next quiet hour (local time, as inQuietHours reads it). */
+export function firstQuietAt(from: Date, spec?: string): Date {
+  const inQuiet = (d: Date) => spec === undefined ? inQuietHours(d) : inQuietHours(d, spec);
+  if (inQuiet(from)) return from;
+  const d = new Date(from);
+  d.setMinutes(0, 0, 0);
+  // At most a day and a half of hours on (a day changing its clock included): the window recurs daily.
+  for (let i = 0; i < 36; i++) { d.setHours(d.getHours() + 1); if (inQuiet(d)) return d; }
+  return from;
+}
+
 export interface RebuildCandidate {
   id: string;
   need?: RebuildNeed;

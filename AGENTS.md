@@ -86,6 +86,13 @@ key that expired), not a bug. Say which it is.
   vulnerable pins in `package-lock.json` and unsafe code patterns. Locally,
   `python3 -I scripts/kit_checks.py`. Fix a hit rather than except it
   (docs/releasing.md, "The kit checks").
+- **Who is trusted:** the accounts on one install are a household and trust
+  each other, credentials included; outsiders (the public address, people who
+  message a bot, what an agent reads) and agents themselves are not
+  (docs/public-access.md, "Who Hatchabot trusts"). One household account
+  learning about or using another's things is not a security bug: keep the
+  separation between accounts that exists, and add no check whose only
+  purpose is to keep household accounts from each other.
 - **A change to a public-access guard** (the sign-in and its limits in
   `src/api/signIn/auth.ts`, `src/api/signIn/accountsAuth.ts` and `src/api/signIn/signInGuards.ts`,
   `src/api/publicAccess.ts`,

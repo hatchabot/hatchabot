@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { scriptEnv } from './helpers/scriptEnv.js';
@@ -36,6 +36,7 @@ function world() {
   // The tag's GitHub release from HB_RELEASE — "ok" (default; published, with the
   // manifest), "none" (gh fails: no release), "draft", "nomanifest".
   const bin = join(root, 'bin'); mkdirSync(bin);
+  symlinkSync(process.execPath, join(bin, 'node'));
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
 ci="\${HB_CI:-success}"
 echo "gh $*" >> ${JSON.stringify(join(root, 'gh.log'))}
@@ -89,6 +90,8 @@ exec ${realDate} "$@"
   const work = join(root, 'work'); mkdirSync(join(work, 'scripts'), { recursive: true });
   git(work, 'init', '-q', '-b', 'main');
   writeFileSync(join(work, 'scripts', 'promote.sh'), readFileSync('scripts/promote.sh'), { mode: 0o755 });
+  // Most cases exercise other gates. The live-gate cases replace this fixture.
+  writeFileSync(join(work, 'scripts', 'live.mjs'), "if (process.argv[2] !== 'gate') process.exit(1);\n");
   // promote.sh lands through land.sh; this throwaway remote has no pull-request rule.
   writeFileSync(join(work, 'scripts', 'land.sh'), readFileSync('scripts/land.sh'), { mode: 0o755 });
   // Its check of publish.toml against the last release tag's (HB-1492).
@@ -326,11 +329,25 @@ describe('scripts/promote.sh asks for the live tests (docs/live-tests.md)', () =
     return (LIVE_TESTS as Array<{ name: string }>).map((t) => `| 2026-10-08 | ${t.name} | pass | v1.1.0 | 5 | |`).join('\n') + '\n';
   };
 
+  it.each(['missing', 'truncated'])('refuses a forward promotion with a %s live checker', (damage) => {
+    const w = world();
+    const checker = join(w.work, 'scripts/live.mjs');
+    if (damage === 'missing') rmSync(checker);
+    else { writeFileSync(checker, ''); w.git(w.work, 'add', checker); }
+    const before = w.git(w.origin, 'rev-parse', 'main');
+    const r = w.promote({}, 'v1.1.0');
+    expect(r.status, r.stdout + r.stderr).toBe(1);
+    expect(r.stderr).toContain(damage === 'missing' ? 'Missing scripts/live.mjs' : 'scripts/live.mjs differs from HEAD');
+    expect(w.channels()).toContain('"stable": "v1.0.0"');
+    expect(w.git(w.origin, 'rev-parse', 'main')).toBe(before);
+    expect(w.fastLane()).toBe('');
+  });
+
   it('due: refuses, says what to run, changes nothing', () => {
     const w = withLive('');
     const r = w.run();
     expect(r.status).toBe(1);
-    expect(r.stdout).toMatch(/live test\(s\) due for v1\.1\.0/);
+    expect(r.stdout, r.stderr).toMatch(/live test\(s\) due for v1\.1\.0/);
     expect(r.stderr).toMatch(/Live tests are due for v1\.1\.0 .*HATCHABOT_PROMOTE_IGNORE_LIVE=1/);
     expect(w.channels()).toContain('"stable": "v1.0.0"');
   });
@@ -343,8 +360,9 @@ describe('scripts/promote.sh asks for the live tests (docs/live-tests.md)', () =
     expect(w.channels()).toContain('"stable": "v1.1.0"');
   });
 
-  it('the override goes on without them, and says so', () => {
+  it('records the live override even when the checker is missing', () => {
     const w = withLive('');
+    rmSync(join(w.work, 'scripts/live.mjs'));
     expect(w.run({ HATCHABOT_PROMOTE_IGNORE_LIVE: '1' }).status).toBe(1);   // with no reason: refused (HB-1630)
     expect(w.channels()).toContain('"stable": "v1.0.0"');
     const r = w.run({ HATCHABOT_PROMOTE_IGNORE_LIVE: '1', HATCHABOT_PROMOTE_REASON: 'the runner is away' });

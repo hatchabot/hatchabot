@@ -2,7 +2,7 @@ import { telegramPoolAllowsSetup } from '../../channels/telegramSpare.js';
 import { randomUUID } from 'node:crypto';
 import { ChannelSetupRequired, type ProvisionedChannel } from '../../channels/channel.js';
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
-import { ConnectorError, type ConnectorKind } from '../../channels/connector.js';
+import { ConnectorError, verifiedRoomSettings, type ConnectorKind } from '../../channels/connector.js';
 import { InvalidBotTokenError, verifyBotToken } from '../../channels/telegramManual.js';
 import { pendingRebuildReply, type RebuildTiming } from '../../domain/rebuildPolicy.js';
 import { filesMb } from '../../domain/filesLimit.js';
@@ -578,11 +578,8 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
                 id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef: ref,
                 deepLink: verified.deepLink, createdAt: new Date().toISOString(),
                 settings: {
-                  ...verified.settings,
+                  ...verifiedRoomSettings(verified, spare && spare.servers),
                   displayName: verified.displayName,
-                  // No list from the platform just now is "unknown", not "none": a
-                  // spare's last known rooms come with it, as on a swap (HB-0998, HB-1154).
-                  ...(spare && (verified.settings as Record<string, unknown>).servers === undefined ? { servers: spare.servers } : {}),
                   ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
                   warnings: verified.warnings,
                   rooms: { mode: 'off' },
@@ -811,11 +808,12 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
     const nowRow = store.getChannelForAgent(agent.id, conn.kind);
     if (!nowRow || nowRow.accountId !== row.accountId) return refuse(409, `Its ${conn.label} changed meanwhile — look again.`);
     const cur = (nowRow.settings ?? {}) as Record<string, unknown>;
-    const listed = (verified.settings as Record<string, unknown>).servers;
+    const settings = verifiedRoomSettings(verified, cur.servers);
+    const listed = settings.servers;
     const placesChanged = listed !== undefined && (cur.rooms as { mode?: string } | undefined)?.mode === 'members'
       && ids(cur.servers) !== ids(listed);
     store.setChannelSettings(agent.id, conn.kind, {
-      ...cur, ...verified.settings, displayName: verified.displayName,
+      ...cur, ...settings, displayName: verified.displayName,
       ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
       warnings: verified.warnings, checkedAt: new Date().toISOString(),
       rooms: cur.rooms ?? { mode: 'off' },
@@ -1065,11 +1063,7 @@ export function createBotChanges(deps: BotChangesDeps, bots: ChatBots): BotChang
                   id: randomUUID(), agentId: agent.id, kind, accountId: verified.accountId, secretRef,
                   deepLink: verified.deepLink, createdAt: new Date().toISOString(),
                   settings: {
-                    ...verified.settings, displayName: verified.displayName,
-                    // No list from the platform just now is "unknown", not "none"
-                    // (discord.ts): the spare's last known rooms come with it, or
-                    // "every server it is in" closed them all at the rebuild (HB-0998).
-                    ...((verified.settings as Record<string, unknown>).servers === undefined ? { servers: spare.servers } : {}),
+                    ...verifiedRoomSettings(verified, spare.servers), displayName: verified.displayName,
                     ...(verified.addToServerUrl ? { addToServerUrl: verified.addToServerUrl } : {}),
                     warnings: verified.warnings, rooms: (old.settings?.rooms as unknown) ?? { mode: 'off' },
                     ...(wanted.ownerId === null ? { pooledShared: true } : {}),

@@ -1,5 +1,10 @@
 # Adding semi-trusted family members — security risk assessment (2026-09-08)
 
+> **Since 2026-12-22 the household accounts on one install are trusted with
+> each other's credentials** (docs/public-access.md, "Who Hatchabot trusts").
+> What this assessment says about outsiders and about agents still stands; its
+> advice to keep shared credentials from a member is no longer the rule.
+
 Consolidated from a five-reviewer threat-model audit of Hatchabot v0.119.0.
 **Threat model:** member **B** has their own identity-mode account and controls
 their own agents (which run AI-authored bash). Target **A** = you (the owner).

@@ -15,7 +15,7 @@ written into OpenClaw by the seed, so channel changes usually need a rebuild.
 - `src/channels/telegramManual.ts` — `TelegramManualProvisioner`, `verifyBotToken`: a bot token pasted by hand (checked with Telegram within `VERIFY_DEADLINE_MS`; only a 401 or 404 "no" is a wrong token, anything else is `TelegramUnavailableError`, a 503 "try again"). The pasted token waits in memory and on disk (`pendingRef`, `waitingFor`; `heldBot` and `sameToken` tell a post sent again by its hash) until setup takes it; the bot-token step stays, marked `received`, until then, and setup clears it (`runProvisionSteps`). `src/api/routes.ts` — `provisionWhenFree`: setup for an answered step, now or after the setup or rebuild under way; at boot for one answered before a restart.
 - `src/channels/composite.ts` — `CompositeTelegramProvisioner`: pool first, then a manual bot.
 - `src/channels/telegramName.ts` — `setTelegramDisplayName`: the bot's display name.
-- `src/channels/connector.ts` — `ChannelConnector`, `ConnectorError`: the Discord/Slack connector interface.
+- `src/channels/connector.ts` — `ChannelConnector`, `ConnectorError`, `verifiedRoomSettings`: the Discord/Slack connector interface and the choice between saved rooms and a new listing.
 - `src/channels/credentialPatterns.ts` holds `credentialPatterns`, the Slack and Discord field formats and the Slack app ID pattern.
 - `src/channels/discord.ts` — `discordConnector`, `discordAddToServerUrl`: Discord bots.
 - `src/channels/slack.ts` — `slackConnector`, `slackManifest`: Slack apps.

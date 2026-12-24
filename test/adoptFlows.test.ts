@@ -487,7 +487,7 @@ describe('an adopt\'s writes and reads in the files turn (HB-0629)', () => {
         if (readHold?.name === name) { const { g } = readHold; readHold = undefined; g.signal(); await g.held; }
         return files[name] === undefined ? ok : { code: 0, stdout: files[name]!, stderr: '' };
       }
-      const wrote = /echo "([A-Za-z0-9+/=]+)" \| base64 -d > "[^"]*\/([A-Z]+\.md)/.exec(script);
+      const wrote = /echo "([A-Za-z0-9+/=]+)" \| base64 -d >&3; ours "\$T"; mv -fT -- "[^"]*\/([A-Z]+\.md)/.exec(script);
       if (wrote) { files[wrote[2]!] = Buffer.from(wrote[1]!, 'base64').toString('utf8'); return ok; }
       return shell(ref, script, opts);
     };

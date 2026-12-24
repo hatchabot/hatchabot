@@ -12,6 +12,7 @@ import vm from 'node:vm';
 import { pageLatest, pageMarkup } from './helpers/pageMarkup.js';
 import { readPage, readPageScripts } from '../scripts/page-source.mjs';
 import { mergeConfig, type AppManifest } from '../src/orchestrator/apps/apps.js';
+import { until } from './helpers/until.js';
 
 const html = readPage(new URL('../web/index.html', import.meta.url).pathname); // with its scripts (web/app/, HB-0811)
 const scripts = readPageScripts(new URL('../web/index.html', import.meta.url).pathname);
@@ -343,7 +344,7 @@ describe('Try on agents (HB-0350)', () => {
   });
 });
 
-const APP_FNS = ['openAppDlg', 'appRead', 'appGo', 'appValues', 'appConnPicked', 'appConnMismatch', 'appSharedOk', 'appAttachProblem'];
+const APP_FNS = ['openAppDlg', 'appRead', 'appGo', 'appValues', 'appConnPicked', 'appConnMismatch', 'appSharedOk', 'appSharedClashes', 'appAttachProblem'];
 function appPage(extra: Record<string, unknown> = {}) {
   const p = page(APP_FNS, {
     appDlgMode: 'create', appDlgAgent: null, appInspected: null, appConns: [], appDlgGen: 0,
@@ -458,25 +459,60 @@ describe('the app dialog: Install (HB-0283)', () => {
   it("an account another agent runs the app on is asked about first: No sends nothing and gives Install back; Yes installs with the press's account (HB-1626)", async () => {
     const { c, $, calls } = appPage();
     c.openAppDlg('install', 'a1');
-    c.appInspected = { source: '~/demoapp', manifest: MAN('Demo App'), ask: [], connections: [] };
+    const MAIL = [{ kind: 'google', purpose: 'its mailbox', field: 'mailbox' }];
+    c.appInspected = { source: '~/demoapp', manifest: { ...MAN('Demo App'), connections: MAIL }, ask: [], connections: MAIL };
     c.appConns = [{ id: 'c1', kind: 'google', email: 'helper@example.org', attachedTo: [{ id: 'a2', name: 'Soccer Schedule', state: 'RUNNING', app: 'demoapp' }] }];
     $('appConn').value = 'c1';
-    c.api = async (url: string, init: { method?: string; body?: unknown } = {}) => { calls.push({ url, ...init }); return url.endsWith('/attach') ? { attached: true, live: true } : {}; };
+    $('appF_mailbox').value = 'helper@example.org'; // the field that names the account agrees with it
+    // The server's answer (HB-0268): which copies the install's own check finds on that account.
+    const checks: unknown[] = [];
+    c.api = async (url: string, init: { method?: string; body?: unknown } = {}) => {
+      if (url === '/v1/apps/shared-check') { checks.push(init.body); return { email: 'helper@example.org', clashes: ['Soccer Schedule'] }; }
+      calls.push({ url, ...init }); return url.endsWith('/attach') ? { attached: true, live: true } : {};
+    };
     const asked: string[] = [];
-    let answer!: (yes: boolean) => void;
+    let answer: ((yes: boolean) => void) | undefined;
     c.askConfirm = (q: string) => { asked.push(q); return new Promise<boolean>((res) => { answer = res; }); };
+    const asking = async () => { const a = await until('the question is asked', () => answer); answer = undefined; return a!; };
     const no = c.appGo();
     expect($('appGoBtn').disabled).toBe(true); // held from the press, while it asks
-    answer(false); await no;
+    (await asking())(false); await no;
     expect(asked).toEqual(['Soccer Schedule already runs Demo App on helper@example.org. Both would answer every email. Install it here anyway?']);
+    expect(checks).toEqual([{ app: 'demoapp', connectionId: 'c1', agentId: 'a1' }]);
     expect([calls, $('appGoBtn').disabled]).toEqual([[], false]);
     const yes = c.appGo();
     $('appConn').value = 'c9'; // changed while it asked: the press's account is the one attached
-    answer(true); await yes;
+    (await asking())(true); await yes;
     expect(calls.map((x) => [x.url, x.body])).toEqual([
       ['/v1/agents/a1/connections/attach', { connectionId: 'c1' }],
       ['/v1/agents/a1/app', { source: '~/demoapp', values: {}, allowShared: true }],
     ]);
+  });
+
+  it('no question when the server finds no copy on the account, though one is attached; by attachment when it cannot be asked (HB-0268)', async () => {
+    const { c, $, calls } = appPage();
+    c.openAppDlg('install', 'a1');
+    const MAIL = [{ kind: 'google', purpose: 'its mailbox', field: 'mailbox' }];
+    c.appInspected = { source: '~/demoapp', manifest: { ...MAN('Demo App'), connections: MAIL }, ask: [], connections: MAIL };
+    c.appConns = [{ id: 'c1', kind: 'google', email: 'helper@example.org', attachedTo: [{ id: 'a2', name: 'Soccer Schedule', state: 'RUNNING', app: 'demoapp' }] }];
+    $('appConn').value = 'c1';
+    $('appF_mailbox').value = 'helper@example.org'; // the field that names the account agrees with it
+    let reachable = true;
+    c.api = async (url: string, init: { method?: string; body?: unknown } = {}) => {
+      if (url === '/v1/apps/shared-check') { if (!reachable) throw new TypeError('Failed to fetch'); return { email: 'helper@example.org', clashes: [] }; }
+      calls.push({ url, ...init }); return url.endsWith('/attach') ? { attached: true, live: true } : {};
+    };
+    const asked: string[] = [];
+    c.askConfirm = async (q: string) => { asked.push(q); return false; };
+    await c.appGo();
+    expect(asked).toEqual([]);
+    expect(calls.find((x) => x.url === '/v1/agents/a1/app')?.body).toEqual({ source: '~/demoapp', values: {} });
+    reachable = false;
+    c.openAppDlg('install', 'a1');
+    c.appInspected = { source: '~/demoapp', manifest: { ...MAN('Demo App'), connections: MAIL }, ask: [], connections: MAIL };
+    $('appConn').value = 'c1'; $('appF_mailbox').value = 'helper@example.org';
+    await c.appGo();
+    expect(asked).toEqual(['Soccer Schedule already runs Demo App on helper@example.org. Both would answer every email. Install it here anyway?']);
   });
 
   it('a new agent from a repo takes the name, source and Telegram choice as they were when Create was pressed', async () => {

@@ -79,6 +79,15 @@ export interface AgentApps {
   /** What a repo's manifest says, and what it will ask for. `name`: a new agent's, so its chat comes filled in for it. */
   inspect(source: string, ref: string, name: string | undefined): Promise<AppInspection>;
   /**
+   * The install dialog's question before it asks "Install anyway?" (HB-0268):
+   * the other live agents whose copy of `app` runs on the account of this
+   * owner's connection, as the install's own check will find them (their
+   * config files, read now), not every agent the account is attached to.
+   * `agentId`: the agent it goes into, left out; none for a new agent.
+   * Undefined when the owner has no such connection.
+   */
+  sharedAppCheck(ownerId: string, agentId: string | undefined, app: string, connectionId: string): Promise<{ email: string; clashes: string[] } | undefined>;
+  /**
    * Install from a source into a running agent now (its page's Install).
    * Once it is in, the waiting install it supersedes goes: only the request
    * waiting when it began. When it fails, that request, if nothing had
@@ -274,16 +283,22 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       const email = c.field ? String(values[c.field] ?? '').trim().toLowerCase() : '';
       if (!email) continue;
       const conn = store.listConnections(a.ownerId).find((x) => x.kind === c.kind && x.email.toLowerCase() === email);
-      if (!conn) continue;
-      for (const at of store.listConnectionAttachments(conn.id)) {
-        const other = store.getAgent(at.agentId);
-        if (!other || other.id === a.id || other.state === 'ARCHIVED' || other.state === 'DELETED') continue;
-        const theirs = store.getAgentApp(other.id);
-        if (theirs?.app !== m.app) continue;
-        const key = `${other.id}\n${c.kind}`;
-        const used = await seen.get(key, () => appAccountsOf(other, theirs, c.kind));
-        if (!used || used.has(email)) out.push({ key: `${other.id}\n${c.kind}\n${email}`, name: other.name });
-      }
+      if (conn) out.push(...await clashesOn(a.id, m.app, conn.id, c.kind, email, seen));
+    }
+    return out;
+  };
+  /** The other live agents running `app` on this connection's account `email` (sharedAppConflicts, the dialog's sharedAppCheck). */
+  const clashesOn = async (agentId: string | undefined, app: string, connectionId: string, kind: string, email: string,
+    seen: ReturnType<typeof accountsRead>): Promise<Array<{ key: string; name: string }>> => {
+    const out: Array<{ key: string; name: string }> = [];
+    for (const at of store.listConnectionAttachments(connectionId)) {
+      const other = store.getAgent(at.agentId);
+      if (!other || other.id === agentId || other.state === 'ARCHIVED' || other.state === 'DELETED') continue;
+      const theirs = store.getAgentApp(other.id);
+      if (theirs?.app !== app) continue;
+      const key = `${other.id}\n${kind}`;
+      const used = await seen.get(key, () => appAccountsOf(other, theirs, kind));
+      if (!used || used.has(email)) out.push({ key: `${other.id}\n${kind}\n${email}`, name: other.name });
     }
     return out;
   };
@@ -681,6 +696,14 @@ export function createAgentApps(deps: AgentAppsDeps): AgentApps {
       if (a.state !== 'RUNNING' || !a.runtimeRef || !m?.config?.fields.some((f) => f.from)) return;
       try { return (await staleFilledFields(appDeps(a), m)).length ? 'update-needed' : 'current'; }
       catch (e) { rethrowIfCrash(e); return 'unknown'; }
+    },
+
+    sharedAppCheck: async (ownerId, agentId, app, connectionId) => {
+      const conn = store.listConnections(ownerId).find((x) => x.id === connectionId);
+      if (!conn) return undefined;
+      const email = conn.email.trim().toLowerCase();
+      const clashes = await clashesOn(agentId, app, conn.id, conn.kind, email, accountsRead());
+      return { email: conn.email, clashes: [...new Set(clashes.map((c) => c.name))] };
     },
 
     inspect: async (source, ref, name) => {

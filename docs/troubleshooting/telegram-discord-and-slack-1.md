@@ -175,7 +175,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** Telegram allows about 20 bots per account, one per agent.
 - **Fix:** reuse bots: Detach/Remove parks a bot in the pool for the next agent; `hatchabot adopt <dir> <name> --reuse-bot` keeps an existing OpenClaw bot. Or use a second Telegram account, or put the agent in no chat app.
 - **Fixed in:** —
-- **Code:** `src/orchestrator/lifecycle/archive.ts` — `~20`; `src/cli.ts` — `reuse-bot`
+- **Code:** `src/orchestrator/channels/botChanges.ts` — `parkArchivedChannels`; `src/cli.ts` — `reuse-bot`
 
 ### A member could schedule tasks, restart the agent or change its settings over Telegram, and the owner could not
 - **Check:** `commands.ownerAllowFrom` in the agent's openclaw.json does not hold the owner's chat id.

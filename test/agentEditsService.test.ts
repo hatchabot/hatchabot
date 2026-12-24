@@ -44,6 +44,7 @@ async function service(over: Partial<AgentEditsDeps> = {}) {
   // What only the change asks for: none of it is reached by the checks.
   const notByCheck = (what: string) => () => { throw new Error(`the checks asked for ${what}`); };
   const edits = createAgentEdits({
+    withCoreFilesTurn: (_id, change) => change(),
     trace: notByCheck('trace'), providerFor: notByCheck('providerFor'), channel: w.channel, agentGone: notByCheck('agentGone'),
     withSourceHold: notByCheck('withSourceHold'), inLimitsTurn: notByCheck('inLimitsTurn'), applyCurrentLimits: notByCheck('applyCurrentLimits'),
     setMemoryCap: notByCheck('setMemoryCap'), setSwapAllowance: notByCheck('setSwapAllowance'), tellMemoryBudget: notByCheck('tellMemoryBudget'),

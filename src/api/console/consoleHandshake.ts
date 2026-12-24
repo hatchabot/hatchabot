@@ -6,14 +6,17 @@ import type { IncomingHttpHeaders, OutgoingHttpHeaders } from 'node:http';
  * Flags take no value. A window is 8–15 bits, with a bare client window
  * allowed only in the offer (the server then chooses the size). */
 function deflateParameters(header: string, offer: boolean): Map<string, string | undefined> | undefined {
-  const [name, ...parameters] = header.toLowerCase().split(';').map(part => part.trim());
-  if (name !== 'permessage-deflate') return undefined;
+  const [name = '', ...parameters] = header.toLowerCase().split(';');
+  if (!/^[ \t]*permessage-deflate[ \t]*$/.test(name)) return undefined;
   const result = new Map<string, string | undefined>();
   for (const param of parameters) {
-    const match = /^(server|client)_(no_context_takeover|max_window_bits)(?:\s*=\s*(?:"(8|9|1[0-5])"|(8|9|1[0-5])))?$/.exec(param);
+    const match = /^[ \t]*(server|client)_(no_context_takeover|max_window_bits)(?:[ \t]*=[ \t]*(?:"((?:\\?[0-9]){1,2})"|([0-9]{1,2})))?[ \t]*$/.exec(param);
     if (!match) return undefined;
     const key = match[1] + '_' + match[2];
-    const bits = match[3] ?? match[4];
+    // Only a quoted offer may escape a digit. Keep the gateway selection strict.
+    const quoted = match[3];
+    const bits = (offer ? quoted?.replace(/\\/g, '') : quoted) ?? match[4];
+    if (bits !== undefined && !/^(?:8|9|1[0-5])$/.test(bits)) return undefined;
     if (result.has(key)) return undefined;
     if (match[2] === 'no_context_takeover' && bits !== undefined) return undefined;
     if (match[2] === 'max_window_bits' && !bits && !(offer && match[1] === 'client')) return undefined;

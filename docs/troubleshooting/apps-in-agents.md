@@ -51,9 +51,16 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 ### Installing an app is refused "on the same account", though the other agent's app uses another mailbox
 - **Check:** the agent the message names has the account attached (its settings → Connections), but its app's config (`config.json` under `~/.openclaw/apps/<app>/data` in that agent) names another address.
 - **Cause:** before v2.170.0 the check counted every live agent with the account attached and the same app, not the account its app was configured with.
-- **Fix:** upgrade: the check reads the other agent's app config and refuses only when it names that account. An agent that is not running, or whose config cannot be read, still counts. The dialog still warns by attachment, so confirm there when the other copy uses another address. On an older version, confirm in the dialog (`allowShared`), or detach the account from the other agent.
+- **Fix:** upgrade: the check reads the other agent's app config and refuses only when it names that account. An agent that is not running, or whose config cannot be read, still counts. On an older version, confirm in the dialog (`allowShared`), or detach the account from the other agent.
 - **Fixed in:** `v2.170.0`
 - **Code:** `src/orchestrator/apps/agentApps.ts` — `sharedAppConflicts`, `appAccountsOf`
+
+### The App dialog warns "… already runs … on this account" and asks "Install it here anyway?", though the other copy uses another mailbox
+- **Check:** the agent the warning names has the account attached, but its app's config (`config.json` under `~/.openclaw/apps/<app>/data` in that agent) names another address; the install itself would go through without the confirmation.
+- **Cause:** the dialog went by which agents had the account attached, while the install's check (since v2.170.0) reads the account the other copy is configured with.
+- **Fix:** upgrade: the dialog asks the server (`POST /v1/apps/shared-check`), which reads the other copies as the install does, and warns only of a real clash. When the server cannot be asked, it warns by attachment as before. On an older version, answering Yes is safe in this case: the install still refuses a real clash unless confirmed.
+- **Fixed in:** — (unreleased, HB-0268).
+- **Code:** `src/orchestrator/apps/agentApps.ts` — `sharedAppCheck`, `clashesOn`; `web/app/sheet.js` — `appSharedClashes`, `appConnPicked`, `appSharedOk`
 
 ### An app was installed and said "installed and running", but it cannot use the Google account picked for it
 - **Check:** the account shows attached in the agent's settings → Connections, the app's commands fail to sign in to Google, and the agent's log has `connection.attached` from that install.

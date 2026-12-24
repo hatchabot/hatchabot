@@ -200,6 +200,43 @@
         v2Close();
       }
     },
+    deleteInterruptedRecipeImage: async () => {
+      const path = '/v1/runtime/images', tag = 'hatchabot-runtime:2026.9.9-plus-jq';
+      const remove = path + '/' + encodeURIComponent(tag);
+      const temporary = { tag, exists: false, checkOnly: true, isDefault: true, pinned: [], classes: [] };
+      const showTemporary = async () => {
+        window.__override[path] = { unpinned: [], tags: [temporary] };
+        await openAiDlg('images');
+        return until(() => [...$('rtList').querySelectorAll('tr')].find(r => r.textContent.includes('interrupted build')));
+      };
+      try {
+        const row = await showTemporary();
+        eq('only Delete is available for the temporary image', [...row.querySelectorAll('button')].map(b => b.textContent), ['🗑']);
+        window.__answer['DELETE ' + remove] = [
+          { status: 200, body: { removed: tag } },
+          { status: 409, body: { error: 'The final image has appeared.' } },
+        ];
+        window.__override[path] = { unpinned: [], tags: [] };
+        row.querySelector('button').click();
+        await until(() => $('rtList').textContent.includes('No runtime image'));
+
+        aiDlg.close();
+        const stale = await showTemporary();
+        window.__override[path] = { unpinned: [], tags: [{ ...temporary, exists: true, checkOnly: false, openclawVersion: '2026.9.9' }] };
+        stale.querySelector('button').click();
+        await until(() => $('rtErr').textContent.includes('The final image has appeared.'));
+        eq('both deletes requested temporary cleanup', calls('DELETE', /runtime\/images\//).map(c => c.url),
+          [remove + '?checkOnly=1', remove + '?checkOnly=1']);
+        aiDlg.close();
+        await openAiDlg('images');
+        await until(() => $('rtList').textContent.includes('default on this machine'));
+        ok('the published default is shown after refresh', !$('rtList').textContent.includes('interrupted build'));
+      } finally {
+        delete window.__override[path];
+        delete window.__answer['DELETE ' + remove];
+        if (aiDlg.open) aiDlg.close();
+      }
+    },
     runtimeTabSaysTheLastBaseBuild: async () => {
       // HB-1510: Settings → Advanced → Runtime images says how the last base image build ended until another starts,
       // a restart's cut-off words among them; before any build since the start, nothing. Made-up builds.

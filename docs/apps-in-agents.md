@@ -217,7 +217,10 @@ hatchabot app status <agent>
 ```
 
 API: `POST /v1/apps/inspect`, `GET|POST|DELETE /v1/agents/:id/app`,
-`POST /v1/agents/:id/app/update`, `POST /v1/agents/:id/app/rollback`.
+`POST /v1/agents/:id/app/update`, `POST /v1/agents/:id/app/rollback`, and
+`POST /v1/apps/shared-check` (`{app, connectionId, agentId?}`: the agents whose
+copy of the app runs on that account, as the install's own check reads them;
+the install dialog asks it before "Install it here anyway?").
 
 ## In the web app
 

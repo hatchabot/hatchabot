@@ -6,6 +6,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Files, folders and repos
 
+### A workspace file save succeeds but reopening the file shows the old contents
+
+- **Check:** Reopen the file at its workspace path after saving. Check whether its folder or the file being staged changed during the save.
+- **Cause:** The writer reopened its staging name and trusted the rename result without verifying the file at the requested path.
+- **Fix:** Retry after the folder has stopped changing. The writer now holds its staging file open through publication and checks the destination, byte count and digest before reporting success. Conditional writes also check the published contents.
+- **Fixed in:** — (unreleased, HB-1937)
+- **Code:** `src/orchestrator/files/snapshots.ts` — `writeFileInAgent`.
+
+### A restored snapshot leaves a placeholder without an editable field
+
+- **Check:** Compare the key inside the placeholder with the current environment and data-source field keys.
+- **Cause:** Restore kept the current definition when a saved file field used the same key.
+- **Fix:** Rename the current setup field to a distinct key and retry Restore. Restore and recovery identify the key before applying the snapshot. A parameter edit that arrives during restore waits for the files and setup layer to finish.
+- **Fixed in:** — (unreleased, HB-1916)
+- **Code:** `src/orchestrator/files/snapshots.ts` — `snapshotFieldConflict`, `restoreSnapshot`, `restoreParamLayer`
+
 ### Saving a core file reports success but leaves a directory at the file path
 - **Check:** the intended core file path is a directory or a symlink to a directory, and saving leaves a temporary file inside it instead of replacing the requested file.
 - **Cause:** ordinary move semantics treated the target directory as a container for the temporary file.
@@ -160,3 +176,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** press × again on the folder that came back, once nothing is being saved. After upgrading, the newest answer is the one drawn, and a legacy folder's × pressed while another change to its folders is out says `Wait for the last change to its folders to be saved, then press × again.`
 - **Fixed in:** `v2.193.0` (HB-1485) for overlapping presses in one view. On the HB-1671 branch, removal names one path and the server removes it from the current list inside the write transaction. A concurrent replacement that would grant a removed folder again returns a conflict. Read the current list before retrying.
 - **Code:** `web/app/connections.js` — `removeDataSource`; `web/app/sheetstate.js` — `sheetSave`; `src/orchestrator/lifecycle/agentEdits.ts` — `createAgentEdits`
+
+### Removing one legacy folder from the command line is refused because of another folder
+
+- **Symptom:** `hatchabot folders <agent> rm <name>` of a legacy read-only folder fails with a refusal that names a different folder, one the agent keeps.
+- **Check:** The agent has two or more legacy folders (made before data sources), and the one the refusal names no longer passes the share checks (moved, or now outside what may be shared).
+- **Cause:** The command sent back the whole list of folders that stay, and every one of them was checked again; the page sends only the one removal.
+- **Fix:** Upgrade: the command now asks to remove only the named folder. Before then, remove it from the agent's Data tab.
+- **Fixed in:** — (unreleased, HB-0044).
+- **Code:** `src/cli.ts` — `runFolders`

@@ -18,7 +18,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** 2026.9 refuses to deliver a result that names no chat.
 - **Fix:** upgrade: new tasks name the owner's chat, and older ones are pointed at it after each start.
 - **Fixed in:** `v2.109.0`
-- **Code:** `src/orchestrator/schedules/crons.ts` — `implicit isolated cron delivery`
+- **Code:** `src/orchestrator/schedules/crons.ts` — `implicitDelivery`
 
 ### Every run of a task on an agent with no chat app fails: "Channel is required (no configured channels detected)"
 - **Check:** the agent has no Telegram, Discord or Slack.
@@ -430,3 +430,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Upgrade to the fixed release. The next eligible run uses the manager’s Telegram bot first, then Discord. A Slack subscription sends only to Slack.
 - **Fixed in:** — unreleased.
 - **Code:** `src/ops/push.ts` — `createOpsPush`; `src/orchestrator/ops/ownerNotes.ts` — `createOwnerNotes`.
+
+### Confirming a scheduled task in management chat fails with “give exactly one of cron / everyMinutes”
+
+- **Check:** The confirmation card showed a cron expression, but pressing Confirm returned this error.
+- **Cause:** The proposal included both a cron expression and a repeat interval. The card showed only the expression, and Confirm sent both.
+- **Fix:** Ask again with just the cron expression or just the interval. The fixed version checks the schedule before offering the card. A cron proposal can leave the zone blank or give a null zone to use the default.
+- **Fixed in:** — unreleased (HB-1881).
+- **Code:** `src/mgmt/restTools.ts` — `taskFromChat`; `src/domain/newTask.ts` — `NewTask`.
+
+### Management chat shows a different repeat interval or rules out tasks longer than a week apart
+
+- **Check:** A proposal for 0.26 minutes shows that value on the card, then installs a 16-second interval. A client following the tool's declared maximum stops at 10,080 minutes.
+- **Cause:** The card showed the input in minutes while the gateway takes whole seconds. The tool also advertised a shorter maximum than the create route enforced.
+- **Fix:** Upgrade to the release containing HB-1881. The tool accepts intervals from 0.25 through 43,200 minutes (30 days), and the card shows the rounded duration sent to the gateway.
+- **Fixed in:** — unreleased (HB-1881).
+- **Code:** `src/mgmt/restTools.ts` — `REST_TOOLS`; `src/domain/newTask.ts` — `NewTask`, `msToEvery`.

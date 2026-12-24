@@ -3,18 +3,57 @@
     newAgentShowsMemberCap: async () => {
       const saved = { appConfig, myAccount, agents };
       try {
-        appConfig = { ...appConfig, maxAgentsPerAccount: 10 };
-        agents = Array.from({ length: 10 }, () => ({ role: 'owner', state: 'RUNNING' }));
-        myAccount = { ...myAccount, hostOwner: false };
-        openCreateDialog();
-        ok('a member sees the limit', $('agentCountNote').textContent.includes('10 of 10 agents used — at the limit'));
-        $('createDlg').close();
+        appConfig = { publicAddress: true, authMode: 'accounts' };
+        myAccount = { ...myAccount, ownerId: 'member', hostOwner: false };
+        agents = Array.from({ length: 3 }, () => ({ ownerId: 'member', role: 'owner', state: 'RUNNING' }));
+        const show = async (room, words, pending) => {
+          window.__answer['GET /v1/config'] = [{ body: { ...appConfig, agentRoom: room } }];
+          openCreateDialog();
+          eq('owned live count while fetching limits', $('agentCountNote').textContent, pending);
+          await until(() => $('agentCountNote').textContent === words);
+          $('createDlg').close();
+        };
+        await show({ liveAgents: 3, accountCap: 10, remainingAgents: 0, problem: 'Members may run up to 3 agents on this server.' },
+          '3 agents used · 0 slots available. Members may run up to 3 agents on this server.', '');
+        appConfig.maxAgentsPerAccount = 10;
+        const ownedStopped = { ownerId: 'member', role: 'owner', state: 'STOPPED' };
+        agents.push(ownedStopped);
+        const four = { liveAgents: 4, accountCap: 10, remainingAgents: 6 };
+        await show(four, '4 of 10 agents used · 6 slots available', '4 agents used');
+        agents.push({ ownerId: 'host', role: 'user', state: 'RUNNING' });
+        await show(four, '4 of 10 agents used · 6 slots available', '4 agents used');
+        ownedStopped.state = 'ARCHIVED';
+        await show({ liveAgents: 3, accountCap: 10, remainingAgents: 7 }, '3 of 10 agents used · 7 slots available', '3 agents used');
         myAccount.hostOwner = true;
-        openCreateDialog();
-        eq('the owner has no per-account cap', $('agentCountNote').textContent, '');
+        await show({ liveAgents: 3, accountCap: 10, remainingAgents: 7 }, '3 agents used · 7 slots available', '');
+        await show({ liveAgents: 3, accountCap: 10, remainingAgents: 0, problem: 'This server is at its capacity of 3 agents.' },
+          '3 agents used · 0 slots available. This server is at its capacity of 3 agents.', '');
       } finally {
         $('createDlg').close();
+        delete window.__answer['GET /v1/config'];
         ({ appConfig, myAccount, agents } = saved);
+      }
+    },
+    newAgentIgnoresPreviousOpening: async () => {
+      const original = window.__reply, first = heldReply();
+      const response = remainingAgents => JSON.stringify({ agentRoom: { liveAgents: 3, remainingAgents } });
+      const old = trackedAnswer(response(7), { status: 200 }, { mayDrop: true });
+      let reads = 0;
+      try {
+        window.__intercept('GET /v1/config?agentRoom=1', () => ++reads === 1 ? first.promise : new Response(response(1)));
+        openCreateDialog();
+        await until(() => reads === 1);
+        $('createDlg').close();
+        openCreateDialog();
+        const expected = '3 agents used · 1 slot available';
+        await until(() => $('agentCountNote').textContent === expected);
+        first.resolve(old);
+        await old.handled();
+        eq('the late first response leaves the reopened dialog alone', $('agentCountNote').textContent, expected);
+      } finally {
+        first.resolve(old);
+        $('createDlg').close();
+        window.__reply = original;
       }
     },
     downloadCopyPurpose: async () => {

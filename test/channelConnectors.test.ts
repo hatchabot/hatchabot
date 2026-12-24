@@ -1,4 +1,5 @@
 import { SLACK_BOT_TOKEN as BOT, SLACK_APP_TOKEN as APP, DISCORD_BOT_TOKEN as DTOKEN } from './support/fixtures.js';
+import { testWorld } from './helpers/testWorld.js';
 import { describe, expect, it, vi } from 'vitest';
 import { slackAppIdFromAppToken, slackConnector } from '../src/channels/slack.js';
 import { DISCORD_BOT_PERMISSIONS, discordConnector } from '../src/channels/discord.js';
@@ -33,6 +34,73 @@ async function refusal(p: Promise<unknown>): Promise<string> {
 }
 
 describe('Slack', () => {
+  it.each(['more', 'complete', 'missing_scope'])('Re-check preserves or replaces Slack rooms when discovery reports %s', async outcome => {
+    const saved = [{ id: 'CBEYOND', name: 'garden' }];
+    const seen: number[] = [];
+    const { f: platform } = fakeFetch((url, init) => {
+      if (!url.includes('/users.conversations')) return slackOk(url, init);
+      const page = Number(new URL(url).searchParams.get('cursor') ?? 1);
+      seen.push(page);
+      if (outcome === 'missing_scope') return { body: { ok: false, error: 'missing_scope', needed: 'groups:read' } };
+      return { body: { ok: true, channels: [{ id: `C${page}`, name: `room-${page}` }], response_metadata: { next_cursor: page < 20 || outcome === 'more' ? String(page + 1) : '' } } };
+    });
+    const { store, secrets, f, register } = testWorld({ localOwner: 'host' });
+    await register({ connectors: { slack: slackConnector(platform) } });
+    store.insertAIProfile({ id: 'p', ownerId: 'host', name: 'AI', vendor: 'openai', kind: 'api_key', model: 'm', secretRef: 'ai/p', createdAt: 'now' });
+    store.insertAgent({ id: 'garden', ownerId: 'host', slug: 'garden', name: 'Garden', state: 'STOPPED', hostId: 'h1',
+      aiProfileId: 'p', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+    await secrets.put('slack/garden', JSON.stringify({ botToken: BOT, appToken: APP }));
+    store.insertChannel({ id: 'slack', agentId: 'garden', kind: 'slack', accountId: 'U0BOT', secretRef: 'slack/garden',
+      deepLink: 'fixture', createdAt: 'now', settings: { rooms: { mode: 'members' }, servers: saved } });
+    const res = await f.inject({ method: 'POST', url: '/v1/agents/garden/channels/slack/recheck', headers: { 'x-hatchabot-owner': 'host' } });
+    expect(res.statusCode).toBe(200);
+    expect(seen).toEqual(outcome === 'missing_scope' ? [1] : Array.from({ length: 20 }, (_, i) => i + 1));
+    const stored = store.getChannelForAgent('garden', 'slack')?.settings?.servers;
+    if (outcome !== 'complete') {
+      if (outcome === 'missing_scope') expect(res.json().warnings).toContainEqual(expect.stringContaining('groups:read'));
+      expect(res.json().warnings).toContainEqual(expect.stringMatching(/room list is incomplete/i));
+      expect(stored).toEqual(expect.arrayContaining(saved));
+      expect(res.json().servers).toEqual(expect.arrayContaining(saved));
+    } else {
+      const complete = seen.map(page => ({ id: `C${page}`, name: `room-${page}` }));
+      expect(stored).toEqual(complete);
+      expect(res.json()).toMatchObject({ servers: complete, placesChanged: true, warnings: [] });
+    }
+  });
+
+  it('offers the discovered Slack rooms on first connection even if page 20 has a successor', async () => {
+    const { f } = fakeFetch((url, init) => {
+      if (!url.includes('/users.conversations')) return slackOk(url, init);
+      const page = Number(new URL(url).searchParams.get('cursor') ?? 1);
+      return { body: { ok: true, channels: [{ id: `C${page}`, name: `room-${page}` }], response_metadata: { next_cursor: String(page + 1) } } };
+    });
+    const world = testWorld({ localOwner: 'host' });
+    const routes = await world.register({ connectors: { slack: slackConnector(f) } });
+    try {
+      world.store.insertAIProfile({ id: 'p', ownerId: 'host', name: 'AI', vendor: 'openai', kind: 'api_key', model: 'm', secretRef: 'ai/p', createdAt: 'now' });
+      world.store.insertAgent({ id: 'garden', ownerId: 'host', slug: 'garden', name: 'Garden', state: 'STOPPED', hostId: 'h1',
+        runtimeRef: 'mock://garden', aiProfileId: 'p', persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+      const result = await world.f.inject({ method: 'POST', url: '/v1/agents/garden/channels/slack', headers: { 'x-hatchabot-owner': 'host' },
+        payload: { botToken: BOT, appToken: APP } });
+      expect(result.statusCode, result.body).toBe(202);
+      const rooms = Array.from({ length: 20 }, (_, i) => ({ id: `C${i + 1}`, name: `room-${i + 1}` }));
+      expect(result.json()).toMatchObject({ servers: rooms, warnings: [expect.stringMatching(/room list is incomplete/i)] });
+      expect(world.store.getChannelForAgent('garden', 'slack')?.settings?.servers).toEqual(rooms);
+    } finally { await routes.stop(); }
+  });
+
+  it('retains rooms already found if Slack stops answering on the next page', async () => {
+    const { f } = fakeFetch((url, init) => {
+      if (!url.includes('/users.conversations')) return slackOk(url, init);
+      if (new URL(url).searchParams.has('cursor')) throw new Error('fixture unavailable');
+      return { body: { ok: true, channels: [{ id: 'CGARDEN', name: 'garden' }], response_metadata: { next_cursor: 'next' } } };
+    });
+    expect(await slackConnector(f).verify({ botToken: BOT, appToken: APP })).toMatchObject({
+      serversComplete: false, settings: { servers: [{ id: 'CGARDEN', name: 'garden' }] },
+      warnings: [expect.stringMatching(/room list is incomplete/i)],
+    });
+  });
+
   it('reads the app id from an app-level token', () => {
     expect(slackAppIdFromAppToken(APP)).toBe('A0APPID123');
     expect(slackAppIdFromAppToken('made-up-app-garbage')).toBeUndefined();
@@ -185,17 +253,18 @@ describe('Discord', () => {
 });
 
 describe('Slack: the channels it is in, and a DM from the host (2026-09-25)', () => {
-  it('verify lists the channels the app is in; a workspace that refuses the listing simply lists none', async () => {
+  it('verify lists known rooms and distinguishes a refused inventory from an empty one', async () => {
     const withChans: Route = (u, i) => (u.includes('/users.conversations') ? { body: { ok: true, channels: [{ id: 'C0GENERAL', name: 'general' }, { id: 'G0PRIV', name: 'family' }] } } : slackOk(u, i));
     const v = await slackConnector(fakeFetch(withChans).f as never).verify({ botToken: BOT, appToken: APP });
     expect(v.settings.servers).toEqual([{ id: 'C0GENERAL', name: 'general' }, { id: 'G0PRIV', name: 'family' }]);
     expect(v.settings.checkedAt).toBeTruthy();
     // A refused listing is "unknown" (the channels it had are kept), not "none";
-    // an app without channels:read lists none (night review, 2026-09-28).
+    // missing_scope is also incomplete even when no rooms were discovered.
     const unknown = await slackConnector(fakeFetch(slackOk).f as never).verify({ botToken: BOT, appToken: APP });
     expect(unknown.settings.servers).toBeUndefined();
     const noScope: Route = (u, i) => (u.includes('/users.conversations') ? { body: { ok: false, error: 'missing_scope' } } : slackOk(u, i));
     const none = await slackConnector(fakeFetch(noScope).f as never).verify({ botToken: BOT, appToken: APP });
+    expect(none).toMatchObject({ serversComplete: false, warnings: [expect.stringMatching(/channels:read/)] });
     expect(none.settings.servers).toEqual([]);
   });
 

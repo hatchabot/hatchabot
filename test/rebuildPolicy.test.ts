@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { testWorld } from './helpers/testWorld.js';
-import { containerAgeDays, inQuietHours, overdueByAge, pickAutoRebuilds, rebuildMaxAgeDays, rebuildNeed, rebuildPolicy, type RebuildCandidate, type SetupChange } from '../src/domain/rebuildPolicy.js';
+import { containerAgeDays, firstQuietAt, inQuietHours, overdueByAge, pickAutoRebuilds, rebuildDueAt, rebuildMaxAgeDays, rebuildNeed, rebuildPolicy, type RebuildCandidate, type SetupChange } from '../src/domain/rebuildPolicy.js';
 import { seedRunningAgent, as } from './support/world.js';
 import { buildRuntimeSpec, recordApplied } from '../src/orchestrator/provisioning/runtimeSpec.js';
 import { rebuildAgent } from '../src/orchestrator/provisioning/rebuild.js';
@@ -459,5 +459,37 @@ describe('rebuilds (audit #092, #094, #095)', () => {
     expect(w.store.listOperations([id]).filter((o) => o.kind === 'rebuild')).toEqual([]);
     expect(w.store.getAgent(id)?.state).toBe('STOPPED');
     expect((await w.provider.status(ref)).phase).toBe('stopped');
+  });
+});
+
+describe('when a running container is first rebuilt for its age (HB-1611)', () => {
+  const env = (more: Record<string, string> = {}) => ({ HATCHABOT_REBUILD_POLICY: 'auto', HATCHABOT_REBUILD_MAX_AGE_DAYS: '30', ...more });
+  it('is the start of the first quiet hours at or after the moment its age reaches the limit, when the sweep can act', () => {
+    const made = new Date(2026, 9, 1, 14, 0).toISOString();
+    const aged = Date.parse(made) + 30 * 86_400_000;
+    const due = new Date(rebuildDueAt(made, env(), '3-5')!);
+    expect(overdueByAge(made, due, 30)).toBe(true);
+    expect(overdueByAge(made, new Date(aged - 1), 30)).toBe(false);
+    expect(inQuietHours(due, '3-5')).toBe(true);
+    expect([due.getHours(), due.getMinutes()]).toEqual([3, 0]);
+    // The first such hours: none between the age and this.
+    expect(due.getTime() - aged).toBeGreaterThan(0);
+    expect(due.getTime() - aged).toBeLessThan(86_400_000);
+  });
+  it('the first quiet hour: the moment itself inside them, else the next start, across midnight too', () => {
+    const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m);
+    expect(firstQuietAt(at(1, 3, 20), '3-5')).toEqual(at(1, 3, 20));
+    expect(firstQuietAt(at(1, 14), '3-5')).toEqual(at(2, 3));
+    expect(firstQuietAt(at(1, 2, 59), '3-5')).toEqual(at(1, 3));
+    expect(firstQuietAt(at(1, 5), '3-5')).toEqual(at(2, 3));
+    expect(firstQuietAt(at(1, 22, 10), '23-5')).toEqual(at(1, 23));
+    expect(firstQuietAt(at(2, 1), '23-5')).toEqual(at(2, 1));
+  });
+  it('is none under the manual policy, with no limit, or when the container\'s age is not known', () => {
+    const made = new Date(2026, 9, 1, 14, 0).toISOString();
+    expect(rebuildDueAt(made, env({ HATCHABOT_REBUILD_POLICY: 'manual' }))).toBeUndefined();
+    expect(rebuildDueAt(made, env({ HATCHABOT_REBUILD_MAX_AGE_DAYS: '0' }))).toBeUndefined();
+    expect(rebuildDueAt(undefined, env())).toBeUndefined();
+    expect(rebuildDueAt('not a date', env())).toBeUndefined();
   });
 });

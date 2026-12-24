@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { fixtureShell } from './helpers/scriptEnv.js';
 import { spawnSync } from 'node:child_process';
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,11 +14,9 @@ afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: 
 /** The real write commands, confined to a temp HOME and an explicit tool PATH. */
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'hb-core-write-')); homes.push(home);
-  const bin = join(home, 'bin'); mkdirSync(bin);
-  for (const tool of ['sh', 'base64', 'mv', 'cat', 'sha256sum', 'cut', 'rm']) symlinkSync('/usr/bin/' + tool, join(bin, tool));
-  const env = { HOME: home, PATH: bin, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+  const shell = fixtureShell(home, ['sh', 'base64', 'mv', 'cat', 'sha256sum', 'wc', 'cut', 'rm']);
   const run = (argv: string[], input?: Buffer) => {
-    const res = spawnSync(argv[0]!, argv.slice(1), { env, input, encoding: 'utf8' });
+    const res = spawnSync(argv[0]!, argv.slice(1), { ...shell, input, encoding: 'utf8' });
     if (res.error) throw res.error;
     return { code: res.status ?? 1, stdout: res.stdout, stderr: res.stderr };
   };
@@ -65,6 +65,42 @@ describe('atomic core-file replacement', () => {
         expect(readFileSync(destination, 'utf8')).toBe(content);
       });
     }
+
+    it((large ? 'large' : 'small') + ' refuses a same-length in-place change before publication', async () => {
+      const { home, provider } = fixture();
+      const destination = join(home, 'MEMORY.md');
+      const mv = join(home, 'bin', 'mv');
+      rmSync(mv);
+      writeFileSync(mv, '#!/bin/sh\nprintf X 1<> "$3"\nexec /usr/bin/mv "$@"\n', { mode: 0o700 });
+      const result = await writeFileInAgent(provider, 'fixture', destination, Buffer.from(content).toString('base64'));
+      expect(readFileSync(destination, 'utf8')).toBe('X' + content.slice(1));
+      expect(result.code).not.toBe(0);
+    });
+
+    it((large ? 'large' : 'small') + ' acknowledges a guarded save of the requested bytes', async () => {
+      const { home, provider } = fixture();
+      const destination = join(home, 'MEMORY.md');
+      writeFileSync(destination, 'Old memory');
+      const guard = { sha256: createHash('sha256').update('Old memory').digest('hex') };
+      const result = await writeFileInAgent(provider, 'fixture', destination, Buffer.from(content).toString('base64'), {}, guard);
+      expect(result.code, result.stderr).toBe(0);
+      expect(readFileSync(destination, 'utf8')).toBe(content);
+    });
+
+    it.each([false, true])((large ? 'large' : 'small') + ' verifies publication even if rename reports success (guarded: %s)', async guarded => {
+      const { home, provider } = fixture();
+      const destination = join(home, 'MEMORY.md');
+      writeFileSync(destination, 'Old memory');
+      // Model a lost publication without racing a process or changing any external path.
+      const mv = join(home, 'bin', 'mv');
+      rmSync(mv);
+      writeFileSync(mv, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const guard = guarded ? { sha256: createHash('sha256').update('Old memory').digest('hex') } : undefined;
+      const result = await writeFileInAgent(provider, 'fixture', destination, Buffer.from(content).toString('base64'), {}, guard);
+      expect(readFileSync(destination, 'utf8')).toBe('Old memory');
+      expect(result.code).not.toBe(0);
+      expect(readdirSync(home).sort()).toEqual(['MEMORY.md', 'bin']);
+    });
 
     it((large ? 'large' : 'small') + ' failed writes preserve the destination and remove only their own staging file', async () => {
       const { home, provider } = fixture();

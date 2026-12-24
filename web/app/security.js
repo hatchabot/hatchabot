@@ -174,7 +174,7 @@ async function loadPosture() {
       el.innerHTML = html`${when}${chg}
       <div class="posture-group"><div class="posture-label">This machine</div>${install}</div>
       <div class="posture-group"><div class="posture-label">Limits</div>
-        <div class="sub">Agents: ${lim.liveAgents}${lim.agentCap ? ` / ${lim.agentCap}` : ' (no cap set)'} · Disk warning at ${lim.diskWarnGB} GB per agent (measured daily)</div>
+        <div class="sub">Live agents: ${lim.liveAgents}${lim.agentCap ? ` / ${lim.agentCap} per account` : ''} · ${lim.remainingAgents === null ? 'No limit on additional agents' : `Room for ${lim.remainingAgents} more`}${lim.accountCapExempt ? ' · Machine owner exempt from the per-account cap' : ''} · Disk warning at ${lim.diskWarnGB} GB per agent (measured daily)</div>
         ${(lim.overDisk || []).map(d => html`<div class="sub" style="color:var(--warn)">⚠ <b>${d.name}</b> uses ${(d.bytes / 1e9).toFixed(1)} GB (measured ${new Date(d.measuredAt).toLocaleDateString()})</div>`)}</div>`;
     } catch (e) {
       el.textContent = e.message;

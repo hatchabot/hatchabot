@@ -9,7 +9,7 @@ import type { Store } from '../../store/store.js';
 import { agentWorkRefusal } from '../coordination/agentWork.js';
 import { eventLabel } from './eventLabels.js';
 import { BACKGROUND_KINDS, kindLabel, operationSummary, publicOperation, spanWords, STATUS_EVENT } from '../coordination/operations.js';
-import { baselineOf, computePosture, diffRisks, measureAgentDisks, riskKeys } from './posture.js';
+import { baselineOf, computePosture, diffRisks, measureAgentDisks, riskKeys, type PostureInput } from './posture.js';
 import { checkCapabilities } from './capabilities.js';
 import { agentHealth, aiSourceHealth, doctorLint } from './health.js';
 
@@ -42,7 +42,7 @@ export interface HealthChecks {
   /** The live health of a RUNNING agent, and its config lint when `doctor`. */
   check(agent: Agent, doctor: boolean, preview?: boolean): Promise<Record<string, unknown>>;
   /** The posture for an owner: the report, what changed since their last snapshot, and whether there was one. */
-  posture(input: { ownerId: string; isHostOwner: boolean; authMode: 'password' | 'accounts' | 'identity' }): {
+  posture(input: PostureInput): {
     report: ReturnType<typeof computePosture>; changes: { added: string[]; removed: string[] }; comparedToPrior: boolean;
   };
   /** An agent's own event trail, newest first, in plain words (the Setup log). */
@@ -104,13 +104,9 @@ export function createHealthChecks(deps: HealthChecksDeps): HealthChecks {
   };
 
   // ---- security posture (config-risk check, runnable on demand) ------------
-  const posture = (input: { ownerId: string; isHostOwner: boolean; authMode: 'password' | 'accounts' | 'identity' }) => {
+  const posture = (input: PostureInput) => {
     const { ownerId } = input;
-    const report = computePosture(store, {
-      ownerId,
-      isHostOwner: input.isHostOwner,
-      authMode: input.authMode,
-    });
+    const report = computePosture(store, input);
     // Diff today's active risks against this owner's most recent prior snapshot,
     // then record today's — so the UI (and the daily job) can flag what changed.
     const today = new Date().toISOString().slice(0, 10);

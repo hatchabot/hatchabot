@@ -16,6 +16,7 @@ import {
   selfPathReplacements,
   applyReplacements,
   rewriteWorkspaceFiles,
+  type SkippedWorkspaceFile,
   sourceTaskFingerprint,
 } from '../src/orchestrator/transfer/cronImport.js';
 import { WORKSPACE_DIR_TEMPLATE } from '../src/openclaw/configWriter.js';
@@ -411,6 +412,29 @@ describe('self-path rewriting', () => {
       expect(readFileSync(target, 'utf8')).toBe('Read /source/agent/tools.');
       expect(readFileSync(join(dir, 'SOUL.md'), 'utf8')).toBe(`Read ${to}/soul.`);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(process.getuid?.() === 0)('reports an unreadable folder and rewrites its readable sibling (HB-1951)', async () => {
+    const { json, script, to } = await rewritePass();
+    const dir = readerHome('acl-rw-folder-');
+    const locked = join(dir, 'memory', 'locked');
+    const note = join(dir, 'memory', 'notes.md');
+    mkdirSync(locked, { recursive: true });
+    try {
+      symlinkSync('missing', join(dir, 'broken.md'));
+      chmodSync(locked, 0o000);
+      writeFileSync(note, 'Read /source/agent/notes.');
+      const stdout = execFileSync(process.execPath, ['-e', script], readerOptions(dir, { PAIRS: json, WSDIR: dir }));
+      expect(readFileSync(note, 'utf8')).toBe(`Read ${to}/notes.`);
+      const skipped: SkippedWorkspaceFile[] = JSON.parse(stdout);
+      expect(skipped.sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+        { path: 'broken.md', reason: 'ENOENT' },
+        { path: 'memory/locked', reason: 'EACCES' },
+      ]);
+    } finally {
+      chmodSync(locked, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('removes the new file a killed pass left behind, and only that (HB-1467)', async () => {

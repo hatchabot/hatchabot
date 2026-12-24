@@ -1242,6 +1242,7 @@
       }
     },
     appFromRepo: async () => {
+      sharedCheckReply();
       scenarioReply('DELETE /v1/agents/newapp2', { id: 'newapp2', name: 'Demo App', state: 'DELETED' });
       scenarioReply('POST /v1/agents/newapp2/connections/attach', { attached: true, live: false });
       scenarioReply('POST /v1/agents/newapp1/connections/attach', { attached: true, live: false });
@@ -1274,12 +1275,12 @@
         ok('a required field stops it', document.getElementById('appErr').textContent.includes('mailbox') && window.__calls.length === mark);
         // Picking the account fills the mailbox, and says another agent already runs this app on it.
         document.getElementById('appConn').value = 'c1';
-        appConnPicked();
+        await appConnPicked();
         eq('the mailbox follows the account', document.getElementById('appF_mailbox').value, 'demo@example.org');
         // Another pick moves it again: picking B after A once left A's address in the mailbox.
-        document.getElementById('appConn').value = 'c2'; appConnPicked();
+        document.getElementById('appConn').value = 'c2'; await appConnPicked();
         eq('a second pick replaces the mailbox', document.getElementById('appF_mailbox').value, 'other@example.org');
-        document.getElementById('appConn').value = 'c1'; appConnPicked();
+        document.getElementById('appConn').value = 'c1'; await appConnPicked();
         eq('and back', document.getElementById('appF_mailbox').value, 'demo@example.org');
         // A mailbox typed after the pick that names another address stops the install.
         document.getElementById('appF_mailbox').value = 'typed@example.org';
@@ -1293,7 +1294,8 @@
         window.__confirms.length = 0;
         await appGo();
         ok('it asked before going on', window.__confirms.some((t) => t.includes('Both would answer every email')));
-        const posts = window.__calls.slice(mark).filter((c) => c.method === 'POST').map((c) => c.path);
+        // The dialog's own question about the account (HB-0268) aside: what was made.
+        const posts = window.__calls.slice(mark).filter((c) => c.method === 'POST' && c.path !== '/v1/apps/shared-check').map((c) => c.path);
         eq('create, its model, its account, then the install when ready', posts, ['/v1/agents', '/v1/agents/newapp1/model', '/v1/agents/newapp1/connections/attach', '/v1/agents/newapp1/app/pending']);
         eq('the account attached', window.__calls.slice(mark).find((c) => c.path === '/v1/agents/newapp1/connections/attach').body, { connectionId: 'c1' });
         const pend = window.__calls.slice(mark).find((c) => c.path === '/v1/agents/newapp1/app/pending');
@@ -1308,7 +1310,7 @@
         openAppDlg('create');
         document.getElementById('appSource').value = '~/demoapp';
         await appRead();
-        document.getElementById('appConn').value = 'c2'; appConnPicked();
+        document.getElementById('appConn').value = 'c2'; await appConnPicked();
         const mark2 = window.__calls.length;
         await appGo();
         ok('the failure is said: ' + document.getElementById('appErr').textContent, document.getElementById('appErr').textContent.includes('Its tests failed'));
@@ -1539,6 +1541,7 @@
     },
     // The App form (app audit, 2026-10-27): the default AI source, the chat filled in, an account that failed to attach.
     appFormChecks: async () => {
+      sharedCheckReply();
       const MAN = { app: 'demoapp', name: 'Demo App', chat: 'Run cd {app_dir} for {agent}.', tasks: [], config: { fields: [] }, connections: [{ kind: 'google', purpose: 'its mailbox', field: 'mailbox' }] };
       const read = { status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest: MAN, connections: MAN.connections, ask: [{ key: 'mailbox', type: 'email', required: true }] } };
       const FILLED = 'Run cd /home/node/.openclaw/apps/demoapp/current for garden-helper.';
@@ -1558,7 +1561,7 @@
         await appRead();
         eq('the default AI source is picked', document.getElementById('appProfile').value, 'plan');
         document.getElementById('appName').value = 'Garden Helper';
-        document.getElementById('appConn').value = 'c2'; appConnPicked();
+        document.getElementById('appConn').value = 'c2'; await appConnPicked();
         let mark = window.__calls.length;
         await appGo();
         let sent = window.__calls.slice(mark);
@@ -1574,7 +1577,7 @@
         openAppDlg('install', 'a1');
         document.getElementById('appSource').value = '~/demoapp';
         await appRead();
-        document.getElementById('appConn').value = 'c2'; appConnPicked();
+        document.getElementById('appConn').value = 'c2'; await appConnPicked();
         mark = window.__calls.length;
         await appGo();
         sent = window.__calls.slice(mark);
@@ -1586,6 +1589,85 @@
         ok('it never says it is running: ' + document.getElementById('toastBox').textContent, !document.getElementById('toastBox').textContent.includes('installed and running'));
       } finally {
         profiles = prevProfiles;
+        for (const k of keys) if (window.__answer) delete window.__answer[k];
+        delete window.__override['/v1/connections'];
+        if (appDlg.open) appDlg.close();
+        await refresh(false);
+      }
+    },
+    // HB-0268: the dialog asks the server which copies of the app clash, as the install's own check reads them. Another
+    // agent attached to the account whose copy reads another mailbox is no clash: no warning, no "Install anyway?".
+    appSharedCheckIsLive: async () => {
+      const MAN = { app: 'demoapp', name: 'Demo App', tasks: [], config: { fields: [] }, connections: [{ kind: 'google', purpose: 'its mailbox', field: 'mailbox' }] };
+      const read = { status: 200, body: { sha: 'c0ffee0123456789c0ffee0123456789c0ffee01', manifest: MAN, connections: MAN.connections, ask: [{ key: 'mailbox', type: 'email', required: true }] } };
+      const none = { status: 200, body: { email: 'demo@example.org', clashes: [] } };
+      const keys = ['POST /v1/apps/inspect', 'POST /v1/apps/shared-check', 'POST /v1/agents/a1/connections/attach'];
+      demoAppInstall();
+      try {
+        window.__answer = window.__answer || {};
+        window.__override['/v1/connections'] = { connections: [
+          { id: 'c1', kind: 'google', email: 'demo@example.org', attachedTo: [{ id: 'old1', name: 'Old Demo', state: 'RUNNING', app: 'demoapp' }] }] };
+        window.__answer['POST /v1/apps/inspect'] = [read, read];
+        window.__answer['POST /v1/apps/shared-check'] = [none, none];
+        window.__answer['POST /v1/agents/a1/connections/attach'] = [{ status: 200, body: { attached: true, live: true } }];
+        openAppDlg('install', 'a1');
+        document.getElementById('appSource').value = '~/demoapp';
+        await appRead();
+        document.getElementById('appConn').value = 'c1'; await appConnPicked();
+        const warn = document.getElementById('appConnWarn');
+        ok('only who else uses the account: ' + warn.textContent, !warn.hidden && warn.textContent.includes('Also used by Old Demo') && !warn.textContent.includes('already run'));
+        eq('it asked the server, for this agent', window.__calls.find((c) => c.path === '/v1/apps/shared-check')?.body, { app: 'demoapp', connectionId: 'c1', agentId: 'a1' });
+        window.__confirms.length = 0;
+        const mark = window.__calls.length;
+        await appGo();
+        ok('no "Install anyway?"', !window.__confirms.some((t) => t.includes('Both would answer every email')));
+        const install = window.__calls.slice(mark).find((c) => c.method === 'POST' && c.path === '/v1/agents/a1/app');
+        eq('installed without allowShared', install && install.body, { source: '~/demoapp', values: { mailbox: 'demo@example.org' } });
+        // The server cannot be asked: the page goes by the account's attachments, as before.
+        window.__answer['POST /v1/apps/shared-check'] = [{ reject: 'Failed to fetch' }];
+        openAppDlg('install', 'a1');
+        document.getElementById('appSource').value = '~/demoapp';
+        await appRead();
+        document.getElementById('appConn').value = 'c1'; await appConnPicked();
+        ok('unasked, the attached copy is warned of: ' + document.getElementById('appConnWarn').textContent, document.getElementById('appConnWarn').textContent.includes('Old Demo already runs Demo App'));
+        // At the public address with no fresh second factor (the check is a step-up route): picking an
+        // account asks for none, and goes by the attachments; the press asks (release review, v2.210.0).
+        const STEP = { status: 401, body: { error: 'second factor required', secondFactor: 'step-up' } };
+        window.__answer['POST /v1/apps/shared-check'] = [STEP, STEP];
+        window.__answer['POST /v1/apps/inspect'] = [read];
+        openAppDlg('install', 'a1');
+        document.getElementById('appSource').value = '~/demoapp';
+        await appRead();
+        document.getElementById('appConn').value = 'c1';
+        // A prompt would hold the pick until answered: watch for it beside the pick, and drop it.
+        const picked = appConnPicked().then(() => 'picked', () => 'picked');
+        const prompted = await Promise.race([picked, until(() => $('sfDlg').open && 'prompted').catch(() => 'picked')]);
+        if (prompted === 'prompted') { sfDrop(); await picked; }
+        ok('picking an account opens no second-factor prompt', prompted === 'picked' && !$('sfDlg').open);
+        ok('refused, the attached copy is warned of: ' + document.getElementById('appConnWarn').textContent, document.getElementById('appConnWarn').textContent.includes('Old Demo already runs Demo App'));
+        // The press still asks for it: dropped, the install goes by the attachments and asks "Install anyway?" (No here).
+        window.__answer['POST /v1/apps/shared-check'] = [STEP];
+        window.__confirms.length = 0; window.__confirmAnswer = false;
+        try {
+          const press = appGo();
+          const asked = await until(() => $('sfDlg').open).then(() => true, () => false);
+          ok('the Install press asks for the second factor', asked);
+          if (asked) sfDrop();
+          await press;
+          ok('then asks "Install anyway?" by the attachments', window.__confirms.some((t) => t.includes('Both would answer every email')));
+          eq('and installs nothing on a No', window.__calls.filter((c) => c.method === 'POST' && c.path === '/v1/agents/a1/app').length, 1);
+        } finally { window.__confirmAnswer = true; }
+        // No setting of this app names the account: the install checks nothing, and nor does the dialog.
+        const bare = { ...read.body, manifest: { ...MAN, connections: [{ kind: 'google', purpose: 'its mailbox' }] }, connections: [{ kind: 'google', purpose: 'its mailbox' }], ask: [] };
+        window.__answer['POST /v1/apps/inspect'] = [{ status: 200, body: bare }];
+        openAppDlg('install', 'a1');
+        document.getElementById('appSource').value = '~/demoapp';
+        await appRead();
+        const asks = window.__calls.filter((c) => c.path === '/v1/apps/shared-check').length;
+        document.getElementById('appConn').value = 'c1'; await appConnPicked();
+        eq('nothing asked of the server', window.__calls.filter((c) => c.path === '/v1/apps/shared-check').length, asks);
+        ok('no warning of a clash: ' + document.getElementById('appConnWarn').textContent, !document.getElementById('appConnWarn').textContent.includes('already run'));
+      } finally {
         for (const k of keys) if (window.__answer) delete window.__answer[k];
         delete window.__override['/v1/connections'];
         if (appDlg.open) appDlg.close();
@@ -1686,15 +1768,17 @@
         await costFixture();
         await withAgents((a) => a.name === 'Meal Planner' ? { ...a, state: 'RUNNING', persona: 'Plans the week of meals for a family of four', openclawVersion: '2026.9.6',
             model: 'claude-sonnet-5', updateAvailable: true, startedAt: new Date(Date.now() - (3 * 60 + 12) * 60e3 - 20e3).toISOString(), restarts: 1, lastExitCode: 135,
-            spendStep: { every: 50, month, spent: 12, passed: 0, next: 50 } }
+            rebuildDueAt: '2099-03-14T03:00:00.000Z', spendStep: { every: 50, month, spent: 12, passed: 0, next: 50 } }
           : a.name === 'Tax Filing' ? { ...a, state: 'RUNNING', openclawVersion: '2026.9.6', startedAt: new Date(Date.now() - 3 * 86400e3).toISOString(),
-            spendStep: { every: 20, month, spent: 0, passed: 0, next: 20 } } : undefined);
+            rebuildDueAt: new Date(Date.now() - 86400e3).toISOString(), spendStep: { every: 20, month, spent: 0, passed: 0, next: 20 } } : undefined);
         const tip = tipText('Meal Planner');
         ok('its cost: ' + tip, tip.includes('at API prices'));
         ok('its spending alarm', tip.includes('🔔 Alarm every $50 · next at $50'));
         ok('its model and uptime on one line', tip.includes('claude-sonnet-5 · up 3 h 12 min'));
         ok('OpenClaw version and update', tip.includes('OpenClaw 2026.9.6 · update ready'));
         ok('the restart and how it ended', tip.includes('Restarted by itself once since rebuild (last: a memory fault)'));
+        const dueDay = new Date('2099-03-14T03:00:00.000Z').toLocaleDateString([], { month: 'short', day: 'numeric' });
+        ok('when its next rebuild is due (HB-1611): ' + tip, tip.includes(`Next rebuild due ${dueDay}, in the quiet hours`));
         ok('no persona any more', !tip.includes('Plans the week'));
         v2ShowTip(tile('Meal Planner'));
         const parts = [...document.querySelectorAll('#v2Tip .v2tipsec')].map((s) => s.classList.contains('v2tipcost') ? 'cost' : 'runtime');
@@ -1704,6 +1788,9 @@
         ok('the alarm shows without use in the window: ' + tax, tax.includes('🔔 Alarm every $20'));
         ok('days of uptime', /up 3 days/i.test(tax));
         ok('no restart line when it never restarted', !tax.includes('Restarted'));
+        ok('a rebuild already due says so (HB-1611): ' + tax, tax.includes('Rebuild due: in the next quiet hours'));
+        const plain = tipText('Homework Helper');
+        ok('no due line without a due date', !plain.includes('Rebuild due') && !plain.includes('Next rebuild'));
       } finally { await costCleanup(); await agentsCleanup(); }
     },
     // Chris, 2026-11-09: the tooltip was so big it was hard to drag an icon to another group. Pushed up

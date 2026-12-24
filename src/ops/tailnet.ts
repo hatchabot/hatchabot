@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import { networkInterfaces } from 'node:os';
-import { multilineSetting, replaceEnvFile, withEnvFileLock } from '../config/envFile.js';
+import { launchdValues, multilineSetting, replaceEnvFile, withEnvFileLock } from '../config/envFile.js';
 
 /**
  * Is this machine on a tailnet, and is Hatchabot already served over HTTPS on
@@ -177,8 +177,8 @@ export async function tailnetInfo(port: number, mainPort?: number): Promise<Tail
  * Set one line of the .env the service actually reads.
  *
  * It is the operator's file, so the rules are conservative: replace a
- * commented line or a value `replaceable` says may go, append when there is
- * none, refuse to overwrite anything else, and write through a temp file with
+ * value `replaceable` says may go, append when there is none (other settings
+ * may fill a commented example), and write through a temp file with
  * the original mode kept so a crash cannot leave half a .env.
  */
 export async function writeEnvVar(
@@ -199,10 +199,17 @@ function setLine(
   replaceable: (current: string) => boolean,
   comment?: string,
 ): { text: string; result: SettingsSave } | SettingsSave {
+  const keepExamples = key === 'HATCHABOT_AUTH' || key === 'HATCHABOT_PUBLIC_URL';
+  const shell = keepExamples && process.platform === 'darwin';
+  let loaded: string | undefined;
+  if (shell) {
+    try { loaded = launchdValues(body).get(key); }
+    catch (err) { return { ok: false, code: 'ENOTSUP', error: (err as Error).message }; }
+  }
   const refusal = settingsEditError(body, [key]);
   if (refusal) return refusal;
   const line = `${key}=${value}`;
-  const re = new RegExp(`^\\s*#?\\s*${key}\\s*=\\s*(.*)$`);
+  const re = shell ? new RegExp(`^[ \\t]*(?:export[ \\t]+)?${key}=`) : new RegExp(`^\\s*#?\\s*${key}\\s*=\\s*([^\\r]*)\\r?$`);
   let lines = body.split('\n');
   let replaced = false;
   // The line that is in force is the LAST uncommented one (systemd and the
@@ -210,14 +217,14 @@ function setLine(
   // Writing the first match changed a commented example while a live line
   // further down kept the old value after a restart (use-case audit, 2026-09-27).
   const live = lines.map((l, i) => (re.test(l) && !/^\s*#/.test(l) ? i : -1)).filter((i) => i >= 0);
-  const target = live.length ? live[live.length - 1]! : lines.findIndex((l) => re.test(l));
+  const target = live.at(-1) ?? (keepExamples ? -1 : lines.findIndex((l) => re.test(l)));
   if (target >= 0) {
-    const current = (re.exec(lines[target] ?? '')?.[1] ?? '').trim().replace(/^['"]|['"]$/g, '');
+    const current = loaded ?? (re.exec(lines[target] ?? '')?.[1] ?? '').trim().replace(/^['"]|['"]$/g, '');
     const commented = /^\s*#/.test(lines[target] ?? '');
     if (!commented && current && current !== value && !replaceable(current)) {
       return { ok: false, error: `.env already sets ${key}=${current} — change it there if you meant to.` };
     }
-    lines[target] = line;
+    lines[target] = !shell && lines[target]!.endsWith('\r') ? line + '\r' : line;
     replaced = true;
     const drop = new Set(live.filter((i) => i !== target));
     lines = lines.filter((_, i) => !drop.has(i));
@@ -275,9 +282,12 @@ export async function writePublicUrl(
   url: string,
 ): Promise<{ ok: boolean; replaced?: boolean; error?: string }> {
   if (!/^https:\/\/[a-z0-9.-]+$/i.test(url)) return { ok: false, error: 'That does not look like an address to write.' };
-  const LOOPBACK = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i;
-  return writeEnvVar(envPath, 'HATCHABOT_PUBLIC_URL', url, (cur) => LOOPBACK.test(cur),
-    'Written by Hatchabot: the address invite links and the install code use.');
+  return writeEnvVar(envPath, 'HATCHABOT_PUBLIC_URL', url, (cur) => {
+    let address: URL;
+    try { address = new URL(cur); } catch { return false; } // URL.parse is Node 22.1+; engines allow 22.0
+    return ['http:', 'https:'].includes(address.protocol) &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(address.hostname);
+  }, 'Written by Hatchabot: the address invite links and the install code use.');
 }
 
 // ---- Tailscale Funnel: "Reach it from anywhere" (docs/public-access.md) -----
@@ -815,11 +825,14 @@ function sharedExport(line: string, keys: string[]): boolean {
 
 function settingsEditError(body: string, keys: string[]) {
   const refuse = (error: string) => ({ ok: false, code: 'ENOTSUP', error });
-  if (/\r(?!\n)/.test(body)) return refuse('The settings file contains a bare carriage return. Use LF or CRLF line endings before saving.');
+  const lines = body.split(/\r?\n/);
+  const cr = lines.findIndex(line => line.includes('\r'));
+  if (cr >= 0) return refuse(`The settings file contains a bare carriage return on line ${cr + 1}. Use LF or CRLF line endings before saving.`);
 
   const span = multilineSetting(body);
-  if (span) return refuse(`Cannot edit settings while ${span.name} spans multiple lines. Put its value on one line first.`);
-  if (body.split(/\r?\n/).some(line => sharedExport(line, keys))) return refuse('An export sets multiple assignments on one line. Put each assignment on its own line before saving.');
+  if (span) return refuse(`Cannot edit settings while ${span.name} on line ${span.line} spans multiple lines. Put its value on one line first.`);
+  const shared = lines.findIndex(line => sharedExport(line, keys));
+  if (shared >= 0) return refuse(`An export sets multiple assignments on line ${shared + 1}. Put each assignment on its own line before saving.`);
 }
 
 /** Take a setting out of force in .env: its live lines become comments (the file's next tidy lists it with its default). */

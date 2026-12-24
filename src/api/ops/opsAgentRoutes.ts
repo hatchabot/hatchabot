@@ -85,7 +85,7 @@ export function registerOpsAgentRoutes(app: FastifyInstance, ctx: RouteContext):
     if (capErr) return reply.code(429).send({ error: capErr });
     const parsed = NewOpsAgent.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: zodMessage(parsed.error) });
-    const made = await ops.create(ownerId, parsed.data?.aiProfileId);
+    const made = await ops.create(ownerId, parsed.data?.aiProfileId, () => ctx.capRowMade(req));
     if ('refusal' in made) return reply.code(made.refusal === 'invalid' ? 400 : 409).send({ error: made.error });
     return reply.code(202).send(publicAgent(store.getAgent(made.agent.id)!, ownerIdOf(req)));
   });

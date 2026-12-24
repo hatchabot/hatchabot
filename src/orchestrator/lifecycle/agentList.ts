@@ -13,6 +13,7 @@ import { MACHINE, budgetLine, budgetView, endedPauseLine, endedPauseOwed, endedS
 import type { MonthlyBudgets } from '../usage/monthlyBudgets.js';
 import { diskWarnBytes } from '../health/posture.js';
 import type { AutoRebuilds } from './autoRebuilds.js';
+import { rebuildDueAt } from '../../domain/rebuildPolicy.js';
 import { localModelListed } from '../sources/warmModels.js';
 import { ownersModel } from '../transfer/transfer.js';
 
@@ -345,6 +346,8 @@ export function createAgentList(deps: AgentListDeps): AgentList {
         rebuild: rebuild?.need,
         /** When its container was last built (docker's creation time). */
         rebuiltAt: rebuild?.running.containerCreatedAt,
+        /** When the sweep first rebuilds it for its container's age (HB-1611), whatever else it needs: running agents the sweep looks at only. */
+        rebuildDueAt: a.ops || a.state !== 'RUNNING' || a.migratedTo ? undefined : rebuildDueAt(rebuild?.running.containerCreatedAt),
         /** While it runs: when its OpenClaw process last started (its uptime, in the tooltip). */
         startedAt: a.state === 'RUNNING' ? rebuild?.running.startedAt : undefined,
         /** Times its process quit on its own and Docker started it again since the last rebuild,

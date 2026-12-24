@@ -28,8 +28,19 @@ export interface VerifiedChannel {
   addToServerUrl?: string;
   /** Stored on the channel row for display (team, servers, bot user id). */
   settings: Record<string, unknown>;
+  /** False when only part of the room inventory could be read. */
+  serversComplete?: boolean;
   /** Things that will stop it working, in plain words. */
   warnings: string[];
+}
+
+/** Keep the last known rooms on a partial or failed listing. On first connection,
+ * even a partial listing gives the owner rooms they can choose. */
+export function verifiedRoomSettings(verified: VerifiedChannel, saved: unknown): Record<string, unknown> {
+  if (Array.isArray(saved) && (verified.settings.servers === undefined || (verified.serversComplete === false && saved.length))) {
+    return { ...verified.settings, servers: saved };
+  }
+  return verified.settings;
 }
 
 export interface ChannelConnector {

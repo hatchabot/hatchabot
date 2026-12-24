@@ -1,4 +1,5 @@
 import { spareDetachOutcome, telegramDetachOutcome } from '../domain/detachOutcome.js';
+import { NewTask, TASK_INTERVAL_MINUTES, msToEvery, taskIntervalMs } from '../domain/newTask.js';
 import type { ToolDef } from './toolDefinition.js';
 
 /**
@@ -78,6 +79,18 @@ const need = (v: unknown, what: string): string => {
   if (typeof v !== 'string' || !v.trim()) throw new Error(`Missing ${what}.`);
   return v.trim();
 };
+
+function taskFromChat(input: RestCtx['input']) {
+  const parsed = NewTask.safeParse({
+    name: need(input.name, 'name'), message: need(input.message, 'message'),
+    cron: input.cron ?? undefined, everyMinutes: input.every_minutes ?? undefined, tz: input.tz ?? undefined,
+  });
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]!;
+    throw new Error([issue.path.join('.'), issue.message].filter(Boolean).join(': '));
+  }
+  return parsed.data;
+}
 
 export const REST_TOOLS: RestTool[] = [
   // ---- reads ---------------------------------------------------------------
@@ -614,22 +627,18 @@ export const REST_TOOLS: RestTool[] = [
     description: 'Add a scheduled task: at each time the agent receives `message` as a turn. Give either a 5-field cron expression or every_minutes.',
     input_schema: obj({
       agent: agentRef, name: str(80), message: str(4000),
-      cron: str(64, 'e.g. 0 8 * * 1-5'), every_minutes: { type: 'number', minimum: 0.25, maximum: 10080 },
+      cron: str(64, 'e.g. 0 8 * * 1-5'), every_minutes: { type: 'number', ...TASK_INTERVAL_MINUTES },
       tz: str(64, 'IANA zone, e.g. America/Toronto'),
     }, ['agent', 'name', 'message']),
-    call: ({ agent, input }) => {
-      if (!input.cron && !input.every_minutes) throw new Error('Give a cron expression or every_minutes.');
-      return { method: 'POST', path: `/v1/agents/${agent!.id}/crons`, body: {
-        name: need(input.name, 'name'), message: need(input.message, 'message'),
-        cron: typeof input.cron === 'string' ? input.cron : undefined,
-        everyMinutes: typeof input.every_minutes === 'number' ? input.every_minutes : undefined,
-        tz: typeof input.tz === 'string' ? input.tz : undefined,
-      } };
-    },
+    call: ({ agent, input }) => ({ method: 'POST', path: `/v1/agents/${agent!.id}/crons`, body: taskFromChat(input) }),
     // The WHOLE message: it runs as a turn with the agent's full tools, so a
     // card showing only its first 300 characters let 3,700 unseen ones ride
     // on one Confirm (night review, 2026-09-27; the clipped-card class).
-    card: ({ agent, input }) => `⏰ Add a task to "${agent!.name}": “${String(input.name)}” ${input.cron ? `on cron ${String(input.cron)}` : `every ${String(input.every_minutes)} min`}${input.tz ? ` (${String(input.tz)})` : ''}\nMessage (all of it):\n${String(input.message)}`,
+    card: ({ agent, input }, call) => {
+      const task = (call?.body as ReturnType<typeof taskFromChat> | undefined) ?? taskFromChat(input);
+      const when = task.everyMinutes === undefined ? `on cron ${task.cron}` : `every ${msToEvery(taskIntervalMs(task.everyMinutes))}`;
+      return `⏰ Add a task to "${agent!.name}": “${task.name}” ${when}${task.tz ? ` (${task.tz})` : ''}\nMessage (all of it):\n${task.message}`;
+    },
   },
   {
     name: 'set_cron_enabled', tier: 'mutate', agentArg: true,

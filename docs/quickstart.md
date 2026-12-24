@@ -11,7 +11,7 @@ covers everything else.
 
 | | Why |
 |---|---|
-| **A computer that stays on** — Linux or macOS, with **Docker** and **Node.js 22+** | Agents run here, one container each. A Mac mini, a home server, a spare laptop that never sleeps. Docker: [Engine on Linux](https://docs.docker.com/engine/install/) (then `sudo usermod -aG docker $USER`, log out and in) or [Docker Desktop on macOS](https://docs.docker.com/desktop/setup/install/mac-install/). Node: [nodejs.org](https://nodejs.org) LTS, or `brew install node`. |
+| **A computer that stays on** — Linux or macOS, with **Docker** | Agents run here, one container each. A Mac mini, a home server, a spare laptop that never sleeps. Docker: [Engine on Linux](https://docs.docker.com/engine/install/) (then `sudo usermod -aG docker $USER`, log out and in) or [Docker Desktop on macOS](https://docs.docker.com/desktop/setup/install/mac-install/); the installer offers to install it. On Ubuntu 22.04+ or Debian 12+ (x64, arm64) and Apple-silicon Macs that is all: Hatchabot comes as a bundle with its own Node. Elsewhere it also needs git and **Node.js 22+** ([nodejs.org](https://nodejs.org) LTS, or `brew install node`), which the installer offers too. |
 | **A Telegram account** (the app on your phone) | Telegram is the front door. Agents are Telegram bots you create. |
 | **An AI to think with** — recommended: a **Claude subscription** (Pro or Max) | One subscription powers every agent, within the plan's usage limits (the agents share them). Alternatives: an Anthropic, OpenAI or Google API key, or a local model server (Ollama) that needs no account at all. |
 
@@ -31,7 +31,7 @@ You can make more later (one per agent, ~60 seconds each), or pre-stock a pool s
 ## 2. Get Claude ready (3 min)
 
 1. Subscribe at **claude.ai** (Pro or Max).
-2. On the computer that will run Hatchabot, install the Claude CLI and log in:
+2. On a computer with Node.js (this one, or any other: the token works anywhere), install the Claude CLI and log in:
    ```sh
    npm install -g @anthropic-ai/claude-code
    claude            # follow the login prompt once, then exit
@@ -44,14 +44,16 @@ You can make more later (one per agent, ~60 seconds each), or pre-stock a pool s
 
 ## 3. Install Hatchabot (3 min)
 
-One line — it checks git, Docker and Node (offering to install what's missing),
-fetches the release on the `stable` channel into `~/hatchabot`, and runs the setup:
+One line — it checks Docker (offering to install it), fetches the release on
+the `stable` channel into `~/hatchabot`, and runs the setup. On the systems a
+bundle covers, the release comes with its own Node; elsewhere it also checks
+git and Node and offers to install what's missing:
 
 ```sh
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/hatchabot/hatchabot/main/install.sh)"
 ```
 
-Prefer to see every step? The same thing by hand:
+Prefer to see every step? The same thing by hand (this way needs git and Node.js 22+ on every system):
 
 ```sh
 git clone https://github.com/hatchabot/hatchabot.git hatchabot

@@ -787,7 +787,7 @@ ${persona.trim() || 'A helpful personal assistant.'}
   const agents = `# ${agentName}
 
 ## Operating notes
-- You are reachable over Telegram. Keep replies short enough to read on a phone.
+- Keep replies short enough to read on a phone.
 - When you learn something durable about the people you serve, write it to MEMORY.md.
 
 ${memoryPolicySection(sharedMemory)}

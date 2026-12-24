@@ -59,6 +59,7 @@
     // A gets its own app; B's dialog is left as it is.
     auditAppInstallKeepsItsTarget: async () => {
       demoAppInstall();
+      sharedCheckReply();
       const MAN = { app: 'demoapp', name: 'Demo App', tasks: [], config: { fields: [] }, connections: [{ kind: 'google', purpose: 'its mailbox', field: 'mailbox' }] };
       const OTHER = { app: 'otherapp', name: 'Other App', tasks: [], config: { fields: [] }, connections: [] };
       const keys = ['POST /v1/apps/inspect', 'POST /v1/agents/a1/connections/attach'];
@@ -73,7 +74,7 @@
         openAppDlg('install', 'a1');
         document.getElementById('appSource').value = '~/demoapp';
         await appRead();
-        document.getElementById('appConn').value = 'c2'; appConnPicked();
+        document.getElementById('appConn').value = 'c2'; await appConnPicked();
         const mark = window.__calls.length;
         h.once('/v1/agents/a1/connections/attach', 'POST');
         const going = appGo();

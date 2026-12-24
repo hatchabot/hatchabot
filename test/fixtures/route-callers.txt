@@ -131,6 +131,7 @@ machine-owner POST /v1/agents/:id/app/update
 machine-owner POST /v1/ai-profiles/:id/migrate-agents
 machine-owner POST /v1/ai-profiles/usage/sample
 machine-owner POST /v1/apps/inspect
+machine-owner POST /v1/apps/shared-check
 machine-owner POST /v1/auth/family-accounts
 machine-owner POST /v1/backups/drill
 machine-owner POST /v1/backups/restore

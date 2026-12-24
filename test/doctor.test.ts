@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { backupFacts, browserFacts, checkoutFacts, doctorReport, envMap, metaVersion, probeControlPlane, publicAccessFacts, registryVolumes, releaseBehind, serviceBackupMark, serviceFacts, type DoctorFacts } from '../src/doctor.js';
+import { BUILD_KNOBS, backupFacts, browserFacts, checkoutFacts, doctorReport, envMap, metaVersion, probeControlPlane, publicAccessFacts, registryVolumes, releaseBehind, serviceBackupMark, serviceFacts, type DoctorFacts } from '../src/doctor.js';
 import * as publicIntent from '../src/ops/publicIntent.js';
 import { buildReport } from '../src/orchestrator/diagnostics/problemReport.js';
 import { ownerMark } from '../src/orchestrator/backups/backupFiles.js';
 import { cpuMs } from './helpers/cpuTime.js';
 import { serviceWorld, loader } from './helpers/serviceWorld.js';
-import { scriptEnv } from './helpers/scriptEnv.js';
+import { installFixtureDoctor } from './helpers/doctorRepair.js';
+import { fixtureBin, fixtureToolPath, scriptEnv } from './helpers/scriptEnv.js';
 import Database from 'better-sqlite3';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, statSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -110,6 +111,97 @@ describe('hatchabot doctor report', () => {
     expect(line).toMatchObject({ level: 'warn', text: expect.stringMatching(/^7 running agents are still/) });
     expect(line!.fix).toMatch(/rebuild --outdated/);
     expect(doctorReport({ ...healthy, containers: { running: 1, total: 1, sharedNetwork: 0 } }).some((l) => /shared network/.test(l.text))).toBe(false);
+  });
+  const registryPin = 'registry.example.test/house/runtime:saved';
+  it.each([
+    [registryPin, 'success'], ['registry.example.test/house/runtime@sha256:' + 'a'.repeat(64), 'success'],
+    ['hatchabot-runtime', 'success'], ['hatchabot-runtime:latest', 'success'], ['hatchabot-runtime:2026.7.1-2', 'success'],
+    [registryPin, 'unavailable'], [registryPin, 'inspect failed'],
+    ['hatchabot-runtime:latest', 'already there'], ['hatchabot-runtime:2026.7.1-2', 'already there'], [registryPin, 'already there'],
+  ] as const)('HB-1909 repair of %s on the service daemon (%s)', (ref, outcome) => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-doctor:pin-'));
+    const cleanup = [dir];
+    try {
+      const bin = fixtureBin(dir, cleanup);
+      const path = fixtureToolPath(bin, ['bash']);
+      const repo = join(dir, 'install'); mkdirSync(repo);
+      installFixtureDoctor(repo, bin);
+      const explicit = ref.endsWith(':saved') ? 'DOCKER_HOST=unix:///service.sock' :
+        ref.includes('@sha256:') ? 'DOCKER_CONTEXT=service' : '';
+      writeFileSync(join(repo, '.env'), `HATCHABOT_DB=house.sqlite\nHATCHABOT_IMAGE=${ref}\n${explicit}\n`);
+      writeFileSync(join(repo, 'house.sqlite.docker-context'), 'service\n');
+      const fix = doctorReport({ ...healthy, runtimeImage: undefined, runtimeImageName: ref, dockerContext: { pinned: 'service' } })
+        .find(line => line.text.startsWith('Runtime image '))!.fix!;
+      const command = fix.trim().split('\n').at(-1)!;
+      writeFileSync(join(bin, 'docker'), `#!/bin/sh
+case "$DOCKER_HOST:\${DOCKER_CONTEXT:-}" in
+  unix:///service.sock:|:service) daemon=service ;;
+  *) daemon=other ;;
+esac
+case "$1" in
+  context) echo service ;;
+  pull) [ "$2" = -- ] && [ "$3" = "$AVAILABLE" ] && echo "$3" > "$HOME/$daemon.image" ;;
+  image) [ "$2" = inspect ] && [ "$3" = -- ] && [ "$FAIL_INSPECT" != 1 ] &&
+  read -r present < "$HOME/$daemon.image" || exit 1
+  want="$4"; [ "$want" != hatchabot-runtime ] || want=hatchabot-runtime:latest
+  [ "$present" = "$want" ] && echo "$4" ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+      // The image is fetched as setup fetches it (release review, v2.210.0): the
+      // default at this release's pinned version, a version tag alone with
+      // :latest left in place. No CLI upgrade-image (npm's newest), no service.
+      mkdirSync(join(repo, 'scripts'));
+      writeFileSync(join(repo, 'scripts/build-runtime-image.sh'), `#!/bin/sh
+case "\${OPENCLAW_VERSION:-}:\${NO_LATEST:-}:\${HATCHABOT_IMAGE:-}" in
+  2026.7.1-2:1:hatchabot-runtime:2026.7.1-2) ref=hatchabot-runtime:2026.7.1-2 ;;
+  ::hatchabot-runtime:latest|::hatchabot-runtime) ref=hatchabot-runtime:latest ;;
+  *) exit 1 ;;
+esac
+[ -n "$AVAILABLE" ] || exit 1
+echo "\${OPENCLAW_VERSION:-release-pin}" > "$HOME/build"
+echo "$ref" > "$HOME/$DOCKER_CONTEXT.image"
+`, { mode: 0o755 });
+      // Present after all: kept as it is, nothing fetched or built over it.
+      if (outcome === 'already there') writeFileSync(join(dir, 'service.image'), ref + '\n');
+      const result = spawnSync('/bin/sh', ['-c', command], {
+        cwd: dir, encoding: 'utf8', env: scriptEnv(dir, path, {
+          AVAILABLE: outcome === 'unavailable' || outcome === 'already there' ? '' : ref, FAIL_INSPECT: outcome === 'inspect failed' ? '1' : '',
+          DOCKER_CONTEXT: 'shell', DOCKER_HOST: 'unix:///shell.sock',
+          // A shell's own build knobs do not steer the restore.
+          OPENCLAW_VERSION: '2099.1.1', NO_LATEST: '', IMAGE_TAG: 'other',
+        }),
+      });
+      expect(result.error).toBeUndefined();
+      if (outcome === 'already there') {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain('nothing to restore');
+        expect(existsSync(join(dir, 'build'))).toBe(false);
+        return;
+      }
+      if (outcome !== 'success') {
+        expect(result.status, result.stderr).toBe(1);
+        expect(result.stderr).toContain('Could not restore and verify');
+        expect(existsSync(join(dir, 'service.image'))).toBe(outcome === 'inspect failed');
+        return;
+      }
+      expect(result.status, result.stderr).toBe(0);
+      expect(existsSync(join(dir, 'build'))).toBe(ref.startsWith('hatchabot-runtime'));
+      if (ref.startsWith('hatchabot-runtime')) {
+        expect(readFileSync(join(dir, 'build'), 'utf8').trim()).toBe(ref.endsWith('2026.7.1-2') ? '2026.7.1-2' : 'release-pin');
+      }
+      const inspect = spawnSync('docker', ['image', 'inspect', '--', ref], { env: scriptEnv(dir, path, { DOCKER_CONTEXT: 'service' }), encoding: 'utf8' });
+      expect(inspect.status, inspect.stderr).toBe(0);
+      expect(inspect.stdout.trim()).toBe(ref);
+      expect(existsSync(join(dir, 'other.image'))).toBe(false);
+    } finally { for (const d of cleanup) rmSync(d, { recursive: true, force: true }); }
+  }, 30_000);
+  it('a restore drops every build setting the image script reads from its environment (release review, v2.210.0)', () => {
+    const script = readFileSync(join(process.cwd(), 'scripts/build-runtime-image.sh'), 'utf8');
+    const read = new Set([...script.matchAll(/\$\{([A-Z_][A-Z0-9_]*):-/g)].map((m) => m[1]));
+    // The script's own working names, and the image, which the restore sets.
+    for (const own of ['HAS', 'LIST', 'RUNS', 'HATCHABOT_IMAGE']) read.delete(own);
+    expect([...read].sort()).toEqual([...BUILD_KNOBS].sort());
   });
   it('names the fix for each broken thing', () => {
     const lines = doctorReport({ ...healthy, nodeVersion: 'v18.1.0', dockerDaemon: { ok: false, error: 'permission denied' }, runtimeImage: undefined,

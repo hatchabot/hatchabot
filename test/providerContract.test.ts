@@ -340,8 +340,9 @@ it('requires one staging path, suffix and destination throughout a snapshot writ
       const script = provider.execLog.at(-1)![1]!;
       const run = (s: string) => onVolume ? provider.execShellOnVolume(runtimeRef, s) : provider.execShell(runtimeRef, s);
       expect(matchingShellOperations(script, onVolume ? 'volume' : 'container')).toEqual(['writeSnapshot']);
-      expect(script.endsWith('SOUL.md"')).toBe(true);
-      expect((await run(script.replace(/SOUL\.md"$/, 'MEMORY.md"'))).code).toBe(1);
+      const rename = /mv -fT -- (\S+) "([^"]+)"/;
+      expect(rename.exec(script)?.[2]).toBe(dest);
+      expect((await run(script.replace(rename, 'mv -fT -- $1 "' + workspacePath(spec.slug, 'MEMORY.md') + '"'))).code).toBe(1);
       if (script.startsWith('set -e; echo') || !guard) {
         expect((await run(script.replace(/\.tmp-([a-f0-9])/, (_, digit) => '.tmp-' + (digit === 'a' ? 'b' : 'a')))).code).toBe(1);
       }

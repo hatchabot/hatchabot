@@ -296,3 +296,84 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Check the service log for a startup or bind error and identify which process owns the listener. Correct the startup problem before retrying the upgrade. The restart waits through a temporary mismatch during startup.
 - **Fixed in:** — (unreleased, HB-1889). Applies when the tree being started contains the fix.
 - **Code:** `scripts/restart.sh` — `serves_version`
+
+### On a Mac, Hatchabot changes port after a restart
+
+- **Check:** Compare the order of the port assignments in the settings file with the backup the startup tidy made. A quoted export such as `export "PORT=9137"` above `PORT=8123` should leave 8123 in force.
+- **Cause:** The tidy used to move the quoted export below the plain assignment. Bash then applied 9137 last on the next start.
+- **Fix:** Restore the intended port with one plain `PORT=8123` assignment, using your port number, and restart. With the fix, the tidy leaves the file alone when it cannot interpret a raw shell line.
+- **Fixed in:** — (unreleased, HB-1907).
+- **Code:** `src/config/envFile.ts` — `syncEnvText`, `sourcedValues`.
+
+### On a Mac, the service stops starting or opens a different database after a settings tidy
+
+- **Check:** Compare the settings file with its latest tidy backup. Look for a failing command substitution moved to the end, or a database path starting with `~/` moved above the assignment to `HOME`.
+- **Cause:** launchd starts Hatchabot only if Bash finishes sourcing the file successfully. The last assignment can take its status from a command substitution. Bash also expands a leading tilde using the home directory in force on that line.
+- **Fix:** Restore the previous line order from the backup and restart. After upgrading, a tidy that encounters these expansions leaves the settings file in place.
+- **Fixed in:** — (unreleased, HB-1907).
+- **Code:** `src/config/envFile.ts` — `syncEnvText`, `shellExpansion`.
+
+### On a Mac, the sign-in mode or the address used for invite links reverts after restart
+
+- **Check:** Look for a commented example above an active `export HATCHABOT_AUTH=password` or an exported `HATCHABOT_PUBLIC_URL` in the service settings. Bash uses the last active assignment for each name. If the mode already ends on `accounts` and Hatchabot still shows shared-password sign-in, the switch is waiting for a restart.
+- **Cause:** The save could change the example or an earlier plain assignment. The later export then restored the previous value at startup.
+- **Fix:** Restart to finish a saved switch. A retry on the fixed release preserves the owner and issued recovery code. For a pending save, upgrade and try again. An unrelated literal such as `two\ words` is accepted. If Hatchabot reports an unresolved line, put the setting on that line in plain assignment form with a literal value.
+- **Fixed in:** — (unreleased, HB-1908).
+- **Code:** `src/ops/tailnet.ts` — `setLine`, `writePublicUrl`. `src/config/envFile.ts` — `launchdValues`. `src/orchestrator/accounts/familyAccounts.ts` — `createFamilyAccounts`.
+
+### Saving a tailnet link overwrites a chosen public address
+
+- **Check:** Look at the last active `HATCHABOT_PUBLIC_URL` in the previous settings. On Linux, check its line ending. On either platform, check the hostname after any URL user information.
+- **Cause:** The Linux writer could overlook an assignment ending in CRLF. The loopback check could also mistake a username of `localhost` for the destination host.
+- **Fix:** Restore the chosen address on its active line and restart. After upgrading, the save recognises Linux CRLF assignments and checks the parsed hostname before replacing an HTTP or HTTPS loopback URL.
+- **Fixed in:** — (unreleased, HB-1908).
+- **Code:** `src/ops/tailnet.ts` — `setLine`, `writePublicUrl`.
+
+### A purge stops: HATCHABOT_ENV_FILE is set in this shell
+
+- **Symptom:** `uninstall.sh --purge` stops with `HATCHABOT_ENV_FILE is set in this shell` and removes nothing.
+- **Check:** `echo "${HATCHABOT_ENV_FILE-unset}"` in the shell that ran the uninstall; look for it in the service's environment too (the systemd unit or its drop-ins, the launchd job).
+- **Cause:** The setting is for tests. It points the service at a settings file other than the `.env` in its install folder, but the command line, `hatchabot doctor`, backups and uninstall always read the install folder's `.env`. With it set, a purge could not be sure which database it was removing.
+- **Fix:** `unset HATCHABOT_ENV_FILE`, then run the uninstall again. If the service's environment sets it too, move those settings into the install folder's `.env` and take it out, so every part of Hatchabot reads the same file.
+- **Fixed in:** — (unreleased, HB-1906).
+- **Code:** `scripts/uninstall.sh`; `src/config/envFile.ts` — `envFilePath`
+
+### Docker is unusually busy just after Hatchabot restarts
+
+- **Check:** Check the agents' Activity around the restart for more than six overlapping recoveries. For example, six already-running agents can have work due when a manager’s tools restart is skipped and its waiting app install begins. This can happen even if startup marked no agents running.
+- **Cause:** Startup allowed six recoveries from each group at once. A skipped tools restart or a snapshot restore finishing could also send work to Docker while all six slots were busy.
+- **Fix:** Let the current recovery finish. After upgrading, ready agents in the same boot pass share six slots. An unfinished operation leaves the slots available to others. A completed restore and a skipped manager’s waiting install use the same slots through completion.
+- **Fixed in:** — (unreleased, HB-1869).
+- **Code:** `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`. `src/orchestrator/lifecycle/afterStart.ts` — `afterItsOperation`. `src/util/queues.ts` — `semaphore`.
+
+### Retrying an embedded start adds shutdown listeners
+
+- **Check:** In a process that calls Hatchabot’s start function, compare the SIGTERM and SIGINT listener counts before the call and after provider construction fails. On affected versions each failed attempt leaves another listener on each signal. If the emitter refuses SIGINT during registration, check for an extra SIGTERM listener alone.
+- **Cause:** The failure closed the database and released its lock, but skipped the shutdown step that removes the listeners.
+- **Fix:** Restart the embedding process to clear accumulated listeners. Upgrade so future failed starts remove their own listeners before returning the error.
+- **Fixed in:** — (unreleased, HB-1870).
+- **Code:** `src/index.ts` — `startInstall`, `startOnDatabase`. `src/api/bootSchedules.ts` — `registerBootSchedules`.
+
+### Purge cannot confirm that the service's database is absent
+
+- **Check:** Look up the full database path printed by uninstall, including any literal `#`. Check that its parent folders are searchable, mounted and reachable without a symlink loop.
+- **Cause:** When two settings readers interpreted the database path differently, an older purge could select the alternate file even after a lookup error at the service's path.
+- **Fix:** Restore access to the service's database folder and verify which database the service uses before retrying. Purge checks the final entry inside the reachable parent folder. A missing parent or dangling link stops it before shutdown, even when there is no alternate database.
+- **Fixed in:** — (unreleased, HB-1913).
+- **Code:** `scripts/uninstall.sh` — `db_entry_absent`
+
+### Purge keeps the settings file for the database key
+
+- **Check:** Read the database and settings paths in the output. Check whether the original volume is mounted, whether the configured database is a symlink, and which units, CLI files and Docker resources the run reported removing.
+- **Cause:** An empty mountpoint can conceal the original database. A different file can also appear at the same name during shutdown. Removing a symlink leaves its target intact.
+- **Fix:** Keep the named `.env` with the original database. Purge records the file and directory before reading agents, checks again before and after stopping services, and removes the key only after verifying removal of that same database. An absent database (including on a retry), a link-only removal, or an unverified unlink keeps the key. Remount and verify the original path before retrying. To resume service after a stop, run the restart commands printed for your jobs. If Docker cleanup already removed the listed volumes, retry with `--purge-anyway` after checking the path.
+- **Fixed in:** — (unreleased, HB-1914).
+- **Code:** `scripts/uninstall.sh` — `db_identity`, `check_database`, `remove_main_db`
+
+### An installer dry run shows a newer release than setup finishes
+
+- **Check:** Compare the tag in the install folder's `BUNDLE.json` with the release in the preview. Setup may already have written its settings file without installing the service.
+- **Cause:** The preview used the channel release before checking which bundle was already unpacked.
+- **Fix:** Rerun the installer to finish the unpacked release. Run `hatchabot upgrade` afterward for the channel release. The dry run shows both when they differ. If another folder owns the service, use that install. If setup cannot determine the unpacked tag, restore the matching bundle metadata and retry.
+- **Fixed in:** — (unreleased, HB-1911).
+- **Code:** `install.sh` — `set_up`

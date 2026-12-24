@@ -717,3 +717,12 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Start the original complete dump with the fixed release.
 - **Fixed in:** — unreleased (HB-1871).
 - **Code:** `src/store/schemaVersion.ts` — `effectiveSchemaVersion`.
+
+### An agent restored by hand from an old volume backup starts as if new
+
+- **Symptom:** after README's manual volume restore ("Restoring from backup", step 3), the agent starts with no memory or settings, and its volume has `agents/` and `openclaw.json` at its top, beside `.openclaw`.
+- **Check:** list the backup with `tar tzf <volume>.tgz | head`: an archive from before the home layout has `agents/` and `openclaw.json` at its top, not under `.openclaw/`.
+- **Cause:** the manual steps extracted every archive at the volume's top. The app's own restore puts an old-layout archive under `.openclaw` and marks it moved; a current agent's start does not move it.
+- **Fix:** restore it again with the current README steps, which detect the layout as the app does, or restore it from the app. By hand: move the archive's top entries into `.openclaw/` and create the empty file `.openclaw/.agentclaw-home-v2`, with the agent stopped.
+- **Fixed in:** — (unreleased, HB-1917).
+- **Code:** `README.md`; `src/providers/localDockerProvider.ts` — `.agentclaw-home-v2`

@@ -190,7 +190,7 @@ function renderAiList() {
           <input type="checkbox" ${p.mgmtLlm ? html`checked` : ''} ${onAction('change', 'setMgmtLlmSource', [`${p.id}`, { $: 'checked' }])}> 🛠 Helper calls
         </label>` : ''}
         <label class="sub" style="display:flex;align-items:center;gap:4px;${p.vendor === 'anthropic' && (p.credential === 'api-key' || p.credential === 'setup-token') ? '' : 'margin-left:auto'}"
-               title="Let every account on this server use this source for their agents — they spend on it, and their agents hold the key">
+               title="Let every account on this server use this source for their agents — they spend on it, their agents hold the key, and you see how much they use it">
           <input type="checkbox" ${p.shared ? html`checked` : ''} ${onAction('change', 'shareAiProfile', [`${p.id}`, { $: 'checked' }, (p.kind === 'subscription' && p.credential === 'machine-login')])}> Shared
         </label>
         ${myAccount.hostOwner === false ? '' : html`<label class="sub" style="display:flex;align-items:center;gap:4px"

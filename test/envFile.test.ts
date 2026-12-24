@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { ENV_INTERNAL, ENV_SETTINGS, envSettings } from '../src/config/envCatalog.js';
 import { activeValues, renderEnv, syncEnvFile, syncEnvText } from '../src/config/envFile.js';
 import { writeEnvVar } from '../src/ops/tailnet.js';
+import { sourceSettings } from './helpers/serviceSettings.js';
 
 // .env lists every setting, kept in order at each start (Chris, 2026-09-29).
 
@@ -130,13 +131,12 @@ describe('putting a .env in order', () => {
     const dollar = 'MY_PORT=8123\nPORT=$MY_PORT\n';
     const r = syncEnvText(dollar);
     expect(r.ok).toBe(false);
-    expect((r as { error: string }).error).toContain('PORT uses a $');
+    expect((r as { error: string }).error).toContain('PORT uses shell expansion');
     // In single quotes a $ is only a character: tidied as before.
     expect(syncEnvText("HATCHABOT_PASSWORD='pa$$word'\nDOCKER_HOST=unix:///run/user/1000/docker.sock\n").ok).toBe(true);
-    // A $ that names no setting of the file reads the same in any order: tidied too.
+    // An expansion can depend on the shell even without naming a setting in the file.
     const loose = syncEnvText('DOCKER_HOST=unix:///run/user/1000/docker.sock\nHATCHABOT_PASSWORD="pa$$w0rd"\nDATA=$HOME/hb\nPORT=8123\n');
-    expect(loose.ok, JSON.stringify(loose)).toBe(true);
-    expect((loose as { changed: boolean }).changed).toBe(true);
+    expect(loose.ok).toBe(false);
   });
 
   // Audit, 2026-10-29 (HB-0292, HB-0293): what a shell sourcing the file ends with, before and after.
@@ -204,13 +204,12 @@ describe('putting a .env in order', () => {
     for (const text of ['custom_port=8123\nPORT=$custom_port\n', 'CUSTOM_PORT=8123\nPORT=$((CUSTOM_PORT+1))\n', 'CUSTOM_PORT=8123\nPORT=${#CUSTOM_PORT}\n']) {
       const r = syncEnvText(text);
       expect(r.ok, text).toBe(false);
-      expect((r as { error: string }).error, text).toBe('PORT uses a $ that would be read in another order — left as it was');
+      expect((r as { error: string }).error, text).toBe('PORT uses shell expansion — left as it was');
     }
-    // Arithmetic on numbers only, or naming nothing the file sets: tidied, and reads the same.
+    // Arithmetic expansion is left for Bash even when it names no setting in the file.
     for (const text of ['PORT=$((8000+123))\nDOCKER_HOST=unix:///run/user/1000/docker.sock\n', 'lower=1\nPORT=$((OTHER+8123))\n']) {
       const r = syncEnvText(text);
-      expect(r.ok && r.changed, text).toBe(true);
-      expect(sourced((r as { text: string }).text, 'PORT'), text).toBe(sourced(text, 'PORT'));
+      expect(r.ok, text).toBe(false);
     }
   });
 
@@ -219,7 +218,7 @@ describe('putting a .env in order', () => {
     expect(sourced(text, 'HATCHABOT_PASSWORD')).toBe("prefix'fixture'");
     const r = syncEnvText(text);
     expect(r.ok).toBe(false);
-    expect((r as { error: string }).error).toBe('HATCHABOT_PASSWORD uses a $ that would be read in another order — left as it was');
+    expect((r as { error: string }).error).toBe('HATCHABOT_PASSWORD uses shell expansion — left as it was');
     // Single quotes of their own, or a double quote inside them, still keep a $ a character: tidied, and reads the same.
     for (const t of [`CUSTOM_SUFFIX=fixture\nHATCHABOT_PASSWORD='prefix"$CUSTOM_SUFFIX"'\n`, `CUSTOM_SUFFIX=fixture\nHATCHABOT_PASSWORD="pre"'$CUSTOM_SUFFIX'\n`]) {
       const ok = syncEnvText(t);
@@ -240,14 +239,13 @@ describe('putting a .env in order', () => {
     forms.forEach((v, i) => {
       expect(read[i], v).toMatch(/fixture/);
       const r = syncEnvText(texts[i]!);
-      expect(r, v).toEqual({ ok: false, error: 'HATCHABOT_PASSWORD uses a $ that would be read in another order — left as it was' });
+      expect(r, v).toEqual({ ok: false, error: 'HATCHABOT_PASSWORD uses shell expansion — left as it was' });
     });
-    // One that names no setting of the file reads the same in any order: tidied, and reads the same.
+    // Command and parameter substitutions can also depend on state outside the file.
     for (const value of [`"\${U:-made-up}/x"`, `"$(printf made-up)"`, `"\${U:-"'made-up'"}"`]) {
       const t = `CUSTOM_SUFFIX=fixture\nHATCHABOT_PASSWORD=${value}\n`;
       const r = syncEnvText(t);
-      expect(r.ok && r.changed, value).toBe(true);
-      expect(sourced((r as { text: string }).text, 'HATCHABOT_PASSWORD'), value).toBe(sourced(t, 'HATCHABOT_PASSWORD'));
+      expect(r.ok, value).toBe(false);
     }
   });
 
@@ -346,6 +344,57 @@ describe('putting a .env in order', () => {
     // Quotes closed on their own line, an escaped quote, a commented-out half: still tidied.
     expect(syncEnvText('A="x \\" y"\nB=\'two words\'\n# C="open\n').ok).toBe(true);
   });
+
+  it.each(['export "PORT=9137"', 'export EXTRA=one PORT=9137', 'declare -x PORT=9137', 'EXTRA=one PORT=9137', 'EXTRA=one; PORT=9137'])(
+    'preserves the settings file across startup tidy with %s (HB-1907)', async (statement) => {
+      const dir = mkdtempSync(join(tmpdir(), 'hb-env-'));
+      try {
+        const path = join(dir, 'settings');
+        const original = `${statement}\nPORT=8123\n`;
+        writeFileSync(path, original);
+        await syncEnvFile(path);
+        expect(readFileSync(path, 'utf8')).toBe(original);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    },
+  );
+
+  it.each(['$(command -v missing-tool)', '`command -v missing-tool`'])(
+    'keeps the successful source status when %s fails before the last assignment (HB-1907)', async command => {
+      const dir = mkdtempSync(join(tmpdir(), 'hb-source-'));
+      try {
+        const path = join(dir, 'settings');
+        writeFileSync(path, `OPTIONAL_TOOL="${command}"\nPORT=8123\n`);
+        expect(sourceSettings(path)).toBe('');
+        await syncEnvFile(path);
+        expect(sourceSettings(path)).toBe('');
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    },
+  );
+
+  it('keeps the database path that Bash expands using an earlier HOME (HB-1907)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hb-db-path-'));
+    try {
+      const path = join(dir, 'settings');
+      const original = 'export HOME=/srv/hb\nHATCHABOT_DB=~/registry.sqlite\n';
+      writeFileSync(path, original);
+      const before = sourceSettings(path, 'HATCHABOT_DB');
+      expect(before).toBe('/srv/hb/registry.sqlite');
+      await syncEnvFile(path);
+      expect(sourceSettings(path, 'HATCHABOT_DB')).toBe(before);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each(['export "PORT=9137"', 'unset PORT'])(
+    'keeps the port Bash loads when %s precedes the winning assignment (HB-1907)', async statement => {
+      const dir = mkdtempSync(join(tmpdir(), 'hb-env-'));
+      try {
+        const path = join(dir, 'settings');
+        writeFileSync(path, `${statement}\nPORT=8123\n`);
+        await syncEnvFile(path);
+        expect(sourceSettings(path, 'PORT')).toBe('8123');
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    },
+  );
 
   it('leaves a file alone when moving an export line would change the value a shell ends with (#221)', async () => {
     const { parseEnv } = await import('node:util');

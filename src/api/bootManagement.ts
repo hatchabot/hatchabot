@@ -53,6 +53,7 @@ export function managementBootPhases(plan: StartPlan, inputsForBoot: () => Manag
   const refreshOrder = plan.order(managerRefreshPhases, inputs.map(input => input.name));
   let toolsAtStart: string;
   let interruptedStarts: string[];
+  let ownerHandoffs: ReadonlyMap<string, Promise<void>> | undefined;
   let settled!: () => void;
   const ownerStartsSettled = new Promise<void>(resolve => { settled = resolve; });
   type RefreshJobs = Array<{ agentId: string; restarted: Promise<boolean> }>;
@@ -64,7 +65,7 @@ export function managementBootPhases(plan: StartPlan, inputsForBoot: () => Manag
     toolsAtStart = opsToolsFingerprint();
     interruptedStarts = store.agentHolds('owner-start').map(hold => hold.agentId);
     void shutdown.run(() => routes.resumeOperations(handoffs.markedBeforePass.splice(0), (id) => toolsRestartOwed(store, id, toolsAtStart),
-      (id) => toolsRefreshOver.then(jobs => jobs?.find(job => job.agentId === id)?.restarted ?? false), settled)).finally(settled)
+      (id) => toolsRefreshOver.then(jobs => jobs?.find(job => job.agentId === id)?.restarted ?? false), handoffs => { ownerHandoffs = handoffs; settled(); })).finally(settled)
       .catch((err) => app.log.error({ err: String(err) }, 'operations.resume_failed'));
     // The pass has read the marks kept, and which running agents it owes what
     // follows a start (its first, synchronous part): a mark from here on is
@@ -109,6 +110,12 @@ export function managementBootPhases(plan: StartPlan, inputsForBoot: () => Manag
               return;
             }
             awaitingStart.delete(a.id);
+            if (force && closedHandled && interruptedStarts.includes(a.id)) {
+              // A skipped closed-door restart leaves the owner's successful Start
+              // to the boot pass. Give that start its handoff before stopping it.
+              await ownerStartsSettled;
+              await ownerHandoffs?.get(a.id);
+            }
             const restart = () => refreshOpsAgentTools(store, providerForHost, a.id, toolsAtStart, {
               force, intent, selected, ...inputs, stopping: () => shutdown.stopping,
             });

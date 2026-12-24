@@ -315,6 +315,10 @@ export function createCopies(deps: CopiesDeps): Copies {
       { store, operations, opsDoor: NO_OPS_DOOR, secrets, provider: providerFor(host.id), dbPath: deps.dbPath, channel: deps.channel, log: trace(), embedder: deps.embedder() },
       body,
       { ownerId: o.ownerId, aiProfileId: o.aiProfileId, hostId: host.id, ...imageChoice(o.image, store.ownsHost(host, o.ownerId)), verifyToken: deps.verifyImportedToken,
+        localImageProvider: () => {
+          const id = store.localHostId();
+          return id ? providerFor(id) : undefined;
+        },
         recordMoveOperation: o.recordMoveOperation, onOperation: o.onOperation, onEnvLeftOut: o.onEnvLeftOut, watchOwner: watchImportedOwner, afterStart: deps.afterStart },
     ),
 

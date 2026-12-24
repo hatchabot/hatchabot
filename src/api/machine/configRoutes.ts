@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { SessionAccess } from '../apiDeps.js';
 import type { RouteContext } from '../routeContext.js';
-import { sessionValue } from '../signIn/sessionCookie.js';
+import { requestIsHttps, sessionValue } from '../signIn/sessionCookie.js';
 import { isPublic } from '../trust.js';
 
 /**
@@ -14,11 +14,21 @@ import { isPublic } from '../trust.js';
  */
 export function registerConfigRoutes(app: FastifyInstance, ctx: RouteContext, sessions: SessionAccess): void {
   const { config } = ctx.reach;
-  app.get('/v1/config', async (req, reply) => {
+  app.get<{ Querystring: { agentRoom?: string } }>('/v1/config', async (req, reply) => {
     // A fresh browser with no credentials can go straight to the sign-in form.
     // An open install already sets req.principal. The account route checks any credential supplied.
     const signInRequired = !!sessions.principalFromCookieHeader && !req.principal && !req.headers.authorization && !sessionValue(req);
     reply.header('cache-control', 'no-store');
-    return { ...config.view(isPublic(req)), signInRequired };
+    const fromPublic = isPublic(req);
+    // This open route runs before ordinary authentication. Check the same cookie
+    // and public pass as other open routes that show a signed-in person's data.
+    const wantsRoom = req.query.agentRoom === '1';
+    const cookiePrincipal = (fromPublic || wantsRoom) && req.headers.cookie
+      && sessions.principalFromCookieHeader?.(req.headers.cookie, requestIsHttps(req));
+    const principal = fromPublic ? cookiePrincipal : req.principal ?? cookiePrincipal;
+    const signedIn = !!(fromPublic && principal && sessions.publicAccess && !sessions.publicAccess.refuseSession(req.raw, principal.ownerId));
+    const agentRoom = wantsRoom && principal && (!fromPublic || signedIn)
+      ? ctx.lifecycle.capacity.room(principal.ownerId) : undefined;
+    return { ...config.view(fromPublic, signedIn), signInRequired, agentRoom };
   });
 }

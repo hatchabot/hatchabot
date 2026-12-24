@@ -1,6 +1,6 @@
 import type { CompositeTelegramProvisioner } from '../../channels/composite.js';
 import { TelegramParkConflict } from '../../channels/telegramSpare.js';
-import { ConnectorError } from '../../channels/connector.js';
+import { ConnectorError, verifiedRoomSettings } from '../../channels/connector.js';
 import { InvalidBotTokenError, verifyBotToken } from '../../channels/telegramManual.js';
 import { mayNameWearer, wearerViewer, wearerWords } from '../../domain/botWearer.js';
 import type { SecretStore } from '../../secrets/secretStore.js';
@@ -326,7 +326,7 @@ export function createSpareBots(deps: SpareBotsDeps, bots: Pick<ChatBots, 'conne
       || store.findAgentUsingAccount(b.applicationId, kind)) {
       return refuse(409, 'That parked bot changed meanwhile (removed, or taken by an agent) — look again.');
     }
-    const st = verified.settings as Record<string, unknown>;
+    const st = verifiedRoomSettings(verified, cur.servers);
     const next: DiscordBotRow = { ...cur, botName: typeof st.botName === 'string' ? st.botName : cur.botName, servers: Array.isArray(st.servers) ? (st.servers as DiscordBotRow['servers']) : cur.servers, warnings: verified.warnings, addToServerUrl: verified.addToServerUrl ?? cur.addToServerUrl, checkedAt: new Date().toISOString() };
     store.upsertDiscordBot(next);
     return answer(200, { bot: publicDiscordBot(next, viewerOf(kind, caller)) });

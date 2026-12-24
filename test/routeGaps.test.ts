@@ -1,3 +1,6 @@
+import { queuesForTests } from '../src/util/queues.js';
+import { deferred } from './helpers/agentRoutesWorld.js';
+import { onShell } from './helpers/modelCommands.js';
 import { beginOperation } from '../src/orchestrator/coordination/operations.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import type { MockProvider } from '../src/providers/mockProvider.js';
@@ -141,6 +144,47 @@ describe('GET/PUT /v1/agents/:id/files/:name', () => {
 });
 
 describe('snapshots over HTTP: create, restore, delete', () => {
+  it.each(['restore', 'finish'])('holds a parameter edit behind %s through the setup-layer commit', async action => {
+    const { store, f, provider } = await liveWorld();
+    const field = { key: 'style', type: 'text', required: false, target: 'soul', label: 'Style' } as const;
+    store.setAgentParameters('a1', [field]);
+    store.setAgentParamState('a1', { style: 'saved' }, { soul: '{{style}}' });
+    answerSnapshotRead(provider);
+    const created = await f.inject({ method: 'POST', url: '/v1/agents/a1/snapshots', headers: H, payload: { label: 'saved' } });
+    expect(created.statusCode).toBeLessThan(300);
+    store.setAgentParamState('a1', { style: 'later' }, { soul: 'later {{style}}' });
+    const read = provider.execShell.bind(provider);
+    const paused = deferred(), release = deferred();
+    let first = true;
+    onShell(provider, async (...args) => {
+      if (first) { first = false; paused.resolve(); await release.promise; }
+      return read(...args);
+    });
+    const snapshotId = created.json().id;
+    let url = `/v1/agents/a1/snapshots/${snapshotId}/restore?wait=1`;
+    if (action === 'finish') {
+      const op = beginOperation(quietOperations(store), 'restore-snapshot', 'a1', { snapshotId });
+      op.hold('restore interrupted', { actions: [{ action, label: 'Finish' }], recommended: action });
+      url = `/v1/operations/${op.id}/recover`;
+    }
+    const restore = f.inject({ method: 'POST', url, headers: H, payload: action === 'finish' ? { action } : {} });
+    await paused.promise;
+    const changes = vi.spyOn(store, 'setAgentParameters');
+    const waiting = queuesForTests().waiting;
+    const edit = f.inject({ method: 'PATCH', url: '/v1/agents/a1', headers: H, payload: { parameters: [{ ...field, target: 'env' }] } });
+    try {
+      // Let the edit actually arrive: it either waits for Restore or writes
+      // during the safety snapshot. The committed fields below distinguish them.
+      await vi.waitFor(() => expect(queuesForTests().waiting > waiting || changes.mock.calls.length > 0).toBe(true));
+    } finally { release.resolve(); }
+    const [restored, edited] = await Promise.all([restore, edit]);
+    expect(restored.statusCode, restored.body).toBe(200);
+    expect(edited.statusCode, edited.body).toBe(200);
+    if (action === 'restore') expect(store.getSnapshot('a1', restored.json().safetySnapshotId)?.params?.fields).toEqual([field]);
+    expect(changes.mock.calls.map(([, fields]) => fields?.[0]?.target)).toEqual(['soul', 'env']);
+    expect(store.getAgent('a1')?.paramValues).toEqual({ style: 'saved' });
+  });
+
   it('full lifecycle against the real routes', async () => {
     const { store, f, provider } = await liveWorld();
     answerSnapshotRead(provider);
@@ -279,7 +323,7 @@ describe('a snapshot taken before a change of setup values, from before 2.192.0 
     expect(store.listSnapshots('a1').map((s) => s.label)).toContain('before restoring before its setup values or definition changed');
     // And a restore that fails part way names that copy so.
     const sh = provider.execShell.bind(provider);
-    provider.execShell = async (ref, script, opts) => / base64 -d > /.test(script) ? { code: 1, stdout: '', stderr: 'disk full (made up)' } : sh(ref, script, opts);
+    provider.execShell = async (ref, script, opts) => / base64 -d >/.test(script) ? { code: 1, stdout: '', stderr: 'disk full (made up)' } : sh(ref, script, opts);
     const failed = await f.inject({ method: 'POST', url: '/v1/agents/a1/snapshots/snap-old/restore?wait=1', headers: H, payload: {} });
     expect(JSON.stringify(failed.json())).toContain('before restoring before its setup values or definition changed');
     expect(JSON.stringify(failed.json())).not.toContain('manual snapshot');

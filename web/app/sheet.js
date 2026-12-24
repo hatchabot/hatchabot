@@ -676,13 +676,44 @@ function appConnPicked() {
   // the agent was attached to B while the app read A).
   if (c && f) f.value = c.email;
   const others = c ? (c.attachedTo || []).filter(x => x.id !== appDlgAgent && x.state !== 'ARCHIVED' && x.state !== 'DELETED') : [];
-  const same = others.filter(x => x.app && x.app === appInspected?.manifest?.app);
   const el = $('appConnWarn'); if (!el) return;
-  el.hidden = !others.length;
-  el.style.color = same.length ? 'var(--warn)' : '';
-  el.innerHTML = same.length
-    ? html`⚠ ${same.map(x => x.name).join(' and ')} already run${same.length > 1 ? '' : 's'} ${appInspected.manifest.name} on this account. Two copies both answer every email: stop the app there first (its page → App → Stop app), or pick another account.`
-    : others.length ? html`Also used by ${others.map(x => x.name).join(', ')}.` : '';
+  const say = (same) => {
+    el.hidden = !others.length && !same.length;
+    el.style.color = same.length ? 'var(--warn)' : '';
+    el.innerHTML = same.length
+      ? html`⚠ ${same.join(' and ')} already run${same.length > 1 ? '' : 's'} ${appInspected.manifest.name} on this account. Two copies both answer every email: stop the app there first (its page → App → Stop app), or pick another account.`
+      : others.length ? html`Also used by ${others.map(x => x.name).join(', ')}.` : '';
+  };
+  // Who uses the account, at once; the copies of this app on it once the server has read them (HB-0268).
+  say([]);
+  if (!c) return;
+  const insp = appInspected, picked = c.id;
+  // Quiet: picking an account asks for no second factor (a step-up route);
+  // the install's own question, at the press, does.
+  return appSharedClashes(c, insp, appDlgAgent, true).then((same) => {
+    // Another pick, another repo or another dialog since: theirs to say.
+    if (appInspected === insp && $('appConn')?.value === picked && $('appDlg').open) say(same);
+  });
+}
+/**
+ * The agents that run the app `insp` read on account `c`, as the install's
+ * own check will find them (HB-0268): the server reads their copies'
+ * settings, so an agent attached to the account for something else is not
+ * one. None when no setting of this app names the account: the install
+ * checks nothing then. When the server cannot be asked, every agent attached
+ * that runs the app, as before: the install refuses a real clash itself.
+ * `insp` and `agentId` are the caller's, as they were before the wait.
+ * `quiet`: a refusal that wants the second factor again falls back too,
+ * without asking for it (the account picker, not a press).
+ */
+async function appSharedClashes(c, insp, agentId, quiet = false) {
+  const app = insp?.manifest?.app;
+  if (!app || !(insp.connections || []).some(x => x.kind === c.kind && x.field)) return [];
+  try {
+    const r = await api('/v1/apps/shared-check', { method: 'POST', noRetry: quiet, body: { app, connectionId: c.id, ...(agentId ? { agentId } : {}) } });
+    if (Array.isArray(r?.clashes)) return r.clashes.map(String);
+  } catch { /* by attachment, below */ }
+  return (c.attachedTo || []).filter(x => x.id !== agentId && x.state !== 'ARCHIVED' && x.state !== 'DELETED' && x.app === app).map(x => x.name);
 }
 /** The field that names the account and the account picked disagree (the field was typed after the pick)? Say so. */
 function appConnMismatch() {
@@ -692,12 +723,16 @@ function appConnMismatch() {
   if (!c || !f || f.value.trim().toLowerCase() === c.email.toLowerCase()) return '';
   return `${g.field} says ${f.value.trim() || 'nothing'}, but the Google account picked is ${c.email}: pick the account that matches, or change ${g.field}.`;
 }
-/** Two copies of this app on the account picked? Asked once, before anything is made. */
-async function appSharedOk() {
-  const c = appConns.find(x => x.id === $('appConn')?.value);
-  const same = c ? (c.attachedTo || []).filter(x => x.id !== appDlgAgent && x.state !== 'ARCHIVED' && x.state !== 'DELETED' && x.app === appInspected?.manifest?.app) : [];
+/**
+ * Two copies of this app on the account picked? Asked once, before anything
+ * is made, of what the press was for (`insp`, `agentId`, `connId`): the
+ * dialog may be closed or opened on another agent while the server reads.
+ */
+async function appSharedOk(insp, agentId, connId) {
+  const c = appConns.find(x => x.id === connId);
+  const same = c ? await appSharedClashes(c, insp, agentId) : [];
   if (!same.length) return { ok: true, allowShared: false };
-  return { ok: await askConfirm(`${same.map(x => x.name).join(' and ')} already run${same.length > 1 ? '' : 's'} ${appInspected.manifest.name} on ${c.email}. Both would answer every email. Install it here anyway?`), allowShared: true };
+  return { ok: await askConfirm(`${same.join(' and ')} already run${same.length > 1 ? '' : 's'} ${insp.manifest.name} on ${c.email}. Both would answer every email. Install it here anyway?`), allowShared: true };
 }
 /**
  * The Google account attach answered: did it go on (and, for an agent that
@@ -742,7 +777,7 @@ async function appGo() {
   // The account, the name and the rest are the press's, read above; the button is held from the press, through the
   // question that an account another agent runs this app on asks (the page's own dialog, HB-1626), and given back on a No.
   await withBusy($('appGoBtn'), async () => {
-    const shared = await appSharedOk(); if (!shared.ok) return;
+    const shared = await appSharedOk(insp, agentId, connId); if (!shared.ok) return;
     if (here()) { $('appErr').textContent = ''; $('appOut').hidden = true; }
     let created = null;
     try {

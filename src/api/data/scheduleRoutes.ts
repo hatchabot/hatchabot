@@ -1,27 +1,11 @@
 import { ownerReplyLookup } from '../ownerReplies.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
+import { NewTask, TASK_INTERVAL_MINUTES } from '../../domain/newTask.js';
 import { AgentBusyError } from '../../orchestrator/coordination/busy.js';
 import { CronSystemOwnedError } from '../../orchestrator/schedules/crons.js';
 import type { ScheduleRefusal } from '../../orchestrator/schedules/schedules.js';
 import { queryLimit, zodMessage, type RouteContext } from '../routeContext.js';
-
-/** POST /v1/agents/:id/crons: a new task, on a cron expression or every so many minutes. */
-const NewTask = z
-  .object({
-    name: z.string().trim().min(1).max(80),
-    message: z.string().trim().min(1).max(4000),
-    // Any length: nine at least refused @daily and the other short nicknames
-    // the gateway runs (HB-1018). Its shape is the gateway's to judge, as
-    // before: it answers at once, in its own words.
-    cron: z.string().trim().min(1).max(64).optional(),
-    everyMinutes: z.number().min(0.25).max(60 * 24 * 30).optional(), // 15s floor; 1.5 = every 90s
-    tz: z.string().trim().max(64).optional(),
-    announce: z.boolean().optional(),
-    notify: z.boolean().optional(),
-    destination: z.enum(['slack', 'telegram']).optional(),
-  })
-  .refine((b) => !!b.cron !== !!b.everyMinutes, { message: 'give exactly one of cron / everyMinutes' });
 
 /**
  * PATCH /v1/agents/:id/crons/:jobId (HB-0814): an object of fields, each
@@ -37,7 +21,7 @@ const EditTask = z
     name: z.string().trim().min(1).max(80).optional(),
     message: z.string().trim().min(1).max(4000).optional(),
     cron: z.string().trim().min(1).max(64).optional(), // any length, as a new task's (HB-1018)
-    everyMinutes: z.number().min(0.25).max(60 * 24 * 30).optional(),
+    everyMinutes: z.number().min(TASK_INTERVAL_MINUTES.minimum).max(TASK_INTERVAL_MINUTES.maximum).optional(),
     tz: z.string().trim().max(64).optional(),
   })
   .refine((b) => !(b.cron && b.everyMinutes), { message: 'give at most one of cron / everyMinutes' });

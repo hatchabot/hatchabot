@@ -613,7 +613,7 @@ it('preserves the row and list fields used by each viewer when the optional feat
   } satisfies Partial<Agent>;
   const sharedList = values(`botUsername deepLink lastActiveAt lastActivityAt unread
     hostUnreachable queuedForRebuild openclawVersion latestOpenclawVersion updateAvailable
-    rebuiltAt startedAt restarts lastExitCode selfRestarts memoryCapEffective memoryPeakBytes
+    rebuiltAt rebuildDueAt startedAt restarts lastExitCode selfRestarts memoryCapEffective memoryPeakBytes
     memoryCapHits memoryKills swapAllowanceEffective swapInEffect swapBytes rebuild`);
   const ownerList = values(`hostName peersPending imageTrial imageIsDefault progress modelWarm
     budget budgetPaused budgetSwitch budgetCheaper handoverCutOff machineBudget machineStep spendStep

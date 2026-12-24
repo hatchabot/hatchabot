@@ -518,7 +518,13 @@ too). Then, from the dated backup directory you want:
      -v /stage -v "$rollback:/rollback" hatchabot-runtime:latest -ec '
        gzip -t "/in/$1.tgz"
        tar tzf "/in/$1.tgz" >/dev/null
-       tar xzf "/in/$1.tgz" --no-same-owner -C /stage
+       # An archive from before the home layout (agents/ and openclaw.json at
+       # its top) goes under .openclaw, with the mark the app writes (HB-1917).
+       sub=.openclaw
+       if tar tzf "/in/$1.tgz" | grep -qE "^(\./)?\.openclaw/"; then sub=; fi
+       mkdir -p "/stage/$sub"
+       tar xzf "/in/$1.tgz" --no-same-owner -C "/stage/$sub"
+       [ -z "$sub" ] || touch /stage/.openclaw/.agentclaw-home-v2
        chown -R 1000:1000 /stage
        tar cf /rollback/original.tar -C /data .
        tar df /rollback/original.tar -C /data

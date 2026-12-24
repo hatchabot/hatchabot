@@ -204,6 +204,39 @@ describe('two copies of one app on one account (HB-0261)', () => {
   });
 });
 
+describe("the install dialog's question before \"Install anyway?\" (HB-0268)", () => {
+  it('names the other copies as the install will find them: not one attached for another account, and one that cannot be read', async () => {
+    const w = await world();
+    w.agent('a2', 'Demo Two'); w.agent('a3', 'Demo Three');
+    for (const [id, email] of [['c1', 'demo@example.org'], ['c2', 'other@example.org']] as const) w.store.insertConnection({ id, ownerId: OWNER, kind: 'google', email, services: ['gmail'], secretRef: `s/${id}` });
+    w.store.attachConnection('a1', 'c1', false); w.store.attachConnection('a1', 'c2', false); w.store.attachConnection('a2', 'c2', false);
+    const dir = repo();
+    const check = (body: Record<string, unknown>) => w.f.inject({ method: 'POST', url: '/v1/apps/shared-check', headers: as, payload: body });
+    try {
+      // Demo runs the app on demo@ and has other@ attached for something else.
+      expect((await w.install('a1', dir, { mailbox: 'demo@example.org' })).statusCode).toBe(200);
+      const free = await check({ app: 'demoapp', connectionId: 'c2', agentId: 'a2' });
+      expect(free.statusCode, free.body).toBe(200);
+      expect(free.json()).toEqual({ email: 'other@example.org', clashes: [] });
+      // The install agrees: no allowShared needed there.
+      expect((await w.install('a2', dir, { mailbox: 'other@example.org' })).statusCode).toBe(200);
+      // On demo@ it is a clash, for an agent being made too (no agentId); another app's copy is none.
+      w.store.attachConnection('a3', 'c1', false);
+      expect((await check({ app: 'demoapp', connectionId: 'c1', agentId: 'a3' })).json()).toEqual({ email: 'demo@example.org', clashes: ['Demo'] });
+      expect((await check({ app: 'demoapp', connectionId: 'c1' })).json().clashes).toEqual(['Demo']);
+      expect((await check({ app: 'otherapp', connectionId: 'c1' })).json().clashes).toEqual([]);
+      // On other@ now: Demo Two runs it there; and Demo's settings cannot be read, so it is counted, as the install counts it.
+      expect((await check({ app: 'demoapp', connectionId: 'c2', agentId: 'a3' })).json().clashes).toEqual(['Demo Two']);
+      rmSync(join(w.provider.root('mock://a1'), 'demoapp/data/config.json'));
+      expect((await check({ app: 'demoapp', connectionId: 'c2', agentId: 'a3' })).json().clashes).toEqual(['Demo', 'Demo Two']);
+      // Someone else's connection, or an agent not the caller's, is not found; nothing changed.
+      expect((await check({ app: 'demoapp', connectionId: 'nope' })).statusCode).toBe(404);
+      expect((await check({ app: 'demoapp', connectionId: 'c1', agentId: 'nope' })).statusCode).toBe(404);
+      expect((await check({ app: '', connectionId: 'c1' })).statusCode).toBe(400);
+    } finally { await w.f.close(); w.db.close(); }
+  });
+});
+
 describe("a new agent's chat from its app (HB-0259)", () => {
   const CHAT = 'Run cd {app_dir} && {env} python3 -m demo status for {name} as {agent}; data in {data_dir}.';
 

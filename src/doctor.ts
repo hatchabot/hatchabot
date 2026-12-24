@@ -4,7 +4,7 @@ import { readSetting, serviceEnvironment } from './config/liveSettings.js';
 // `doctorReport` turns them into ✓/⚠/✗ lines — pure, so it's tested without
 // a machine.
 import { envSettings } from './config/envCatalog.js';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { rootCertificates } from 'node:tls';
@@ -34,6 +34,7 @@ import { browserImage, browserRefreshDate } from './orchestrator/console/browser
 import { schemaInstallAdvice, schemaStanding, stepsText, type SchemaStanding } from './store/schemaVersion.js';
 import { COMPRESSED_SWAP_FIX, type LimitsCheckSummary, describeCompressedSwap, effectiveSwapAllowance, formatSwapAllowance, parseSwapAllowance, parseSwapProbe, SWAP_PROBE_SCRIPT, type CompressedSwap } from './domain/swap.js';
 import { CURRENT_CONTEXT_ARGS, serviceContextEnv, type ServiceContext } from './providers/dockerContext.js';
+import { buildRelease, isPublishedRelease } from './openclaw/releaseLabel.mjs';
 import { RUNTIME_MISSING_REASON } from './orchestrator/lifecycle/reconcile.js';
 
 export interface DoctorFacts {
@@ -265,8 +266,11 @@ export function doctorReport(f: DoctorFacts): DoctorLine[] {
   out.push(...dockerContextLines(f.dockerContext, f.agentVolumes));
   if (f.dockerDaemon.ok) out.push(...unrecordedContextLines(f.contextUnrecorded));
   if (f.dockerDaemon.ok) {
-    if (!f.runtimeImage) out.push({ level: 'fail', text: `Runtime image ${f.runtimeImageName ?? envSettings.image.default} is missing — agents cannot start`, fix: 'hatchabot upgrade-image (pulls the published image, builds only if that fails), on the Docker the service runs on: ./scripts/build-runtime-image.sh run by hand goes to the docker CLI\'s current context, which may be another (HB-1728)' });
-    else out.push({ level: 'ok', text: `Runtime image: OpenClaw ${f.runtimeImage.openclawVersion ?? '?'}${f.runtimeImage.sizeGb ? ` · ${f.runtimeImage.sizeGb.toFixed(1)} GB` : ''}` });
+    if (!f.runtimeImage) {
+      const image = f.runtimeImageName ?? envSettings.image.read({});
+      const fix = `Run as the service user to restore and verify ${image} on the service's Docker. If it cannot be fetched or built, restore the original image on that daemon and rerun doctor.\n    hatchabot doctor --repair-image ${shellPath(image)}`;
+      out.push({ level: 'fail', text: `Runtime image ${image} is missing — agents cannot start`, fix });
+    } else out.push({ level: 'ok', text: `Runtime image: OpenClaw ${f.runtimeImage.openclawVersion ?? '?'}${f.runtimeImage.sizeGb ? ` · ${f.runtimeImage.sizeGb.toFixed(1)} GB` : ''}` });
     if (f.containers) out.push({ level: 'ok', text: `Agent containers: ${f.containers.running} running of ${f.containers.total}` });
     if (f.browsers?.running) out.push(...browserLines(f.browsers));
     if (f.containers?.sharedNetwork) {
@@ -804,6 +808,44 @@ export function serviceDockerEnv(env: Record<string, string>, base: NodeJS.Proce
   for (const [k, v] of Object.entries(base)) if (!k.startsWith('DOCKER_')) out[k] = v;
   for (const [k, v] of Object.entries(env)) if (k.startsWith('DOCKER_')) out[k] = v;
   return out;
+}
+
+/**
+ * What scripts/build-runtime-image.sh reads from its environment to build
+ * something other than this release's image: a shell's own are dropped from
+ * a restore (test/doctor.test.ts holds the list to the script).
+ */
+export const BUILD_KNOBS = ['BAKED_PLUGINS', 'BUILD_LOCAL', 'CHANNEL_PLUGIN_VERSION', 'DRYRUN', 'EMBED_ENGINE', 'EXTRA_PACKAGES',
+  'HATCHABOT_IMAGE_REGISTRY', 'HATCHABOT_IMAGE_REPO', 'IMAGE_TAG', 'LLAMA_CPP_PROVIDER_VERSION', 'NODE_IMAGE', 'NO_LATEST',
+  'OPENCLAW_VERSION', 'PLUGIN_INSTALL', 'RUNS_AS'] as const;
+
+/** Called in the install directory, just like gatherFacts. Never print the service's Docker credentials. */
+export function repairRuntimeImage(image: string, settings: Record<string, string>): boolean {
+  if (image !== envSettings.image.read(settings)) throw new Error('The configured runtime image changed. Rerun hatchabot doctor.');
+  const { env } = serviceContextEnv(serviceDockerEnv(settings), settings.HATCHABOT_DB ?? defaultDbPath());
+  const run = (cmd: string, args: string[], childEnv: NodeJS.ProcessEnv = env) => spawnSync(cmd, args, { env: childEnv, stdio: 'inherit' }).status === 0;
+  // There after all (doctor's look timed out, or the flag was run again):
+  // nothing is fetched, so a newer :latest or a pinned tag agents run on is
+  // never replaced (review of the v2.210.0 release review's fix).
+  if (spawnSync('docker', ['image', 'inspect', '--', image], { env, stdio: 'ignore' }).status === 0) {
+    console.log(`${image} is already on the service's Docker: nothing to restore.`);
+    return true;
+  }
+  const version = image.startsWith('hatchabot-runtime:') ? image.slice('hatchabot-runtime:'.length) : '';
+  const standard = image === 'hatchabot-runtime' || image === envSettings.image.default;
+  const builtTag = buildRelease(version) && isPublishedRelease(version);
+  if (standard || builtTag) {
+    // What setup-host.sh runs, straight to Docker (release review, v2.210.0):
+    // the default is this release's pinned OpenClaw, never npm's newest, and a
+    // version tag is that version alone, :latest left where it is. The
+    // service's build route is not asked: it refuses a tag an agent pins.
+    const build: NodeJS.ProcessEnv = { ...env, HATCHABOT_IMAGE: image };
+    for (const knob of BUILD_KNOBS) delete build[knob];
+    if (settings.HATCHABOT_IMAGE_REGISTRY) build.HATCHABOT_IMAGE_REGISTRY = settings.HATCHABOT_IMAGE_REGISTRY;
+    if (builtTag) Object.assign(build, { OPENCLAW_VERSION: version, NO_LATEST: '1' });
+    if (!run('bash', ['scripts/build-runtime-image.sh'], build)) return false;
+  } else if (!run('docker', ['pull', '--', image])) return false;
+  return run('docker', ['image', 'inspect', '--', image]);
 }
 
 /**

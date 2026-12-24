@@ -30,9 +30,8 @@
 # did not pass is a refusal. Without --wait-ci, CI is not asked. The release
 # workflow runs it with --wait-ci since the public CI passed on v2.207.0
 # (HB-1640; docs/releasing.md, "How CI gates a release").
-# On success it prints, for $GITHUB_OUTPUT: version=, tag=, commit=,
-# newest= (true when X.Y.Z is above every release tag and not a
-# pre-release: the `latest` image alias follows it) and prerelease=.
+# On success it prints version=, tag=, commit= and prerelease= for $GITHUB_OUTPUT.
+# The publish job decides latest using the releases published at that point.
 # Messages go to stderr. Exit 0 ok, 1 refused, 2 usage.
 set -euo pipefail
 die() { echo "✗ $1" >&2; exit "${2:-1}"; }
@@ -194,7 +193,8 @@ if [ "$TAGGED" = 1 ]; then
     say "✓ $TAG: ${SHA:0:9} is on main, package.json and CHANGELOG say $VERSION (CI not asked: --wait-ci asks it)"
   fi
 else
-  [ -z "$(git ls-remote --tags origin "refs/tags/$TAG")" ] || die "The tag $TAG already exists — a version is released once. Make a new patch version."
+  ORIGIN_TAG="$(git ls-remote --tags origin "refs/tags/$TAG")" || die "Could not read origin's tags."
+  [ -z "$ORIGIN_TAG" ] || die "The tag $TAG already exists — a version is released once. Make a new patch version."
   if [ -n "$PUBLIC" ]; then
     P="$(git ls-remote --tags "$PUBLIC" "refs/tags/$TAG")" || die "Could not read the public repo's tags ($PUBLIC)."
     [ -z "$P" ] || die "The tag $TAG already exists on the public repo — a version is released once. Make a new patch version."
@@ -229,11 +229,5 @@ else
   say "✓ $TAG: ${SHA:0:9} is on main, package.json and CHANGELOG say $VERSION, CI passed, the tag is free"
 fi
 
-# Newest: above every release tag on origin ("~" sorts a pre-release below its release).
 PRE=false; case "$VERSION" in *-*) PRE=true ;; esac
-TOP="$(git ls-remote --tags origin 'refs/tags/v*' | sed -nE 's#.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$#\1#p' | sed 's/-/~/' | sort -V | tail -1 | sed 's/~/-/')"
-NEWEST=false
-if [ "$PRE" = false ]; then
-  if [ -z "$TOP" ] || [ "$(printf '%s\n%s\n' "$TOP" "$VERSION" | sed 's/-/~/' | sort -V | tail -1 | sed 's/~/-/')" = "$VERSION" ]; then NEWEST=true; fi
-fi
-printf 'version=%s\ntag=%s\ncommit=%s\nnewest=%s\nprerelease=%s\n' "$VERSION" "$TAG" "$SHA" "$NEWEST" "$PRE"
+printf 'version=%s\ntag=%s\ncommit=%s\nprerelease=%s\n' "$VERSION" "$TAG" "$SHA" "$PRE"

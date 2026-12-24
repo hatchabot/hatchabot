@@ -176,6 +176,22 @@ async function telegram(o: { running?: boolean } = {}) {
   return { ...w, f, inject, hooks, pool, channel, withBot };
 }
 
+it('bot-name sync refuses an unknown kind before renaming and defaults an omitted kind to Telegram', async () => {
+  const w = await telegram();
+  const id = await w.add();
+  await w.withBot(id);
+  const url = `/v1/agents/${id}/bot-name/sync`;
+  for (const kind of ['slakc', '', null]) {
+    const refused = await w.inject('POST', url, { kind });
+    expect(refused.statusCode, JSON.stringify(kind)).toBe(400);
+    expect(refused.json().error).toMatch(/telegram, discord or slack/);
+    expect(w.log).toEqual([]);
+  }
+  const synced = await w.inject('POST', url, {});
+  expect(synced.json()).toEqual({ ok: true, name: 'Garden Helper' });
+  expect(w.log).toEqual(['syncDisplayName poolold Garden Helper']);
+});
+
 describe('POST /v1/agents/:id/telegram: adding a bot', () => {
   it('refuses, in this order: not theirs, a bot already, not settled, an operation on disk, busy', async () => {
     const w = await telegram();

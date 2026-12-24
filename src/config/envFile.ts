@@ -90,20 +90,25 @@ function shellCommentIndex(raw: string): number {
 /** One literal Bash assignment word. A second word, expansion or mixed quoting needs a shell. */
 function sourcedValue(raw: string): string | undefined {
   const comment = shellCommentIndex(raw);
-  const word = (comment < 0 ? raw : raw.slice(0, comment)).replace(/[ \t]+$/, '');
-  if (/^[a-zA-Z0-9_./:@%+,=#?\[\]-]*$/.test(word)) return word;
+  const value = comment < 0 ? raw : raw.slice(0, comment);
+  // A backslash quotes the next character, including a final space in the word.
+  const literal = /^((?:[a-zA-Z0-9_./:@%+,=#?\[\]-]|\\[^\r\n])*)[ \t]*$/.exec(value);
+  if (literal) return literal[1]!.replace(/\\(.)/gs, '$1');
+  const word = value.replace(/[ \t]+$/, '');
   // Also accept the '\'' embedded apostrophe written by setup-host.sh.
   if (/^'(?:[^']|'\\'')*'$/.test(word)) return word.slice(1, -1).replace(/'\\''/g, "'");
   if (/^"(?:[^"$`\\]|\\.)*"$/.test(word)) return word.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
   return undefined;
 }
 
+const SHELL_ASSIGNMENT = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
+
 /** Read launchd settings without evaluating shell code or including its source in an error. */
 export function launchdValues(text: string): Map<string, string> {
   const values = new Map<string, string>();
   for (const [index, line] of text.split('\n').entries()) {
     if (/^[ \t]*(?:#.*)?$/s.test(line)) continue;
-    const assignment = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(line);
+    const assignment = SHELL_ASSIGNMENT.exec(line);
     const value = assignment && sourcedValue(assignment[2]!);
     if (value == null) {
       const setting = assignment?.[1] ?? 'settings';
@@ -123,7 +128,7 @@ export function launchdValues(text: string): Map<string, string> {
 export function sourcedValues(text: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const line of text.split('\n')) {
-    const assignment = /^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)=([^\n]*)$/.exec(line);
+    const assignment = SHELL_ASSIGNMENT.exec(line);
     if (assignment) out.set(assignment[1]!, assignment[2]!);
   }
   return out;
@@ -253,15 +258,15 @@ const ASSIGN = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
  * line, which moves the continuation away under "Other settings" and changes
  * the value while every single line still compares equal (#79).
  */
-export function multilineSetting(text: string): { name: string; partWay: boolean } | undefined {
-  for (const line of text.split(/\r?\n/)) {
+export function multilineSetting(text: string): { name: string; partWay: boolean; line: number } | undefined {
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
     // `export NAME="…` too: the tidy keeps it, but the lines inside the value
     // would be read (and moved) as settings of their own (audit, 2026-10-22);
     // and a lowercase name's, kept and moved the same way (audit, 2026-10-29).
     const m = ASSIGN.exec(line);
     if (!m) continue;
     const raw = m[2]!;
-    if (/(^|[^\\])(\\\\)*\\$/.test(raw)) return { name: m[1]!, partWay: false };
+    if (/(^|[^\\])(\\\\)*\\$/.test(raw)) return { name: m[1]!, partWay: false, line: index + 1 };
     // The quote state through the whole value, as a shell reads it: a quote
     // opened after a prefix (`pw=prefix"first`) runs on too, and was split
     // from its second line (audit, 2026-10-29). A `#` after a space starts a
@@ -281,7 +286,7 @@ export function multilineSetting(text: string): { name: string; partWay: boolean
       else if (c === '$' && raw[i + 1] === "'") { q = "$'"; at = i; i++; }
       else if (c === '"' || c === "'") { q = c; at = i; }
     }
-    if (q) return { name: m[1]!, partWay: /\S/.test(raw.slice(0, at)) };
+    if (q) return { name: m[1]!, partWay: /\S/.test(raw.slice(0, at)), line: index + 1 };
   }
   return undefined;
 }
@@ -290,46 +295,29 @@ export function multilineSetting(text: string): { name: string; partWay: boolean
 function assignments(text: string): string[] {
   return text.split('\n').filter((l) => ASSIGN.test(l)).map((l) => l.trim());
 }
-/**
- * The settings a value names for a shell to expand (`$NAME`, `${NAME}`),
- * outside single quotes. Inside `$((…))`, `$(…)` or backticks a setting is
- * named bare (`$((CUSTOM_PORT+1))`): there every word counts.
- */
-const refs = (v: string) => {
-  const s = withoutSingleQuoted(v.trim());
-  const bare = /\$\(|`/.test(s) ? [...s.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)].map((m) => m[0]) : [];
-  return [...[...s.matchAll(/\$\{?[#!]?([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]!), ...bare];
-};
-/**
- * A value without what a shell reads verbatim: the spans in single quotes.
- * A `'` inside double quotes is a plain character there, and the `$NAME`
- * between two of them is expanded: taken out with them, a password of
- * `"prefix'$CUSTOM_SUFFIX'"` was moved above CUSTOM_SUFFIX and read as
- * `prefix''` (HB-1054). A backslash and what it escapes stay, so an escaped
- * `$` still counts: a refusal too many leaves the file as it was. Each span
- * leaves a space, so the name before it ends there (HB-1054).
- *
- * Inside double quotes, `${…}`, `$(…)` and a backtick open quotes of their
- * own (`"${U:-"'$X'"}"`, `"$(echo "'$X'")"`), which this walk does not
- * follow: it took the inner `"` for the end and the `'…'` after it for single
- * quotes, so a setting named there was not seen and moved (HB-1241). Met
- * there, nothing is taken out: every `$NAME` in the value counts.
- */
-function withoutSingleQuoted(v: string): string {
-  let out = '';
-  let q = '';
-  for (let i = 0; i < v.length; i++) {
-    const c = v[i]!;
-    if (q === "'") { if (c === "'") q = ''; continue; }
-    if (c === '\\') { out += v.slice(i, i + 2); i++; continue; }
-    if (q === '"' && (c === '`' || (c === '$' && (v[i + 1] === '{' || v[i + 1] === '(')))) return v;
-    if (q === '"') { if (c === '"') q = ''; }
-    // A separator in its place: taken out with nothing left, `$CUSTOM_SUFFIX''x` read as `$CUSTOM_SUFFIXx`.
-    else if (c === "'") { q = "'"; out += ' '; continue; }
-    else if (c === '"') q = '"';
-    out += c;
+
+/** A second word or command can assign more names than the one before the first '='. */
+function extraShellWords(raw: string): boolean {
+  const comment = shellCommentIndex(raw);
+  const value = comment < 0 ? raw : raw.slice(0, comment);
+  const unquoted = value.replace(/\\.|'[^']*'|"(?:\\.|[^"\\])*"/g, 'x');
+  return /[ \t;&|<>]/.test(unquoted.trimEnd());
+}
+/** Bash expansions can read shell state and change the exit status of sourcing the file. */
+function shellExpansion(raw: string): boolean {
+  let quote = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (quote === "'") { if (c === "'") quote = ''; continue; }
+    if (c === '\\') { i++; continue; }
+    if (!quote && (c === ' ' || c === '\t') && raw[i + 1] === '#') break;
+    // Bash also expands an assignment's tilde prefix after an unquoted colon.
+    if (!quote && c === '~' && (i === 0 || raw[i - 1] === ':')) return true;
+    if (c === '"' || (!quote && c === "'")) { quote = quote ? '' : c; continue; }
+    const next = raw[i + 1];
+    if (c === '`' || (c === '$' && next && (/[a-zA-Z0-9_]/.test(next) || '{([@*#$?!-'.includes(next) || (!quote && next === '"')))) return true;
   }
-  return out;
+  return false;
 }
 
 /**
@@ -366,22 +354,25 @@ export function syncEnvText(existing: string): SyncResult {
   if (spans) return { ok: false, error: `${spans.name} has a value on more than one line, which this tidy cannot keep together — left as it was` };
   const text = renderEnv(existing);
   if (text === existing) return { ok: true, changed: false };
+  // Raw lines move after ordinary assignments. A quoted or multi-name export
+  // can set a name sourcedValues does not see (HB-1907). Keep the whole file
+  // in place unless each such line is a single literal assignment.
+  for (const line of rawLines(existing)) {
+    const assignment = SHELL_ASSIGNMENT.exec(line.replace(/\r$/, ''));
+    if (!assignment || sourcedValue(assignment[2]!) === undefined)
+      return { ok: false, error: 'would move a shell line it does not understand — left as it was' };
+  }
   const before = activeValues(existing), after = activeValues(text);
   const rawSame = JSON.stringify(rawLines(existing)) === JSON.stringify(rawLines(text));
   const sameMap = (x: Map<string, string>, y: Map<string, string>) => x.size === y.size && [...x].every(([k, v]) => y.get(k) === v);
   const sourcedBefore = sourcedValues(existing), sourcedAfter = sourcedValues(text);
   const same = rawSame && sameMap(before, after) && sameMap(sourcedBefore, sourcedAfter);
-  // PORT=$CUSTOM_PORT moved above CUSTOM_PORT=8123 reads the same line for
-  // line, but a shell sourcing the file (the macOS launcher) gets another
-  // value: reordered, a file whose value names another of its settings is
-  // left alone (audit, 2026-10-22). A `$` naming none (a password's `pa$$`,
-  // `$HOME`) reads the same in any order: refusing it left the file untidied,
-  // with the same warning at every start (final audit, 2026-10-22).
-  const reordered = JSON.stringify(assignments(existing)) !== JSON.stringify(assignments(text));
   const assigned = assignments(existing).map((l) => ASSIGN.exec(l)!);
-  const names = new Set(assigned.map((m) => m[1]!));
-  const dollar = reordered ? assigned.find((m) => refs(m[2]!).some((n) => names.has(n)))?.[1] : undefined;
-  if (same && dollar) return { ok: false, error: `${dollar} uses a $ that would be read in another order — left as it was` };
+  const expansion = assigned.find(m => shellExpansion(m[2]!));
+  if (expansion) return { ok: false, error: `${expansion[1]} uses shell expansion — left as it was` };
+  const reordered = JSON.stringify(assignments(existing)) !== JSON.stringify(assignments(text));
+  if (reordered && assigned.some(m => extraShellWords(m[2]!)))
+    return { ok: false, error: 'would move a shell line it does not understand — left as it was' };
   if (!same) {
     const diff = [...new Set([...before.keys(), ...after.keys(), ...sourcedBefore.keys(), ...sourcedAfter.keys()])]
       .filter((k) => before.get(k) !== after.get(k) || sourcedBefore.get(k) !== sourcedAfter.get(k));
@@ -394,8 +385,11 @@ const envLocks = keyedLock();
 
 /**
  * The .env this install reads and the app writes its changes to:
- * HATCHABOT_ENV_FILE as the process has it (tests point it elsewhere), else
- * .env in the folder the process runs from now; empty is kept as written.
+ * HATCHABOT_ENV_FILE as the process has it, else .env in the folder the
+ * process runs from now; empty is kept as written. HATCHABOT_ENV_FILE is for
+ * tests only (HB-1906): the command line, doctor, backups and uninstall read
+ * the install folder's .env and never follow it, and a purge refuses while it
+ * is set. No install sets it.
  * Never a live value: it is where the settings are kept, not one of them, and
  * every writer of the file (the public switch and its note, machine defaults,
  * the automatic rebuild settings, the start's sync) must name the same one.

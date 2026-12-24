@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
-import { hashPassword, newRecoveryCode, normalizeRecoveryCode } from '../src/api/signIn/accountsAuth.js';
+import { hashPassword, newRecoveryCode, normalizeRecoveryCode, verifyPassword } from '../src/api/signIn/accountsAuth.js';
 import type { LocalAccount } from '../src/domain/types.js';
 import { createFamilyAccounts, FAMILY_ACCOUNT_EXISTS, FAMILY_SWITCH_WAITING, type FamilyAccountsDeps } from '../src/orchestrator/accounts/familyAccounts.js';
 import { createTelegramRecovery, type TelegramRecoveryDeps } from '../src/orchestrator/accounts/telegramRecovery.js';
@@ -165,6 +165,22 @@ describe('switching to an account per person', () => {
     expect(await w.svc.switchOn(OWNER, chosen())).toEqual({ ok: false, why: 'refused', status: 409, error: FAMILY_ACCOUNT_EXISTS });
     expect(await w.svc.switchOn(OWNER, chosen())).toEqual({ ok: false, why: 'refused', status: 409, error: FAMILY_ACCOUNT_EXISTS });
     expect(w.store.localAccount('acct-cli')).toBeTruthy();
+  });
+
+  it('keeps the owner and issued recovery code when launchd already has accounts mode (HB-1908)', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    onTestFinished(() => { Object.defineProperty(process, 'platform', platform); });
+    const w = family();
+    const first = await w.svc.switchOn(OWNER, chosen());
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    writeFileSync(w.envPath, 'HATCHABOT_AUTH=password\nexport HATCHABOT_AUTH="accounts" # awaiting restart\n');
+    expect(await w.svc.switchOn(OWNER, chosen('second-try')))
+      .toEqual({ ok: false, why: 'refused', status: 409, error: FAMILY_SWITCH_WAITING });
+    const owner = w.store.localAccountByUsername('owner')!;
+    expect(owner.id).toBe(first.answer.ownerId);
+    expect(await verifyPassword(normalizeRecoveryCode(first.answer.recoveryCode), owner.recoveryHash!, owner.recoverySalt!)).toBe(true);
   });
 
   it('an account a crash left half made (never used, .env not written) is replaced', async () => {

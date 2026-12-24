@@ -206,3 +206,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** sign in normally. The updated page uses the startup configuration to show the sign-in form when the browser has no credentials. It reads the pool after verifying the account and proposals with the accepted fleet.
 - **Fixed in:** — (unreleased, HB-1841).
 - **Code:** `src/api/machine/configRoutes.ts` — `registerConfigRoutes`. `web/app/signin.js` — `startPageSession`. `web/app/cards.js` — `refreshNow`, `loadProposals`.
+
+### New agent omits the account limit at the public address
+
+- **Check:** Sign in as a member, open **New agent** and compare the count with your own non-archived agents. Stopped agents count. Shared and archived agents use no slot.
+- **Cause:** The public config omitted the cap after sign-in. The private dialog also missed tighter member and server limits.
+- **Fix:** Upgrade and reopen **New agent**. The dialog reads your current usage and remaining slots, including reservations, on either address. At zero slots it shows which limit prevents creation. Reopening the dialog also discards any late response from its previous opening.
+- **Fixed in:** — (unreleased, HB-1930).
+- **Code:** `src/api/machine/configRoutes.ts`, `src/orchestrator/reach/appConfig.ts` — `publicConfigView`. `web/app/create.js` — `openCreateDialog`.

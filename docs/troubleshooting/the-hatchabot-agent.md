@@ -349,7 +349,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** The agent answers, but still describes its previous tool list or says it cannot use a tool the upgraded release provides.
 - **Check:** Look at the agent's Activity and the service log around the upgrade. Hatchabot restarted during a Start of that agent, or an app install was running when the log reported `ops.door_wait_ended` with `opened: true`. On an affected release there is no subsequent `ops.restarted_for_tools` for that agent. A refused restart can also appear as `ops.restart_for_tools_failed` with “Another operation is already running on this agent.”
 - **Cause:** The agent asks for its tools when its gateway starts. Recovery could still be checking an interrupted Start when the refresh read the agent as stopped. A door that opened late could also try its restart while an app install held the agent and then skip the later check.
-- **Fix:** On an affected release, let the install finish, then use Stop and Start on the Hatchabot agent's page while the door is open. After upgrading to a release with the fix, Hatchabot waits for the interrupted Start to settle. If Docker stayed stopped, a surviving tools restart can start the manager. If the owner Start took, its after-start work and waiting install still run. A refresh held by the install can retry once when the reservation ends. When the listener opens during a start or a rebuild, a fresh tools/list confirms the gateway reached it. If the order is uncertain, Hatchabot keeps one open-door retry due. A subsequent ordinary boot with the same tools leaves a refreshed manager running.
+- **Fix:** On an affected release, let the install finish, then use Stop and Start on the Hatchabot agent's page while the door is open. After upgrading to a release with the fix, Hatchabot waits for the interrupted Start to settle. If Docker stayed stopped, a surviving tools restart can start the manager. If the owner Start took and the closed-door restart was skipped, the open-door refresh waits for that manager’s boot handoff before stopping its container. A refresh held by the install can retry once when the reservation ends. When the listener opens during a start or a rebuild, a fresh tools/list confirms the gateway reached it. If the order is uncertain, Hatchabot keeps one open-door retry due. A subsequent ordinary boot with the same tools leaves a refreshed manager running.
 - **Fixed in:** — (HB-1790, pending release).
 - **Code:** `src/api/bootManagement.ts` — `refreshTools`, `whileClosed`, `toolsRefreshOver`. `src/orchestrator/lifecycle/bootRecovery.ts` — `resumeBootOperations`. `src/orchestrator/ops/opsToolsRefresh.ts` — `refreshOpsAgentTools`, `refreshAfterDoorWait`, `lookForManagersThatAskedWithNoDoor`. `test/start.test.ts`
 
@@ -400,3 +400,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** copy any draft you want to keep, reopen About you, then reapply the draft. With the fix, the page sends saves in press order, keeps the last successful save if the next fails, and ignores superseded reads.
 - **Fixed in:** `v2.207.0` (HB-1884).
 - **Code:** `web/app/settings.js` — `loadOperator`, `saveOperator`, `syncOperatorBtn`.
+
+### Creating another agent hits the cap during manager setup
+
+- **Check:** Count your own non-archived agents, including the new manager. If another agent fits, retry after the manager finishes setup.
+- **Cause:** The committed manager and its request both occupied a slot during image lookup.
+- **Fix:** Upgrade. The row takes over the request’s slot as soon as it commits.
+- **Fixed in:** — (unreleased, HB-1929).
+- **Code:** `src/api/ops/opsAgentRoutes.ts`, `src/orchestrator/ops/hatchabotAgent.ts`, `src/api/requestHolds.ts` — `capRowMade`.

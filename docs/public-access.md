@@ -73,6 +73,32 @@ trust to any request that arrives without it: a proxy change, a missing
 header, a second path to the port. With a separate listener, no header a
 visitor sends, and no header a proxy forgets, moves a request between classes.
 
+## Who Hatchabot trusts
+
+Hatchabot is a household product. The accounts on one install belong to
+people who trust each other, a parent, a spouse, a child, a close friend,
+the way a family shares its Wi-Fi password:
+
+- **Household accounts trust each other**, credentials included. They may
+  share AI sources, the household's media and search keys, and bots, and see
+  how much each other uses them. Each account still sees and changes only its
+  own agents: that guards against mistakes (a child deleting a parent's agent)
+  and limits what one stolen password can do. It is not a wall between people
+  who distrust each other, and a way for one household account to learn about
+  or use another's things is not treated as a security bug.
+- **Outsiders are not trusted:** anyone who reaches the public address, people
+  who message an agent's bot or knock on its chat (until the owner lets them
+  in, and once they are removed), and whoever wrote the web pages, mail and
+  files an agent reads.
+- **Agents are not trusted.** An agent runs code its AI writes and reads what
+  outsiders send it, so it stays in its container: no Docker socket, no host
+  network, a network of its own, and only the credentials it was given. Those
+  credentials (the household's keys among them) are within its reach, and so
+  within reach of anyone who gets it to misbehave: the accepted cost of
+  sharing them.
+
+The rest of this page is about the outsiders.
+
 ## Who can reach what
 
 | Who | Where they connect | What they are to Hatchabot |

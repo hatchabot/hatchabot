@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import dns from 'node:dns';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -12,7 +12,8 @@ import { withServiceSettings } from '../src/config/liveSettings.js';
 import { contextRecordPath, pinDockerContext } from '../src/providers/dockerContext.js';
 import { RUNTIME_MISSING_REASON } from '../src/orchestrator/lifecycle/reconcile.js';
 import { ENV_SETTINGS } from '../src/config/envCatalog.js';
-import { scriptEnv, shellWord } from './helpers/scriptEnv.js';
+import { installFixtureDoctor } from './helpers/doctorRepair.js';
+import { fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 import { inlineComments } from '../src/config/envFile.js';
 
 /**
@@ -271,13 +272,17 @@ function fixtureListener() {
 describe('gatherFacts on a sandboxed machine: the .env\'s listener and Docker (HB-0549, HB-0550)', () => {
   let dir: string;
   beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'hb-doctor-targets-')); });
+  const cleanup: string[] = [];
+  afterAll(() => { for (const path of cleanup) rmSync(path, { recursive: true, force: true }); });
   const mainPort = fixtureListener();
   const proxyPort = fixtureListener();
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   it('probes the .env\'s listener, not the shell\'s, and runs every docker call against the .env\'s Docker only', async () => {
-    const bin = mkdtempSync(join(dir, 'bin-'));
     const work = mkdtempSync(join(dir, 'work-'));
+    const bin = fixtureBin(work, cleanup);
+    const path = fixtureToolPath(bin, []);
+    installFixtureDoctor(work, bin);
     const log = join(dir, 'docker.log');
     const inspectStatus = join(dir, 'image-inspect-status');
     writeFileSync(log, '');
@@ -290,9 +295,12 @@ if [ "$*" = 'image inspect --format {{ index .Config.Labels "org.agentclaw.openc
   echo 'Error: No such image: made-up-service-image:1' >&2
   exit 1
 fi
+# The image is missing until pulled: the repair looks first, then pulls, then checks.
+if [ "$1 $2 $3" = 'image inspect --' ] && [ ! -e ${shellWord(join(dir, 'pulled'))} ]; then exit 1; fi
 case "$1" in
   --version) printf 'Docker version 99.0\\n' ;;
   version) printf '99.0|arm64\\n' ;;
+  pull) : > ${shellWord(join(dir, 'pulled'))} ;;
   image) printf 'fixture|1000\\n' ;;
   ps) printf 'made-up-service-kitchen-a1b2c3d4|bridge|running\\nmade-up-shell-garden-e5f6a7b8|bridge|running\\n' ;;
 esac
@@ -309,7 +317,7 @@ exit 0
       cwd: resolve('.'), encoding: 'utf8', timeout: 60_000,
       // The shell's own listener settings, which are not the service's.
       env: {
-        HOME: dir, PATH: bin, DOCKER_HOST: 'unix:///made-up/shell.sock', DOCKER_CONTEXT: 'made-up-shell-context', HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale'),
+        HOME: dir, PATH: path, DOCKER_HOST: 'unix:///made-up/shell.sock', DOCKER_CONTEXT: 'made-up-shell-context', HATCHABOT_TAILSCALE_BIN: join(bin, 'no-tailscale'),
         PORT: '1', HATCHABOT_BIND: '192.0.2.8', HATCHABOT_TLS_CERT: '/made-up/shell-cert.pem',
         // …and the rest of the shell's own, none of which the service reads.
         HATCHABOT_IMAGE: 'made-up-shell-image:1', HATCHABOT_PREFIX: 'made-up-shell', HATCHABOT_AGENT_NETWORK: 'bridge',
@@ -328,9 +336,16 @@ exit 0
     expect(calls.every((c) => c.startsWith('unix:///made-up/service.sock|none|')), calls.join('\n')).toBe(true);
     expect(calls.some((c) => c.includes('image inspect') && c.endsWith(' made-up-service-image:1')), calls.join('\n')).toBe(true);
     expect(readFileSync(inspectStatus, 'utf8').trim()).toBe('1');
-    expect(doctorReport(facts)).toContainEqual(expect.objectContaining({
-      level: 'fail', text: 'Runtime image made-up-service-image:1 is missing — agents cannot start',
-    }));
+    const repair = doctorReport(facts).find(l => l.text === 'Runtime image made-up-service-image:1 is missing — agents cannot start')!;
+    const command = repair.fix!.trim().split('\n').at(-1)!;
+    const result = spawnSync('/bin/sh', ['-c', command], { cwd: dir, encoding: 'utf8',
+      env: scriptEnv(dir, path, { DOCKER_HOST: 'unix:///made-up/shell.sock', DOCKER_CONTEXT: 'shell' }) });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(log, 'utf8').trimEnd().split('\n').slice(calls.length)).toEqual([
+      'unix:///made-up/service.sock|none|image inspect -- made-up-service-image:1',
+      'unix:///made-up/service.sock|none|pull -- made-up-service-image:1',
+      'unix:///made-up/service.sock|none|image inspect -- made-up-service-image:1',
+    ]);
     // The .env's prefix and network: its one container, on the old shared network.
     expect(facts.containers).toEqual({ running: 1, total: 1, sharedNetwork: 1 });
     expect(facts.db.path).toBe(join(work, 'service.sqlite'));
@@ -490,7 +505,7 @@ exit 0
     expect(doctorReport(facts).filter((l) => l.level !== 'ok' && /docker context/.test(l.text))).toEqual([]);
     // The runtime image is looked for there, and its fix builds there: a build by hand would go to the current context (HB-1728 review).
     expect(doctorReport(facts).find((l) => l.text.startsWith('Runtime image'))).toEqual({ level: 'fail', text: 'Runtime image hatchabot-runtime:latest is missing — agents cannot start',
-      fix: 'hatchabot upgrade-image (pulls the published image, builds only if that fails), on the Docker the service runs on: ./scripts/build-runtime-image.sh run by hand goes to the docker CLI\'s current context, which may be another (HB-1728)' });
+      fix: expect.stringContaining('hatchabot doctor --repair-image hatchabot-runtime:latest') });
     expect(m.calls().filter((c) => c.args.startsWith('image ')).map((c) => c.to)).toEqual(['default']);
     // Not switched: nothing to say but where it is.
     m.switchTo('default');

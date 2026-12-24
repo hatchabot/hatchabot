@@ -28,12 +28,63 @@ type RefSource = { kind: 'missing' } | { kind: 'directory' } | { kind: 'file'; t
 // the same large routes/UI files: stat and read each path once, and reuse
 // repeated symbol searches without losing the diagnostic for any entry.
 const sources = new Map<string, RefSource>();
+/**
+ * A code file without its comments (HB-1903): a function the pack names must
+ * be in the file's code, so one that moved away and left a comment that
+ * mentions it is not taken for still there. Strings, templates and regular
+ * expressions stay (route patterns, messages). Other files are read whole.
+ */
+function codeOnly(path: string, text: string): string {
+  return /\.(ts|mts|cts|js|mjs|cjs)$/.test(path) ? withoutComments(text) : text;
+}
+/** JavaScript or TypeScript without its comments; a template's `${…}` is code again, to its closing brace. */
+function withoutComments(src: string): string {
+  let i = 0, out = '', last = '', word = '';
+  const REGEX_AFTER = /^(return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await)$/;
+  const quoted = (q: string) => {
+    out += src[i++];
+    while (i < src.length && src[i] !== q) {
+      if (src[i] === '\\') { out += src[i++]; }
+      else if (q === '`' && src.startsWith('${', i)) { out += '${'; i += 2; code(true); }
+      if (i < src.length) out += src[i++];
+    }
+    if (i < src.length) out += src[i++];
+  };
+  const regex = () => {
+    let cls = false;
+    out += src[i++];
+    while (i < src.length && src[i] !== '\n' && (cls || src[i] !== '/')) {
+      if (src[i] === '\\') out += src[i++];
+      else if (src[i] === '[') cls = true;
+      else if (src[i] === ']') cls = false;
+      if (i < src.length) out += src[i++];
+    }
+    if (src[i] === '/') out += src[i++];
+  };
+  function code(inTemplate: boolean): void {
+    let depth = 0;
+    while (i < src.length) {
+      const c = src[i]!, n = src[i + 1];
+      if (c === '/' && n === '/') { while (i < src.length && src[i] !== '\n') i++; continue; }
+      if (c === '/' && n === '*') { const end = src.indexOf('*/', i + 2); i = end < 0 ? src.length : end + 2; out += ' '; continue; }
+      if (c === '"' || c === "'" || c === '`') { quoted(c); last = c; word = ''; continue; }
+      if (c === '/' && (!/[\w$)\]]/.test(last) || REGEX_AFTER.test(word))) { regex(); last = '/'; word = ''; continue; }
+      if (inTemplate && c === '{') depth++;
+      if (inTemplate && c === '}' && depth-- === 0) return; // the closing brace goes back to the template
+      out += c; i++;
+      if (/[\w$]/.test(c)) word = /[\w$]/.test(last) ? word + c : c;
+      if (!/\s/.test(c)) last = c;
+    }
+  }
+  code(false);
+  return out;
+}
 function refSource(path: string): RefSource {
   let source = sources.get(path);
   if (!source) {
     const st = existsSync(path) ? statSync(path) : undefined;
     source = !st ? { kind: 'missing' } : st.isDirectory() ? { kind: 'directory' }
-      : { kind: 'file', text: read(path), symbols: new Map() };
+      : { kind: 'file', text: codeOnly(path, read(path)), symbols: new Map() };
     sources.set(path, source);
   }
   return source;
@@ -91,6 +142,21 @@ it('cached references still report each missing path and symbol, and a symbol th
     'second entry: `__knowledge_pack_missing_symbol__` is not in src/domain/types.ts',
     'second entry: no src/knowledge-pack-missing-fixture.ts',
   ]);
+});
+
+describe('a symbol only a comment mentions is not in the file (HB-1903)', () => {
+  it('keeps code, strings, templates and regular expressions, and drops line and block comments', () => {
+    const src = [
+      '// startsStillOwed moved to operationsResume.ts',
+      '/* settleOwed */ const a = "keep // this", b = \'and /* this */\';',
+      'const t = html`<b>${x ? html`<i>${"in"}</i>` : `// not a comment`}</b>`; // gone',
+      'const r = /\\/\\/[/*]x/.test(s); return /a\\/b/ ; const q = n / 2 / 3; // also gone',
+      'function realOne() { return 1; } /** a JSDoc naming ghostFn */',
+    ].join('\n');
+    const out = withoutComments(src);
+    for (const kept of ['"keep // this"', "'and /* this */'", 'html`<i>${"in"}</i>`', '`// not a comment`', '/\\/\\/[/*]x/', '/a\\/b/', 'n / 2 / 3', 'function realOne()']) expect(out).toContain(kept);
+    for (const gone of ['startsStillOwed', 'settleOwed', '// gone', 'also gone', 'ghostFn']) expect(out).not.toContain(gone);
+  });
 });
 
 describe('docs/troubleshooting.md', () => {

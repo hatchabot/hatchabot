@@ -4,7 +4,8 @@ import Database from 'better-sqlite3';
 import { Store } from '../src/store/store.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { testWorld } from './helpers/testWorld.js';
-import { listCrons, setCronEnabled, runCronNow, deleteCron, CronSystemOwnedError, cronShapeOk, msToEvery } from '../src/orchestrator/schedules/crons.js';
+import { listCrons, setCronEnabled, runCronNow, deleteCron, CronSystemOwnedError, cronShapeOk } from '../src/orchestrator/schedules/crons.js';
+import { msToEvery } from '../src/domain/newTask.js';
 import { until } from './helpers/until.js';
 import { quietOperations } from './helpers/quietOperations.js';
 

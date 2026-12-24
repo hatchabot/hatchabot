@@ -56,6 +56,9 @@ describe('no pool bot free, in a flow that never asked', () => {
     expect(after.webOnly).toBe(true);
     expect(after.pendingAction).toBeUndefined();
     expect(store.getChannelForAgent(agent.id)).toBeUndefined();
+    const files = deps.provider.lastSpec!.workspace.files;
+    expect(files['AGENTS.md']).toContain('## Operating notes');
+    expect(Object.values(files).join('\n')).not.toMatch(/\byou are reachable (?:over|on|via) telegram\b/i);
     const ev = store.listEvents([agent.id], 200).find((e) => e.event === 'telegram.skipped')!;
     expect(ev.detail).toMatchObject({ auto: true });
     expect(eventLabel(ev.event, ev.detail)).toMatch(/no Telegram bot was free/);

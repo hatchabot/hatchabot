@@ -18,6 +18,7 @@ import { quietOperations } from './helpers/quietOperations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { LocalSecretStore } from '../src/secrets/localSecretStore.js';
 import { resumeImport, startCutOffDownloads } from '../src/orchestrator/transfer/transfer.js';
+import { turnWatch } from './helpers/lockTurns.js';
 import { testWorld } from './helpers/testWorld.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
@@ -396,12 +397,16 @@ describe('image-build failures during import', () => {
     const build = dst.provider.buildImage.bind(dst.provider);
     dst.provider.buildImage = async (...args) => { if (++builds === 1) { entered(); await gate; } return build(...args); };
     const first = importAgent(dst.deps, archive('first-copy'), { afterStart: () => {}, ownerId: 'importer', mayBuild: true, image: 'build' });
+    let second: Promise<unknown> | undefined;
     try {
       await building;
-      await expect(importAgent(dst.deps, archive('second-copy'), { afterStart: () => {}, ownerId: 'importer', mayBuild: true, image: 'build' }))
-        .rejects.toThrow(/already.*building/i);
+      const watch = turnWatch();
+      const refused = vi.fn();
+      second = importAgent(dst.deps, archive('second-copy'), { afterStart: () => {}, ownerId: 'importer', mayBuild: true, image: 'build' }).catch(refused);
+      await watch.waitsOrEnds('the second import to answer or queue', second);
+      expect(refused).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, message: expect.stringMatching(/already.*building/i) }));
       expect(builds).toBe(1);
-    } finally { release(); await first; }
+    } finally { release(); await first; await second; }
     expect(dst.store.getDerivedImage(name)?.status).toBe('READY');
     expect(dst.store.listAllActiveAgents().map(agent => agent.slug)).toEqual(['first-copy']);
   });

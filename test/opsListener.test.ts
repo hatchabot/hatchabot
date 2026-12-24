@@ -510,6 +510,7 @@ exit 0
       const door = spyDoor();
       const unused = () => { throw new Error('not reached by a setup settled here'); };
       await createOperationsResume({
+        withCoreFilesTurn: (_id, change) => change(),
         store: w.store, operations, opsDoor: door, secrets: w.secrets, channel: { kind: 'telegram' } as never,
         providerFor: () => provider, trace: () => () => {}, kickRebuild: () => false, afterRebuild: () => {},
         appDepsOf: unused, afterStart: () => {}, startStopped: unused,
@@ -540,6 +541,7 @@ exit 0
       const door = spyDoor();
       const unused = () => { throw new Error('not reached by a restore settled here'); };
       const resume = createOperationsResume({
+        withCoreFilesTurn: (_id, change) => change(),
         store: w.store, operations, opsDoor: door, secrets: w.secrets, channel: { kind: 'telegram' } as never,
         providerFor: () => provider, trace: () => () => {}, kickRebuild: () => false, afterRebuild: () => {},
         appDepsOf: unused, afterStart: () => {}, startStopped: unused,

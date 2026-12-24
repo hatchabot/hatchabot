@@ -663,7 +663,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** the tidy did not see the reference inside the quotes, so it moved NAME's line below the value that uses it.
 - **Fix:** upgrade, then move NAME's line back above the value that uses it.
 - **Fixed in:** `v2.191.0` (HB-1054).
-- **Code:** `src/config/envFile.ts` — `refs`, `withoutSingleQuoted`
+- **Code:** `src/config/envFile.ts` — `shellExpansion`
 
 ### Public access says the channel timer upgrades another install
 - **Symptom:** Public access refuses On with `The channel timer upgrades another install.` Older releases included both install paths in this message.
@@ -741,9 +741,9 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Symptom:** on the macOS launcher, after a tidy of `.env`, a setting whose value names another setting reads empty.
 - **Check:** the value has a setting in quotes nested inside `${…}`, `$(…)` or backticks within double quotes, such as `"${…"'$X'"…}"`.
 - **Cause:** the tidy's quote walk lost step with bash and moved the line above the setting it names.
-- **Fix:** before upgrading, put the line back below the setting it names. After upgrading the tidy leaves such a file as it was and says `<NAME> uses a $ that would be read in another order — left as it was`.
+- **Fix:** before upgrading, put the line back below the setting it names. After upgrading the tidy leaves such a file as it was and says `<NAME> uses shell expansion — left as it was`.
 - **Fixed in:** `v2.191.0` (HB-1241).
-- **Code:** `src/config/envFile.ts` — `withoutSingleQuoted`, `refs`
+- **Code:** `src/config/envFile.ts` — `shellExpansion`
 
 ### A setting differs between the Linux service and restart.sh
 - **Symptom:** a setting behaves differently as the Linux service than on the Mac or under restart.sh, or doctor probes another port than the one in use. After upgrading, doctor says `.env has a # comment after the value of <NAME>: systemd (the service on Linux) reads it as part of the value, and so does restart.sh there, while the Mac's service drops it, so on Linux the setting is not the value it looks like` (before `v2.193.0`: `… while the Mac's service and restart.sh drop it, so they use different settings`).

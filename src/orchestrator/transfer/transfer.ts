@@ -27,7 +27,7 @@ import { busyDone, heldFor, markBusy, AgentBusyError } from '../coordination/bus
 import { clearStaleRuntimePins } from '../sources/runtimePins.js';
 import { beginOperation, forgetFilesReplacing, handleFor, rethrowIfCrash, type OpHandle } from '../coordination/operations.js';
 import { clientEnvProblem, ENV_NAME_RE, envValueProblem, MAX_IMPORTED_ENV_VARS, reservedEnvProblem } from '../../domain/envPolicy.js';
-import { buildRecipeOn, derivedByTag, namedHere, recipeFor, recipeProblem, recordBuilds, sameImageHere, standInAmong, type ImageRecipe } from '../machines/imageRecipe.js';
+import { buildRecipeInTurn, imageTagTurn, derivedByTag, namedHere, recipeFor, recipeProblem, recordBuilds, sameImageHere, standInAmong, type ImageRecipe } from '../machines/imageRecipe.js';
 import { fitWords, imageVersionForMove, isDerived, runningVersionForMove, parseBuildInputs } from '../machines/buildInputs.js';
 import { DERIVED_TAG_PREFIX } from '../machines/derivedImage.js';
 import { defaultMemoryCap, formatMemoryCap, memberMemoryMax, parseMemoryCap } from '../../domain/memoryCap.js';
@@ -40,7 +40,7 @@ import { MAX_TEMPLATE_PARAMS } from './templateLimits.js';
 import { PARAM_KEY_RE, TemplateParamSchema } from '../../domain/templateParams.js';
 import { folderMountNameProblem, MAX_DATA_SOURCES, MAX_MOUNT_NAME } from '../apps/dataSourceLimits.js';
 import { validGitMountName, normalizeGitUrl } from '../apps/gitSource.js';
-import type { PortableCopyConfig } from '../../providers/provider.js';
+import type { PortableCopyConfig, RuntimeProvider } from '../../providers/provider.js';
 import { manifestSchema as appManifestSchema } from '../apps/apps.js';
 import { TelegramUnavailableError } from '../../channels/telegramManual.js';
 import { ranOnAnEarlierSource } from '../usage/usageReadings.js';
@@ -318,7 +318,7 @@ export function requireSettledMemberAccess(store: Pick<ProvisionDeps['store'], '
 export class TransferError extends Error {
   readonly userMessage: string;
   readonly statusCode: number;
-  constructor(message: string, options?: ErrorOptions & { statusCode?: 503 }) {
+  constructor(message: string, options?: ErrorOptions & { statusCode?: 409 | 503 }) {
     super(redactConsoleIdentities(message), options);
     this.statusCode = options?.statusCode ?? 400;
     this.userMessage = this.message;
@@ -965,6 +965,8 @@ export interface ImportOptions {
   /** Explicit AI profile; defaults to a vendor match, then the first one. */
   aiProfileId?: string;
   hostId?: string;
+  /** A runner import also claims a derived-image row on this machine. */
+  localImageProvider?: () => RuntimeProvider | undefined;
   /** For a file whose pinned image this machine lacks: build it from the
    *  file's recipe, or run the default image. Unset: ask (ImageDecisionNeeded). */
   image?: 'build' | 'drop';
@@ -1137,7 +1139,7 @@ export async function importImageVersion(deps: ImageDeps, image: Awaited<ReturnT
  */
 const ROLLBACK_CAUSE_ROOM = 500;
 
-async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: string, checkedOn: { expect?: string | null; named?: string } | undefined, host: Pick<Host, 'kind' | 'name'>): Promise<void> {
+async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: string, checkedOn: { expect?: string | null; named?: string } | undefined, host: Pick<Host, 'kind' | 'name'>, localImageBusy?: (tag: string) => boolean): Promise<void> {
   const { store, provider } = deps;
   // The tag after the repository, which may name a registry with a port (HB-1357 review).
   const name = recipe.tag.slice(imageRepository(recipe.tag).length + 1);
@@ -1145,11 +1147,17 @@ async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: st
   // This machine's images, read before the record is: nothing is awaited
   // between reading the record and claiming it.
   const tags = derivedName ? await provider.listImageTags().catch(() => undefined) : undefined;
+  // The target daemon's turn covers this whole function. A runner has its own
+  // daemon, but shares this row with local Delete. Check before claiming it
+  // synchronously; BUILDING then keeps Delete out until the outcome is stored.
+  if (derivedName && host.kind !== 'local' && localImageBusy?.(recipe.tag)) {
+    throw new TransferError(`The image ${recipe.tag} is busy on this machine. Wait for it to finish, then import again.`, { statusCode: 409 });
+  }
   const existing = derivedName ? store.getDerivedImage(derivedName) : undefined;
   // Another import or the Images page may have taken this name since the
   // preflight. Claim the shared BUILDING record before any provider await,
   // so one failed build cannot delete another build's successful record.
-  if (existing?.status === 'BUILDING') throw new TransferError(`The image ${recipe.tag} is already building. Wait for it to finish, then import again.`);
+  if (existing?.status === 'BUILDING') throw new TransferError(`The image ${recipe.tag} is already building. Wait for it to finish, then import again.`, { statusCode: 409 });
   // Not the same image: other lines, or a base here that builds something else (HB-0986).
   const same = existing && existing.tag === recipe.tag ? recordBuilds(existing, recipe, tags) : false;
   if (existing && same === undefined) throw new TransferError("This machine's images could not be read just now. Try the import again.");
@@ -1177,7 +1185,7 @@ async function buildPinned(deps: ProvisionDeps, recipe: ImageRecipe, ownerId: st
   const room = ROLLBACK_CAUSE_ROOM - failed.length;
   // One it throws is cut at a word in the room too, not mid-word by the reason's own cut (HB-1333 review).
   // Stamped with the base its record here is given (got.base, below), as a Rebuild of it stamps it (HB-1516).
-  const got = await buildRecipeOn(provider, recipe, { where, here, prefer: existing?.base, ...checkedOn, room, asRecord: true }).catch((err: unknown) => {
+  const got = await buildRecipeInTurn(provider, recipe, { where, here, prefer: existing?.base, ...checkedOn, room, asRecord: true }).catch((err: unknown) => {
     rethrowIfCrash(err);
     return { ok: false as const, problem: fitWords(redactConsoleIdentities(String(err instanceof Error ? err.message : err)), room) };
   });
@@ -1333,7 +1341,8 @@ async function importAgentInner(
       store.listHosts(opts.ownerId)[0]);
   if (!host) throw new TransferError('No host available to import onto.');
   // Before anything is created: the decision may be the caller's to make.
-  const image = manifest.image ? await settleImage(deps, manifest.image, opts, host.kind === 'local' ? 'this machine' : host.name) : {};
+  const where = host.kind === 'local' ? 'this machine' : host.name;
+  const image = manifest.image ? await settleImage(deps, manifest.image, opts, where) : {};
   // Data written by 2026.8+ cannot be read by 2026.7: refused before anything
   // is made, not discovered when the agent fails to start (night review).
   // One rule with a move between machines, moveCrossesDown: this check had
@@ -1382,6 +1391,19 @@ async function importAgentInner(
     }
   }
 
+  const localImageBusy = (tag: string) => {
+    const local = opts.localImageProvider?.();
+    return !!local && local !== provider && imageTagTurn(local, tag).busy();
+  };
+  const checkBuild = (tag: string) => {
+    if (!tag.includes(':derived-')) return; // Plain recipes queue in their provider’s turn.
+    if (derivedByTag(name => store.getDerivedImage(name))(tag)?.status === 'BUILDING') {
+      throw new TransferError(`The image ${tag} is already building. Wait for it to finish, then import again.`, { statusCode: 409 });
+    }
+    if (imageTagTurn(provider, tag).busy() || (host.kind !== 'local' && localImageBusy(tag))) {
+      throw new TransferError(`The image ${tag} is busy on this machine. Wait for it to finish, then import again.`, { statusCode: 409 });
+    }
+  };
   const now = new Date().toISOString();
   const agent: Agent = {
     id: randomUUID(),
@@ -1413,9 +1435,6 @@ async function importAgentInner(
     createdAt: now,
     updatedAt: now,
   };
-  // The checks above wait on the network: the machine may have been removed
-  // meanwhile, and an agent placed on it was stranded (HB-0275).
-  if (!store.getHost(host.id)) throw new TransferError('The machine it was going to was removed meanwhile. Import it again onto another.');
   // And its source, deleted meanwhile: refused, not an agent on nothing (HB-0570).
   let op: ReturnType<typeof beginOperation>;
   try {
@@ -1424,7 +1443,9 @@ async function importAgentInner(
     // row nor a busy flag with no operation capable of clearing it.
     // Immediate: the write lock is taken before the slug's look, so another
     // process's row cannot come between the look and the insert.
-    op = store.transact(() => {
+    const createRow = () => store.transact(() => {
+      // The machine may have been removed during image revalidation (HB-0275).
+      if (!store.getHost(host.id)) throw new TransferError('The machine it was going to was removed meanwhile. Import it again onto another.');
       // The slug again, where the row is written: another import of it (a
       // resent request) may have made its row, or been undone and left its
       // tombstone, while the checks above waited (HB-1784).
@@ -1472,6 +1493,28 @@ async function importAgentInner(
       opts.recordMoveOperation?.(started.id);
       return started;
     }, 'immediate');
+    if (image.pin && !image.build) {
+      const tag = image.pin;
+      const busy = () => new TransferError(`The image ${tag} is busy on this machine. Wait for it to finish, then import again.`, { statusCode: 409 });
+      const pinOnTarget = () => {
+        const turn = imageTagTurn(provider, tag);
+        if (turn.busy()) throw busy();
+        return turn.run(async () => {
+          const current = await settleImage(deps, manifest.image!, opts, where);
+          if (current.pin !== tag || current.build) throw new TransferError(`The image ${tag} changed. Import again.`, { statusCode: 409 });
+          return createRow();
+        });
+      };
+      const local = host.kind !== 'local' && opts.localImageProvider?.();
+      if (local && local !== provider) {
+        const turn = imageTagTurn(local, tag);
+        if (turn.busy()) throw busy();
+        op = await turn.run(pinOnTarget);
+      } else op = await pinOnTarget();
+    } else {
+      if (image.build) checkBuild(image.build.tag);
+      op = createRow();
+    }
   } catch (err) {
     forgetFilesReplacing(agent.id);
     throw err;
@@ -1612,7 +1655,11 @@ async function importAgentInner(
     // with the real state; a second provision re-applies THIS installation's
     // config (model, auth mode) over the imported openclaw.json — the seed
     // never touches existing workspace files, so memory survives.
-    if (image.build) await buildPinned(deps, image.build, opts.ownerId, checkedOn, host);
+    const recipe = image.build;
+    if (recipe) {
+      checkBuild(recipe.tag);
+      await imageTagTurn(provider, recipe.tag).run(() => buildPinned(deps, recipe, opts.ownerId, checkedOn, host, localImageBusy));
+    }
     const spec = await buildRuntimeSpec(deps, agent.id);
     try {
       ({ runtimeRef } = await provider.provision(spec));
@@ -1695,6 +1742,7 @@ async function importAgentInner(
     // operation's 600-character outcome.
     const e = new TransferError(
       `Import failed and was rolled back — fix the cause and import again. (${boundedOperationOutcome(String(err instanceof Error ? err.message : err), ROLLBACK_CAUSE_ROOM)})`,
+      err instanceof TransferError && err.statusCode === 409 ? { statusCode: 409 } : undefined,
     );
     op.rolledBack(e.userMessage);
     throw e;

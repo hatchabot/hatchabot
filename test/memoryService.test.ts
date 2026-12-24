@@ -84,7 +84,7 @@ function world(from?: { db: Database.Database; files: Map<string, string> }): Wo
       }
       if (script.includes('mv -fT -- ')) {
         const b64 = JSON.parse(/echo ("[^"]*") \| base64 -d/.exec(script)![1]!) as string;
-        const path = JSON.parse(/mv -fT -- \S+ ("[^"]*")$/.exec(script)![1]!) as string;
+        const path = JSON.parse(/mv -fT -- \S+ ("[^"]*");/.exec(script)![1]!) as string;
         w.files.set(path, Buffer.from(b64, 'base64').toString('utf8'));
         w.shells.push(`write ${path}`);
         return { code: 0, stdout: '', stderr: '' };

@@ -52,7 +52,7 @@ function world(beforeTurn?: (id: string) => Promise<void>, store = new Store(new
       }
       if (script.includes('mv -fT -- ')) {
         const b64 = JSON.parse(/echo ("[^"]*") \| base64 -d/.exec(script)![1]!) as string;
-        const path = JSON.parse(/mv -fT -- \S+ ("[^"]*")$/.exec(script)![1]!) as string;
+        const path = JSON.parse(/mv -fT -- \S+ ("[^"]*");/.exec(script)![1]!) as string;
         if (w.outOfReach.has(path)) return { code: 255, stdout: '', stderr: '', unreachable: true };
         if (w.failWrites.has(path)) return { code: 1, stdout: '', stderr: 'disk full' };
         w.files.set(path, Buffer.from(b64, 'base64').toString('utf8'));

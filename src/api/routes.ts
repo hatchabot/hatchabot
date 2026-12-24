@@ -746,6 +746,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   // checks, its holds and its one transaction, and what follows from it.
   // No state, no timer.
   const agentEdits = createAgentEdits({
+    withCoreFilesTurn,
     store, secrets, imagePinCheck, finalModelCheck,
     searchServiceOn: memorySearch.sharedSearchOn,
     trace, providerFor, channel: deps.channel, agentGone,
@@ -797,6 +798,7 @@ function buildRouteServices(app: FastifyInstance, deps: ApiDeps, shutdown: AppSh
   // settled by resumeOperations (index.ts, at boot); one the machine cannot
   // settle by itself is held, and its owner chooses here.
   const operationsResume = createOperationsResume({
+    withCoreFilesTurn,
     store, operations, secrets, channel: deps.channel, embedder: embedderForProvision, opsDoor, peerFetch: deps.peerFetch,
     providerFor, trace, kickRebuild, resumeBaseBuild: machines.images.resumeBaseBuild,
     // The memory service's recovery a source switch chains after its rebuild (HB-0832, HB-1445).
@@ -1038,7 +1040,7 @@ export interface RoutesHandle {
    * as it would have been (HB-1756). ownerStartsSettled releases the tools
    * refresh once recovery has checked the interrupted Starts (HB-1790).
    */
-  resumeOperations(marked?: readonly string[], restarting?: (agentId: string) => boolean, restarted?: (agentId: string) => Promise<boolean>, ownerStartsSettled?: () => void): Promise<void>;
+  resumeOperations(marked?: readonly string[], restarting?: (agentId: string) => boolean, restarted?: (agentId: string) => Promise<boolean>, ownerStartsSettled?: (handoffs: ReadonlyMap<string, Promise<void>>) => void): Promise<void>;
   /** At boot: tell each owner's management agent of their confirmed changes the restart cut off (HB-1053). Never rejects. */
   tellInterruptedConfirms(cards: InterruptedConfirm[]): Promise<void>;
   startOperationRetryLoop(intervalMs?: number): NodeJS.Timeout;

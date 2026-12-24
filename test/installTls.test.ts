@@ -13,17 +13,20 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { createServer, type Server } from 'node:https';
 import { createServer as createTcpServer } from 'node:net';
+import { Readable } from 'node:stream';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { fixtureShell, systemTool } from './helpers/scriptEnv.js';
+import { join } from 'node:path';
 import { installFetch, installTlsSettings, ownTls, pinnedFetch, zonedTarget } from '../src/config/installTls.js';
 import { zonedTarget as doctorsZonedTarget } from '../src/doctor.js';
 import { noAnswer } from '../src/cli.js';
 
-const haveOpenssl = (() => { try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 const dir = mkdtempSync(join(tmpdir(), 'hb-install-tls-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-const ssl = (...args: string[]) => execFileSync('openssl', args, { stdio: 'ignore', cwd: dir });
+const shell = fixtureShell(dir, []);
+const ssl = (...args: string[]) => execFileSync(systemTool('openssl'), args, { ...shell, stdio: 'ignore' });
+const haveOpenssl = (() => { try { ssl('version'); return true; } catch { return false; } })();
 /** A self-signed certificate for `san`. */
 function selfSigned(name: string, san: string) {
   ssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-keyout', `${name}.key`, '-out', `${name}.pem`, '-subj', `/CN=${name}`, '-addext', `subjectAltName=${san}`);
@@ -58,10 +61,10 @@ async function counting(pair: { key: string; cert: string }) {
 const servers: Server[] = [];
 afterAll(() => { for (const s of servers) s.close(); });
 /** An https listener on 127.0.0.1 presenting `pair`: /v1/config, a login that sets a cookie, and an echo of what was sent. */
-async function serve(pair: { key: string; cert: string }): Promise<string> {
+async function serve(pair: { key: string; cert: string }, onBody?: (received: string) => void): Promise<string> {
   const s = createServer({ key: readFileSync(pair.key), cert: readFileSync(pair.cert) }, (req, res) => {
     let body = '';
-    req.on('data', (c) => { body += c; });
+    req.on('data', (c) => { body += c; onBody?.(body); });
     req.on('end', () => {
       if (req.url === '/v1/config') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"authMode":"accounts"}'); return; }
       if (req.url === '/v1/login') { res.writeHead(204, { 'set-cookie': 'made-up-session=abc; Path=/; HttpOnly' }); res.end(); return; }
@@ -105,6 +108,22 @@ describe.skipIf(!haveOpenssl)('the CLI reaches its own https listener (HB-1375)'
     const up = await installFetch(`${namedUrl}/v1/agents/x/import`, { method: 'POST', headers: { 'content-type': 'application/octet-stream', authorization: 'Bearer made-up-cli-credential' }, body: Buffer.from('made-up bytes') }, env);
     expect(up.status).toBe(201);
     expect(await up.json()).toEqual({ method: 'POST', type: 'application/octet-stream', auth: 'Bearer made-up-cli-credential', body: 'made-up bytes' });
+  });
+
+  it('sends streamed copy bytes over the install connection (HB-1926)', async () => {
+    const env = envFile([`HATCHABOT_TLS_CERT=${named.cert}`]);
+    let release!: () => void;
+    const firstReceived = new Promise<void>(resolve => { release = resolve; });
+    const url = await serve(named, received => { if (received === 'first') release(); });
+    const body = Readable.from((async function* () {
+      yield Buffer.from('first');
+      await firstReceived;
+      yield Buffer.from('last');
+    })());
+    const response = await installFetch(`${url}/copy`, {
+      method: 'POST', body, duplex: 'half',
+    }, env);
+    expect(await response.json()).toMatchObject({ body: 'firstlast' });
   });
 
   it('a certificate a local authority signed (mkcert), with the authority not in the file', async () => {
@@ -290,10 +309,11 @@ describe.skipIf(process.platform !== 'linux')('the CLI reaches an install bound 
     try {
       seen.length = 0;
       // The real CLI in a child process: a temp HOME, PATH holding only node, an environment built from scratch.
+      const cliShell = fixtureShell(home, ['node']);
       const r = await new Promise<{ code: number; out: string; err: string }>((resolve) => {
-        execFile(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'list', '--json'], {
-          cwd: join(__dirname, '..'),
-          env: { HOME: home, PATH: dirname(process.execPath), HATCHABOT_URL: `http://[::1%25lo]:${port}`, HATCHABOT_TOKEN: 'made-up-cli-credential', NO_COLOR: '1' },
+        execFile(process.execPath, ['--import', import.meta.resolve('tsx'), join(__dirname, '../src/cli.ts'), 'list', '--json'], {
+          cwd: home,
+          env: { ...cliShell.env, HATCHABOT_URL: `http://[::1%25lo]:${port}`, HATCHABOT_TOKEN: 'made-up-cli-credential', NO_COLOR: '1' },
           timeout: 60_000,
         }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, out: String(stdout), err: String(stderr) }));
       });

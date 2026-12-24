@@ -360,6 +360,7 @@ step-up POST /v1/ai-profiles/:id/apply-default-model
 step-up POST /v1/ai-profiles/:id/migrate-agents
 step-up POST /v1/ai-profiles/:id/move
 step-up POST /v1/apps/inspect
+step-up POST /v1/apps/shared-check
 step-up POST /v1/backups/drill
 step-up POST /v1/backups/restore
 step-up POST /v1/backups/run

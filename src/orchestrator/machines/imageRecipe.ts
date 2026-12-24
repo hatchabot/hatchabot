@@ -380,8 +380,12 @@ export async function buildRecipeOn(
   r: ImageRecipe,
   o: { where?: string; here?: boolean; prefer?: string; expect?: string | null; named?: string; room?: number; asRecord?: boolean } = {},
 ): Promise<RecipeBuilt> {
-  const got = await imageTagTurn(target, r.tag).run(() => buildRecipeNow(target, r, o));
-  // Whatever it says, in the room, cut at a word if it must be (HB-1333 review).
+  return imageTagTurn(target, r.tag).run(() => buildRecipeInTurn(target, r, o));
+}
+
+/** Build and format the outcome while the caller owns the target tag's turn. */
+export async function buildRecipeInTurn(target: RuntimeProvider, r: ImageRecipe, o: Parameters<typeof buildRecipeNow>[2]): Promise<RecipeBuilt> {
+  const got = await buildRecipeNow(target, r, o);
   return got.ok || o.room === undefined ? got : { ...got, problem: fitWords(got.problem, o.room) };
 }
 

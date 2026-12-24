@@ -16,6 +16,9 @@ import { retryPendingSchedulesWhenUp, waitsForItsOwner } from '../schedules/temp
 import { runOwedRebuildHook } from '../provisioning/readiness.js';
 import { scrubRemovedDataSources } from '../apps/gitDataSources.js';
 
+/** Admit boot work once it is ready, including work deferred past the boot pass. */
+type RecoverySlot = (work: () => Promise<void>) => Promise<void>;
+
 /**
  * What follows an agent's start or wake (HB-1619; this was code of
  * `registerRoutes` in src/api/routes.ts): its browser, limits, stale runtime
@@ -50,7 +53,7 @@ export interface AfterStart {
    * undone) or the restart of a manager for its tools handed it on already
    * (HB-1756 review 1 #3). Never rejects.
    */
-  resumeOwedStart(was: Agent): Promise<void>;
+  resumeOwedStart(was: Agent, inSlot?: RecoverySlot): Promise<void>;
   /**
    * All of what follows a start, not only what its record owes, for an agent
    * the boot marked running before its resume pass could hand it on (a
@@ -58,7 +61,7 @@ export interface AfterStart {
    * and the boot settled): once its own operations are over, as
    * resumeOwedStart (HB-1756). Never rejects.
    */
-  resumeMarkedStart(was: Agent): Promise<void>;
+  resumeMarkedStart(was: Agent, inSlot?: RecoverySlot): Promise<void>;
   /**
    * The same, for an agent something other than Start brought up (a restore,
    * reconcile, a move, an import, an adopt), by id. Never throws: its callers
@@ -290,14 +293,13 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
   };
   // The pass's last check of an agent takes its entry in handedOn: a note
   // read once, not a hold around work.
-  const afterItsOperation = async (was: Agent, owed: boolean): Promise<void> => {
+  const afterItsOperation = async (was: Agent, owed: boolean, inSlot: RecoverySlot): Promise<void> => {
     const over = await operationsOverFor(store, was.id, deps.stopped);
-    if (over) await pastToolsRestart(was.id);
-    const now = over ? stillOwed(was, owed) : undefined;
-    handedOn.delete(was.id);
-    if (now) await clearPinsWhenUp(now);
+    if (!over) { handedOn.delete(was.id); return; }
+    // Another operation or handoff can arrive while this agent waits for a slot.
+    await inSlot(() => resumeStart(was, owed, inSlot));
   };
-  const resumeStart = async (was: Agent, owed: boolean): Promise<void> => {
+  const resumeStart = async (was: Agent, owed: boolean, inSlot: RecoverySlot = work => work()): Promise<void> => {
     await pastToolsRestart(was.id);
     const now = stillOwed(was, owed);
     const active = now && store.activeOperationFor(now.id);
@@ -306,10 +308,10 @@ export function createAfterStart(deps: AfterStartDeps): AfterStart {
     if (!now) return;
     if (!active) await clearPinsWhenUp(now);
     // A rebuild runs its own hooks. A restore needs a fresh check after its hold ends.
-    else if (!STARTS_IT_AT_ITS_END.has(active.kind)) void afterItsOperation(now, owed).catch(() => undefined);
+    else if (!STARTS_IT_AT_ITS_END.has(active.kind)) void afterItsOperation(now, owed, inSlot).catch(() => undefined);
   };
-  const resumeOwedStart = (was: Agent): Promise<void> => resumeStart(was, true);
-  const resumeMarkedStart = (was: Agent): Promise<void> => resumeStart(was, false);
+  const resumeOwedStart = (was: Agent, inSlot?: RecoverySlot): Promise<void> => resumeStart(was, true, inSlot);
+  const resumeMarkedStart = (was: Agent, inSlot?: RecoverySlot): Promise<void> => resumeStart(was, false, inSlot);
   // Its reads and its first calls (a provider for a host it cannot resolve, a
   // store that refuses) run before clearPinsWhenUp's first await: a throw is
   // warned of here, never handed to the move, import or adopt that called it.

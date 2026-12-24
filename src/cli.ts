@@ -13,11 +13,14 @@ import { adoptionNotice } from './domain/localOwner.js';
  * HATCHABOT_PASSWORD, or --url/--password flags.
  */
 import './envCompat.js'; // must stay the first import: aliases AGENTCLAW_* env on load
-import { chmod, readFile, writeFile } from 'node:fs/promises';
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { chmod, mkdtemp, open, readFile, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { chmodSync, createReadStream, createWriteStream, fstatSync, lstatSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { spareDetachOutcome, telegramDetachOutcome } from './domain/detachOutcome.js';
 
@@ -90,6 +93,7 @@ Commands:
                                disk, backups, Tailscale — with the fix for
                                anything wrong. --json: for a program (the same
                                lines plus the facts; exit 1 on any ✗).
+  doctor --repair-image <ref>  Restore and inspect the configured runtime image on the service's Docker.
   reach [status]               Public access ("Reach it from anywhere"): whether
                                the sign-in page is reachable from the internet,
                                its address, and every safeguard it stands on.
@@ -769,27 +773,29 @@ export function renameRefused(dir: { uid: number; mode: number }, file: { uid: n
  * to a new 0600 file beside the destination, which replaces it only once
  * complete: an interrupted download left the earlier copy cut short (HB-0360).
  * A destination that is a symlink is written through, as before — a dangling
- * one too, to the file the system would make. A file this account may write,
- * in a folder it can't add files to, is still written: the download waits in
- * the temp folder and is copied over it once complete. A pipe or a device
- * (`-o /dev/stdout`, `-o >(cmd)`) has nothing to replace: written directly.
+ * one too, to the file the system would make. A pipe or device receives
+ * the archive only after the complete response has been staged on disk.
  */
-async function saveTarget(out: string, nothingDone: string): Promise<{ file: import('node:fs/promises').FileHandle; commit(): Promise<void>; discard(): Promise<void> }> {
-  const { copyFile, open, rename, rm } = await import('node:fs/promises');
+async function saveTarget(out: string, nothingDone: string) {
   const { randomBytes } = await import('node:crypto');
   const { basename } = await import('node:path');
-  const { tmpdir } = await import('node:os');
+  let direct: FileHandle | undefined;
+  let stdout = false;
   let target = out;
   let exists = false;
   try {
-    const st = statSync(out);
+    const st = statSync(out, { bigint: true });
     if (st.isDirectory()) fail(`${out} is a folder — give the file to save as (--out ${join(out, 'name')}) — ${nothingDone}`);
-    if (!st.isFile()) {
-      const direct = await open(out, 'w').catch((e: Error) => fail(`cannot write to ${out}: ${e.message} — ${nothingDone}`));
-      return { file: direct, commit: () => direct.close(), discard: () => direct.close().catch(() => {}) };
+    try {
+      const terminal = fstatSync(1, { bigint: true });
+      stdout = terminal.dev === st.dev && terminal.ino === st.ino;
+    } catch { /* stdout can be closed when the named file is the only output */ }
+    if (!stdout && !st.isFile()) {
+      direct = await open(out, fsConstants.O_WRONLY).catch((e: Error) => fail(`cannot write to ${out}: ${e.message} — ${nothingDone}`));
+    } else if (!stdout) {
+      target = realpathSync(out);
+      exists = true;
     }
-    target = realpathSync(out);
-    exists = true;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') fail(`cannot use ${out}: ${(e as Error).message} — ${nothingDone}`);
     // A link to a file not made yet: the file it names (stat followed it and
@@ -815,37 +821,54 @@ async function saveTarget(out: string, nothingDone: string): Promise<{ file: imp
   while (Buffer.byteLength(chars.join('')) > 200) chars.pop();
   const tag = randomBytes(4).toString('hex');
   // 'wx': made new, never a file (or symlink) someone else left there.
-  let part = join(dirname(target), `.${chars.join('')}.${tag}.part`);
-  let inPlace = false;
+  const part = direct || stdout ? join(tmpdir(), `hatchabot-${tag}.part`) : join(dirname(target), `.${chars.join('')}.${tag}.part`);
   // One this account may not replace (another's file in /tmp) was found only
   // at the rename, after the backup stopped the agent: refused now. Nor is it
   // written into: its owner could read what the download holds.
   let refused = false;
   if (exists) try { refused = renameRefused(statSync(dirname(target)), statSync(target), process.getuid?.() ?? 0); } catch { /* the open below says */ }
   if (refused) fail(`cannot replace ${target}: another account's file, in a shared folder — ${nothingDone}`);
-  let file = await open(part, 'wx', 0o600).catch(() => undefined);
-  if (!file && exists) {
-    try { accessSync(target, fsConstants.W_OK); chmodSync(target, 0o600); } catch { fail(`cannot write into ${dirname(target)} or ${target} — ${nothingDone}`); }
-    part = join(tmpdir(), `hatchabot-${tag}.part`);
-    file = await open(part, 'wx', 0o600).catch(() => undefined);
-    inPlace = true;
-  }
-  if (!file) fail(`cannot write into ${dirname(target)} — ${nothingDone}`);
-  const fh = file;
-  await fh.chmod(0o600).catch(() => {}); // whatever the umask took away
-  const discard = async () => { await fh.close().catch(() => {}); await rm(part, { force: true }).catch(() => {}); };
-  // Ctrl-C mid-download: the half-made file goes, the earlier copy stays.
-  const onSignal = () => { try { rmSync(part, { force: true }); } catch { /* gone already */ } process.exit(130); };
+  const file = await open(part, 'wx+', 0o600).catch(async () => {
+    await direct?.close();
+    return fail(`cannot write into ${dirname(part)} — ${nothingDone}`);
+  });
+  await file.chmod(0o600).catch(() => {}); // restore owner permissions removed by umask
+  const original = await file.stat({ bigint: true });
+  const sameFile = (name: string) => {
+    const st = lstatSync(name, { throwIfNoEntry: false, bigint: true });
+    return st?.isFile() && st.dev === original.dev && st.ino === original.ino ? st : undefined;
+  };
+  const removePart = () => { if (sameFile(part)) rmSync(part, { force: true }); };
+  const onSignal = () => { try { removePart(); } finally { process.exit(130); } };
   process.once('SIGINT', onSignal);
   return {
-    file: fh,
-    commit: async () => {
-      process.off('SIGINT', onSignal);
-      await fh.close().catch(() => {});
-      if (!inPlace) return rename(part, target);
-      try { await copyFile(part, target); } finally { await rm(part, { force: true }).catch(() => {}); }
+    status: stdout ? console.error : console.log,
+    receive: async (res: Response) => {
+      if (res.status !== 200 || !res.body) {
+        await res.body?.cancel();
+        throw new Error(`Expected a complete download (HTTP 200), received HTTP ${res.status}.`);
+      }
+      let bytes = 0n;
+      for await (const chunk of Readable.fromWeb(res.body as never)) {
+        await file.writeFile(chunk);
+        bytes += BigInt(chunk.length);
+      }
+      await file.sync();
+      if (sameFile(part)?.size !== bytes) throw new Error('The staged download changed before it could be saved.');
+      if (stdout || direct) {
+        const input = file.createReadStream({ start: 0 });
+        if (direct) await pipeline(input, direct.createWriteStream());
+        else await pipeline(input, process.stdout, { end: false });
+      } else {
+        renameSync(part, target);
+        if (sameFile(target)?.size !== bytes) throw new Error('The download changed during replacement.');
+      }
     },
-    discard: async () => { process.off('SIGINT', onSignal); await discard(); },
+    close: async () => {
+      process.off('SIGINT', onSignal);
+      try { removePart(); }
+      finally { await file.close(); await direct?.close(); }
+    },
   };
 }
 
@@ -874,7 +897,7 @@ export function pairingTargets<T extends { state?: string; role?: string; botUse
 }
 
 const BOOL_FLAGS = new Set(['private', 'no-wait', 'yes', 'help', 'none', 'no-engine', 'overwrite', 'reuse-bot', 'rw', 'candidate', 'check', 'all', 'include-memory', 'drop-pin', 'build-image', 'host-owner', 'cli-token', 'outdated', 'required', 'dry-run', 'now', 'no-checkpoint', 'recover', 'public', 'no-telegram', 'print-id', 'rebuild', 'json', 'wait', 'quiet', 'draft-only', 'invited-only', 'other-key', 'no-recycle', 'run-elsewhere', 'publisher-copy-matches']);
-const VALUE_FLAGS = new Set(['ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort']);
+const VALUE_FLAGS = new Set(['repair-image', 'ref', 'kind', 'at-once', 'max-age', 'agents', 'base', 'email', 'from', 'host', 'label', 'lines', 'name', 'new-password', 'out', 'password', 'persona', 'profile', 'to', 'token', 'url', 'values', 'version', 'timeout', 'every', 'cron', 'tz', 'message', 'limit', 'token-days', 'sort']);
 
 export function parseArgs(argv: string[]) {
   const flags = new Map<string, string>();
@@ -966,21 +989,74 @@ async function pollJson(ctx: Ctx, path: string, deadline: number, init: RequestI
   }
 }
 
+// Read the caller's path once, including when it is a FIFO. Preview and image
+// approval then describe exactly the bytes sent on every attempt.
+async function withUploadCopy<T>(source: string, use: (file: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), 'hatchabot-upload-'));
+  const file = join(dir, 'copy');
+  const onSignal = () => { try { rmSync(dir, { recursive: true, force: true }); } finally { process.exit(130); } };
+  process.once('SIGINT', onSignal);
+  try {
+    await pipeline(createReadStream(source), createWriteStream(file, { flags: 'wx', mode: 0o600 }));
+    return await use(file);
+  } finally {
+    process.off('SIGINT', onSignal);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Only interactive template imports need setup fields. A full copy can be many GB. */
+async function templateSetupFields(file: string): Promise<any[]> {
+  const input = createReadStream(file);
+  const gzip = createGunzip();
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  try {
+    input.on('error', err => gzip.destroy(err)).pipe(gzip);
+    for await (const chunk of gzip) {
+      // A conventional backup announces its format first. An inconclusive
+      // prefix (including a different key order) needs the bounded JSON parse.
+      if (!bytes && /^\s*\{\s*"format"\s*:\s*"(?:hatchabot|agentclaw)-export"/.test(chunk.subarray(0, 64).toString())) return [];
+      bytes += chunk.length;
+      if (bytes > 64 * 1024 * 1024) return [];
+      chunks.push(chunk);
+    }
+    const manifest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!['hatchabot-template', 'agentclaw-template'].includes(manifest?.format)) return [];
+    return Array.isArray(manifest?.parameters) ? manifest.parameters : [];
+  } catch { return []; } // A framed copy or unreadable template: let the server identify it.
+  finally { input.destroy(); gzip.destroy(); }
+}
+
 /**
  * Upload a .hatchabot file. One pinned to an image this machine lacks stops
  * with the recipe: shown here, then built only on a yes (or --build-image),
  * or run on the default image (--drop-pin).
  */
-async function uploadAgentFile(ctx: Ctx, path: string, params: URLSearchParams, data: Buffer, flags: Map<string, string>,
+async function uploadAgentFile(ctx: Ctx, path: string, params: URLSearchParams, file: string, flags: Map<string, string>,
   askLine: (q: string) => Promise<string>, values?: Record<string, string>): Promise<any> {
   if (flags.has('build-image')) params.set('image', 'build');
   if (flags.has('drop-pin')) params.set('image', 'drop');
   // A template's setup answers go ahead of the file in the body: in the
   // address, long ones passed Node's 16 KB limit (HB-0093).
-  const body = values ? Buffer.concat([Buffer.from(JSON.stringify({ values }) + '\n'), data]) : data;
-  const send = async () => (await api(ctx, `${path}${params.size ? `?${params}` : ''}`, {
-    method: 'POST', headers: { 'content-type': values ? 'application/vnd.hatchabot.import' : 'application/octet-stream' }, body,
-  })).json();
+  const prefix = values ? Buffer.from(JSON.stringify({ values }) + '\n') : undefined;
+  const send = async () => {
+    const handle = await open(file, 'r');
+    try {
+      const stat = await handle.stat();
+      const input = handle.createReadStream();
+      const body = prefix ? Readable.from((async function* () { yield prefix; yield* input; })()) : input;
+      try {
+        return await (await api(ctx, `${path}${params.size ? `?${params}` : ''}`, {
+          method: 'POST', duplex: 'half', body,
+          headers: {
+            'content-type': prefix ? 'application/vnd.hatchabot.import' : 'application/octet-stream',
+            'content-length': String(stat.size + (prefix?.length ?? 0)),
+          },
+        })).json();
+      } finally { body.destroy(); input.destroy(); }
+    } finally { await handle.close(); }
+  };
   try {
     return await send();
   } catch (e: any) {
@@ -1371,9 +1447,10 @@ export async function runFolders(
     if (!src) io.fail(`no data source named "${ref}" on "${a.name}" — see: hatchabot folders ${JSON.stringify(a.name)}`);
     await confirm(`Stop sharing /data/${src.mountName} with "${a.name}"?`);
     if (src.legacy) {
-      // Legacy folders live in the whole-list sharedPaths; drop just this one.
-      const remaining = (a.sharedPaths ?? []).filter((p: string) => p !== src.hostPath);
-      await io.jsonPost(`/v1/agents/${a.id}`, { sharedPaths: remaining }, 'PATCH');
+      // Only this path, as the page sends it: the whole list sent back had the
+      // folders that stay checked again, and one that no longer passed stopped
+      // this removal (HB-0044).
+      await io.jsonPost(`/v1/agents/${a.id}`, { removeSharedPath: src.hostPath }, 'PATCH');
     } else {
       await io.apiDelete(`/v1/agents/${a.id}/data-sources/${src.id}`);
     }
@@ -1755,11 +1832,16 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (cmd === 'doctor') {
     process.chdir(repoDir()); // .env, data/ and the scripts live in the checkout, wherever doctor was typed
-    const { doctorReport, doctorTarget, envMap, gatherFacts } = await import('./doctor.js');
+    const { doctorReport, doctorTarget, envMap, gatherFacts, repairRuntimeImage } = await import('./doctor.js');
     // --url is asked; a saved or shell URL only when it is another machine's.
     // Else the listener this machine's .env describes, not the CLI's default
     // (HB-0549), nor a saved local address that a PORT change left behind.
     const env = envMap('.env');
+    const repair = flags.get('repair-image');
+    if (repair !== undefined) {
+      if (!repairRuntimeImage(repair, env)) fail(`Could not restore and verify ${repair} on the service's Docker.`);
+      return;
+    }
     const target = await doctorTarget(flags.get('url'), process.env.HATCHABOT_URL ?? defaults.HATCHABOT_URL, env);
     const facts = await gatherFacts(target?.replace(/\/$/, ''), env);
     const lines = doctorReport(facts);
@@ -3311,26 +3393,25 @@ export async function main(argv = process.argv.slice(2)) {
         const res = await api(ctx, `/v1/agents/${a.id}/backup${elsewhere ? '?purpose=run-elsewhere' : ''}`);
         confirmed = res.headers.get('x-hatchabot-copy-purpose') === (elsewhere ? 'run-elsewhere' : 'keep');
         droppedHeader = res.headers.get('x-hatchabot-dropped');
-        await save.file.writeFile(Buffer.from(await res.arrayBuffer()));
-        await save.commit();
-      } catch (e) { await save.discard(); throw e; }
-      console.log(`backed up to ${out}`);
-      if (!confirmed) console.log('note: the server did not confirm the copy purpose. This file may contain the original bot.');
-      if (droppedHeader) console.log(`note: channels left out of this file: ${droppedHeader.split(',').join(', ')}.`);
-      if (budgetSwitchNote(a)) console.log(budgetSwitchNote(a));
-      console.log('note: the file contains private settings and memory. Treat it like a password.');
-      console.log(`note: "${a.name}" is now STOPPED here.${elsewhere || !confirmed ? ' Once the copy runs elsewhere, keep it stopped here.' : ''}`);
+        await save.receive(res);
+      } finally { await save.close(); }
+      save.status(`backed up to ${out}`);
+      if (!confirmed) save.status('note: the server did not confirm the copy purpose. This file may contain the original bot.');
+      if (droppedHeader) save.status(`note: channels left out of this file: ${droppedHeader.split(',').join(', ')}.`);
+      if (budgetSwitchNote(a)) save.status(budgetSwitchNote(a));
+      save.status('note: the file contains private settings and memory. Treat it like a password.');
+      save.status(`note: "${a.name}" is now STOPPED here.${elsewhere || !confirmed ? ' Once the copy runs elsewhere, keep it stopped here.' : ''}`);
       return;
     }
     case 'restore': {
       const file = rest[0] ?? fail('usage: hatchabot restore <file> [--profile <aiProfileId>]');
-      const data = await readFile(userPath(file));
+      const source = userPath(file);
       const params = new URLSearchParams();
       if (flags.has('profile')) params.set('aiProfileId', flags.get('profile')!);
       if (flags.has('host')) params.set('hostId', flags.get('host')!);
       // In the background (an older server ignores it and answers when done).
       params.set('async', '1');
-      const agent = await uploadAgentFile(ctx, '/v1/agents/restore', params, data, flags, askLine);
+      const agent = await withUploadCopy(source, copy => uploadAgentFile(ctx, '/v1/agents/restore', params, copy, flags, askLine));
       const started = startedOperation(agent);
       if (started) {
         const op = await followOperation(ctx, started, flags, agent.agent?.name);
@@ -3376,23 +3457,21 @@ export async function main(argv = process.argv.slice(2)) {
     }
     case 'import': { // template
       const file = rest[0] ?? fail('usage: hatchabot import <file> [--name <name>] [--profile <aiProfileId>] [--values <json>]');
-      const data = await readFile(userPath(file));
+      const source = userPath(file);
       const params = new URLSearchParams();
       if (flags.has('name')) params.set('name', flags.get('name')!);
       if (flags.has('profile')) params.set('aiProfileId', flags.get('profile')!);
       if (flags.has('host')) params.set('hostId', flags.get('host')!);
-      // Setup fields (sharing Phase 2a): the template may declare {{key}}
-      // fields the importer fills. Peek the file LOCALLY (it's right here) and
-      // prompt for each; --values '{"key":"v"}' skips prompting for scripts.
-      let values: Record<string, string> | undefined;
-      if (flags.has('values')) {
-        values = JSON.parse(flags.get('values')!);
-      } else {
-        try {
-          const { gunzipSync } = await import('node:zlib');
-          const manifest = JSON.parse(gunzipSync(data, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8'));
-          const fields: any[] = Array.isArray(manifest?.parameters) ? manifest.parameters : [];
-          if (fields.length && process.stdin.isTTY) {
+      const j = await withUploadCopy(source, async copy => {
+        // Setup fields (sharing Phase 2a): the template may declare {{key}}
+        // fields the importer fills. Peek the file LOCALLY (it's right here) and
+        // prompt for each; --values '{"key":"v"}' skips prompting for scripts.
+        let values: Record<string, string> | undefined;
+        if (flags.has('values')) {
+          values = JSON.parse(flags.get('values')!);
+        } else if (process.stdin.isTTY) {
+          const fields = await templateSetupFields(copy);
+          if (fields.length) {
             console.log('This template has setup fields:');
             values = {};
             for (const p of fields) {
@@ -3406,12 +3485,11 @@ export async function main(argv = process.argv.slice(2)) {
               if (v) values[p.key] = v;
             }
           }
-          // Non-TTY with required fields: let the server's validation name them.
-        } catch { /* not gunzippable here (full backup?) — server sorts it out */ }
-      }
-      if (flags.has('no-telegram')) params.set('telegram', '0');
-      const j = await uploadAgentFile(ctx, '/v1/agents/import', params, data, flags, askLine,
-        values && Object.keys(values).length ? values : undefined);
+        }
+        if (flags.has('no-telegram')) params.set('telegram', '0');
+        return uploadAgentFile(ctx, '/v1/agents/import', params, copy, flags, askLine,
+          values && Object.keys(values).length ? values : undefined);
+      });
       if (j.kind === 'agent') {
         // A full copy goes on in the background (v2.156.0): follow it.
         const started = startedOperation(j);
@@ -3909,17 +3987,14 @@ export async function main(argv = process.argv.slice(2)) {
         isDir = (listing.entries ?? []).find((e: any) => e.name === leaf)?.type === 'dir';
       }
       const out = userPath(flags.get('out') ?? ((leaf || a.slug) + (isDir ? '.tar.gz' : '')));
-      const { pipeline } = await import('node:stream/promises');
-      const { Readable } = await import('node:stream');
       // A new 0600 file (the agent's files may hold its tokens), put in place
       // only once complete (saveTarget).
       const save = await saveTarget(out, 'nothing was downloaded');
       try {
         const res = await api(ctx, `/v1/agents/${a.id}/fs/${isDir ? 'archive' : 'file'}?path=${encodeURIComponent(parts.join('/'))}`);
-        await pipeline(Readable.fromWeb(res.body as never), save.file.createWriteStream());
-        await save.commit();
-      } catch (e) { await save.discard(); throw e; }
-      console.log(`saved ${out}${isDir ? ' (folder as .tar.gz)' : ''}`);
+        await save.receive(res);
+      } finally { await save.close(); }
+      save.status(`saved ${out}${isDir ? ' (folder as .tar.gz)' : ''}`);
       return;
     }
     case 'put': {

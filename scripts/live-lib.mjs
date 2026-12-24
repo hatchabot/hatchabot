@@ -66,19 +66,30 @@ export async function requireVersion(min) {
 }
 
 /**
- * Room for `n` more agents under this account's limit
- * (HATCHABOT_MAX_AGENTS_PER_ACCOUNT; archived agents don't count), or stop
+ * Room for `n` more agents under the caller's account, member and server limits, or stop
  * before anything is made. Without it a test ran into the limit half-way and
  * its later checks failed for that reason only (2026-10-09).
  */
 export async function requireRoom(n, requestOptions) {
   const { status, json } = await api('/v1/security/posture', requestOptions);
-  const { agentCap: max, liveAgents: mine } = json?.report?.limits ?? {};
-  if (status !== 200 || !Number.isFinite(max) || max < 0 || !Number.isSafeInteger(mine) || mine < 0) {
+  const { remainingAgents, agentCap, liveAgents } = json?.report?.limits ?? {};
+  let remaining = remainingAgents;
+  if (status === 200 && remaining === undefined && Number.isFinite(agentCap) && agentCap >= 0 && Number.isSafeInteger(liveAgents) && liveAgents >= 0) {
+    // Through 2.209.0 posture reported only the effective account cap (zero for an exempt owner).
+    const diagnostics = await api('/v1/diagnostics', requestOptions);
+    const version = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(diagnostics.json?.version);
+    if (diagnostics.status === 200 && version) {
+      const [major, minor, patch] = version.slice(1).map(Number);
+      if (major < 2 || (major === 2 && (minor < 209 || (minor === 209 && patch === 0)))) {
+        remaining = agentCap ? Math.max(0, Math.floor(agentCap - liveAgents)) : null;
+      }
+    }
+  }
+  if (status !== 200 || (remaining !== null && (!Number.isInteger(remaining) || remaining < 0))) {
     throw new Error(`Could not check room for ${n} agent(s): security posture returned HTTP ${status} or incomplete limits.`);
   }
-  if (max && max - mine < n) {
-    throw new Error(`This test makes ${n} agent(s) at once; this account has ${mine} of its ${max} (HATCHABOT_MAX_AGENTS_PER_ACCOUNT). Archive or delete ${n - (max - mine)}, or raise the limit, then run it again.`);
+  if (remaining !== null && remaining < n) {
+    throw new Error(`This test needs room for ${n} more agent(s). Current limits allow ${remaining}. Free at least ${n - remaining} more slot(s) or ask the host owner to raise the limit.`);
   }
 }
 

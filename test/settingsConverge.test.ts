@@ -21,7 +21,7 @@ describe('settings saved while an agent is busy (HB-1408, HB-1410)', () => {
         await docsGate;
         return { code: 0, stdout: contents, stderr: '' };
       }
-      const encoded = /echo "([A-Za-z0-9+/=]+)" \| base64 -d > "[^"]*\/AGENTS\.md"\.tmp-/.exec(script)?.[1];
+      const encoded = /echo "([A-Za-z0-9+/=]+)" \| base64 -d >&3; ours "\$T"; mv -fT -- "[^"]*\/AGENTS\.md"/.exec(script)?.[1];
       if (encoded) {
         contents = Buffer.from(encoded, 'base64').toString();
         return { code: 0, stdout: '', stderr: '' };

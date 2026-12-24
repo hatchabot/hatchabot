@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fixtureBin, fixtureToolPath, scriptEnv, shellWord, systemPathWithout } from './helpers/scriptEnv.js';
+import { fixtureBin, fixtureToolPath, scriptEnv, shellWord } from './helpers/scriptEnv.js';
 
 // Every test here runs real shell scripts (git, bash, a fake gh) in a sandbox. On the
 // self-hosted runner CI shares the machine with other work, and vitest's 5 s was not
@@ -24,7 +24,8 @@ const shim = (bin: string, name: string, body: string) => writeFileSync(join(bin
 function world(curl: string, folder = 'hatchabot') {
   const root = mkdtempSync(join(tmpdir(), 'hb-install-')); dirs.push(root);
   const home = join(root, 'home'); mkdirSync(home);
-  const bin = join(root, 'bin'); mkdirSync(bin);
+  const bin = fixtureBin(root, dirs);
+  const path = fixtureToolPath(bin, ['awk', 'bash', 'cat', 'cut', 'dirname', 'git', 'grep', 'id', 'ls', 'mkdir', 'mv', 'rm', 'sed', 'sort', 'tr', ...(hasSetsid ? ['setsid'] : [])]);
   const log = join(root, 'calls.log');
   shim(bin, 'docker', 'case "$1" in version) echo 27.0 ;; esac; exit 0');
   shim(bin, 'uname', 'case "${1:-}" in -m) echo x86_64 ;; *) echo Linux ;; esac');
@@ -37,27 +38,39 @@ function world(curl: string, folder = 'hatchabot') {
     const cmd = [resolve('install.sh'), ...args];
     return spawnSync(hasSetsid ? 'setsid' : 'bash', hasSetsid ? ['bash', ...cmd] : cmd, {
       encoding: 'utf8', timeout: 30_000, input: '',
-      env: scriptEnv(home, `${bin}:/usr/bin:/bin`, { HATCHABOT_DIR: dir, ...extra }),
+      env: scriptEnv(home, path, { HATCHABOT_DIR: dir, ...extra }),
     });
   };
-  return { root, home, bin, dir, log, run };
+  return { root, home, bin, path, dir, log, run };
 }
 const CHANNELS = `case "$*" in *channels.json*) printf '{\\n  "stable": "v2.0.0",\\n  "beta": "v2.1.0"\\n}\\n' ;; *releases/latest*) echo '{"tag_name": "v2.2.0"}' ;; *) exit 22 ;; esac`;
 
 describe('install.sh picks the release, and says so when it cannot (review, 2026-10-09)', () => {
+  it('HB-1911 previews the fixture bundle using only private tools under a colon-bearing TMPDIR', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'hb:temp-')); dirs.push(parent);
+    vi.stubEnv('TMPDIR', parent);
+    try {
+      const w = world(CHANNELS);
+      expect(w.bin).not.toContain(':');
+      expect(w.path.split(':')).toEqual([w.bin, join(w.bin, 'tools')]);
+      mkdirSync(w.dir);
+      writeFileSync(join(w.dir, 'BUNDLE.json'), '{"tag":"v1.9.0"}');
+      expect(w.run(['stable'], { HATCHABOT_DRY_RUN: '1' }).stdout).toContain('finish setup of release v1.9.0');
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it.each([
     ['Darwin', 'missing'], ['Darwin', 'unreachable'], ['Linux', 'missing'], ['Linux', 'unreachable'],
   ])('dry run with %s Docker %s reports the prerequisite and install mode without changing the host (HB-1890)', (os, docker) => {
     const w = world('exit 1');
     shim(w.bin, 'uname', `[ "$1" = -m ] && echo arm64 || echo ${os}`);
     shim(w.bin, 'id', 'echo 1000');
-    const system = systemPathWithout(join(w.root, 'system'), ['docker']);
     if (docker === 'missing') rmSync(join(w.bin, 'docker'));
     else shim(w.bin, 'docker', `echo "docker $*" >> ${shellWord(w.log)}; exit 1`);
     for (const tool of ['brew', 'curl', 'open', 'sudo', 'systemctl', 'usermod', 'sg', 'apt-get']) {
       shim(w.bin, tool, `echo "${tool} $*" >> ${shellWord(w.log)}; exit 1`);
     }
-    const r = w.run(['v2.0.0'], { PATH: `${w.bin}:${system}`, HATCHABOT_DRY_RUN: '1', HATCHABOT_YES: '1' });
+    const r = w.run(['v2.0.0'], { HATCHABOT_DRY_RUN: '1', HATCHABOT_YES: '1' });
     expect(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '').toBe(
       os === 'Linux' && docker !== 'missing' ? 'systemctl is-active --quiet docker.service\n' : '');
     expect(r.status, r.stdout + r.stderr).toBe(0);
@@ -140,10 +153,31 @@ describe('install.sh re-run after a first setup that stopped part-way finishes t
     mkdirSync(join(w.dir, 'scripts'), { recursive: true });
     writeFileSync(join(w.dir, 'BUNDLE.json'), '{"tag":"v2.0.0","platform":"linux-x64"}\n');
     shim(join(w.dir, 'scripts'), 'with-docker.sh', `echo "with-docker $*" >> ${JSON.stringify(w.log)}`);
+    const preview = w.run(['stable'], { HATCHABOT_DRY_RUN: '1' });
+    expect(preview.stdout).toContain('finish setup of release v2.0.0');
+    expect(existsSync(w.log)).toBe(false);
     const r = w.run(['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain('did not finish — finishing it now');
     expect(readFileSync(w.log, 'utf8')).toBe('with-docker ./scripts/setup-host.sh\n');
+  });
+
+  it.each(['another checkout', 'truncated metadata', 'invalid tag'])('HB-1911 preview and setup refuse %s', (problem) => {
+    const w = world(CHANNELS);
+    mkdirSync(w.dir);
+    const other = join(w.root, 'working');
+    mkdirSync(other);
+    if (problem === 'another checkout') serviceUnit(w.home, other);
+    writeFileSync(join(w.dir, 'BUNDLE.json'), problem === 'truncated metadata' ? '{"tag":"v1.9.0"' :
+      JSON.stringify({ tag: problem === 'invalid tag' ? 'unknown' : 'v1.9.0' }));
+    for (const dry of ['1', '0']) {
+      const r = w.run(['stable'], { HATCHABOT_DRY_RUN: dry });
+      expect(r.status, r.stdout + r.stderr).toBe(1);
+      expect(r.stderr).toContain(problem === 'another checkout' ? other : 'Cannot determine the unpacked release');
+      expect(r.stdout).not.toMatch(/finish setup of release|channel stable →/);
+      expect(existsSync(join(w.home, '.config/hatchabot/channel'))).toBe(false);
+      expect(existsSync(join(w.dir, 'data/channel'))).toBe(false);
+    }
   });
 
   it('one unpacked at an older release: set up on that one, and the upgrade named for later', () => {
@@ -152,8 +186,16 @@ describe('install.sh re-run after a first setup that stopped part-way finishes t
     writeFileSync(join(w.dir, 'BUNDLE.json'), '{"tag":"v1.9.0","platform":"linux-x64"}\n');
     writeFileSync(join(w.dir, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n'); // setup got as far as .env
     shim(join(w.dir, 'scripts'), 'with-docker.sh', `echo "with-docker $*" >> ${JSON.stringify(w.log)}`);
+    const preview = w.run(['stable'], { HATCHABOT_DRY_RUN: '1' });
+    expect(preview.status, preview.stdout + preview.stderr).toBe(0);
+    expect(preview.stdout).toContain('finish setup of release v1.9.0');
+    expect(preview.stdout).toContain('once it is set up, hatchabot upgrade takes it to v2.0.0');
+    expect(existsSync(w.log)).toBe(false);
+    expect(existsSync(join(w.home, '.config/hatchabot/channel'))).toBe(false);
+    expect(existsSync(join(w.dir, 'data/channel'))).toBe(false);
     const r = w.run(['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('channel stable → release v1.9.0 (bundle)');
     expect(r.stdout).toContain('on v1.9.0, the release unpacked then; once it is set up, hatchabot upgrade takes it to v2.0.0');
     expect(readFileSync(w.log, 'utf8')).toBe('with-docker ./scripts/setup-host.sh\n');
     expect(readFileSync(join(w.dir, '.env'), 'utf8')).toBe('HATCHABOT_SECRET_KEY=made-up\n');
@@ -162,10 +204,13 @@ describe('install.sh re-run after a first setup that stopped part-way finishes t
   it('a set-up bundle install (its service runs from it) is upgraded, as before', () => {
     const w = world(CHANNELS);
     mkdirSync(join(w.dir, 'scripts'), { recursive: true });
-    writeFileSync(join(w.dir, 'BUNDLE.json'), '{"tag":"v2.0.0","platform":"linux-x64"}\n');
+    writeFileSync(join(w.dir, 'BUNDLE.json'), '{"tag":"v1.9.0","platform":"linux-x64"}\n');
     writeFileSync(join(w.dir, '.env'), 'HATCHABOT_SECRET_KEY=made-up\n');
     serviceUnit(w.home, w.dir);
     shim(join(w.dir, 'scripts'), 'with-docker.sh', `echo "with-docker $*" >> ${JSON.stringify(w.log)}`);
+    const preview = w.run(['stable'], { HATCHABOT_DRY_RUN: '1' });
+    expect(preview.stdout).toContain('channel stable → release v2.0.0');
+    expect(preview.stdout).not.toContain('release unpacked then');
     const r = w.run(['stable']);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(readFileSync(w.log, 'utf8')).toBe('with-docker ./scripts/upgrade.sh stable\n');
@@ -176,7 +221,7 @@ describe('install.sh re-run after a first setup that stopped part-way finishes t
     symlinkSync(process.execPath, join(w.bin, 'node'));
     for (const t of ['make', 'g++', 'python3']) shim(w.bin, t, 'exit 0'); // the build tools the native install asks for, never run here
     const git = (cwd: string, ...args: string[]) => {
-      const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: scriptEnv(w.home, `${w.bin}:/usr/bin:/bin`) });
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: scriptEnv(w.home, w.path) });
       if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
     };
     const src = join(w.root, 'src'); mkdirSync(join(src, 'scripts'), { recursive: true });

@@ -730,7 +730,8 @@ export function registerChannelRoutes(app: FastifyInstance, ctx: RouteContext, g
   app.post<{ Params: { id: string }; Body: { kind?: string } }>('/v1/agents/:id/bot-name/sync', async (req, reply) => {
     const agent = ownedAgent(req, req.params.id);
     if (!agent) return reply.code(404).send({ error: 'Not found' });
-    const wanted = pairingKind(req.body?.kind) ?? 'telegram';
+    const wanted = pairingKind(req.body?.kind);
+    if (!wanted) return reply.code(400).send({ error: 'Choose telegram, discord or slack for bot-name sync.' });
     if (wanted !== 'telegram') {
       const other = store.getChannelForAgent(agent.id, wanted);
       if (!other) return reply.code(409).send({ error: `This agent has no ${wanted} bot yet.` });

@@ -1,3 +1,4 @@
+import type { CoreFileTurns } from '../files/coreFileTurns.js';
 import { boundedOperationOutcome } from '../../domain/consoleIdentityShape.js';
 import { PendingClassDetachError } from '../coordination/classDetach.js';
 import type { AppShutdown } from '../../util/appShutdown.js';
@@ -39,6 +40,7 @@ import { machineTz, monthKey, pausedOverRebuild, resumeStillAuthorized } from '.
  * (POST /v1/operations/:id/recover).
  */
 export interface ResumeContext {
+  withCoreFilesTurn?: CoreFileTurns['withCoreFilesTurn'];
   store: Store;
   /** Who records the operations being settled: the one the process begins them with (their rows, and its journal). */
   operations: OperationRecorder;
@@ -110,6 +112,7 @@ export interface OperationsResume {
 }
 
 export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'operations' | 'opsDoor' | 'secrets' | 'channel' | 'embedder' | 'peerFetch' | 'tellOwner' | 'isInFlight' | 'parkOtherChannels' | 'resumeBaseBuild'> {
+  withCoreFilesTurn: CoreFileTurns['withCoreFilesTurn'];
   /** The runtime provider of a host (this machine, or a runner). Throws on an unknown host. */
   providerFor: (hostId: string) => RuntimeProvider;
   /** A line to the log AND to the agent's timeline. */
@@ -129,7 +132,7 @@ export interface OperationsResumeDeps extends Pick<ResumeContext, 'store' | 'ope
 export function createOperationsResume(deps: OperationsResumeDeps): OperationsResume {
   const { store, providerFor, trace, kickRebuild } = deps;
   const ctx: ResumeContext = {
-    store, operations: deps.operations, resumeBaseBuild: deps.resumeBaseBuild, secrets: deps.secrets, channel: deps.channel, embedder: deps.embedder, opsDoor: deps.opsDoor, peerFetch: deps.peerFetch,
+    store, withCoreFilesTurn: deps.withCoreFilesTurn, operations: deps.operations, resumeBaseBuild: deps.resumeBaseBuild, secrets: deps.secrets, channel: deps.channel, embedder: deps.embedder, opsDoor: deps.opsDoor, peerFetch: deps.peerFetch,
     providerForHost: (hostId) => { try { return providerFor(hostId); } catch { return undefined; } },
     logFor: (agentId) => trace(agentId ?? undefined),
     // A rebuild queued before the restart takes its place in the queue again.
@@ -289,7 +292,8 @@ const operationRules = {
     const deps = depsFor(ctx, op);
     if (!deps) throw new Error('the machine it is on is not known here any more');
     const sdeps = { store: ctx.store, operations: ctx.operations, provider: deps.provider, log };
-    return action ? recoverSnapshotRestore(sdeps, op.id, action) : resumeSnapshotRestore(sdeps, op.id);
+    const restore = () => action ? recoverSnapshotRestore(sdeps, op.id, action) : resumeSnapshotRestore(sdeps, op.id);
+    return ctx.withCoreFilesTurn && op.agentId ? ctx.withCoreFilesTurn(op.agentId, restore) : restore();
   },
   'adopt-workspace'(ctx, op, action) {
     const log = ctx.logFor?.(op.agentId);

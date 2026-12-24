@@ -28,6 +28,7 @@ function instance() {
 function recovery({ store, operations }: { store: Store; operations: OperationRecorder }) {
   const unused = () => { throw new Error('not reached by an image copy'); };
   return createOperationsResume({
+    withCoreFilesTurn: (_id, change) => change(),
     store, operations, opsDoor: NO_OPS_DOOR,
     secrets: { get: async () => undefined, put: async () => {}, delete: async () => {} } as never,
     channel: {} as never,

@@ -1745,8 +1745,11 @@ back to **Anyone can knock** if you want an agent the world may ask for.
 **Who can reach what, in one place.** ⚙ Settings → **Security** lists every
 agent by exposure and now names its audience — *"can message it: Chris (you),
 Maria"* — with anyone invited but not yet linked marked as such, since they
-cannot reach it until they message the bot. Per agent, the same people are
-under ⚙ Settings → Sharing → **Members**, with Remove.
+cannot reach it until they message the bot. An agent that a group or three or
+more people can message, and that may consult other agents, says so (*"can
+consult 2 other agents, whose answers its audience may see"*): a consult runs in
+the other agent's main conversation, so what it answers can draw on that. Per
+agent, the same people are under ⚙ Settings → Sharing → **Members**, with Remove.
 
 Members show in the agent's notices (when there's more than one) and always under
 ⚙ Settings → Sharing → **Members** — role, Telegram-link status, Remove,
@@ -2841,7 +2844,10 @@ has been idle for 10 minutes, whatever else it needs. Like every rebuild it
 puts the agent on the current image (the fleet default, or the image it is
 pinned to) and the current setup, so nothing waits on an agent nobody
 touches. Not under *Only when I press Rebuild*; never a stopped or sleeping
-agent, and never the Hatchabot agent.
+agent, and never the Hatchabot agent. A running agent's tooltip on the home
+screen says the night it comes due (*"Next rebuild due Mar 14, in the quiet
+hours"*); a stopped or sleeping one is rebuilt in the first quiet hours after it
+runs again.
 
 A change of yours that needs a new container (another AI source, its browser,
 an image pin, a chat app added or removed, where a bot answers) rebuilds a

@@ -7,12 +7,15 @@ const script = readFileSync(new URL('./portableArchive.cjs', import.meta.url), '
 
 export const PORTABLE_STATE_DIR_ERROR = 'This agent uses a nonstandard OpenClaw state directory. Its portable copy requires the standard agent home.';
 
-/** Only fixed helper diagnostics can leave the provider. Parser and tar errors may quote file contents. */
+/** Only recognized helper diagnostics can leave the provider. Parser and tar errors may quote file contents. */
 export function portableArchiveProblem(stderr: unknown): string {
   const diagnostic = String(stderr ?? '').trim();
   const pairingProblem = 'The channel pairing data could not be read for the portable copy.';
   // node:sqlite can also print its experimental-module warning on stderr.
-  if (diagnostic.split('\n').includes(pairingProblem)) return pairingProblem;
+  const lines = diagnostic.split('\n');
+  const stagingFull = lines.find(line => /^The archive helper's temporary disk \(\/[^\x00-\x1f\x7f]*\) is full\. It needs space to stage the portable copy\.$/.test(line));
+  if (stagingFull) return stagingFull;
+  if (lines.includes(pairingProblem)) return pairingProblem;
   return [
     'Inline the OpenClaw $include files before making a portable copy.',
     PORTABLE_STATE_DIR_ERROR,

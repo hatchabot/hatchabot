@@ -14,6 +14,7 @@
  * Docker-backed input — each agent's storage — is measured by the daily sweep
  * (measureAgentDisks) and read back from the DB here.
  */
+import { agentRoom, type AgentRoom } from '../coordination/agentRoom.js';
 import { envSettings } from '../../config/envCatalog.js';
 import type { Store } from '../../store/store.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -46,6 +47,8 @@ export interface PostureReport {
   limits: {
     agentCap: number;
     liveAgents: number;
+    remainingAgents: number | null;
+    accountCapExempt: boolean;
     diskWarnGB: number;
     /** Agents whose last measured storage passed diskWarnGB (2026-09-30). */
     overDisk?: Array<{ id: string; name: string; bytes: number; measuredAt: string }>;
@@ -57,6 +60,8 @@ export interface PostureInput {
   /** True when the caller owns the local host — install-level checks are the
    *  operator's view and are omitted otherwise. */
   isHostOwner: boolean;
+  /** On-demand reports include places held by active requests. */
+  room?: AgentRoom;
   authMode: 'password' | 'accounts' | 'identity';
 }
 
@@ -75,7 +80,8 @@ const isPowerful = (c: string): boolean =>
 export function computePosture(store: Store, input: PostureInput): PostureReport {
   const { ownerId, isHostOwner, authMode } = input;
   const install: InstallCheck[] = [];
-  const cap = envSettings.maxAgentsPerAccount.read();
+  const room = input.room ?? agentRoom(store, ownerId, () => isHostOwner);
+  const cap = room.accountCap;
 
   if (isHostOwner) {
     install.push(
@@ -232,6 +238,10 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
     const reasons: string[] = [];
     if (wideAudience) reasons.push(group !== 'off' ? `group chat (${group})` : `${audienceCount} people can message it`);
     if (powerful) reasons.push('has a powerful capability');
+    // It may consult other agents, in their main conversations (HB-0085, the
+    // owner's choice): what they answer can reach everyone who talks to it.
+    const peers = wideAudience ? store.listAgentPeers(a.id).length : 0;
+    if (peers) reasons.push(`can consult ${peers} other agent${peers === 1 ? '' : 's'}, whose answers its audience may see`);
     if (wideAudience && powerful) exposure = 'high';
     else if (wideAudience || powerful) exposure = 'medium';
 
@@ -261,13 +271,14 @@ export function computePosture(store: Store, input: PostureInput): PostureReport
   }
   agents.sort((x, y) => ({ high: 0, medium: 1, low: 2 })[x.exposure] - ({ high: 0, medium: 1, low: 2 })[y.exposure]);
 
-  const liveAgents = store.listAgents(ownerId).filter((a) => a.state !== 'ARCHIVED').length;
   return {
     install,
     agents,
     limits: {
       agentCap: isHostOwner ? 0 : cap,
-      liveAgents,
+      liveAgents: room.liveAgents,
+      remainingAgents: room.remainingAgents,
+      accountCapExempt: isHostOwner && cap > 0,
       diskWarnGB: envSettings.agentDiskWarnGB.read(),
       overDisk: overDisk.sort((x, y) => y.bytes - x.bytes),
     },

@@ -9,10 +9,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { execFile, execFileSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
+import { fixtureShell } from './helpers/scriptEnv.js';
 import { renameRefused } from '../src/cli.js';
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => boolean;
 let handler: Handler = () => false;
@@ -21,6 +22,7 @@ let server: Server;
 let base = '';
 const home = mkdtempSync(join(tmpdir(), 'hb-cli-dl-'));
 /** The CLI's temp folder (TMPDIR), to see that nothing is left in it. */
+const cliShell = fixtureShell(home, ['node']);
 const temp = join(home, 'tmp');
 mkdirSync(temp);
 let work = '';
@@ -43,8 +45,6 @@ beforeAll(async () => {
 });
 afterAll(() => {
   server.close();
-  // A test may leave a folder read-only: made writable again so it can go.
-  for (const d of readdirSync(home)) try { chmodSync(join(home, d), 0o755); for (const e of readdirSync(join(home, d))) chmodSync(join(home, d, e), 0o755); } catch { /* a file */ }
   rmSync(home, { recursive: true, force: true });
 });
 beforeEach(() => { seen.length = 0; handler = () => false; work = mkdtempSync(join(home, 'work-')); });
@@ -52,9 +52,9 @@ beforeEach(() => { seen.length = 0; handler = () => false; work = mkdtempSync(jo
 /** The real CLI, sandboxed; relative paths are the person's (HATCHABOT_CWD). */
 function cli(...args: string[]): Promise<{ code: number; out: string; err: string }> {
   return new Promise((resolve) => {
-    execFile(process.execPath, ['--import', 'tsx', 'src/cli.ts', ...args], {
-      cwd: join(__dirname, '..'),
-      env: { HOME: home, PATH: dirname(process.execPath), HATCHABOT_URL: base, HATCHABOT_TOKEN: 'made-up-cli-credential', HATCHABOT_CWD: work, TMPDIR: temp, NO_COLOR: '1' },
+    execFile(process.execPath, ['--import', import.meta.resolve('tsx'), join(__dirname, '../src/cli.ts'), ...args], {
+      cwd: work,
+      env: { ...cliShell.env, HATCHABOT_URL: base, HATCHABOT_TOKEN: 'made-up-cli-credential', HATCHABOT_CWD: work, TMPDIR: temp, NO_COLOR: '1' },
       timeout: 60_000,
     }, (err, stdout, stderr) => resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, out: String(stdout), err: String(stderr) }));
   });
@@ -100,6 +100,19 @@ describe('hatchabot backup: the destination is checked before the agent is stopp
     expect(readFileSync(join(work, 'test-agent.hatchabot'), 'utf8')).toBe('made-up backup archive');
     expect(statSync(join(work, 'test-agent.hatchabot')).mode & 0o777).toBe(0o600);
     expect(leftovers()).toEqual([]);
+  }, 60_000);
+  it.each([true, false])('publishes only a complete archive to stdout (complete: %s)', async complete => {
+    handler = (req, res) => {
+      if (!req.url?.endsWith('/backup')) return false;
+      res.writeHead(200, { 'content-length': '9' });
+      res.write('first', () => { if (complete) res.end('last'); else res.socket?.destroy(); });
+      return true;
+    };
+    const result = await cli('download', 'Test Agent', '--out', '/dev/stdout');
+    expect(result.code).toBe(complete ? 0 : 1);
+    expect(result.out).toBe(complete ? 'firstlast' : '');
+    if (complete) expect(result.err).toContain('backed up to');
+    expect(readdirSync(temp).filter(name => name.endsWith('.part'))).toEqual([]);
   }, 60_000);
   it('a refused backup leaves the earlier copy and no half-made file', async () => {
     writeFileSync(join(work, 'test-agent.hatchabot'), 'an earlier backup');
@@ -194,30 +207,19 @@ describe('hatchabot get', () => {
     expect(statSync(join(work, 'real', 'notes.txt')).mode & 0o777).toBe(0o600);
     expect(readdirSync(join(work, 'real')).filter((f) => f.endsWith('.part'))).toEqual([]);
   }, 60_000);
-  it.skipIf(process.getuid?.() === 0)('a writable file in a folder this account cannot add files to is still saved over', async () => {
-    mkdirSync(join(work, 'ro'));
-    writeFileSync(join(work, 'ro', 'notes.txt'), 'the earlier notes', { mode: 0o644 });
-    chmodSync(join(work, 'ro'), 0o555);
+  it.skipIf(process.getuid?.() === 0)('refuses a destination without atomic replacement before requesting backup', async () => {
+    const folder = join(work, 'ro'), out = join(folder, 'copy');
+    mkdirSync(folder);
+    writeFileSync(out, 'previous complete backup', { mode: 0o644 });
+    chmodSync(folder, 0o555);
     try {
-      handler = notes('the new notes');
-      const r = await cli('get', 'Test Agent', 'notes.txt', '--out', 'ro/notes.txt');
-      expect(r.code, r.err).toBe(0);
-      expect(readFileSync(join(work, 'ro', 'notes.txt'), 'utf8')).toBe('the new notes');
-      expect(statSync(join(work, 'ro', 'notes.txt')).mode & 0o777).toBe(0o600);
-      expect(readdirSync(temp).filter((f) => f.endsWith('.part'))).toEqual([]);
-      // A download that fails there leaves the earlier copy too.
-      handler = (req, res) => {
-        if (req.url === `/v1/agents/${AGENT.id}/fs?path=`) { json(res, { path: '', entries: [{ name: 'notes.txt', type: 'file' }] }); return true; }
-        if (req.url !== `/v1/agents/${AGENT.id}/fs/file?path=notes.txt`) return false;
-        res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': '1000' });
-        res.write('partial', () => setTimeout(() => res.socket?.destroy(), 50));
-        return true;
-      };
-      const cut = await cli('get', 'Test Agent', 'notes.txt', '--out', 'ro/notes.txt');
-      expect(cut.code).toBe(1);
-      expect(readFileSync(join(work, 'ro', 'notes.txt'), 'utf8')).toBe('the new notes');
-      expect(readdirSync(temp).filter((f) => f.endsWith('.part'))).toEqual([]);
-    } finally { chmodSync(join(work, 'ro'), 0o755); }
+      const result = await cli('backup', 'Test Agent', '--out', out);
+      expect(result.code).toBe(1);
+      expect(result.err).toContain('nothing was stopped');
+      expect(seen.some(url => url.endsWith('/backup'))).toBe(false);
+      expect(readFileSync(out, 'utf8')).toBe('previous complete backup');
+      expect(statSync(out).mode & 0o777).toBe(0o644);
+    } finally { chmodSync(folder, 0o755); }
   }, 60_000);
   it('a link to a file not made yet, reached through a linked folder, makes the file the system would', async () => {
     // alias -> real/sub, and real/sub/link -> ../target.txt: the system reads
@@ -259,9 +261,9 @@ describe('hatchabot get', () => {
     expect(r.err).toContain('is not there');
     expect(readFileSync(join(work, 'd', 'x', 't.txt'), 'utf8')).toBe('an unrelated file');
   }, 60_000);
-  it('an --out that is a pipe or a device is written to directly, as before', async () => {
+  it('an --out that is a pipe or a device receives the completed file', async () => {
     const fifo = join(work, 'pipe');
-    execFileSync('mkfifo', [fifo]);
+    execFileSync('mkfifo', [fifo], fixtureShell(work, ['mkfifo']));
     handler = notes('the new notes');
     const read = new Promise<string>((done, failed) => {
       const chunks: Buffer[] = [];

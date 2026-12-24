@@ -137,6 +137,74 @@ describe('"Used by" and the delete agree (HB-0380)', () => {
     expect(provider.tags.find(t => t.tag === tag)?.imageId).toBe(`built-${checkTag(tag)}`);
   });
 
+  it('lists and deletes a check-only first build after a restart (HB-1945)', async () => {
+    const { f, store, provider } = await world();
+    const tag = X + '-plus-jq';
+    const check = checkTag(tag);
+    const build = provider.buildImage.bind(provider);
+    let interrupt!: () => void;
+    const stop = new Promise<void>(resolve => { interrupt = resolve; });
+    vi.spyOn(provider, 'buildImage').mockImplementationOnce(async (...args) => {
+      await build(...args);
+      await stop;
+      throw new Error('interrupted before final tag');
+    });
+    const building = buildRecipeOn(provider, { tag, base: X, packages: ['jq'], channels: [] });
+    try {
+      await until('Docker to have the check tag', () => provider.tags.some(t => t.tag === check));
+      expect(await row(f, tag)).toBeUndefined();
+      expect((await del(f, tag)).statusCode).toBe(409);
+    } finally { interrupt(); }
+    await expect(building).rejects.toThrow('interrupted before final tag');
+    await f.close();
+
+    vi.spyOn(provider, 'listImageTags').mockImplementation(async () => provider.tags.filter(t => t.tag.startsWith('hatchabot-runtime:')));
+    expect((await provider.listImageTags()).some(t => t.tag === check)).toBe(false);
+    expect((await provider.imagesInUse()).tags.some(t => t.tag === check)).toBe(true);
+    const restarted = testWorld({ store, provider });
+    await restarted.register();
+    try {
+      const list = await restarted.f.inject({ url: '/v1/runtime/images', headers: as });
+      expect.soft(list.json().tags).toContainEqual(expect.objectContaining({ tag, exists: false, checkOnly: true }));
+      expect.soft(list.json().tags.some((t: { tag: string }) => t.tag === check)).toBe(false);
+      const imageId = provider.tags.find(t => t.tag === check)!.imageId;
+      provider.imageContainers.push({ name: 'leftover', state: 'stopped', imageId });
+      expect.soft((await row(restarted.f, tag))?.blockers ?? []).toContainEqual(expect.objectContaining({ name: 'leftover' }));
+      expect((await del(restarted.f, tag)).statusCode).toBe(409);
+      provider.imageContainers = [];
+      const removed = await del(restarted.f, tag);
+      expect(removed.statusCode, removed.body).toBe(200);
+      expect(removed.json()).toEqual({ removed: tag });
+      expect(provider.tags.some(t => t.tag === check || t.tag === tag)).toBe(false);
+      expect(await row(restarted.f, tag)).toBeUndefined();
+      expect((await del(restarted.f, tag)).statusCode).toBe(409);
+    } finally { await restarted.f.close(); }
+  });
+
+  it('cleans up a check-only default while protecting the published default (HB-1945)', async () => {
+    const { f, provider } = await world();
+    const tag = 'hatchabot-runtime:latest';
+    provider.tags = provider.tags.filter(t => t.tag !== tag);
+    await provider.buildImage(checkTag(tag), 'FROM ' + X, { 'org.hatchabot.rebuilt-from-recipe': '1' });
+    expect(await row(f, tag)).toMatchObject({ isDefault: true, exists: false, checkOnly: true });
+    const cleanup = () => f.inject({ method: 'DELETE', url: '/v1/runtime/images/' + encodeURIComponent(tag) + '?checkOnly=1', headers: as });
+    expect((await cleanup()).statusCode).toBe(200);
+    expect(provider.removed).toEqual([checkTag(tag)]);
+    provider.tags.push({ tag, imageId: 'published-default' });
+    expect((await cleanup()).statusCode).toBe(409);
+    expect((await del(f, tag)).statusCode).toBe(400);
+    expect(provider.tags).toContainEqual({ tag, imageId: 'published-default' });
+  });
+
+  it('a cleanup requested from a stale row preserves the published image (HB-1945)', async () => {
+    const { f, provider } = await world();
+    const published = provider.tags.find(t => t.tag === X);
+    const res = await f.inject({ method: 'DELETE', url: '/v1/runtime/images/' + encodeURIComponent(X) + '?checkOnly=1', headers: as });
+    expect(res.statusCode).toBe(409);
+    expect(provider.removed).toEqual([]);
+    expect(provider.tags.find(t => t.tag === X)).toEqual(published);
+  });
+
   it('holds the recipe turn until its temporary tag has been removed (HB-1321)', async () => {
     const { provider } = await world();
     const turn = imageTagTurn(provider, X);
@@ -177,12 +245,36 @@ describe('"Used by" and the delete agree (HB-0380)', () => {
   });
   it('the name a stopped build of it left goes with it, so the image does not live on under that name (HB-1288 review)', async () => {
     const { f, provider } = await world();
+    await provider.buildImage(checkTag(X), 'FROM hatchabot-runtime:latest', { 'org.hatchabot.rebuilt-from-recipe': '1' });
+    await provider.tagImage(checkTag(X), X);
     const id = provider.tags.find((t) => t.tag === X)!.imageId;
-    provider.tags.push({ tag: 'hatchabot-runtime-check:2026.9.4', imageId: id });
     expect((await row(f)).blockers).toEqual([]);
     expect((await del(f)).statusCode).toBe(200);
     expect(provider.removed).toEqual(['hatchabot-runtime-check:2026.9.4', X]);
     expect(provider.tags.some((t) => t.imageId === id)).toBe(false);
+  });
+  it('names the stopped container holding a replacement under its last temporary tag (HB-1945)', async () => {
+    const { f, provider } = await world();
+    await provider.buildImage(checkTag(X), 'FROM hatchabot-runtime:latest', { 'org.hatchabot.rebuilt-from-recipe': '1' });
+    const id = provider.tags.find(t => t.tag === checkTag(X))!.imageId;
+    expect(id).not.toBe(provider.tags.find(t => t.tag === X)!.imageId);
+    provider.imageContainers = [{ name: 'stopped-replacement', state: 'exited', imageId: id }];
+    await refusedFor(f, 'stopped-replacement', /leftover/);
+    expect(provider.removed).toEqual([]);
+  });
+  it('preserves another project’s image in the check repository (HB-1945)', async () => {
+    const { f, provider } = await world();
+    const tag = 'hatchabot-runtime:stable';
+    const foreign = { tag: checkTag(tag), imageId: 'another-project' };
+    provider.tags.push(foreign);
+    expect(await row(f, tag)).toBeUndefined();
+    const cleanup = await f.inject({ method: 'DELETE', url: '/v1/runtime/images/' + encodeURIComponent(tag) + '?checkOnly=1', headers: as });
+    expect(cleanup.statusCode).toBe(409);
+    expect((await del(f, tag)).statusCode).toBe(409);
+    provider.tags.push({ tag, imageId: 'runtime' });
+    expect((await del(f, tag)).statusCode).toBe(200);
+    expect(provider.tags).toContainEqual(foreign);
+    expect(provider.removed).toEqual([tag]);
   });
   it('a pinned agent on this machine', async () => {
     const { f, store } = await world();

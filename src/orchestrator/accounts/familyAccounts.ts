@@ -1,7 +1,7 @@
 import { adoptionNotice, type AdoptionReport } from '../../domain/localOwner.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { activeValues } from '../../config/envFile.js';
+import { activeValues, launchdValues } from '../../config/envFile.js';
 import { writeEnvVar } from '../../ops/tailnet.js';
 import { IdentityOwnedDataError } from '../../store/machineOwner.js';
 import type { AccountStore } from '../../store/accountStore.js';
@@ -101,7 +101,11 @@ export function createFamilyAccounts(deps: FamilyAccountsDeps): FamilyAccounts {
         // Before suggesting the operator finish the switch by hand.
         store.assertAccountsModeSupported();
         let envSays: string | undefined;
-        try { envSays = activeValues(readFileSync(envPath, 'utf8')).get('HATCHABOT_AUTH'); } catch { /* unreadable: nothing here says the switch finished */ }
+        try {
+          const settings = readFileSync(envPath, 'utf8');
+          const read = process.platform === 'darwin' ? launchdValues : activeValues;
+          envSays = read(settings).get('HATCHABOT_AUTH');
+        } catch (err) { return refused(409, (err as Error).message); }
         if (envSays === 'accounts') return refused(409, FAMILY_SWITCH_WAITING);
         if (!halfMadeFamilyAccount()) return refused(409, FAMILY_ACCOUNT_EXISTS);
       }

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
+import { createCapacity } from '../src/orchestrator/lifecycle/capacity.js';
 import { ENV_SETTINGS } from '../src/config/envCatalog.js';
 import { Store } from '../src/store/store.js';
 import { computePosture, diskWarnBytes, riskKeys, diffRisks, measureAgentDisks, runPostureSweep, DISK_MEASURE_SCRIPT, onlyVanished, RISK_KEYS_FORMAT } from '../src/orchestrator/health/posture.js';
@@ -21,6 +22,34 @@ function agent(store: Store, id: string, extra: Record<string, unknown> = {}) {
     createdAt: 'now', updatedAt: 'now', ...extra,
   } as any);
 }
+
+it('reports the room admission allows under the member and server caps, including reservations', () => {
+  const db = new Database(':memory:');
+  const store = baseStore(db), capacity = createCapacity({ store });
+  const member = 'member';
+  const limits = (id: string) => computePosture(store, { ownerId: id, authMode: 'accounts', isHostOwner: id === OWNER,
+    room: capacity.room(id, () => id === OWNER) }).limits;
+  vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '10');
+  vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_MEMBER', '3');
+  vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', '4');
+  try {
+    agent(store, 'one', { ownerId: member });
+    agent(store, 'two', { ownerId: member });
+    expect(limits(member)).toMatchObject({ liveAgents: 2, remainingAgents: 1, accountCapExempt: false });
+    expect(capacity.claim('third', member, () => false)).toBeUndefined();
+    expect(limits(member).remainingAgents).toBe(0);
+    agent(store, 'three', { ownerId: member });
+    capacity.release('third');
+    expect(limits(member)).toMatchObject({ liveAgents: 3, remainingAgents: 0 });
+    expect(capacity.claim('fourth', member, () => false)).toMatch(/Members may run up to 3/);
+    expect(limits(OWNER)).toMatchObject({ remainingAgents: 1, accountCapExempt: true });
+    agent(store, 'four', { ownerId: OWNER });
+    expect(limits(OWNER)).toMatchObject({ liveAgents: 1, remainingAgents: 0, accountCapExempt: true });
+    expect(capacity.claim('fifth', OWNER, () => true)).toMatch(/server is at its capacity/);
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', '0');
+    expect(limits(OWNER).remainingAgents).toBeNull();
+  } finally { vi.unstubAllEnvs(); db.close(); }
+});
 
 it('reads the current posture thresholds, allowed addresses and owner-header switch on each report', () => {
   const db = new Database(':memory:');
@@ -156,6 +185,20 @@ describe('computePosture — per-agent Telegram exposure', () => {
     expect(report.agents.find((a) => a.id === 'chatty')!.exposure).toBe('medium');
   });
 
+  it('says when an agent that many people talk to may consult other agents, and not when only its owner does (HB-0085)', () => {
+    const store = baseStore();
+    agent(store, 'chatty'); agent(store, 'quiet'); agent(store, 'peer');
+    for (const uid of ['1', '2', '3']) {
+      store.insertMembership({ id: `m${uid}`, agentId: 'chatty', userId: `u${uid}`, role: 'user', channelUserId: uid, status: 'active' });
+    }
+    store.setAgentPeers('chatty', ['peer']);
+    store.setAgentPeers('quiet', ['peer']);
+    const report = computePosture(store, { ownerId: OWNER, isHostOwner: true, authMode: 'identity' });
+    const reasons = (id: string) => report.agents.find((a) => a.id === id)!.reasons;
+    expect(reasons('chatty')).toContain('can consult 1 other agent, whose answers its audience may see');
+    expect(reasons('quiet').some((r) => r.includes('consult'))).toBe(false);
+  });
+
   it('counts guests on Discord, Slack and web chat, not only Telegram, and lists none of them as pending (HB-0575)', () => {
     const store = baseStore();
     agent(store, 'shared');
@@ -248,7 +291,7 @@ describe('computePosture — install checks', () => {
 
 describe('risk diffing', () => {
   it('riskKeys captures active risks; diff reports what newly appeared', () => {
-    const report = { install: [{ key: 'owner-header', level: 'critical' as const, title: '', detail: '' }], agents: [{ id: 'x', name: 'X', audienceCount: 5, group: 'off' as const, capabilities: [], exposure: 'high' as const, reasons: [] }], limits: { agentCap: 0, liveAgents: 1, diskWarnGB: 10 } };
+    const report = { install: [{ key: 'owner-header', level: 'critical' as const, title: '', detail: '' }], agents: [{ id: 'x', name: 'X', audienceCount: 5, group: 'off' as const, capabilities: [], exposure: 'high' as const, reasons: [] }], limits: { agentCap: 0, liveAgents: 1, remainingAgents: null, accountCapExempt: true, diskWarnGB: 10 } };
     const keys = riskKeys(report);
     expect(keys).toContain('install:owner-header:critical');
     expect(keys).toContain('agent:x:high');

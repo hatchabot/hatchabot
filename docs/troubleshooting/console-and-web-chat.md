@@ -87,7 +87,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** a sleeping agent's gateway is stopped (before v2.83.1 the console did not wake it); before v2.34.6 a runner agent's console was looked for on this machine.
 - **Fix:** upgrade; the console now wakes a sleeper ("Waking it up — about a minute…") and reaches runner agents through the runner's SSH connection.
 - **Fixed in:** `v2.83.1`
-- **Code:** `src/api/console/consoleRoutes.ts` — `The agent's gateway did not answer.`; `web/app/home.js` — `Waking it up`
+- **Code:** `src/api/console/consoleRoutes.ts` — `The agent's gateway did not answer.`; `web/app/console.js` — `Waking it up`
 
 ### Adopting an OpenClaw agent stops at "This agent needs a bot", or the agent is greyed out in the list
 - **Check:** the workspace has no Telegram bot of its own, and the bot pool is empty (or you would rather not use a bot slot).
@@ -614,3 +614,11 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Upgrade. Activity and operation details mask historical fragments on read, including rows written after an earlier upgrade.
 - **Fixed in:** — unreleased (HB-1858).
 - **Code:** `src/store/store.ts` — `operationFromRow`; `src/domain/consoleIdentityShape.ts` — `redactStoredEventDetail`
+
+### The console closes when the gateway selects the window size the client offered
+
+- **Check:** Compare the `Sec-WebSocket-Extensions` headers. For example, the client offers `server_max_window_bits="1\2"` and the gateway selects `server_max_window_bits=12`.
+- **Cause:** The console checked the digits before decoding the quoted value, so it refused a matching selection.
+- **Fix:** Use plain digits in the client offer, or upgrade to the release containing HB-1859. The fixed parser accepts escaped digits in either offered window limit. Use only spaces or tabs around parameters and plain digits in the gateway selection.
+- **Fixed in:** — unreleased (HB-1859).
+- **Code:** `src/api/console/consoleHandshake.ts` — `deflateParameters`, `validConsoleHandshake`.

@@ -418,6 +418,12 @@ function v2RuntimeLines(a) {
   if (a.model) out.push(a.model + (up ? ` · up ${up}` : '')); else if (up) out.push(`Up ${up}`);
   const version = [a.openclawVersion ? `OpenClaw ${a.openclawVersion}` : '', a.updateAvailable ? 'update ready' : ''].filter(Boolean);
   if (version.length) out.push(version.join(' · '));
+  // Rebuilt in the quiet hours once its container is this old (HB-1611), whatever else it needs.
+  if (a.rebuildDueAt) {
+    const due = new Date(a.rebuildDueAt);
+    out.push(due <= new Date() ? 'Rebuild due: in the next quiet hours'
+      : `Next rebuild due ${due.toLocaleDateString([], { month: 'short', day: 'numeric' })}, in the quiet hours`);
+  }
   if (a.restarts) {
     const word = V2_EXIT_WORDS[a.lastExitCode];
     out.push(`Restarted by itself ${a.restarts === 1 ? 'once' : `${a.restarts} times`} since rebuild`

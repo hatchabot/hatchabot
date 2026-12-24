@@ -1,3 +1,7 @@
+import Fastify from 'fastify';
+import { testWorld } from './helpers/testWorld.js';
+import { markPublicSocket } from '../src/api/trust.js';
+import { registerConfigRoutes } from '../src/api/machine/configRoutes.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { envSettings } from '../src/config/envCatalog.js';
 import { setLiveSetting } from '../src/config/liveSettings.js';
@@ -28,6 +32,66 @@ function appConfig(authMode: 'password' | 'accounts' | 'identity' = 'accounts') 
 }
 
 describe('the app config', () => {
+  it('public config exposes only the agent cap to a member with an admitted public session', async () => {
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '7');
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_MEMBER', '3');
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', '5');
+    const app = Fastify();
+    let fromPublic = true;
+    app.addHook('onRequest', async req => { if (fromPublic) markPublicSocket(req.raw.socket); });
+    const { store } = testWorld({ localOwner: 'host' });
+    store.insertAIProfile({ id: 'p', ownerId: 'member', name: 'AI', vendor: 'openai', kind: 'api_key', model: 'm', secretRef: 'ai/p', createdAt: 'now' });
+    for (const [id, ownerId, state] of [
+      ['one', 'member', 'RUNNING'], ['two', 'member', 'RUNNING'], ['three', 'member', 'STOPPED'],
+      ['old', 'member', 'ARCHIVED'], ['shared', 'host', 'RUNNING'],
+    ] as const) {
+      store.insertAgent({ id, ownerId, slug: id, name: id, state, aiProfileId: 'p', hostId: 'h1',
+        persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+    }
+    store.insertMembership({ id: 'm', userId: 'member', agentId: 'shared', role: 'user', status: 'active' });
+    const capacity = createCapacity({ store });
+    let admitted = true;
+    const refuseSession = vi.fn((_req: unknown, _ownerId: string) => admitted ? undefined : 'second factor not given');
+    registerConfigRoutes(app, { reach: { config: appConfig() }, lifecycle: { capacity } } as never, {
+      principalFromCookieHeader: cookie => {
+        if (cookie === 'hatchabot_session=member') return { ownerId: 'member', via: 'password' };
+        if (cookie === 'hatchabot_session=host') return { ownerId: 'host', via: 'password' };
+      },
+      publicAccess: { refuseSession } as never,
+    });
+    try {
+      const config = async (cookie?: string) => {
+        const response = await app.inject({ url: '/v1/config?agentRoom=1', headers: cookie ? { cookie } : {} });
+        expect(response.statusCode).toBe(200);
+        return response.json();
+      };
+      const expectSignInView = (view: Record<string, unknown>) => {
+        expect(view).toMatchObject({ publicAddress: true, authMode: 'accounts', localAccounts: true, needsSetup: false });
+        for (const field of ['maxAgentsPerAccount', 'agentRoom', 'appUrl', 'notice', 'rebuildConcurrency', 'setupCodeRequired']) {
+          expect(view).not.toHaveProperty(field);
+        }
+      };
+      expectSignInView(await config());
+      expectSignInView(await config('hatchabot_session=expired'));
+      expect(refuseSession).not.toHaveBeenCalled();
+      const member = await config('hatchabot_session=member');
+      expect(refuseSession).toHaveBeenCalledWith(expect.anything(), 'member');
+      expect(member.agentRoom).toMatchObject({ liveAgents: 3, remainingAgents: 0 });
+      expect(member.agentRoom.problem).toMatch(/Members may run up to 3/);
+      expect(member.maxAgentsPerAccount).toBe(7);
+      for (const field of ['appUrl', 'notice', 'rebuildConcurrency', 'setupCodeRequired']) expect(member).not.toHaveProperty(field);
+      admitted = false;
+      expectSignInView(await config('hatchabot_session=member'));
+      fromPublic = false;
+      expect((await config('hatchabot_session=member')).agentRoom).toEqual(member.agentRoom);
+      vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_MEMBER', '1');
+      const host = await config('hatchabot_session=host');
+      expect(host.agentRoom).toMatchObject({ liveAgents: 1, remainingAgents: 1 });
+      vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', '4');
+      expect((await config('hatchabot_session=host')).agentRoom).toMatchObject({ liveAgents: 1, remainingAgents: 0, problem: expect.stringMatching(/capacity of 4/) });
+    } finally { await app.close(); }
+  });
+
   it('names a hosted install and its notice, trimmed, read at each request; blank is none, and a support link only with who runs it', () => {
     unsetAll();
     const config = appConfig();

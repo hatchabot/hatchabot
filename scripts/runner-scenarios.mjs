@@ -124,6 +124,12 @@ const keysOn = (hostId) => {
 
 // ---- results -------------------------------------------------------------------
 const results = [];
+const skippedPhases = [];
+function skipPhase(phase, reason) {
+  skippedPhases.push(phase);
+  log(`SKIP phase ${phase}: ${reason}`);
+}
+
 async function scenario(name, fn) {
   log(`▶ ${name}`);
   const t0 = Date.now();
@@ -256,8 +262,7 @@ async function main() {
       ];
     });
   } else {
-    // Upper-case SKIP: live.mjs records a run that skipped a phase as a skip, not a pass (2026-10-09).
-    log(`SKIP phase A: ${runner.name} is not on an image older than 2026.8 (give --old-image <a pre-2026.8 image on it>)`);
+    skipPhase('A', `${runner.name} is not on an image older than 2026.8 (give --old-image <a pre-2026.8 image on it>)`);
   }
 
   // ---- the runner gets this machine's image -----------------------------------
@@ -283,7 +288,7 @@ async function main() {
   // ---- Phase B: the runner on the current image -------------------------------
   const now = (await api(`/v1/hosts/${runner.id}/ping`)).json;
   if (!now.hasImage || now.imageVersion !== now.currentVersion) {
-    log(`SKIP phase B: ${runner.name} is on ${now.imageVersion ?? 'no image'}, this machine on ${now.currentVersion}${flag('no-image') ? ' (--no-image)' : ''}`);
+    skipPhase('B', `${runner.name} is on ${now.imageVersion ?? 'no image'}, this machine on ${now.currentVersion}${flag('no-image') ? ' (--no-image)' : ''}`);
     return;
   }
   if (T.old2) {
@@ -360,8 +365,12 @@ main()
     }
     console.log('\nSummary');
     for (const r of results) console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.secs !== undefined ? `  (${r.secs}s)` : ''}`);
+    // The ledger reads the output tail. A long later phase can displace the original SKIP.
+    for (const phase of skippedPhases) console.log(`  SKIP  phase ${phase}`);
     // Nothing ran is not a pass: [].every() is true, and a run that skipped
     // both phases was recorded as one (review, 2026-10-09).
     if (!results.length) console.log('  FAIL  nothing was tested (both phases skipped)');
-    process.exitCode = results.length && results.every((r) => r.ok) ? 0 : 1;
+    const passed = results.length > 0 && results.every((r) => r.ok);
+    if (passed && !skippedPhases.length) console.log('Runner phases A and B passed');
+    process.exitCode = passed ? 0 : 1;
   });

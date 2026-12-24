@@ -29,6 +29,16 @@ export function writeHibernateRecord(store: HasDb, agentId: string, at: string |
   return sleepId;
 }
 
+/** Telegram update IDs are nonnegative. Until the stop is confirmed there is no queue to poll. */
+export const STOP_UNCONFIRMED = -1;
+
+/** Only the sleep whose stop was just observed can start recovering its Telegram mark. */
+export function confirmHibernateStop(store: HasDb, agentId: string, sleepId: string): void {
+  store.rawDb().prepare(`UPDATE agents SET hibernate_mark = ?
+    WHERE id = ? AND state = 'STOPPED' AND hibernate_sleep_id = ? AND hibernate_mark = ?`)
+    .run(Number.MAX_SAFE_INTEGER, agentId, sleepId, STOP_UNCONFIRMED);
+}
+
 /** Complete a pending Telegram read only while its sleep still owns the placeholder. */
 export function finishHibernateMark(store: HasDb, agentId: string, sleptAt: string, sleepId: string | undefined, mark: number): boolean {
   return store.rawDb().prepare(`UPDATE agents SET hibernate_mark = ?

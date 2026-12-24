@@ -1,3 +1,5 @@
+import type { CoreFileTurns } from '../files/coreFileTurns.js';
+import { AgentBusyError } from '../coordination/busy.js';
 import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import { effectiveMemoryCap } from '../../domain/memoryCap.js';
@@ -232,6 +234,7 @@ export interface AgentEditsDeps {
   /** Deleted, or being deleted (the routes' agentGone). */
   agentGone: (id: string) => boolean;
   /** The agent settings service's: the source's hold, the agent's limits turn and its limits, and a class let go. */
+  withCoreFilesTurn: CoreFileTurns['withCoreFilesTurn'];
   withSourceHold: SourceHolds['withSourceHold'];
   inLimitsTurn: MemoryLimits['inLimitsTurn'];
   applyCurrentLimits: MemoryLimits['applyCurrentLimits'];
@@ -524,8 +527,13 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
     // stored, rather than land between the docker call and the record.
     const ownLimits = data.memoryCap !== undefined || data.swapAllowance !== undefined;
     const inItsLimitsTurn = <T>(fn: () => Promise<T>): Promise<T> => (ownLimits ? inLimitsTurn(agent.id, fn) : fn());
+    const inParameterTurn = (commit: () => Promise<EditRefusal | undefined>) =>
+      data.parameters === undefined ? commit() : deps.withCoreFilesTurn(agent.id, commit).catch(err => {
+        if (err instanceof AgentBusyError) return refuse(409, err.userMessage);
+        throw err;
+      });
     // A refusal made inside the holds: answered once they let go.
-    const refusedInside = await withSourceHold(switchingProfile ? aiProfileId : undefined, () => inItsLimitsTurn(async (): Promise<EditRefusal | undefined> => {
+    const refusedInside = await withSourceHold(switchingProfile ? aiProfileId : undefined, () => inParameterTurn(() => inItsLimitsTurn(async (): Promise<EditRefusal | undefined> => {
       // Once a docker call has moved its limits, any stop before the change
       // is stored puts the container back on what the store says
       // (applyCurrentLimits with no change, in this same turn).
@@ -696,7 +704,7 @@ export function createAgentEdits(deps: AgentEditsDeps): AgentEdits {
       if (refused === 'moving') return refuse(409, 'Its move to another machine is not over. Change its image or folders once that finishes.');
       if (refused === 'folder-runner') return refuse(400, 'It runs on another machine now, which cannot see this machine\'s folders. Move it here first, or give it a git repo instead.');
       return undefined;
-    }));
+    })));
     if (refusedInside) return refusedInside;
     for (const [event, detail] of traced) trace(agent.id)(event, detail);
     // true, or 'pending' while its class's change under way is applied (as the model route says).

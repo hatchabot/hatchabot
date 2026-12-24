@@ -127,12 +127,19 @@ function filterPairingDatabase(file, carried) {
   } finally { db.close(); }
 }
 
+function stagingFull(err) {
+  // SQLite reports SQLITE_FULL (13), including during backup or VACUUM.
+  return err.code === 'ENOSPC' || err.code === 'EDQUOT' || (err.errcode & 255) === 13;
+}
+
 async function archive() {
   const [root, operation, settings, ...excludes] = process.argv.slice(1);
   const { slug, purpose, stateRoot, workspace, registrationOnly, telegram, telegramDigest, selector, standardEnv, allowedEnv } = JSON.parse(settings);
   const volume = fs.realpathSync(root);
-  const stage = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'portable-'));
+  const temp = require('node:os').tmpdir();
+  let stage, staged = false;
   try {
+    stage = fs.mkdtempSync(path.join(temp, 'portable-'));
     const modern = '.openclaw/openclaw.json', legacy = 'openclaw.json';
     if (fs.lstatSync(path.join(volume, '.openclaw'), { throwIfNoEntry: false })?.isSymbolicLink()) throw Error('The OpenClaw directory is a symbolic link.');
     const configs = new Map();
@@ -282,7 +289,11 @@ async function archive() {
     const args = ['cz', ...excludes, '--exclude=./.env', '--exclude=./.openclaw/.env'];
     const measuring = operation !== 'write';
     try { await stagePairing(volume, stage, stateRoot, carried, approvalStems, args, files, measuring); }
-    catch { throw Error('The channel pairing data could not be read for the portable copy.'); }
+    catch (err) {
+      if (stagingFull(err)) throw err;
+      throw Error('The channel pairing data could not be read for the portable copy.');
+    }
+    staged = true;
     if (operation === 'inspect') {
       fs.writeFileSync(1, JSON.stringify({ bytes: 0, omittedEnv: [...omitted], telegramEnv: !!telegramEnv }));
       return;
@@ -301,6 +312,11 @@ async function archive() {
       tar.once('close', code => code === 0 ? resolve() : reject(Error('Could not read the complete volume archive.')));
     });
     if (measuring) fs.writeFileSync(1, JSON.stringify({ bytes, omittedEnv: [...omitted], telegramEnv: !!telegramEnv }));
-  } finally { fs.rmSync(stage, { recursive: true, force: true }); }
+  } catch (err) {
+    if (!staged && stagingFull(err)) {
+      throw Error(`The archive helper's temporary disk (${temp}) is full. It needs space to stage the portable copy.`);
+    }
+    throw err;
+  } finally { if (stage) fs.rmSync(stage, { recursive: true, force: true }); }
 }
 archive().catch(err => { fs.writeSync(2, err.message); process.exitCode = 1; });

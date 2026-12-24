@@ -120,10 +120,12 @@ describe('runFolders', () => {
     expect(calls).toContainEqual(['delete', '/v1/agents/a1/data-sources/ds1']);
   });
 
-  it('rm of a LEGACY folder PATCHes sharedPaths with just that path removed', async () => {
+  it('rm of a LEGACY folder asks to remove just that path, never sending the folders that stay (HB-0044)', async () => {
     const { io, calls, flags } = harness(AGENT);
     await runFolders(io, ['Kitchen', 'rm', 'docs'], flags());
-    expect(calls).toContainEqual(['post', '/v1/agents/a1', { sharedPaths: ['/home/me/other'] }, 'PATCH']);
+    expect(calls).toContainEqual(['post', '/v1/agents/a1', { removeSharedPath: '/home/me/docs' }, 'PATCH']);
+    // The whole list sent back had the folder that stays checked again: one that no longer passed stopped this removal.
+    expect(calls.some((c) => c[0] === 'post' && 'sharedPaths' in Object(c[2]))).toBe(false);
   });
 
   it('rm of an unknown name fails rather than silently no-op', async () => {

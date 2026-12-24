@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hibernateAgent, hibernateBlocker, hibernateSweep, NoLongerSleepy, resetHibernateState, telegramHasMail, wakeAgent, wakeSweep, WAKE_GIVE_UP, type HibernateDeps } from '../src/orchestrator/lifecycle/hibernate.js';
 import { hibernateAfterMs } from '../src/domain/hibernateAfter.js';
-import { as, makeWorld, seedRunningAgent, type World } from './support/world.js';
+import { CommandNotStartedError, type RuntimeStatus } from '../src/providers/provider.js';
+import { reconcileAgents } from '../src/orchestrator/lifecycle/reconcile.js';
+import { as, makeWorld, restartWorld, seedRunningAgent, type World } from './support/world.js';
 import { worlds, world } from './helpers/trackedWorlds.js';
 
 /**
@@ -121,6 +123,137 @@ describe('put to sleep as it stops of its own accord (HB-1175)', () => {
     expect(slept.hibernatedAt).toBeTruthy();
     // One sleep, not two.
     expect([...first.events, ...deps.events].filter(([, e]) => e === 'agent.hibernated')).toHaveLength(1);
+  });
+});
+
+describe('when the sleep stop reports an error (HB-1943)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('keeps the original sleep and wakes for mail sent during the status read', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const agent = w.store.getAgent(id)!;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    const stop = w.provider.stop.bind(w.provider);
+    let original!: { hibernatedAt: string; hibernateSleepId: string };
+    vi.spyOn(w.provider, 'stop').mockImplementationOnce(async ref => {
+      const row = w.store.getAgent(id)!;
+      original = { hibernatedAt: row.hibernatedAt!, hibernateSleepId: row.hibernateSleepId! };
+      await stop(ref);
+      throw new Error('stop reply lost');
+    });
+    const status = w.provider.status.bind(w.provider);
+    vi.spyOn(w.provider, 'status').mockImplementationOnce(async ref => {
+      const result = await status(ref);
+      clock.mockReturnValue(1_800_000_010_000);
+      return result;
+    });
+    const deps = depsFor(w, { fetchImpl: async () => Response.json({ ok: true, result: [
+      { update_id: 17, message: { date: 1_799_999_999 } },
+      { update_id: 18, message: { date: 1_800_000_005 } },
+    ] }) });
+    await hibernateAgent(deps, agent, 'by hand');
+    expect(w.store.getAgent(id)).toMatchObject({ ...original, state: 'STOPPED', hibernateMark: 17 });
+    expect(await wakeSweep(deps)).toEqual([id]);
+    expect(await w.provider.status(agent.runtimeRef!)).toMatchObject({ phase: 'running' });
+  });
+
+  it('restores RUNNING after a definite refusal even if the gateway is unhealthy', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const agent = w.store.getAgent(id)!;
+    const status = vi.spyOn(w.provider, 'status').mockResolvedValueOnce({ phase: 'running', healthy: false });
+    vi.spyOn(w.provider, 'stop').mockRejectedValueOnce(new CommandNotStartedError('stop refused', 'Stop did not start.'));
+    await expect(hibernateAgent(depsFor(w), agent, 'by hand')).rejects.toThrow('stop refused');
+    expect(status).toHaveBeenCalledWith(agent.runtimeRef);
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', hibernatedAt: undefined, hibernateSleepId: undefined, hibernateMark: undefined });
+  });
+
+  it('keeps a stop in progress until reconcile observes the container exit', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const agent = w.store.getAgent(id)!;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_800_000_000_000);
+    const stop = vi.spyOn(w.provider, 'stop').mockImplementationOnce(async () => {
+      // The runner took time to dispatch the stop, then lost the reply.
+      vi.setSystemTime(1_800_000_020_000);
+      throw new Error('stop reply lost');
+    });
+    const deps = depsFor(w, { fetchImpl: async () => Response.json({ ok: true, result: [
+      { update_id: 18, message: { date: 1_800_000_005 } },
+    ] }) });
+    await expect(hibernateAgent(deps, agent, 'by hand')).rejects.toThrow('stop reply lost');
+    await reconcileAgents(w.store, () => w.provider, () => {}, { markedRunning: () => {} });
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'STOPPED', hibernatedAt: new Date(1_800_000_000_000).toISOString() });
+    expect(await wakeSweep(deps)).toEqual([]);
+    // Docker finishes that same stop without a second request.
+    w.provider.runtimes.get(agent.runtimeRef!)!.phase = 'stopped';
+    await reconcileAgents(w.store, () => w.provider, () => {}, { markedRunning: () => {} });
+    expect(await wakeSweep(deps)).toEqual([id]);
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  describe.each(['absent', 'error'] as const)('a container reporting %s', phase => {
+    it.each(['stop check', 'reconcile'])('clears the sleep and records the failure at the %s', async when => {
+      const w = await world();
+      const id = await seedRunningAgent(w);
+      const agent = w.store.getAgent(id)!;
+      const result: RuntimeStatus = phase === 'absent' ? { phase } : { phase, message: 'container is dead' };
+      const status = vi.spyOn(w.provider, 'status').mockResolvedValue(result);
+      if (when === 'reconcile') status.mockResolvedValueOnce({ phase: 'unknown' });
+      vi.spyOn(w.provider, 'stop').mockRejectedValueOnce(new Error('stop failed'));
+      const deps = depsFor(w);
+      await expect(hibernateAgent(deps, agent, 'by hand')).rejects.toThrow('stop failed');
+      if (when === 'reconcile') await reconcileAgents(w.store, () => w.provider, () => {}, { markedRunning: () => {} });
+      expect(w.store.getAgent(id)).toMatchObject({
+        state: 'FAILED', stateReason: expect.stringContaining(phase === 'absent' ? 'missing' : 'container is dead'),
+        hibernatedAt: undefined, hibernateSleepId: undefined, hibernateMark: undefined,
+      });
+    });
+  });
+
+  it.each(['stopped', 'running'] as const)('keeps the sleep until reconcile can see the %s container', async phase => {
+    let w = await world();
+    const id = await seedRunningAgent(w);
+    const agent = w.store.getAgent(id)!;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_800_000_000_000);
+    const stop = w.provider.stop.bind(w.provider);
+    let original!: { hibernatedAt: string; hibernateSleepId: string };
+    vi.spyOn(w.provider, 'stop').mockImplementationOnce(async ref => {
+      const row = w.store.getAgent(id)!;
+      original = { hibernatedAt: row.hibernatedAt!, hibernateSleepId: row.hibernateSleepId! };
+      if (phase === 'stopped') await stop(ref);
+      throw new Error('stop reply lost');
+    });
+    vi.spyOn(w.provider, 'status').mockImplementationOnce(async () => {
+      vi.setSystemTime(1_800_000_020_000);
+      if (phase === 'stopped') throw new Error('status reply lost');
+      return { phase: 'unknown' };
+    });
+    const fetchImpl = vi.fn(async () => Response.json({ ok: true, result: [
+      { update_id: 18, message: { date: 1_800_000_005 } },
+    ] }));
+    await expect(hibernateAgent(depsFor(w, { fetchImpl }), agent, 'by hand')).rejects.toThrow('stop reply lost');
+    w = await restartWorld(w);
+    worlds.push(w);
+    resetHibernateState();
+    const deps = depsFor(w, { fetchImpl });
+    const start = vi.spyOn(w.provider, 'start').mockRejectedValue(new Error('runner offline'));
+    for (let poll = 0; poll < WAKE_GIVE_UP; poll++) expect(await wakeSweep(deps)).toEqual([]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(w.store.getAgent(id)).toMatchObject({ ...original, state: 'STOPPED' });
+    start.mockRestore();
+    vi.setSystemTime(1_800_000_040_000);
+    await reconcileAgents(w.store, () => w.provider, () => {}, { markedRunning: () => {} });
+    if (phase === 'stopped') {
+      expect(w.store.getAgent(id)).toMatchObject({ ...original, hibernateMark: Number.MAX_SAFE_INTEGER });
+      expect(await wakeSweep(deps)).toEqual([id]);
+    } else {
+      expect(w.store.getAgent(id)).toMatchObject({ state: 'RUNNING', hibernatedAt: undefined, hibernateSleepId: undefined, hibernateMark: undefined });
+    }
   });
 });
 
@@ -521,6 +654,71 @@ describe('the 2026-10-10 workflow audit', () => {
     await hibernateAgent(deps, w.store.getAgent(id2)!, 'test');
     expect(w.store.getAgent(id2)!.hibernateMark).toBe(501);
     expect(await wakeSweep(deps)).toEqual([]);
+  });
+
+  it('keeps the mark pending through bedtime and recovery timeouts, then ignores old mail (HB-1944)', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const fetchImpl = vi.fn()
+      .mockRejectedValueOnce(new DOMException('read timed out', 'TimeoutError'))
+      .mockRejectedValueOnce(new DOMException('read timed out', 'TimeoutError'));
+    const deps = depsFor(w, { fetchImpl });
+    const sleeper = await hibernateAgent(deps, w.store.getAgent(id)!, 'by hand');
+    expect(sleeper.hibernateMark).toBe(Number.MAX_SAFE_INTEGER);
+    const date = Math.floor(Date.parse(sleeper.hibernatedAt!) / 1000);
+    expect(await wakeSweep(deps)).toEqual([]);
+    expect(w.store.getAgent(id)!.hibernateMark).toBe(Number.MAX_SAFE_INTEGER);
+    deps.fetchImpl = tg([{ update_id: 40, message: { date: date - 1 } }]);
+    expect(await wakeSweep(deps)).toEqual([]);
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'STOPPED', hibernateMark: 40 });
+    expect(await wakeSweep(deps)).toEqual([]);
+    deps.fetchImpl = tg([{ update_id: 41, message: { date: date + 1 } }]);
+    expect(await wakeSweep(deps)).toEqual([id]);
+  });
+
+  it('a button press after a new message cannot carry the bedtime mark past that message (HB-1944)', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const deps = depsFor(w, { fetchImpl: async () => {
+      const bedtime = Math.floor(Date.parse(w.store.getAgent(id)!.hibernatedAt!) / 1000);
+      return Response.json({ ok: true, result: [
+        { update_id: 40, message: { date: bedtime - 1 } },
+        { update_id: 41, message: { date: bedtime + 1 } },
+        { update_id: 42, callback_query: { data: 'yes' } },
+      ] });
+    } });
+    await hibernateAgent(deps, w.store.getAgent(id)!, 'by hand');
+    const asleep = w.store.getAgent(id)!;
+    expect(asleep.hibernateMark).toBe(40);
+    const date = Math.floor(Date.parse(asleep.hibernatedAt!) / 1000) + 1;
+    deps.fetchImpl = tg([{ update_id: 41, message: { date } }]);
+    expect(await wakeSweep(deps)).toEqual([id]);
+  });
+
+  it('stores mark 40 before a recovery wake so message 41 alone retries a failed start (HB-1944)', async () => {
+    const w = await world();
+    const id = await seedRunningAgent(w);
+    const bedtime = 1_800_000_000;
+    w.store.setAgentState(id, 'STOPPED');
+    await w.provider.stop(w.store.getAgent(id)!.runtimeRef!);
+    w.store.setHibernated(id, new Date(bedtime * 1000).toISOString(), Number.MAX_SAFE_INTEGER);
+    const newMessage = { update_id: 41, message: { date: bedtime + 1 } };
+    const deps = depsFor(w, { fetchImpl: tg([
+      { update_id: 40, message: { date: bedtime - 1 } },
+      newMessage,
+      { update_id: 42, callback_query: { data: 'yes' } },
+    ]) });
+    let markAtStart: number | undefined;
+    vi.spyOn(w.provider, 'start').mockImplementationOnce(async () => {
+      markAtStart = w.store.getAgent(id)!.hibernateMark;
+      throw new Error('first start failed');
+    });
+    expect(await wakeSweep(deps)).toEqual([]);
+    expect(markAtStart).toBe(40);
+    expect(w.store.getAgent(id)).toMatchObject({ state: 'STOPPED', hibernateMark: 40 });
+    deps.fetchImpl = tg([newMessage]);
+    expect(await wakeSweep(deps)).toEqual([id]);
+    expect(w.store.getAgent(id)!.state).toBe('RUNNING');
   });
 
   it('a full page of waiting updates wakes the agent: newer mail may be behind it (#63)', async () => {

@@ -1,5 +1,6 @@
 import type { AppShutdown } from '../../util/appShutdown.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
+import { confirmHibernateStop, STOP_UNCONFIRMED } from '../../store/hibernateMark.js';
 import type { Store } from '../../store/store.js';
 import type { Agent, Host } from '../../domain/types.js';
 import type { RuntimeStatus } from '../../providers/provider.js';
@@ -9,6 +10,14 @@ import { underWay } from '../../util/queues.js';
 
 /** Why reconcile marks an agent FAILED whose container is gone: the doctor tells it from a first setup that failed (HB-1732 review 2). */
 export { RUNTIME_MISSING_REASON };
+
+/* A missing or dead runtime cannot wake. Record the reason and retire its sleep together. */
+export function markRuntimeFailure(store: Pick<Store, 'transact' | 'setAgentState' | 'setHibernated'>, agentId: string, status: Extract<RuntimeStatus, { phase: 'absent' | 'error' }>): void {
+  const reason = status.phase === 'absent' ? RUNTIME_MISSING_REASON : `The runtime reported an error: ${status.message}`;
+  store.transact(() => {
+    if (store.setAgentState(agentId, 'FAILED', reason).hibernatedAt) store.setHibernated(agentId, null);
+  });
+}
 
 /** What reconcile is told by the process it runs in. */
 export interface ReconcileOptions {
@@ -159,6 +168,7 @@ export async function reconcileAgents(
         continue;
       }
 
+      const inspectedAt = Date.now();
       const status = await provider.status(agent.runtimeRef);
       // The docker call above is its own staleness window — a Start, Rebuild or
       // Delete can begin and finish inside it. Anything that moved underneath
@@ -176,12 +186,13 @@ export async function reconcileAgents(
         now.hostId !== agent.hostId ||
         now.runtimeRef !== agent.runtimeRef ||
         now.updatedAt !== agent.updatedAt ||
+        now.hibernateSleepId !== agent.hibernateSleepId ||
         !!now.pendingAction !== !!agent.pendingAction ||
         !!dockerHoldOf(store, agent.id)
       ) {
         continue;
       }
-      applyReconcileRule(store, agent, status, log);
+      applyReconcileRule(store, agent, status, log, inspectedAt);
       if (agent.state !== 'RUNNING' && store.getAgent(agent.id)?.state === 'RUNNING') opts.markedRunning(agent.id);
     } catch (err) {
       log('reconcile.error', { agentId: agent.id, error: String(err) });
@@ -201,6 +212,7 @@ export function applyReconcileRule(
   agent: Agent,
   status: RuntimeStatus | undefined,
   log: (event: string, detail: Record<string, unknown>) => void,
+  inspectedAt = Date.now(),
 ): 'judged' | 'unknown' {
   const s = agent.state;
   if (!status) {
@@ -225,9 +237,11 @@ export function applyReconcileRule(
     // and left its ref on the record, and it is waiting on them, as above (HB-0414).
     (s === 'RUNNING' || s === 'STOPPED' || (s === 'PROVISIONING' && !agent.pendingAction) || s === 'REBUILDING')
   ) {
-    store.setAgentState(agent.id, 'FAILED', RUNTIME_MISSING_REASON);
+    markRuntimeFailure(store, agent.id, status);
     log('reconcile.runtime_missing', { agentId: agent.id, was: s });
   } else if (status.phase === 'running' && s === 'STOPPED') {
+    // Docker stop -t 10 can still be in flight after its reply is lost.
+    if (agent.hibernateMark === STOP_UNCONFIRMED && inspectedAt - Date.parse(agent.updatedAt) < 10_000) return 'unknown';
     store.setAgentState(agent.id, 'RUNNING');
     log('reconcile.marked_running', { agentId: agent.id });
   } else if (status.phase === 'running' && !status.healthy && (s === 'REBUILDING' || (s === 'PROVISIONING' && !agent.pendingAction))) {
@@ -245,6 +259,8 @@ export function applyReconcileRule(
     // its gateway answers.
     store.setAgentState(agent.id, 'RUNNING');
     log('reconcile.marked_running', { agentId: agent.id, was: s });
+  } else if (status.phase === 'stopped' && s === 'STOPPED' && agent.hibernateMark === STOP_UNCONFIRMED && agent.hibernateSleepId) {
+    confirmHibernateStop(store, agent.id, agent.hibernateSleepId);
   } else if (status.phase === 'stopped' && s === 'RUNNING') {
     store.setAgentState(agent.id, 'STOPPED');
     log('reconcile.marked_stopped', { agentId: agent.id });
@@ -259,8 +275,8 @@ export function applyReconcileRule(
     // agent actually dies. Previously invisible: the chip stayed green
     // and only "last active" quietly stopped moving.
     log('reconcile.unhealthy', { agentId: agent.id });
-  } else if (status.phase === 'error' && s === 'RUNNING') {
-    store.setAgentState(agent.id, 'FAILED', `The runtime reported an error: ${status.message}`);
+  } else if (status.phase === 'error' && (s === 'RUNNING' || (s === 'STOPPED' && agent.hibernatedAt))) {
+    markRuntimeFailure(store, agent.id, status);
     log('reconcile.runtime_error', { agentId: agent.id, message: status.message });
   } else if (status.phase === 'error' && (s === 'REBUILDING' || (s === 'PROVISIONING' && !agent.pendingAction))) {
     // A setup or rebuild cut off with its container dead: left busy, it sat

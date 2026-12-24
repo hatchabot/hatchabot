@@ -15,6 +15,7 @@ import { resumeAdoptWorkspace } from '../src/orchestrator/transfer/adopt.js';
 import { createMonthlyBudgets } from '../src/orchestrator/usage/monthlyBudgets.js';
 import { resumeBootOperations } from '../src/orchestrator/lifecycle/bootRecovery.js';
 import { createAfterStart } from '../src/orchestrator/lifecycle/afterStart.js';
+import { handleFor } from '../src/orchestrator/coordination/operations.js';
 import { NO_OPS_DOOR } from '../src/ops/opsServer.js';
 import { TOMBSTONE } from '../src/store/agentCleanup.js';
 import { quietOperations } from './helpers/quietOperations.js';
@@ -61,7 +62,8 @@ type World = Awaited<ReturnType<typeof world>>;
 
 /** The boot's pass with its other steps stubbed, on the world's store: what follows a start goes to the world's recorder. */
 function bootPass(w: World, opts: { marked?: string[]; settle?: () => Promise<string[]>; owed?: (a: Agent) => boolean; restarting?: (id: string) => boolean;
-  restarted?: (id: string) => Promise<boolean>; runWaitingAppWhenUp?: (a: Agent) => Promise<void>; runPendingApp?: (id: string) => Promise<void> } = {}) {
+  afterStart?: ReturnType<typeof createAfterStart>; settledFor?: (id: string) => Promise<void>;
+  holdRecovery?: () => Promise<void>; restarted?: (id: string) => Promise<boolean>; runWaitingAppWhenUp?: (a: Agent) => Promise<void>; runPendingApp?: (id: string) => Promise<void> } = {}) {
   const did: string[] = [];
   /** The agents the pass holds (holdForPass), each let go by its own let-go or at its resume, as the after-start's last check does. */
   const held = new Set<string>();
@@ -71,12 +73,12 @@ function bootPass(w: World, opts: { marked?: string[]; settle?: () => Promise<st
     logError: (_detail, message) => { did.push(`error: ${message}`); },
     settleOwnerStarts: opts.settle ?? (async () => []),
     recordCutOffPauses: () => {}, resumePendingJoins: () => {}, resumeContacts: () => {},
-    startOperations: () => ({ all: Promise.resolve(), settledFor: async () => {} }),
+    startOperations: () => ({ all: Promise.resolve(), settledFor: opts.settledFor ?? (async () => {}) }),
     resumeSettings: async () => {}, resumeKnockDoors: () => {}, handoversCutOff: () => {},
-    afterStart: {
+    afterStart: opts.afterStart ?? {
       owedAfterStart: opts.owed ?? (() => false),
-      resumeOwedStart: async (a) => { did.push(`owed ${a.id}`); held.delete(a.id); w.afterStart(a.id); },
-      resumeMarkedStart: async (a) => { did.push(`all ${a.id}`); held.delete(a.id); w.afterStart(a.id); },
+      resumeOwedStart: async (a) => { did.push(`owed ${a.id}`); held.delete(a.id); w.afterStart(a.id); return opts.holdRecovery?.(); },
+      resumeMarkedStart: async (a) => { did.push(`all ${a.id}`); held.delete(a.id); w.afterStart(a.id); return opts.holdRecovery?.(); },
       holdForPass: (ids) => { for (const id of ids) held.add(id); return () => { for (const id of ids) held.delete(id); }; },
       runWaitingAppWhenUp: opts.runWaitingAppWhenUp ?? (async (a) => { did.push(`waiting app once up ${a.id}`); }),
     },
@@ -239,6 +241,115 @@ describe('the paths hand on nothing when they start nothing', () => {
 });
 
 describe("the boot's pass gives an agent marked running before it all of what follows a start, once (HB-1756)", () => {
+  it('shares six recovery slots across owed, marked and skipped-restart agents (HB-1869)', async () => {
+    const w = await world();
+    const owed = Array.from({ length: 6 }, (_, i) => `owed-${i}`);
+    const marked = Array.from({ length: 6 }, (_, i) => `marked-${i}`);
+    for (const id of [...owed, ...marked, 'skipped']) await w.agent(id, 'RUNNING');
+
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let active = 0, peak = 0;
+    const { did, run } = bootPass(w, {
+      marked, owed: () => true, restarting: id => id === 'skipped', restarted: async () => false,
+      holdRecovery: async () => {
+        peak = Math.max(peak, ++active);
+        await held;
+        active--;
+      },
+    });
+    try {
+      // Every readiness promise has resolved by the next event loop turn.
+      await new Promise(resolve => setImmediate(resolve));
+      expect(active).toBe(6);
+    } finally {
+      release();
+      await run;
+    }
+    expect(peak).toBe(6);
+    expect(did.sort()).toEqual([...owed.map(id => `owed ${id}`), ...marked.map(id => `all ${id}`), 'owed skipped'].sort());
+  });
+
+  it('starts a ready seventh agent while the first six wait for their operations (HB-1869)', async () => {
+    const w = await world();
+    const marked = Array.from({ length: 7 }, (_, i) => `agent-${i}`);
+    for (const id of marked) await w.agent(id, 'RUNNING');
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const { did, run } = bootPass(w, { marked, settledFor: id => id === marked[6] ? Promise.resolve() : pending });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect([...did]).toEqual([`all ${marked[6]}`]);
+    } finally { release(); await run; }
+    expect(did.sort()).toEqual(marked.map(id => `all ${id}`));
+  });
+
+  it.each(['held snapshot restore', 'skipped manager with only an install'] as const)(
+    'shares the six slots through completion of a %s (HB-1869)', async path => {
+      const w = await world();
+      const ready = ['attic', 'cellar', 'hall', 'pantry', 'porch', 'study'];
+      const restored = path === 'held snapshot restore';
+      const seventh = restored ? 'garden' : 'manager';
+      for (const id of [...ready, seventh, 'kitchen']) await w.agent(id, 'RUNNING');
+      // Three owed handlers and three marked handlers will be held inside Docker.
+      for (const id of ready.slice(0, 3)) w.store.setRebuildHookDue(id, '2026-01-01T00:00:00Z');
+      if (restored) {
+        w.operation('restore', seventh, 'restore-snapshot', {});
+        w.store.updateOperation('restore', { status: 'held' });
+      } else {
+        w.store.setAgentOps(seventh, true);
+        w.store.setAppPending(seventh, { source: '/srv/made-up-app', ref: 'HEAD', values: {} });
+      }
+
+      const gate = () => {
+        let open!: () => void;
+        const wait = new Promise<void>(resolve => { open = resolve; });
+        return { wait, open };
+      };
+      const gates = new Map([...ready, seventh].map(id => [id, gate()]));
+      const eligible = gate(), next = gate();
+      const probed = new Set<string>();
+      const status = w.provider.status.bind(w.provider);
+      vi.spyOn(w.provider, 'status').mockImplementation(async ref => {
+        const id = ref.slice('mock://'.length);
+        probed.add(id);
+        if (id !== seventh || restored) await gates.get(id)?.wait;
+        return status(ref);
+      });
+      const install = vi.fn(async () => { await gates.get(seventh)!.wait; });
+      const after = createAfterStart({
+        store: w.store, secrets: w.secrets as never, providerFor: () => w.provider, trace: () => () => {},
+        browsersNow: async () => {}, limitsCheck: async () => {}, syncConsoleWhenUp: async () => {},
+        connSyncDeps: () => ({}) as never, syncDocsHeld: async () => {}, runWaitingApp: install,
+        isInFlight: () => false, stopped: new AbortController().signal, warn: () => {},
+      });
+      const { run } = bootPass(w, {
+        afterStart: after, marked: [...(restored ? [seventh] : []), ...ready.slice(3), 'kitchen'],
+        settledFor: id => id === 'kitchen' ? next.wait : Promise.resolve(),
+        restarting: id => !restored && id === seventh, restarted: async () => { await eligible.wait; return false; },
+      });
+      try {
+        await vi.waitFor(() => expect([...probed].sort()).toEqual([...ready].sort()));
+        if (restored) handleFor(quietOperations(w.store), 'restore').done('Snapshot restored.');
+        else eligible.open();
+        await new Promise(resolve => setImmediate(resolve));
+        expect(probed.has(seventh)).toBe(false);
+
+        gates.get('attic')!.open();
+        await vi.waitFor(() => expect(restored ? probed.has(seventh) : install.mock.calls.length === 1).toBe(true));
+        next.open();
+        await new Promise(resolve => setImmediate(resolve));
+        expect(probed.has('kitchen')).toBe(false);
+        gates.get(seventh)!.open();
+        await vi.waitFor(() => expect(probed.has('kitchen')).toBe(true));
+      } finally {
+        eligible.open();
+        next.open();
+        for (const g of gates.values()) g.open();
+        await run;
+      }
+    });
+
   it('one marked and owed too has it once, as marked; one only owed has what it owes', async () => {
     const w = await world();
     await w.agent('attic', 'RUNNING');

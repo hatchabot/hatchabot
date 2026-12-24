@@ -9,13 +9,10 @@
 $('fabBtn').onclick = () => openCreateDialog();
 function openCreateDialog(plannedName) {
   $('createErr').textContent = '';
-  // Show usage against the per-account cap up front, so hitting it isn't a
-  // surprise 429. Archived agents don't count (server-side rule).
-  const cap = myAccount?.hostOwner ? 0 : appConfig?.maxAgentsPerAccount || 0;
-  const live = agents.filter(a => (a.role ? a.role === 'owner' : true) && a.state !== 'ARCHIVED').length;
-  $('agentCountNote').innerHTML = cap
-    ? html`${live} of ${cap} agents used${live >= cap ? html` — <span style="color:var(--warn)">at the limit; delete or archive one first</span>` : ''}`
-    : '';
+  // Give the immediate count from the fleet while the current admission limits load.
+  const note = $('agentCountNote');
+  const live = agents.filter(a => a.ownerId === myAccount.ownerId && a.state !== 'ARCHIVED').length;
+  note.textContent = appConfig.maxAgentsPerAccount && !myAccount.hostOwner ? `${live} agents used` : '';
   $('agentProfileRow').style.display = profiles.length > 1 ? '' : 'none';
   // The ⭐ default source (if any, and visible to this account) is preselected;
   // the picker still offers everything.
@@ -39,7 +36,17 @@ function openCreateDialog(plannedName) {
   agentTelegramChanged();
   // An app from a repo reads this machine's folders and git login: its owner only.
   $('createFromRepo').hidden = !myAccount?.hostOwner;
+  renewDialogOpening($('createDlg'));
   $('createDlg').showModal();
+  const request = openingRequest($('createDlg'));
+  api('/v1/config?agentRoom=1', { requestSession: request, signal: request.signal }).then(config => {
+    if (!request.ok() || !config.agentRoom) return;
+    const { liveAgents, accountCap, remainingAgents, problem } = config.agentRoom;
+    const accountBinds = !myAccount.hostOwner && accountCap > 0 && remainingAgents === Math.max(0, Math.ceil(accountCap - liveAgents));
+    const usage = accountBinds ? `${liveAgents} of ${accountCap}` : liveAgents;
+    note.textContent = remainingAgents === null ? '' :
+      `${usage} agents used · ${remainingAgents} ${remainingAgents === 1 ? 'slot' : 'slots'} available${problem ? '. ' + problem : ''}`;
+  }).catch(() => {});
   if (plannedName) $('agentName').value = plannedName;
   $('agentName').focus();
 }

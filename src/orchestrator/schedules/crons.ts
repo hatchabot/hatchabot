@@ -1,3 +1,4 @@
+import { msToEvery } from '../../domain/newTask.js';
 import { createHash } from 'node:crypto';
 import { supportsConversationDelivery } from '../../openclaw/compatibility.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
@@ -587,19 +588,6 @@ export async function readCronStore(provider: RuntimeProvider, runtimeRef: strin
 export function retargetDue(read: CronStoreRead, target: CronTarget | undefined, held: readonly string[] = [], attached?: readonly string[]): { ids: string[]; sig: string } {
   const ids = tasksToRetarget(read.jobs, target, held, attached).map((j) => j.id).sort();
   return { ids, sig: ids.map((id) => `${id}@${read.stamp.get(id)}`).join(',') };
-}
-
-/**
- * Interval → the CLI's duration syntax, seconds-accurate. Rounding to whole
- * minutes turned a 20s interval into `--every 0m`, which the gateway rejects —
- * making that schedule a permanent failure (10th audit). Mirrors
- * cronImport.ts's msToDuration semantics.
- */
-export function msToEvery(ms: number): string {
-  const s = Math.max(1, Math.round(ms / 1000));
-  if (s % 3600 === 0) return `${s / 3600}h`;
-  if (s % 60 === 0) return `${s / 60}m`;
-  return `${s}s`;
 }
 
 /**

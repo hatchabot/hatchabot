@@ -1992,9 +1992,11 @@
         v2Close();
         // The security check lists who is over.
         window.__override['/v1/security/posture'] = { comparedToPrior: false, changes: { added: [], removed: [] }, report: { install: [], agents: [],
-          limits: { agentCap: 0, liveAgents: 14, diskWarnGB: 10, overDisk: [{ id: 'a1', name: 'Homework Helper', bytes: 12.4e9, measuredAt: new Date().toISOString() }] } } };
+          limits: { agentCap: 0, liveAgents: 14, remainingAgents: 0, accountCapExempt: true, diskWarnGB: 10, overDisk: [{ id: 'a1', name: 'Homework Helper', bytes: 12.4e9, measuredAt: new Date().toISOString() }] } } };
         await loadPosture();
         const out = document.getElementById('postureOut').textContent;
+        ok('a full server leaves the owner no room', out.includes('Room for 0 more'));
+        ok('the owner is exempt from the account cap', out.includes('Machine owner exempt from the per-account cap'));
         ok('the check says it is measured: ' + out, out.includes('Disk warning at 10 GB per agent (measured daily)'));
         ok('and names the agent over it', out.includes('Homework Helper uses 12.4 GB'));
       } finally {

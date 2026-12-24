@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { offline, testWorld } from './helpers/testWorld.js';
 import './support/world.js';
+import { deferred } from './helpers/agentRoutesWorld.js';
 import { until } from './helpers/until.js';
 
 // The routes' door, as built with its handlers, but opened nowhere: its opens, and the machine each hands it, are watched here.
@@ -91,6 +92,65 @@ describe('the operator\'s profile', () => {
 });
 
 describe('making the Hatchabot agent', () => {
+  it.each(['before commit', 'after commit'])('holds exactly one slot %s', async phase => {
+    const { store, f, provider } = await world();
+    const member = 'member', aiProfileId = 'member-source', hostId = 'h1';
+    const headers = { 'x-hatchabot-owner': member };
+    store.insertAIProfile({ id: aiProfileId, ownerId: member, name: 'Garden AI', vendor: 'openai', kind: 'api_key', model: 'm', secretRef: 'ai/garden', createdAt: 'now' });
+    const before = phase === 'before commit';
+    for (let i = 1; i <= (before ? 9 : 8); i++) {
+      store.insertAgent({ id: `garden-${i}`, ownerId: member, slug: `garden-${i}`, name: `Garden ${i}`, state: 'STOPPED',
+        aiProfileId, hostId, persona: '', sharedMemory: false, createdAt: 'now', updatedAt: 'now' });
+    }
+    const entered = deferred(), resume = deferred();
+    const pause = () => { entered.resolve(); return resume.promise; };
+    if (before) door.mockImplementationOnce(async () => { await pause(); return { host: '127.0.0.1', port: 12345 }; });
+    else vi.spyOn(provider, 'listImageTags').mockImplementationOnce(async () => { await pause(); return []; });
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_PER_ACCOUNT', '10');
+    const creating = Promise.resolve(f.inject({ method: 'POST', url: '/v1/ops-agent', headers, payload: { aiProfileId } }));
+    try {
+      await Promise.race([entered.promise, creating.then(res => { throw new Error(`Manager answered before pause: ${res.body}`); })]);
+      expect(!!store.getOpsAgent(member)).toBe(!before);
+      const create = (name: string) => f.inject({ method: 'POST', url: '/v1/agents', headers, payload: { name, aiProfileId, hostId, telegram: false } });
+      if (!before) {
+        const tenth = await create('Garden Ten');
+        expect(tenth.statusCode, tenth.body).toBe(202);
+      }
+      const eleventh = await create('Garden Eleven');
+      expect(eleventh.statusCode, eleventh.body).toBe(429);
+    } finally {
+      resume.resolve();
+      await creating;
+    }
+    expect((await creating).statusCode).toBe(202);
+  });
+
+  it('reports another account’s reserved server slot until an uncommitted creation ends', async () => {
+    const { f, store } = await world();
+    vi.stubEnv('HATCHABOT_MAX_AGENTS_TOTAL', '1');
+    const entered = deferred(), release = deferred();
+    door.mockImplementationOnce(async () => {
+      entered.resolve(); await release.promise;
+      throw new Error('fixture door closed');
+    });
+    const room = async () => {
+      const report = await f.inject({ url: '/v1/security/posture', headers: { 'x-hatchabot-owner': 'member' } });
+      expect(report.statusCode).toBe(200);
+      return report.json().report.limits.remainingAgents;
+    };
+    const creating = Promise.resolve(f.inject({ method: 'POST', url: '/v1/ops-agent', headers: H, payload: {} }));
+    try {
+      await Promise.race([entered.promise, creating.then(res => { throw new Error(res.body); })]);
+      expect(store.countLiveAgents()).toBe(0);
+      expect(await room()).toBe(0);
+    } finally {
+      release.resolve();
+      await creating;
+    }
+    expect((await creating).statusCode).toBe(409);
+    expect(await room()).toBe(1);
+  });
+
   it('background setup waits by the fixture\'s own short readiness timings, whatever the runner exported', () => {
     expect(process.env).toMatchObject(READINESS);
   });

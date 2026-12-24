@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { exportAgent, ImageDecisionNeeded, importAgent, TransferError } from '../src/orchestrator/transfer/transfer.js';
@@ -6,10 +9,12 @@ import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import type { ChannelProvisioner } from '../src/channels/channel.js';
 import { chainId, formatBuildInputs, type BuildInputs } from '../src/orchestrator/machines/buildInputs.js';
-import { derivedByTag, ensureImageOn, recipeProblem } from '../src/orchestrator/machines/imageRecipe.js';
+import { buildRecipeInTurn, imageTagTurn, derivedByTag, ensureImageOn, recipeProblem } from '../src/orchestrator/machines/imageRecipe.js';
 import { createRuntimeImages } from '../src/orchestrator/machines/runtimeImages.js';
+import { testWorld } from './helpers/testWorld.js';
+import { turnWatch } from './helpers/lockTurns.js';
 import { until } from './helpers/until.js';
-import { recipeStamp } from '../src/orchestrator/machines/derivedImage.js';
+import { recipeStamp, removeBuildLogs } from '../src/orchestrator/machines/derivedImage.js';
 import { quietOperations } from './helpers/quietOperations.js';
 import { MemSecrets } from './helpers/memSecrets.js';
 
@@ -20,8 +25,25 @@ import { MemSecrets } from './helpers/memSecrets.js';
  * image name, shell in a package name) can never be built at all.
  */
 
+vi.mock('../src/orchestrator/machines/derivedImage.js', async load => ({
+  ...await load<typeof import('../src/orchestrator/machines/derivedImage.js')>(),
+  removeBuildLogs: vi.fn(async () => {}),
+}));
+
+function isolatedBuildLogs() {
+  const dir = mkdtempSync(join(tmpdir(), 'hatchabot-import-images-'));
+  vi.stubEnv('HATCHABOT_DB', join(dir, 'store.sqlite'));
+  vi.mocked(removeBuildLogs).mockClear();
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
 const channelStub = { kind: 'telegram' } as unknown as ChannelProvisioner;
 const BASE = 'hatchabot-runtime:2026.7.1-2';
+const MEDIA_LINES = 'RUN apt-get update && apt-get install -y ffmpeg';
 
 async function installation(owner = 'o') {
   const store = new Store(new Database(':memory:'));
@@ -50,7 +72,7 @@ async function exported(image: string, setup: (src: Awaited<ReturnType<typeof in
 
 const derivedFile = () =>
   exported('hatchabot-runtime:derived-media', (src) => {
-    src.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: BASE, dockerfile: 'RUN apt-get update && apt-get install -y ffmpeg', createdBy: 'o' });
+    src.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: BASE, dockerfile: MEDIA_LINES, createdBy: 'o' });
     src.store.setDerivedImageStatus('media', 'READY');
   });
 
@@ -96,10 +118,8 @@ describe('a pinned image in a downloaded copy', () => {
     expect(dst.provider.built).toEqual([]);
   });
 
-  it.each(['ready', 'failed', 'threw'])('suppresses a late %s notice after an import claims the named build', async outcome => {
+  it.each(['ready', 'failed', 'threw'])('suppresses a late %s notice after the named build loses its row', async outcome => {
     const dst = await installation('me');
-    dst.provider.publishedBases.add(BASE);
-    const file = await derivedFile();
     const notices: string[] = [];
     let finish!: () => void;
     const images = createRuntimeImages({ ...dst.deps, providerFor: () => dst.provider, defaultBase: BASE, dataDir: ':unused:',
@@ -114,16 +134,175 @@ describe('a pinned image in a downloaded copy', () => {
     // The build starts in its tag's turn (imageTagTurn), a tick after buildDerived returns.
     await until('the build to say it is ready', () => dst.store.getDerivedImage('media')?.status === 'READY');
     expect(dst.store.getDerivedImage('media')).toMatchObject({ buildId: id, status: 'READY' });
-    // The import claims the row at once, then waits its turn for the tag behind the old build (imageTagTurn).
-    const importing = importAgent(dst.deps as never, file, { afterStart: () => {}, ownerId: 'me', mayBuild: true, image: 'build' });
-    await until('the import to claim the named build', () => dst.store.getDerivedImage('media')?.buildId === undefined);
+    // A late completion may only notify for the build id it still owns.
+    dst.store.setDerivedImageStatus('media', 'BUILDING');
+    dst.store.setDerivedImageStatus('media', 'READY');
     finish();
-    const imported = await importing;
-    expect(imported.image).toBe(tag);
-    expect(dst.store.getDerivedImage('media')?.buildId).toBeUndefined();
     await until('old build to finish its log grace', () => !images.isBuilding('media'));
     expect(dst.store.getDerivedImage('media')?.status).toBe('READY');
     expect(notices).toEqual([]);
+  });
+
+  it('finishes Delete before an import claims the row and keeps it through the build (HB-1942)', async () => {
+    const logDir = isolatedBuildLogs();
+    const owner = 'user-owner';
+    const dst = await installation(owner);
+    const { f, register } = testWorld({ store: dst.store, provider: dst.provider });
+    const file = await derivedFile();
+    const tag = 'hatchabot-runtime:derived-media';
+    const url = '/v1/images/media';
+    const headers = { 'x-hatchabot-owner': owner };
+    dst.provider.publishedBases.add(BASE);
+    let finishDelete!: () => void;
+    const removing = vi.fn(() => new Promise<{ ok: boolean }>(resolve => { finishDelete = () => resolve({ ok: true }); }));
+    await register({ removeImage: removing });
+    dst.store.upsertDerivedImage({ name: 'media', tag, base: BASE, dockerfile: MEDIA_LINES, createdBy: owner });
+    dst.store.setDerivedImageStatus('media', 'FAILED');
+    const deleting = f.inject({ method: 'DELETE', url, headers }).then(response => response);
+    await until('Delete to reach Docker', () => removing.mock.calls.length);
+    let releaseBuild!: () => void;
+    const held = new Promise<void>(resolve => { releaseBuild = resolve; });
+    const build = dst.provider.buildImage.bind(dst.provider);
+    const building = vi.spyOn(dst.provider, 'buildImage').mockImplementationOnce(async (...args) => { await held; return build(...args); });
+    let importing: ReturnType<typeof importAgent> | undefined;
+    let competing: ReturnType<typeof buildRecipeInTurn> | undefined;
+    try {
+      const rebuild = await f.inject({ method: 'POST', url: url + '/rebuild', headers, payload: {} });
+      expect(rebuild.statusCode).toBe(409);
+      expect(rebuild.json()).not.toHaveProperty('build');
+      const replace = await f.inject({ method: 'POST', url: '/v1/images', headers, payload: { name: 'media', dockerfile: 'RUN true', replace: true } });
+      expect(replace.statusCode).toBe(409);
+      const onOperation = vi.fn();
+      await expect(importAgent(dst.deps as never, file, { ownerId: owner, afterStart() {}, onOperation, mayBuild: true, image: 'build' }))
+        .rejects.toMatchObject({ statusCode: 409 });
+      expect(onOperation).not.toHaveBeenCalled();
+      expect(dst.store.getDerivedImage('media')?.status).toBe('FAILED');
+      finishDelete();
+      expect((await deleting).statusCode).toBe(200);
+      expect(removeBuildLogs).toHaveBeenCalledWith('media', logDir);
+      importing = importAgent(dst.deps as never, file, { ownerId: owner, afterStart() {}, mayBuild: true, image: 'build' });
+      await until('import to reach Docker', () => building.mock.calls.length);
+      expect(dst.store.getDerivedImage('media')?.status).toBe('BUILDING');
+      const watch = turnWatch();
+      const atEntry = vi.fn();
+      competing = imageTagTurn(dst.provider, tag).run(async () => {
+        atEntry(dst.store.getDerivedImage('media')?.status);
+        return buildRecipeInTurn(dst.provider, { tag, base: BASE, packages: [], channels: [], lines: MEDIA_LINES }, {});
+      });
+      await watch.waitsOrEnds('competing recipe to queue behind the import', competing);
+      expect(atEntry).not.toHaveBeenCalled();
+      expect((await f.inject({ method: 'DELETE', url, headers })).statusCode).toBe(409);
+      releaseBuild();
+      expect((await importing).image).toBe(tag);
+      expect(await competing).toMatchObject({ ok: true });
+      expect(atEntry).toHaveBeenCalledWith('READY');
+      expect(dst.store.getDerivedImage('media')).toMatchObject({ status: 'READY', tag });
+    } finally {
+      finishDelete();
+      releaseBuild();
+      await Promise.allSettled([deleting, importing, competing]);
+      await f.close();
+    }
+  });
+
+  it('keeps the recipe available for retry if deleting its logs fails (HB-1942)', async () => {
+    isolatedBuildLogs();
+    const owner = 'user-owner', tag = 'hatchabot-runtime:derived-media';
+    const dst = await installation(owner);
+    const { f, register } = testWorld({ store: dst.store, provider: dst.provider });
+    await register({ removeImage: vi.fn(async () => ({ ok: true })) });
+    dst.store.upsertDerivedImage({ name: 'media', tag, base: BASE, dockerfile: MEDIA_LINES, createdBy: owner });
+    dst.store.setDerivedImageStatus('media', 'FAILED');
+    let fail!: () => void;
+    vi.mocked(removeBuildLogs).mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = () => reject(new Error('cannot unlink the build log'));
+    }));
+    const req = { url: '/v1/images/media', headers: { 'x-hatchabot-owner': owner } };
+    const deleting = f.inject({ ...req, method: 'DELETE' }).then(res => res);
+    try {
+      await until('Delete to reach the build log', () => fail);
+      expect((await f.inject({ ...req, method: 'POST', url: req.url + '/rebuild', payload: {} })).statusCode).toBe(409);
+      fail();
+      expect((await deleting).statusCode).toBe(500);
+      expect(dst.store.getDerivedImage('media')?.tag).toBe(tag);
+      expect((await f.inject({ ...req, method: 'DELETE' })).statusCode).toBe(200);
+      expect(dst.store.getDerivedImage('media')).toBeUndefined();
+    } finally { fail?.(); await deleting; await f.close(); }
+  });
+
+  it.each([false, true])('refuses a runner import while local Delete owns the shared recipe (tag present: %s, HB-1942)', async present => {
+    const logDir = isolatedBuildLogs();
+    const owner = 'user-owner';
+    const dst = await installation(owner);
+    const { f, register, providers } = testWorld({ store: dst.store, provider: dst.provider, secrets: dst.secrets });
+    const runner = new MockProvider();
+    runner.publishedBases.add(BASE);
+    if (present) runner.tags.push({ tag: 'hatchabot-runtime:derived-media', imageId: 'on-runner' });
+    providers.set('mock-runner', runner);
+    dst.store.insertHost({ id: 'runner', ownerId: owner, kind: 'cloud', provider: 'mock-runner', name: 'Runner', settings: {}, createdAt: 'now' });
+    const file = await derivedFile();
+    let finishDelete!: () => void;
+    const removing = vi.fn(() => new Promise<{ ok: boolean }>(resolve => { finishDelete = () => resolve({ ok: true }); }));
+    await register({ removeImage: removing });
+    dst.store.upsertDerivedImage({ name: 'media', tag: 'hatchabot-runtime:derived-media', base: BASE, dockerfile: MEDIA_LINES, createdBy: owner });
+    dst.store.setDerivedImageStatus('media', 'READY');
+    const deleting = f.inject({ method: 'DELETE', url: '/v1/images/media', headers: { 'x-hatchabot-owner': owner } }).then(response => response);
+    await until('Delete to reach Docker', () => removing.mock.calls.length);
+    try {
+      const remote = await f.inject({ method: 'POST', url: '/v1/agents/import?hostId=runner&image=build',
+        headers: { 'x-hatchabot-owner': owner, 'content-type': 'application/octet-stream' }, payload: file });
+      expect(remote.statusCode, remote.body).toBe(409);
+      expect(remote.json().error).toContain('busy on this machine');
+      expect(runner.built).toEqual([]);
+      expect(dst.store.listAllActiveAgents()).toEqual([]);
+      expect(dst.store.getDerivedImage('media')?.status).toBe('READY');
+    } finally {
+      finishDelete();
+      await deleting;
+      await f.close();
+      expect(removeBuildLogs).toHaveBeenCalledWith('media', logDir);
+    }
+  });
+
+  it('holds both image turns through the runner’s final reuse check and pin write (HB-1942)', async () => {
+    const dst = await installation();
+    const runner = new MockProvider();
+    const tag = 'hatchabot-runtime:derived-media';
+    dst.store.insertHost({ id: 'runner', ownerId: 'o', kind: 'cloud', provider: 'mock-runner', name: 'Runner', settings: {}, createdAt: 'now' });
+    runner.tags.push({ tag, imageId: 'on-runner' });
+    const reserved = () => imageTagTurn(dst.provider, tag).busy() && imageTagTurn(runner, tag).busy();
+    const list = runner.listImageTags.bind(runner);
+    const checks: boolean[] = [];
+    vi.spyOn(runner, 'listImageTags').mockImplementation(() => {
+      checks.push(reserved());
+      return list();
+    });
+    const pin = dst.store.setAgentImage.bind(dst.store);
+    vi.spyOn(dst.store, 'setAgentImage').mockImplementation((...args) => {
+      expect(checks).toContain(true);
+      expect(reserved()).toBe(true);
+      return pin(...args);
+    });
+    const agent = await importAgent({ ...dst.deps, provider: runner } as never, await derivedFile(), {
+      ownerId: 'o', hostId: 'runner', localImageProvider: () => dst.provider, mayBuild: true, afterStart() {},
+    });
+    expect(dst.store.getAgent(agent.id)?.image).toBe(tag);
+  });
+
+  it('imports onto a second host row backed by the local provider (HB-1942)', async () => {
+    const owner = 'user-owner';
+    const dst = await installation(owner);
+    dst.provider.publishedBases.add(BASE);
+    dst.store.insertHost({ id: 'shared', ownerId: owner, kind: 'cloud', provider: 'mock', name: 'Shared', settings: {}, createdAt: 'now' });
+    const { f, register } = testWorld({ store: dst.store, provider: dst.provider, secrets: dst.secrets });
+    await register();
+    try {
+      const result = await f.inject({ method: 'POST', url: '/v1/agents/import?wait=1&hostId=shared&image=build',
+        headers: { 'x-hatchabot-owner': owner, 'content-type': 'application/octet-stream' }, payload: await derivedFile() });
+      expect(result.statusCode, result.body).toBe(201);
+      expect(dst.store.listAllActiveAgents()).toContainEqual(expect.objectContaining({ hostId: 'shared', image: 'hatchabot-runtime:derived-media' }));
+      expect(dst.store.getDerivedImage('media')?.status).toBe('READY');
+    } finally { await f.close(); }
   });
 
   it('the owner says build: built here, pinned, and listed among this machine\'s images', async () => {

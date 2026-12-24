@@ -1,4 +1,4 @@
-import { envSettings } from '../../config/envCatalog.js';
+import { agentRoom, type AgentRoom } from '../coordination/agentRoom.js';
 import type { Store } from '../../store/store.js';
 import { underWay } from '../../util/queues.js';
 
@@ -20,6 +20,8 @@ import { underWay } from '../../util/queues.js';
  * the process, and a row that was made counts itself.
  */
 export interface Capacity {
+  /** Current room under all applicable caps, including requests still holding a place. */
+  room(ownerId: string, machineOwner?: () => boolean): AgentRoom;
   /** Check availability for a move preview without reserving a place. */
   problem(ownerId: string, machineOwner: () => boolean): string | undefined;
   /**
@@ -37,17 +39,11 @@ export function createCapacity(deps: { store: Store }): Capacity {
   // The places held, by owner (counted), and each request's own place: its release.
   const capHeld = underWay();
   const capHolds = new Map<string, () => void>();
-  const capProblemNow = (ownerId: string, machineOwner: () => boolean): string | undefined => {
-    const liveCount = store.listAgents(ownerId).filter((a) => a.state !== 'ARCHIVED').length + capHeld.count(ownerId);
-    const maxPerAccount = envSettings.maxAgentsPerAccount.read();
-    if (maxPerAccount > 0 && liveCount >= maxPerAccount && !machineOwner()) return `You've reached the limit of ${maxPerAccount} agents on this server. Delete one first.`;
-    const maxPerMember = envSettings.maxAgentsPerMember.read();
-    if (maxPerMember > 0 && liveCount >= maxPerMember && !machineOwner()) return `Members may run up to ${maxPerMember} agents on this server. Delete one first, or ask the host owner.`;
-    const maxTotal = envSettings.maxAgentsTotal.read();
-    if (maxTotal > 0 && store.countLiveAgents() + capHeld.total >= maxTotal) return `This server is at its capacity of ${maxTotal} agents. Ask the host owner to free one up.`;
-    return undefined;
-  };
+  const room = (ownerId: string, machineOwner = () => store.isMachineOwner(ownerId), requested?: number) =>
+    agentRoom(store, ownerId, machineOwner, capHeld.count(ownerId), capHeld.total, requested);
+  const capProblemNow = (ownerId: string, machineOwner: () => boolean) => room(ownerId, machineOwner, 1).problem;
   return {
+    room,
     problem: capProblemNow,
     claim: (reqId, owner, machineOwner) => {
       const problem = capProblemNow(owner, machineOwner);

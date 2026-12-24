@@ -320,13 +320,13 @@ export const LIVE_TESTS = [
       'src/orchestrator/sources/warmModels.ts', 'src/orchestrator/usage/monthlyBudgets.ts',
       'src/api/chat/memoryServices.ts', 'src/domain/budgetRules.ts', 'src/domain/stateMachine.ts',
       'src/orchestrator/lifecycle/afterStart.ts', 'src/orchestrator/lifecycle/agentLifecycle.ts',
-      'src/orchestrator/lifecycle/agentView.ts', 'src/orchestrator/lifecycle/capacity.ts',
+      'src/orchestrator/lifecycle/agentView.ts', 'src/orchestrator/lifecycle/capacity.ts', 'src/orchestrator/coordination/agentRoom.ts',
       'src/orchestrator/lifecycle/power.ts', 'src/orchestrator/memory/agentMemory.ts',
       'src/orchestrator/schedules/schedules.ts', 'src/orchestrator/schedules/timezone.ts',
       'src/orchestrator/usage/budgets.ts', 'src/util/backoffWait.ts', 'src/api/ownerReplies.ts',
       'src/domain/hibernateAfter.ts', 'src/orchestrator/schedules/sweeps.ts', 'src/orchestrator/usage/modelReview.ts',
       'src/orchestrator/memory/compaction.ts', 'src/orchestrator/health/posture.ts',
-      'src/openclaw', ...PROVISION, 'src/orchestrator/schedules/crons.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/api/data/scheduleRoutes.ts', 'src/orchestrator/schedules/tasks.ts', 'src/cli.ts', 'scripts/regress-autonomous.sh',
+      'src/openclaw', ...PROVISION, 'src/orchestrator/schedules/crons.ts', 'src/orchestrator/transfer/cronImport.ts', 'src/api/data/scheduleRoutes.ts', 'src/domain/newTask.ts', 'src/orchestrator/schedules/tasks.ts', 'src/cli.ts', 'scripts/regress-autonomous.sh',
       'src/orchestrator/lifecycle/agentRecords.ts', 'src/domain/sourceRules.ts', 'src/orchestrator/lifecycle/agentList.ts', { path: 'src/api/agents/lifecycleRoutes.ts', near: /'\/v1\/agents(\/:id)?'/ },
       { path: 'src/api/chat/memoryRoutes.ts', near: /'\/v1\/agents\/:id\/ask'/ }],
   },
@@ -414,7 +414,7 @@ export function coreSearchWarning(tag, runs, cwd = ROOT) {
   const core = runs.filter(r => r.test === 'core-features');
   if (!core.some(r => r.note.startsWith('C1 skipped: '))) return;
   // Compare releases in this tag's history, keeping ledger order for reruns on the same release.
-  const releases = gitIn(cwd)('tag', '--merged', tag, '--sort=version:refname').stdout.trim().split('\n');
+  const releases = gitRead(gitIn(cwd), 'tag', '--merged', tag, '--sort=version:refname').trim().split('\n');
   const history = releases.flatMap(release => core.filter(r => r.release === release));
   const pass = history.findLast(r => r.result === 'pass');
   if (!pass?.note.startsWith('C1 skipped: ')) return;
@@ -428,6 +428,20 @@ const gitIn = (cwd) => (...args) => spawnSync('git', args, { cwd, encoding: 'utf
 const git = gitIn(ROOT);
 const tagExists = (t, g = git) => g('rev-parse', '-q', '--verify', `refs/tags/${t}`).status === 0;
 
+function gitRead(git, ...args) {
+  const r = git(...args);
+  if (r.status !== 0 || r.error) throw new Error(`Cannot check live-test history: git ${args.join(' ')}: ${r.error?.message || r.stderr || 'failed'}`);
+  return r.stdout;
+}
+
+// On an addition or deletion the path legitimately exists on just one side.
+function fileAt(git, rev, file) {
+  const r = git('show', `${rev}:${file}`);
+  if (r.status === 0 && !r.error) return r.stdout;
+  if (!gitRead(git, 'ls-tree', rev, '--', file)) return '';
+  throw new Error(`Cannot check live-test history: git show ${rev}:${file}: ${r.error?.message || r.stderr || 'failed'}`);
+}
+
 /**
  * package.json and its lock change on every release (the version bump): that
  * alone changes nothing a test proves, or the clean install would be due on
@@ -435,7 +449,7 @@ const tagExists = (t, g = git) => g('rev-parse', '-q', '--verify', `refs/tags/${
  */
 function versionOnly(git, a, b, file) {
   if (!/(^|\/)package(-lock)?\.json$/.test(file)) return false;
-  const lines = git('diff', '-U0', a, b, '--', file).stdout.split('\n')
+  const lines = gitRead(git, 'diff', '-U0', a, b, '--', file).split('\n')
     .filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---) /.test(l));
   return lines.length > 0 && lines.every((l) => /^[+-]\s*"version":\s*"[^"]*",?\s*$/.test(l));
 }
@@ -452,9 +466,9 @@ const ANCHOR = /^\s*(?:app\.(?:get|post|put|patch|delete|all)\b|case\s+'[^']*'\s
  * nothing missed its routes (review, 2026-10-09).
  */
 export function touches(git, a, b, file, near) {
-  const diff = git('diff', '-U0', a, b, '--', file).stdout;
+  const diff = gitRead(git, 'diff', '-U0', a, b, '--', file);
   if (!diff.trim()) return false;
-  const show = (rev) => { const r = git('show', `${rev}:${file}`); return r.status === 0 ? r.stdout.split('\n') : []; };
+  const show = (rev) => fileAt(git, rev, file).split('\n');
   const before = show(a), after = show(b);
   const around = (lines, n) => {
     let i = Math.min(Math.max(n, 1), lines.length) - 1;
@@ -480,9 +494,13 @@ export function touches(git, a, b, file, near) {
  */
 export function dueFor(tag, runs, tests = LIVE_TESTS, cwd = ROOT, arch = process.arch) {
   const git = gitIn(cwd);
-  const tagExists = (t) => git('rev-parse', '-q', '--verify', `refs/tags/${t}`).status === 0;
   /** Is release a at or before release b (in history)? */
-  const atOrBefore = (a, b) => a === b || git('merge-base', '--is-ancestor', a, b).status === 0;
+  const atOrBefore = (a, b) => {
+    if (a === b) return true;
+    const r = git('merge-base', '--is-ancestor', `refs/tags/${a}`, `refs/tags/${b}`);
+    if (!r.error && (r.status === 0 || r.status === 1)) return r.status === 0;
+    throw new Error(`Cannot check live-test history: ancestry of ${a} and ${b}: ${r.error?.message || r.stderr}`);
+  };
   const out = [];
   for (const t of tests) {
     if (t.onHold) continue;
@@ -493,7 +511,7 @@ export function dueFor(tag, runs, tests = LIVE_TESTS, cwd = ROOT, arch = process
       const mismatch = t.endsOnRelease && r.result === 'fail' && /(?:^|; )ended on (v[\d.]+), not (v[\d.]+)$/.exec(r.note);
       return mismatch && mismatch[1] === r.release ? { ...r, release: mismatch[2] } : r;
     });
-    const runsUpTo = history.filter(r => tagExists(r.release) && atOrBefore(r.release, tag));
+    const runsUpTo = history.filter(r => atOrBefore(r.release, tag));
     const passes = runsUpTo.filter((r) => r.result === 'pass');
     if (!passes.length) { out.push({ test: t.name, why: 'it has never passed (on this release or an earlier one)', ...manual }); continue; }
     // The latest pass: the release nearest the one being promoted.
@@ -513,12 +531,12 @@ export function dueFor(tag, runs, tests = LIVE_TESTS, cwd = ROOT, arch = process
     if (t.everyRelease) { out.push({ test: t.name, why: `it runs on every release (last passed on ${last.release})`, ...manual }); continue; }
     const paths = t.area.filter((x) => typeof x === 'string');
     const changed = paths.length
-      ? git('diff', '--name-only', last.release, tag, '--', ...paths).stdout.trim().split('\n').filter(Boolean)
+      ? gitRead(git, 'diff', '--name-only', last.release, tag, '--', ...paths).trim().split('\n').filter(Boolean)
         .filter((f) => !versionOnly(git, last.release, tag, f))
       : [];
     for (const n of t.area.filter((x) => typeof x !== 'string')) {
       // A folder (web/app/, the page's scripts since HB-0811): each of its files that changed.
-      const files = n.path.endsWith('/') ? git('diff', '--name-only', last.release, tag, '--', n.path).stdout.trim().split('\n').filter(Boolean) : [n.path];
+      const files = n.path.endsWith('/') ? gitRead(git, 'diff', '--name-only', last.release, tag, '--', n.path).trim().split('\n').filter(Boolean) : [n.path];
       for (const file of files) {
         if (changed.includes(file)) continue;
         if (touches(git, last.release, tag, file, n.near)) { changed.push(`${file} (where it uses it)`); break; }
@@ -547,8 +565,7 @@ export function splitDue(all) {
  * that never reached the repository (review, 2026-10-09).
  */
 export function committedRuns(cwd = ROOT) {
-  const r = gitIn(cwd)('show', 'HEAD:docs/live-test-runs.md');
-  return r.status === 0 ? readRuns(r.stdout) : [];
+  return readRuns(fileAt(gitIn(cwd), 'HEAD', 'docs/live-test-runs.md'));
 }
 
 const saysSkip = (output) => /(^|\W)SKIP\b/.test(output.replace(/\x1b\[[0-9;]*m/g, ''));
@@ -851,6 +868,10 @@ async function main() {
     let problem;
     if (verdict === 'pass') {
       if (t.endsOnRelease && (reports.length !== 1 || paths !== expectedPaths)) problem = paths ? 'wrong install paths: ' + paths : 'no completed install paths reported';
+      // Its own line, not the last: stderr chunks can reach the tail after it.
+      if (t.name === 'runner-scenarios' && !/^Runner phases A and B passed$/m.test(tail)) {
+        problem = 'no confirmation that runner phases A and B passed';
+      }
       if (t.name === 'transfer' && !/^Large transfer verified \(HATCHABOT\/2, source restart, imported SHA-256\): [a-f0-9]{64}$/m.test(tail)) {
         problem = 'no verified large transfer reported';
       }
@@ -864,6 +885,7 @@ async function main() {
     const installed = t.endsOnRelease ? endedOn(tail) : null;
     const ended = t.endsOnRelease && installed !== release.version && result !== 'skip' ? installed ?? 'an unknown version' : null;
     const rowNote = [
+      ...(t.name === 'runner-scenarios' ? [...tail.matchAll(/^  SKIP  (phase [AB])$/gm)].map(m => m[1] + ' skipped') : []),
       t.name === 'core-features' ? coreSearchNote(tail) : '',
       t.name === 'core-features' ? tail.match(/^  Skipped  C6 [^\n]*?  — (.+)$/m)?.[1] : '',
       problem || paths,

@@ -20,19 +20,20 @@
 #             (scripts/release-manifest.mjs).
 #   attest    a build-provenance attestation over the bundles, their .sha256
 #             files and the manifest, verified with `gh attestation verify`.
-#   publish   the only job that can write, and it runs no project code (gh,
+#   prepare   runs no project code (gh,
 #             jq, skopeo on the artifacts). Before any write, a retry too, it
 #             asks again that the public CI run for the commit passed.
 #             It pushes the image by digest and tags it :vX.Y.Z (refused
 #             if that tag names another digest). It then makes a
 #             draft release with the notes, every asset and the manifest.
-#             It checks the asset list and the tag's commit before publishing.
+#             It checks the draft's asset list against the manifest.
+#   publish   checks the tag, compares published versions, verifies CI again and
+#             publishes the checked draft under the shared publication lock.
 #   latest    :latest moves to this release's image (promote-images.yml) when
 #             it is the newest release.
 #
-# A failure before `publish` changes nothing on GitHub; one inside it leaves
-# at most a draft (deleted by the next attempt) or a pushed image digest.
-# "Re-run failed jobs" runs `publish` again on the same artifacts.
+# Preparation can leave a versioned image and a draft. A retry of publish
+# uses the checked draft ID and needs no build artifacts.
 name: Release
 on:
   push:
@@ -40,9 +41,8 @@ on:
 permissions: {}
 # One run per tag. A group shared by every tag held one run and one pending:
 # a third tag cancelled the pending one, which then never got its release
-# (audit, 2026-10-20). Runs of different tags share nothing but :latest,
-# which `publish` decides when it publishes and promote-images.yml never
-# moves backwards.
+# (audit, 2026-10-20). Different tags build concurrently. Their publish jobs queue
+# to compare published versions and set latest in the same critical section.
 concurrency:
   group: release-${{ github.ref_name }}
   cancel-in-progress: false
@@ -59,7 +59,6 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       tag: ${{ steps.check.outputs.tag }}
       commit: ${{ steps.check.outputs.commit }}
-      newest: ${{ steps.check.outputs.newest }}
       prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -201,7 +200,7 @@ jobs:
             echo "✓ $f"
           done
 
-  publish:
+  prepare:
     needs: [check, image, manifest, attest]
     # Its own environment: in the repository settings only release tags
     # (v*.*.*) may deploy to it (docs/releasing.md, "The repository's settings").
@@ -213,18 +212,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     outputs:
-      latest: ${{ steps.publish.outputs.latest }}
+      draft: ${{ steps.draft.outputs.id }}
+      assets: ${{ steps.draft.outputs.assets }}
     env:
       VERSION: ${{ needs.check.outputs.version }}
       TAG: ${{ needs.check.outputs.tag }}
       COMMIT: ${{ needs.check.outputs.commit }}
       PRERELEASE: ${{ needs.check.outputs.prerelease }}
-      NEWEST: ${{ needs.check.outputs.newest }}
       GH_TOKEN: ${{ github.token }}
     steps:
       # Every attempt, a retry of this job too, asks again whether the public
       # CI run for the commit the artifacts were built from passed: re-running
-      # a failed publish otherwise reuses the check job's earlier answer. With
+      # a failed preparation otherwise reuses the check job's earlier answer. With
       # gh alone and no wait (check waited): this job can write, so it runs no
       # project code (scripts/workflow-pins.mjs).
       - id: recheck
@@ -337,35 +336,68 @@ jobs:
           echo "id=$RID" >> "$GITHUB_OUTPUT"
           (cd "$A" && gh release upload "$TAG" --repo "$R" hatchabot-* release-manifest.json)
           # The release's assets, as GitHub lists them, are the manifest's assets and the manifest — names, sizes and, where GitHub gives one, digests.
-          want="$(cd "$A" && { jq -r '.assets[] | "\(.name) \(.size) sha256:\(.sha256)"' release-manifest.json; echo "release-manifest.json $(stat -c %s release-manifest.json) sha256:$(sha256sum release-manifest.json | cut -d' ' -f1)"; } | sort)"
-          have="$(gh api "repos/$R/releases/$RID/assets?per_page=100" --paginate --jq '.[] | "\(.name) \(.size) \(.digest // "")"' | sort)"
+          want="$(cd "$A" && { jq -r '.assets[] | "\(.name) \(.size) sha256:\(.sha256)"' release-manifest.json; echo "release-manifest.json $(stat -c %s release-manifest.json) sha256:$(sha256sum release-manifest.json | cut -d' ' -f1)"; } | LC_ALL=C sort)"
+          have="$(gh api "repos/$R/releases/$RID/assets?per_page=100" --paginate --jq '.[] | "\(.name) \(.size) \(.id) \(.digest // "")"' | LC_ALL=C sort)"
           if [ "$(printf '%s\n' "$have" | awk '{print $1, $2}')" != "$(printf '%s\n' "$want" | awk '{print $1, $2}')" ]; then
             echo "::error::the draft's assets are not the manifest's"; diff <(echo "$want") <(echo "$have") || true; exit 1
           fi
-          printf '%s\n' "$have" | while read -r n s d; do
+          printf '%s\n' "$have" | while read -r n s asset_id d; do
             [ -z "$d" ] || printf '%s\n' "$want" | grep -qxF "$n $s $d" || { echo "::error::$n: GitHub's digest $d is not the manifest's"; exit 1; }
           done
+          assets="$(printf '%s\n' "$have" | sha256sum | cut -d' ' -f1)"
+          echo "assets=$assets" >> "$GITHUB_OUTPUT"
           echo "✓ draft $TAG holds exactly the manifest's $(printf '%s\n' "$have" | wc -l) files: $(gh api "repos/$R/releases/$RID" --jq .html_url)"
+
+  publish:
+    needs: [check, prepare]
+    concurrency:
+      group: release-publication
+      queue: max
+    environment: release
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      latest: ${{ steps.publish.outputs.latest }}
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
       - name: the tag names the checked commit; publish
         id: publish
         env:
-          RID: ${{ steps.draft.outputs.id }}
+          RID: ${{ needs.prepare.outputs.draft }}
+          CHECKED_ASSETS: ${{ needs.prepare.outputs.assets }}
         run: |
           set -euo pipefail
           R="$GITHUB_REPOSITORY"
+          # A retry must still be publishing the prepared draft of this tag.
+          draft="$(gh api "repos/$R/releases/$RID" --jq '"\(.tag_name) \(.draft) \(.prerelease)"')"
+          [ "$draft" = "$TAG true $PRERELEASE" ] || { echo "::error::$RID is no longer the checked draft of $TAG"; exit 1; }
+          # Draft assets are editable while this job waits, and on a retry.
+          assets="$(gh api "repos/$R/releases/$RID/assets?per_page=100" --paginate --jq '.[] | "\(.name) \(.size) \(.id) \(.digest // "")"' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+          [ "$assets" = "$CHECKED_ASSETS" ] || { echo "::error::the checked draft's assets changed before publication"; exit 1; }
           # The publisher's tag is annotated: peel it to its commit.
           read -r TYPE AT < <(gh api "repos/$R/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
           [ "$TYPE" != tag ] || AT="$(gh api "repos/$R/git/tags/$AT" --jq .object.sha)"
           [ "$AT" = "$COMMIT" ] || { echo "::error::the tag $TAG names $AT, not $COMMIT"; exit 1; }
-          # Newest asked again now, not at `check`: runs of other tags go on
-          # alongside this one, and a newer tag may have come meanwhile.
+          # Only published full releases compete for latest. A higher tag may have failed CI.
           LATEST=false
-          if [ "$NEWEST" = true ]; then
-            TOP="$(gh api "repos/$R/git/matching-refs/tags/v" --paginate --jq '.[].ref' | sed -nE 's#^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -1)"
+          if [ "$PRERELEASE" = false ]; then
+            TOP="$(gh api "repos/$R/releases?per_page=100" --paginate --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' | sort -V | tail -1)"
             [ "$(printf '%s\n%s\n' "$TOP" "$VERSION" | sort -V | tail -1)" != "$VERSION" ] || LATEST=true
           fi
-          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          # The public run can change during uploads, queueing or pagination.
+          ci="$(gh run list --repo "$R" --workflow ci.yml --commit "$COMMIT" --event push --branch main --limit 1 \
+            --json headSha,status,conclusion --jq '.[0] | "\(.headSha) \(.status) \(.conclusion)"')"
+          [ "$ci" = "$COMMIT completed success" ] || { echo "::error::CI for $COMMIT does not read as passed now ($ci)" >&2; exit 1; }
           gh api -X PATCH "repos/$R/releases/$RID" -F draft=false -f make_latest="$LATEST" --jq '"✓ published \(.html_url) (immutable: \(.immutable // "not reported"))"'
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
 
   latest:
     needs: [check, publish]

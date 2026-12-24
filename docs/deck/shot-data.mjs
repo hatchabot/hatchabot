@@ -140,7 +140,7 @@ export const STUB = `(() => {
     '/v1/discord-bots': { kind: 'discord', bots: [], inUse: [], availableBots: 0 },
     '/v1/google-oauth/client': { configured: false, redirectUri: 'https://household.example.org/v1/connections/google/callback' },
     '/v1/access': { agents: AGENTS.map(access) },
-    '/v1/security/posture': { report: { install: [], agents: [], limits: { agentCap: 50, liveAgents: AGENTS.length, diskWarnGB: 10, overDisk: [] } },
+    '/v1/security/posture': { report: { install: [], agents: [], limits: { agentCap: 0, liveAgents: AGENTS.filter(a => a.ownerId === 'o1' && a.state !== 'ARCHIVED').length, remainingAgents: null, accountCapExempt: true, diskWarnGB: 10, overDisk: [] } },
       changes: { added: [], removed: [] }, comparedToPrior: false },
     '/v1/hosts/h1/ping': { reachable: true, serverVersion: 'local' },
     '/v1/resources': { at: now, hosts: [{ id: 'h1', name: 'This machine', kind: 'local', containers: [],

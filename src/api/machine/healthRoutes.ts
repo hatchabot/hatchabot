@@ -27,11 +27,11 @@ export function registerHealthRoutes(app: FastifyInstance, ctx: RouteContext): v
   app.get('/healthz', async () => ({ ok: true }));
 
   // ---- security posture (config-risk check, runnable on demand) ------------
-  app.get('/v1/security/posture', async (req) => health.posture({
-    ownerId: ownerIdOf(req),
-    isHostOwner: ownsLocalHost(req),
-    authMode: deps.authMode ?? 'password',
-  }));
+  app.get('/v1/security/posture', async (req) => {
+    const ownerId = ownerIdOf(req), isHostOwner = ownsLocalHost(req);
+    const room = ctx.lifecycle.capacity.room(ownerId, () => isHostOwner);
+    return health.posture({ ownerId, isHostOwner, authMode: deps.authMode ?? 'password', room });
+  });
 
   /** The agent's own event trail — what Hatchabot did to it and when, in plain words (the Setup log). */
   app.get<{ Params: { id: string }; Querystring: { limit?: string } }>('/v1/agents/:id/events', async (req, reply) => {

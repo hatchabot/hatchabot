@@ -1932,15 +1932,17 @@ it('the documented Docker restore stages the whole tree and retains a verified r
   const target = join(root, 'data'), input = join(root, 'in');
   for (const d of [target, input, join(root, 'stage'), join(root, 'rollback')]) mkdirSync(d);
   const archive = join(input, 'agent-vol.tgz');
-  const env = scriptEnv(root, fixtureToolPath(bin, ['bash', 'cp', 'find', 'gzip', 'tar']));
-  writeFileSync(join(target, 'saved'), 'before');
+  const env = scriptEnv(root, fixtureToolPath(bin, ['bash', 'cp', 'find', 'grep', 'gzip', 'mkdir', 'tar', 'touch']));
+  // A volume in the home layout: everything under .openclaw.
+  mkdirSync(join(target, '.openclaw'));
+  writeFileSync(join(target, '.openclaw', 'saved'), 'before');
   execFileSync('tar', ['czf', archive, '-C', target, '.'], { cwd: root, env });
   const bytes = readFileSync(archive);
-  writeFileSync(join(target, 'saved'), 'after');
+  writeFileSync(join(target, '.openclaw', 'saved'), 'after');
   mkdirSync(join(target, '.later'));
   writeFileSync(join(target, '.later', 'extra'), 'keep');
   const original = () => {
-    expect(readFileSync(join(target, 'saved'), 'utf8')).toBe('after');
+    expect(readFileSync(join(target, '.openclaw', 'saved'), 'utf8')).toBe('after');
     expect(readFileSync(join(target, '.later', 'extra'), 'utf8')).toBe('keep');
   };
   // Only expose the temporary trees when mounted in their documented modes.
@@ -1991,6 +1993,21 @@ exec /usr/bin/tar "$@"
   original();
   const r = run(cmd);
   expect(r.status, r.stderr).toBe(0);
-  expect(readdirSync(target)).toEqual(['saved']);
-  expect(readFileSync(join(target, 'saved'), 'utf8')).toBe('before');
+  expect(readdirSync(target)).toEqual(['.openclaw']);
+  expect(readFileSync(join(target, '.openclaw', 'saved'), 'utf8')).toBe('before');
+  expect(existsSync(join(target, '.openclaw', '.agentclaw-home-v2'))).toBe(false);
+  // An archive from before the home layout (agents/ and openclaw.json at its top) goes under
+  // .openclaw, with the mark the app's restore writes, not one level too high (HB-1917).
+  const legacy = join(root, 'legacy');
+  mkdirSync(join(legacy, 'agents'), { recursive: true });
+  writeFileSync(join(legacy, 'openclaw.json'), '{}');
+  writeFileSync(join(legacy, 'agents', 'main'), 'old layout');
+  execFileSync('tar', ['czf', archive, '-C', legacy, '.'], { cwd: root, env });
+  rmSync(join(root, 'stage'), { recursive: true, force: true }); mkdirSync(join(root, 'stage'));
+  const old = run(cmd);
+  expect(old.status, old.stderr).toBe(0);
+  expect(readdirSync(target)).toEqual(['.openclaw']);
+  expect(readFileSync(join(target, '.openclaw', 'agents', 'main'), 'utf8')).toBe('old layout');
+  expect(existsSync(join(target, '.openclaw', 'openclaw.json'))).toBe(true);
+  expect(existsSync(join(target, '.openclaw', '.agentclaw-home-v2'))).toBe(true);
 });

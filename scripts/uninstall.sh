@@ -39,6 +39,14 @@ done
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# HATCHABOT_ENV_FILE is for tests only (HB-1906): this script reads the .env in
+# the install folder. Set in this shell, it may name another install's
+# settings, and a purge of the wrong database cannot be undone.
+if [ "$PURGE" = 1 ] && [ -n "${HATCHABOT_ENV_FILE+set}" ]; then
+  echo "✗ HATCHABOT_ENV_FILE is set in this shell, and it is for tests only: a purge reads the .env in the install folder and would not follow it. Nothing was removed. Unset it (unset HATCHABOT_ENV_FILE), then try again." >&2
+  exit 1
+fi
+
 # Which install? The one this script lives in. The unit names the one the
 # service runs, and until 2026-10-09 that one was believed: run from a dev or
 # test clone, this purged PRODUCTION's containers, volumes, data and .env.
@@ -237,7 +245,29 @@ case "$DB_PATH" in /*) ;; *) DB_PATH="$ENV_DIR/$DB_PATH" ;; esac
 case "$BACKUP_DIR" in /*) ;; *) BACKUP_DIR="$ENV_DIR/$BACKUP_DIR" ;; esac
 # Not there as the service reads it: the other reading, before calling it absent.
 in_install() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s' "$ENV_DIR/$1" ;; esac; }
-if [ ! -f "$DB_PATH" ] && [ -n "$ENV_ALT_DB" ] && [ -f "$(in_install "$ENV_ALT_DB")" ]; then DB_PATH="$(in_install "$ENV_ALT_DB")"; fi
+db_entry_absent() (
+  # ENOENT is meaningful only for the last component in a directory we reached.
+  cd -P -- "$(dirname "$1")" || return 1
+  local name="./${1##*/}"
+  if [ -n "$CLI_NODE" ]; then
+    node -e 'try { require("fs").lstatSync(process.argv[1]) } catch (e) {
+      if (e.code === "ENOENT") process.exit(0); throw e
+    } process.exit(1)' "$name"
+  else
+    python3 -I -c 'import os, sys
+try: os.lstat(sys.argv[1])
+except FileNotFoundError: sys.exit(0)
+sys.exit(1)' "$name"
+  fi
+)
+if [ ! -f "$DB_PATH" ]; then
+  if [ "$PURGE" = 1 ] && ! db_entry_absent "$DB_PATH"; then
+    echo "Cannot confirm that the service's database at $DB_PATH is absent. Nothing was removed. Kept $ENV_DIR/.env for its key. Check the path and restore access to its folder before retrying --purge."
+    [ -n "$ENV_ALT_DB" ] && [ -f "$(in_install "$ENV_ALT_DB")" ] && exit 2
+    exit 1
+  fi
+  if [ -n "$ENV_ALT_DB" ] && [ -f "$(in_install "$ENV_ALT_DB")" ]; then DB_PATH="$(in_install "$ENV_ALT_DB")"; fi
+fi
 if [ ! -d "$BACKUP_DIR" ] && [ -n "$ENV_ALT_BACKUP_DIR" ] && [ -d "$(in_install "$ENV_ALT_BACKUP_DIR")" ]; then BACKUP_DIR="$(in_install "$ENV_ALT_BACKUP_DIR")"; fi
 DATA_DIR="$(dirname "$DB_PATH")"
 # The shell's HATCHABOT_DB is not the service's, and is not gone by (above).
@@ -250,7 +280,7 @@ DATA_DIR="$(dirname "$DB_PATH")"
 if [ "$PURGE" = 1 ] && [ ! -f "$DB_PATH" ] && [ -n "$SHELL_DB" ] && [ -f "$(in_install "$SHELL_DB")" ]; then
   if [ -f "$ENV_DIR/.env" ]; then
     echo "This shell sets $SHELL_DB_NAME=$SHELL_DB, a database that is there, but $ENV_DIR/.env names none and there is none at $DB_PATH."
-    echo "If this install was started with that setting, that is its database, and $ENV_DIR/.env holds its key: --purge would delete the key and leave the database and its agents behind, unreadable. Refusing."
+    echo "If this install was started with that setting, that is its database, and $ENV_DIR/.env holds its key. Kept both. Refusing to remove the service while its database is uncertain."
     echo "  It is this install's:     add the line HATCHABOT_DB=$SHELL_DB to $ENV_DIR/.env, then run this again."
   else
     # No .env at all: its key came from the shell too, and is no file's here.
@@ -274,6 +304,50 @@ if [ "$PURGE" = 1 ] && [ ! -f "$DB_PATH" ] && [ -n "$SHELL_DB" ] && [ -f "$(in_i
   fi
   echo "  It is another install's:  run this again from a shell without it (unset HATCHABOT_DB AGENTCLAW_DB)."
   exit 2
+fi
+
+# Keep the preflight file open. Its link count after rm tells whether the
+# database we actually identified still has a name, even across a remount.
+DB_REMOVED=0; DB_FOUND=0; DB_ID=""; DB_LED_TO=""; DB_NAME="${DB_PATH##*/}"
+STOPPED_FILES=(); CLEANUP_STARTED=0
+db_identity() {
+  node -e '
+    const fs = require("node:fs"), opts = { bigint: true };
+    const id = s => s.dev + ":" + s.ino;
+    const dir = fs.statSync(".", opts), entry = fs.lstatSync(process.argv[1], opts);
+    const file = fs.statSync(process.argv[1], opts);
+    if (!file.isFile() || id(file) !== id(fs.fstatSync(8, opts))) process.exit(1);
+    console.log([id(dir), id(entry), id(file), entry.isSymbolicLink() ? "link" : "file"].join(" "));
+  ' "./$DB_NAME"
+}
+db_changed() {
+  echo "The database at $DB_PATH or its original folder is unavailable or changed. Kept $ENV_DIR/.env for its database key. Remount the original volume before retrying --purge."
+  if [ "$CLEANUP_STARTED" = 1 ]; then
+    echo "Service, CLI and Docker cleanup already ran. See the removals listed above. Restore the original path, then retry --purge (use --purge-anyway if the listed volumes were removed)."
+  else
+    local file
+    for file in ${STOPPED_FILES[@]+"${STOPPED_FILES[@]}"}; do
+      case "$file" in *.plist) printf '  To resume after remount: launchctl load %q\n' "$file" ;;
+        *) printf '  To resume after remount: systemctl --user start %q\n' "${file##*/}" ;; esac
+    done
+  fi
+  exit 1
+}
+check_database() {
+  [ "$PURGE" = 1 ] || return 0
+  if [ "$DB_FOUND" = 0 ]; then db_entry_absent "$DB_PATH" || db_changed
+  else [ "$(cd -P -- "$DATA_DIR" && db_identity)" = "$DB_ID" ] || db_changed; fi
+}
+if [ -f "$DB_PATH" ]; then
+  DB_FOUND=1
+  if [ "$PURGE" = 1 ]; then
+    exec 8<"$DB_PATH" || db_changed
+    if ! DB_ID="$(cd -P -- "$DATA_DIR" && db_identity)" || [ -z "$DB_ID" ]; then
+      echo "Cannot read the database identity at $DB_PATH. Nothing was removed. Kept $ENV_DIR/.env for its database key. Restore access and check that Node works before retrying --purge."
+      exit 2
+    fi
+    case "$DB_ID" in *" link") DB_LED_TO="$(node -e 'process.stdout.write(require("fs").realpathSync(process.argv[1]))' "$DB_PATH")" || db_changed ;; esac
+  fi
 fi
 
 PREFIX="${HATCHABOT_PREFIX:-hatchabot}"
@@ -323,12 +397,10 @@ if AGENT_REFS="$(agent_names)"; then DB_READ=1; else DB_READ=0; AGENT_REFS=""; f
 # must find on the Docker it asks (HB-1728 review 2). Not read: every agent.
 LOCAL_REFS="$(agent_names local)" || LOCAL_REFS="$AGENT_REFS"
 LOCAL_N="$(printf '%s\n' "$LOCAL_REFS" | grep -c .)" || LOCAL_N=0
-# Whether there was a database to name the agents at all: with none, a purge
-# removes none of them, and must not end by saying they are gone.
-if [ -f "$DB_PATH" ]; then DB_FOUND=1; else DB_FOUND=0; fi
 NAMES="$(printf '%s\n' "$AGENT_REFS" | cut -s -d' ' -f1)"
 VOL_NAMES="$(printf '%s\n' "$AGENT_REFS" | cut -s -d' ' -f2)"
 if [ "$DB_READ" = 0 ]; then
+  check_database
   echo "Cannot read the database at $DB_PATH (node could not open it — after a Node upgrade, run npm rebuild in $REPO), so this install's agents are unknown. Refusing rather than guess."; exit 2
 fi
 # A database that is there but cannot be read (no node_modules yet) names no
@@ -361,6 +433,7 @@ runner_agents() {
 }
 if RUNNERS="$(runner_agents)"; then :; else
   RUNNERS=""
+  check_database
   if [ "$PURGE" = 1 ]; then echo "Cannot read which machines this install's agents run on ($DB_PATH), so --purge could forget agents running on another machine. Refusing."; exit 2; fi
 fi
 if [ -n "$RUNNERS" ] && [ "$PURGE" = 1 ] && [ "$FORGET_RUNNERS" != 1 ]; then
@@ -413,6 +486,7 @@ agent_ids() {
     const db = require("better-sqlite3")(process.argv[1], { readonly: true });
     for (const r of db.prepare("SELECT id FROM agents").all()) console.log(r.id);' "$DB_PATH" 2>/dev/null)
 }
+AGENT_IDS="$(agent_ids)"
 # A lookup that fails is not "none": it returns 1, and the caller says so.
 containers() {
   [ -n "$NAMES" ] || return 0
@@ -426,13 +500,13 @@ containers() {
 # failed on both (a MacBook, 2026-09-25). A browser went on running in the
 # stopped agent's network, after "no longer running" (HB-0344).
 service_containers() {
-  for id in $(agent_ids); do docker ps -aq --filter "label=hatchabot.role=doorman" --filter "label=hatchabot.agent=$id" 2>/dev/null; done
+  for id in $AGENT_IDS; do docker ps -aq --filter "label=hatchabot.role=doorman" --filter "label=hatchabot.agent=$id" 2>/dev/null; done
   local n
   for n in $NAMES; do docker ps -aq --filter "label=hatchabot.role=browser" --filter "label=hatchabot.browser-of=$n" 2>/dev/null; done
   docker ps -aq --filter "name=^/$PREFIX-embedder$" --filter "name=^/$PREFIX-embed-door$" 2>/dev/null
 }
 service_networks() {
-  for id in $(agent_ids); do docker network ls -q --filter "name=^$PREFIX-ops-$(echo "$id" | tr -cd 'A-Za-z0-9' | cut -c1-12)$" 2>/dev/null; done
+  for id in $AGENT_IDS; do docker network ls -q --filter "name=^$PREFIX-ops-$(echo "$id" | tr -cd 'A-Za-z0-9' | cut -c1-12)$" 2>/dev/null; done
   docker network ls -q --filter "name=^$PREFIX-embed$" 2>/dev/null
 }
 volumes() {
@@ -471,13 +545,12 @@ other_installs() {
 # audit). Run after this install's containers are gone. "Uses" is by image ID:
 # a container shows the tag it was made from only while the tag still points
 # there (a moved tag shows an ID), and one image can wear several tags.
-images() {
-  local named
-  named="$( [ -f "$DB_PATH" ] && [ -d "$REPO/node_modules/better-sqlite3" ] && (cd "$REPO" && node -e '
+NAMED_IMAGES="$( [ -f "$DB_PATH" ] && [ -d "$REPO/node_modules/better-sqlite3" ] && (cd "$REPO" && node -e '
     const db = require("better-sqlite3")(process.argv[1], { readonly: true });
     const out = new Set();
     for (const t of ["agents", "agent_classes"]) { try { for (const r of db.prepare(`SELECT DISTINCT image FROM ${t} WHERE image IS NOT NULL`).all()) out.add(r.image); } catch {} }
     console.log([...out].join("\n"));' "$DB_PATH" 2>/dev/null) )"
+images() {
   local others; others="$(other_installs | wc -l | tr -d ' ')"
   if [ "$others" != 0 ]; then
     echo "  keeping the runtime images — $others containers of another Hatchabot install on this machine may need them" >&2
@@ -487,7 +560,7 @@ images() {
   ids="$(docker ps -aq 2>/dev/null)"
   # shellcheck disable=SC2086
   [ -n "$ids" ] && inuse="$(docker inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u)"
-  { printf '%s\n' "${HATCHABOT_IMAGE:-hatchabot-runtime:latest}"; [ -n "$named" ] && printf '%s\n' "$named"; } \
+  { printf '%s\n' "${HATCHABOT_IMAGE:-hatchabot-runtime:latest}"; [ -n "$NAMED_IMAGES" ] && printf '%s\n' "$NAMED_IMAGES"; } \
     | grep -E '^hatchabot-runtime:' | sort -u | while read -r img; do
       [ -n "$img" ] || continue
       id="$(docker image inspect --format '{{.Id}}' "$img" 2>/dev/null)"
@@ -595,6 +668,7 @@ if [ "$ASSUME_YES" != 1 ]; then
   fi
 fi
 
+check_database
 say "Stopping the service…"
 # A stop that failed is not a stop. It was ignored: the unit went, the
 # database and .env were deleted under the running service, and the last line
@@ -610,14 +684,13 @@ if [ "$(uname -s)" = "Darwin" ]; then
     PLIST="$HOME/Library/LaunchAgents/$p.plist"
     [ -f "$PLIST" ] || continue
     found=1
-    launchctl unload -w "$PLIST" 2>/dev/null || true
+    launchctl unload "$PLIST" 2>/dev/null || true
     # The job's label is its file's name; launchd still lists a loaded one.
     if launchctl list "$p" >/dev/null 2>&1; then
       echo "  could NOT stop $p (launchctl still lists it) — kept"
       STILL_RUNNING="$STILL_RUNNING $p"; continue
     fi
-    rm -f "$PLIST"
-    echo "  removed $p"
+    STOPPED_FILES+=("$PLIST")
   done
   [ "$found" = 1 ] || echo "  no launchd jobs found (nothing was installed, or it runs under a different user)"
 else
@@ -626,8 +699,8 @@ else
               hatchabot-privacy-sync.timer hatchabot-privacy-sync.service \
               agentclaw.service agentclaw-backup.timer agentclaw-backup.service; do
     if systemctl --user list-unit-files "$unit" >/dev/null 2>&1 && [ -f "$HOME/.config/systemd/user/$unit" ]; then
-      if ! systemctl --user disable --now "$unit" >/dev/null 2>&1; then
-        # Stopped after all (only the disable failed), or not: only inactive
+      if ! systemctl --user stop "$unit" >/dev/null 2>&1; then
+        # Stopped after all, or not: only inactive
         # or failed counts, not a systemd that could not be asked.
         state="$(systemctl --user is-active "$unit" 2>/dev/null)"
         case "$state" in inactive|failed) ;; *)
@@ -635,19 +708,27 @@ else
           STILL_RUNNING="$STILL_RUNNING $unit"; continue ;;
         esac
       fi
-      rm -f "$HOME/.config/systemd/user/$unit"
-      echo "  removed $unit"
+      STOPPED_FILES+=("$HOME/.config/systemd/user/$unit")
     fi
   done
-  systemctl --user daemon-reload
-  [ -n "$(ls -1 "$HOME/.config/systemd/user" 2>/dev/null | grep -E '^(hatchabot|agentclaw)')" ] \
-    && echo "  note: other units remain: $(ls -1 "$HOME/.config/systemd/user" | grep -E '^(hatchabot|agentclaw)' | tr '\n' ' ')"
 fi
 if [ -n "$STILL_RUNNING" ]; then
   echo
   echo "Stopping$STILL_RUNNING failed, so nothing else was touched: the CLI, the agents, the database and .env are as they were."
   echo "See why (journalctl --user -u <unit>; on a Mac, the job's log), stop it, and run this again."
   exit 1
+fi
+check_database
+CLEANUP_STARTED=1
+for file in ${STOPPED_FILES[@]+"${STOPPED_FILES[@]}"}; do
+  unit="${file##*/}"
+  case "$file" in *.plist) ;; *) systemctl --user disable "$unit" >/dev/null 2>&1 ;; esac
+  rm -f "$file" && echo "  removed ${unit%.plist}"
+done
+if [ "$(uname -s)" != "Darwin" ]; then
+  systemctl --user daemon-reload
+  [ -n "$(ls -1 "$HOME/.config/systemd/user" 2>/dev/null | grep -E '^(hatchabot|agentclaw)')" ] \
+    && echo "  note: other units remain: $(ls -1 "$HOME/.config/systemd/user" | grep -E '^(hatchabot|agentclaw)' | tr '\n' ' ')"
 fi
 
 say "Unlinking the hatchabot CLI…"
@@ -731,7 +812,7 @@ if have docker; then
   SIDS="$(service_containers | sort -u)"
   if [ -n "$SIDS" ]; then
     # shellcheck disable=SC2086
-    docker rm -f $SIDS >/dev/null 2>&1 && echo "  removed $(echo "$SIDS" | wc -l | tr -d ' ') service containers (doormen, browsers, memory search)"
+    docker rm -f $SIDS && echo "  removed $(echo "$SIDS" | wc -l | tr -d ' ') service containers (doormen, browsers, memory search)"
   fi
   if ! CIDS="$(containers)"; then
     DOCKER_LOST=1
@@ -763,7 +844,7 @@ if [ "$PURGE" = 1 ]; then
     elif [ -z "$CIDS" ]; then AGENTS_UP=""
     else
       # shellcheck disable=SC2086
-      if docker rm -f $CIDS >/dev/null 2>&1; then
+      if docker rm -f $CIDS; then
         echo "  removed $(echo "$CIDS" | wc -l | tr -d ' ') containers"; AGENTS_UP=""
       else
         AGENTS_UP="$(running_agents)"; AGENTS_UP_HOW="Docker would not remove them"
@@ -783,10 +864,11 @@ if [ "$PURGE" = 1 ]; then
         LEFT="$( { docker ps -aq --filter "volume=$v" --filter "label=hatchabot.oneshot=$PREFIX"
                    docker ps -aq --filter "volume=$v" --filter status=created --filter status=exited; } 2>/dev/null | sort -u)"
         # shellcheck disable=SC2086
-        [ -n "$LEFT" ] && docker rm -f $LEFT >/dev/null 2>&1
+        [ -n "$LEFT" ] && docker rm -f $LEFT
         # Said, not hidden: the database that maps agents to volumes goes
         # next, and a silent failure left their data behind unannounced.
         if ERR="$(docker volume rm "$v" 2>&1 >/dev/null)"; then
+          echo "  removed volume $v"
           VOLS_GONE=$((VOLS_GONE + 1))
         else
           VOLS_LEFT="${VOLS_LEFT:-}${VOLS_LEFT:+ }$v"
@@ -801,7 +883,7 @@ if [ "$PURGE" = 1 ]; then
     IMGS="$(images)"
     if [ -n "$IMGS" ]; then
       # shellcheck disable=SC2086
-      docker rmi -f $IMGS >/dev/null 2>&1 && echo "  removed $(echo "$IMGS" | wc -l | tr -d ' ') images"
+      docker rmi -f $IMGS && echo "  removed $(echo "$IMGS" | wc -l | tr -d ' ') images"
     else
       echo "  none"
     fi
@@ -814,7 +896,7 @@ if [ "$PURGE" = 1 ]; then
     esac
     NIDS="$(service_networks | sort -u)"
     # shellcheck disable=SC2086
-    [ -n "$NIDS" ] && docker network rm $NIDS >/dev/null 2>&1 && echo "  removed $(echo "$NIDS" | wc -l | tr -d ' ') service networks"
+    [ -n "$NIDS" ] && docker network rm $NIDS && echo "  removed $(echo "$NIDS" | wc -l | tr -d ' ') service networks"
   fi
   # Docker stopped answering part-way: what it did not list may still be
   # there, and the database and .env are the map to it (audit #024).
@@ -837,7 +919,29 @@ if [ "$PURGE" = 1 ]; then
     echo "Kept the database ($DB_PATH) and $ENV_DIR/.env: they are the map to them. See why (docker inspect <name>), then run this again."
     exit 1
   fi
+  check_database
   say "Deleting local state…"
+  # Stay in the identified directory through unlink and sibling cleanup. A
+  # new mount at its absolute path cannot redirect a relative removal.
+  cd -P -- "$DATA_DIR" || db_changed
+  DATA_LINK=0; [ ! -L "$DATA_DIR" ] || DATA_LINK=1
+  if [ "$DATA_LINK" = 1 ]; then check_database; fi
+  purge_incomplete() {
+    echo "Could not confirm removal of $DB_PATH. Kept $ENV_DIR/.env for its database key and left its recovery files in place. Check the database and volume, then retry --purge-anyway."
+    exit 1
+  }
+  remove_main_db() {
+    if [ "$DB_FOUND" = 1 ]; then
+      [ "$(db_identity)" = "$DB_ID" ] || db_changed
+      rm -f "./$DB_NAME" || purge_incomplete
+      if [ -z "$DB_LED_TO" ]; then
+        node -e 'process.exit(require("fs").fstatSync(8).nlink === 0 ? 0 : 1)' || purge_incomplete
+      fi
+    fi
+    db_entry_absent "./$DB_NAME" || purge_incomplete
+    [ . -ef "$DATA_DIR" ] || db_changed
+    if [ "$DB_FOUND" = 1 ] && [ -z "$DB_LED_TO" ]; then DB_REMOVED=1; fi
+  }
   # What marks this install's files in the backup folder: the fingerprint of
   # its key, by either reading of it (above), made by key_owner
   # (scripts/backup-owner.sh, the one copy backup-volumes.sh uses too). With
@@ -845,16 +949,18 @@ if [ "$PURGE" = 1 ]; then
   # Without it nothing could be told apart, and every set would read as this one's.
   . "$HERE/scripts/backup-owner.sh" || { echo "✗ $HERE/scripts/backup-owner.sh could not be read, so this install's backups cannot be told from another's: stopping here."; exit 1; }
   OWNER="$(key_owner)"; ALT_OWNER="$(HATCHABOT_SECRET_KEY="$ENV_ALT_KEY" key_owner)"
+  # Recursive removal of a linked data directory has its own policy below.
+  if [ "$DATA_LINK" = 0 ]; then remove_main_db; fi
   # A move killed part-way leaves its copy of the volume, tokens and all, in the
   # data folder. No later boot sweeps it now, and it is no backup, so it goes
   # with or without --backups, even when the data folder itself stays below.
   # Match backups.ts: the database's basename separates installs sharing this
   # directory and stays stable across a release's data/ symlink.
   MOVE_COPY_ID="$(node -e 'process.stdout.write(require("node:crypto").createHash("sha256").update(require("node:path").basename(process.argv[1])).digest("hex").slice(0,16))' "$DB_PATH" 2>/dev/null)" || MOVE_COPY_ID=""
-  if [[ "$MOVE_COPY_ID" =~ ^[a-f0-9]{16}$ ]] && [ -d "$DATA_DIR/move-copies-$MOVE_COPY_ID" ]; then
-    rm -rf "$DATA_DIR/move-copies-$MOVE_COPY_ID" && echo "  removed the copy a move that was cut off left in $DATA_DIR"
+  if [[ "$MOVE_COPY_ID" =~ ^[a-f0-9]{16}$ ]] && [ -d "./move-copies-$MOVE_COPY_ID" ]; then
+    rm -rf "./move-copies-$MOVE_COPY_ID" && echo "  removed the copy a move that was cut off left in $DATA_DIR"
   fi
-  # The backups first, and only Hatchabot's own sets: the folder may be a NAS
+  # Only Hatchabot's own sets: the folder may be a NAS
   # mount other machines back up into (backup-volumes.sh prunes only its dated
   # sets for that reason), and --backups used to rm -rf all of it (review,
   # 2026-10-09). The folder goes only when that leaves it empty.
@@ -935,16 +1041,16 @@ if [ "$PURGE" = 1 ]; then
   # the data folder whole took the backups with it, --backups or not.
   DB_ONLY=0; KEEP_TOP=""; KEEP_DATA_WHY="it is the backup folder too, so the folder stays"
   if [ -d "$BACKUP_DIR" ] && [ -d "$DATA_DIR" ]; then
-    B="$(cd "$BACKUP_DIR" && pwd -P)"; D="$(cd "$DATA_DIR" && pwd -P)"
+    B="$(cd "$BACKUP_DIR" && pwd -P)"; D="$(pwd -P)"
     case "$D/" in "$B/"*) DB_ONLY=1 ;; esac                               # the data folder IS the backup folder, or inside it
     case "$B" in "$D/"*) KEEP_TOP="${B#"$D/"}"; KEEP_TOP="${KEEP_TOP%%/*}" ;; esac   # the backups are inside the data folder
   fi
   # Neither an unmarked legacy copy nor another database's namespace is ours
   # to remove. Keep them even when the parent has Hatchabot's usual name.
-  for d in "$DATA_DIR/move-copies" "$DATA_DIR"/move-copies-*; do
+  for d in ./move-copies ./move-copies-*; do
     if [ -d "$d" ]; then
       DB_ONLY=1; KEEP_DATA_WHY="it holds move copies from another install or an older version"
-      echo "  kept $d: its move copies cannot be attributed to this database. They hold agents' tokens, unencrypted: delete the folder if it is yours"
+      echo "  kept $DATA_DIR/${d#./}: its move copies cannot be attributed to this database. They hold agents' tokens, unencrypted: delete the folder if it is yours"
     fi
   done
   # Nor another database (HB-1052). Installs may keep their databases side by
@@ -959,7 +1065,6 @@ if [ "$PURGE" = 1 ]; then
   # build logs, release manifests, the memory search service, its model, app
   # sources, the management chat's CLI home, the limits check).
   BESIDE_DB="app-sources derived-builds embed embed-hosts limits-check.json mgmt-cli-home models release-manifests"
-  DB_NAME="$(basename "$DB_PATH")"
   # 0: a database; 1: not one; 2: it cannot be read, so it may be one.
   is_database() {
     case "${1##*/}" in *.sqlite|*.sqlite3|*.db|*-wal|*-shm|*-journal) return 0 ;; esac
@@ -977,15 +1082,15 @@ if [ "$PURGE" = 1 ]; then
   # cannot be read, so may be or hold one.
   found_db() {
     is_database "$1"
-    case $? in 0) printf '=%s\n' "$1" ;; 2) printf '?%s\n' "$1" ;; esac
+    case $? in 0) printf '=%s\n' "$DATA_DIR/${1#./}" ;; 2) printf '?%s\n' "$DATA_DIR/${1#./}" ;; esac
   }
   readable_dir() { [ -r "$1" ] && [ -x "$1" ]; }
   other_databases() {
     # The C locale: is_database reads bytes, and a file that is not UTF-8 is
     # read as one too.
     local e n f LC_ALL=C
-    readable_dir "$DATA_DIR" || { printf '?%s\n' "$DATA_DIR"; return 0; }
-    for e in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
+    readable_dir . || { printf '?%s\n' "$DATA_DIR"; return 0; }
+    for e in ./* ./.[!.]* ./..?*; do
       { [ -e "$e" ] || [ -L "$e" ]; } || continue
       n="${e##*/}"
       case "$n" in "$DB_NAME"|"$DB_NAME-wal"|"$DB_NAME-shm"|"$DB_NAME-journal"|"$DB_NAME.lock"|"$DB_NAME.rolled-back"|"$DB_NAME.rolled-back.prev"|"$DB_NAME.rolled-back.tmp"|"$DB_NAME.uses-this-folder"|"$DB_NAME".uses-this-folder.*.tmp|"$DB_NAME".from-*|"$DB_NAME".schema-work.*|"$DB_NAME.docker-context"|"$DB_NAME".docker-context.*.tmp) continue ;; esac
@@ -996,7 +1101,7 @@ if [ "$PURGE" = 1 ]; then
         # A folder below that cannot be read was passed over in silence, and
         # rm -rf then took what it could around it, keys and all. Each folder
         # find names is tested (a Mac's find has no -readable).
-        while IFS= read -r -d '' f; do readable_dir "$f" || printf '?%s\n' "$f"; done < <(find "$e" -type d -print0 2>/dev/null)
+        while IFS= read -r -d '' f; do readable_dir "$f" || printf '?%s\n' "$DATA_DIR/${f#./}"; done < <(find "$e" -type d -print0 2>/dev/null)
         while IFS= read -r -d '' f; do found_db "$f"; done < <(find "$e" -type f -print0 2>/dev/null)
       else found_db "$e"; fi
     done
@@ -1018,33 +1123,6 @@ if [ "$PURGE" = 1 ]; then
     done <<<"$1"
     [ "$more" = 0 ] || echo "  …and $more more in $DATA_DIR"
   }
-  # A failed lookup (-e and -L both false) can mean a permission or I/O error.
-  # Check the directory entry itself, including a dangling database link.
-  main_db_gone() {
-    [ -d "$DATA_DIR" ] && [ -x "$DATA_DIR" ] || return 1
-    if [ -n "$CLI_NODE" ]; then
-      node -e 'try { require("fs").lstatSync(process.argv[1]) } catch (e) {
-        if (e.code === "ENOENT") process.exit(0); throw e
-      } process.exit(1)' "$DB_PATH"
-    else
-      python3 -I -c 'import os, sys
-try: os.lstat(sys.argv[1])
-except FileNotFoundError: sys.exit(0)
-sys.exit(1)' "$DB_PATH"
-    fi
-  }
-  purge_incomplete() {
-    echo "Could not confirm removal of $DB_PATH. Kept $ENV_DIR/.env for its key and left the database recovery files and Docker context record in place."
-    exit 1
-  }
-  HAD_DB=0
-  remove_main_db() {
-    if [ -e "$DB_PATH" ] || [ -L "$DB_PATH" ]; then
-      HAD_DB=1
-      rm -f "$DB_PATH" || purge_incomplete
-    fi
-    main_db_gone || purge_incomplete
-  }
   # This install's own: its database, what SQLite keeps beside it, the
   # server's lock (an empty file: src/store/instanceLock.ts), a rollback's
   # note (src/store/rollbackMark.ts) with the one it stood in for (.prev,
@@ -1062,26 +1140,26 @@ sys.exit(1)' "$DB_PATH"
   # the docker context its start pinned (<database>.docker-context, with the
   # .<pid>.tmp of one cut off as it wrote it; HB-1728).
   rm_db() {
-    remove_main_db
-    local f mid had="$HAD_DB" left=""
-    for f in "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal" "$DB_PATH".from-*; do
+    if [ "$DATA_LINK" = 1 ]; then remove_main_db; fi
+    local f mid had="$DB_FOUND" left=""
+    for f in "./$DB_NAME-wal" "./$DB_NAME-shm" "./$DB_NAME-journal" "./$DB_NAME".from-*; do
       { [ -e "$f" ] || [ -L "$f" ]; } || continue
-      had=1; rm -f "$f" 2>/dev/null || left="$left $f"
+      had=1; rm -f "$f" 2>/dev/null || left="$left $DATA_DIR/${f#./}"
     done
-    for f in "$DB_PATH.lock" "$DB_PATH.rolled-back" "$DB_PATH.rolled-back.prev" "$DB_PATH.rolled-back.tmp" "$DB_PATH.uses-this-folder" "$DB_PATH".uses-this-folder.*.tmp "$DB_PATH".schema-work.* "$DB_PATH.docker-context" "$DB_PATH".docker-context.*.tmp; do
+    for f in "./$DB_NAME.lock" "./$DB_NAME.rolled-back" "./$DB_NAME.rolled-back.prev" "./$DB_NAME.rolled-back.tmp" "./$DB_NAME.uses-this-folder" "./$DB_NAME".uses-this-folder.*.tmp "./$DB_NAME".schema-work.* "./$DB_NAME.docker-context" "./$DB_NAME".docker-context.*.tmp; do
       { [ -e "$f" ] || [ -L "$f" ]; } || continue
       case "$f" in
-        "$DB_PATH".uses-this-folder.*.tmp)
-          mid="${f#"$DB_PATH".uses-this-folder.}"; mid="${mid%.tmp}"
+        "./$DB_NAME".uses-this-folder.*.tmp)
+          mid="${f#"./$DB_NAME".uses-this-folder.}"; mid="${mid%.tmp}"
           case "$mid" in ''|*[!0-9]*) continue ;; esac ;;
-        "$DB_PATH".schema-work.*)
-          mid="${f#"$DB_PATH".schema-work.}"; mid="${mid%.tmp}"
+        "./$DB_NAME".schema-work.*)
+          mid="${f#"./$DB_NAME".schema-work.}"; mid="${mid%.tmp}"
           case "$mid" in ''|*[!0-9]*) continue ;; esac ;;
-        "$DB_PATH".docker-context.*.tmp)
-          mid="${f#"$DB_PATH".docker-context.}"; mid="${mid%.tmp}"
+        "./$DB_NAME".docker-context.*.tmp)
+          mid="${f#"./$DB_NAME".docker-context.}"; mid="${mid%.tmp}"
           case "$mid" in ''|*[!0-9]*) continue ;; esac ;;
       esac
-      rm -f "$f" 2>/dev/null || left="$left $f"
+      rm -f "$f" 2>/dev/null || left="$left $DATA_DIR/${f#./}"
     done
     if [ -n "$left" ]; then echo "  could NOT remove$left"
     elif [ "$had" = 1 ] && [ -n "$DB_LED_TO" ]; then echo "  removed the link to the database in $DATA_DIR ($1)"
@@ -1108,17 +1186,6 @@ sys.exit(1)' "$DB_PATH"
     [ -z "$keys" ] || keys=" $keys $verb the memory search service's keys."
     echo "  kept$left in $DATA_DIR: the app keeps them beside its database, and $why.$keys $todo"
   }
-  # A database reached through a link (HB-1443): SQLite follows the link, so
-  # the database is the file it leads to, with its -wal and -shm, and the
-  # server's lock, beside that. Only the link goes, here or with its folder,
-  # and the purge said "removed the database" of the link alone; the file it
-  # leads to is named and kept: what else uses it is not this script's to
-  # judge. readlink -f (not on a Mac before 12.3), else node's realpath.
-  DB_LED_TO=""
-  if [ -L "$DB_PATH" ]; then
-    DB_LED_TO="$(readlink -f "$DB_PATH" 2>/dev/null)" || DB_LED_TO=""
-    [ -n "$DB_LED_TO" ] || DB_LED_TO="$(node -e 'try { process.stdout.write(require("fs").realpathSync(process.argv[1])) } catch {}' "$DB_PATH" 2>/dev/null)" || DB_LED_TO=""
-  fi
   # The whole directory only when it is Hatchabot's own (the install's data/
   # or a folder named hatchabot-data, as docs/releasing.md sets one up), and
   # no other database is in it; a database placed elsewhere (a home
@@ -1129,7 +1196,7 @@ sys.exit(1)' "$DB_PATH"
   case "$DATA_DIR" in
     "$ENV_DIR/data"|*/hatchabot-data|*/agentclaw-data)
       OTHER_DBS=""
-      [ "$DB_ONLY" = 1 ] || [ ! -d "$DATA_DIR" ] || OTHER_DBS="$(other_databases)"
+      [ "$DB_ONLY" = 1 ] || OTHER_DBS="$(other_databases)"
       if [ -n "$OTHER_DBS" ]; then
         DB_ONLY=1
         if grep -q '^=' <<<"$OTHER_DBS"; then KEEP_DATA_WHY="another database shares the folder, so the folder stays"
@@ -1138,26 +1205,34 @@ sys.exit(1)' "$DB_PATH"
       fi
       if [ "$DB_ONLY" = 1 ]; then
         rm_db "$KEEP_DATA_WHY"; say_beside
-      elif [ -n "$KEEP_TOP" ]; then
-        remove_main_db
-        for e in "$D"/* "$D"/.[!.]* "$D"/..?*; do
-          { [ -e "$e" ] || [ -L "$e" ]; } && [ "$e" != "$D/$KEEP_TOP" ] && rm -rf "$e"
-        done
-        echo "  removed $DATA_DIR, except $KEEP_TOP/ — it holds the backups ($BACKUP_DIR)"
+      elif [ "$DATA_LINK" = 1 ] && [ -z "$KEEP_TOP" ]; then
+        # Recursive rm only takes a linked folder's link. Keep the database through it.
+        db_entry_absent "./$DB_NAME" || purge_incomplete
+        [ . -ef "$DATA_DIR" ] || db_changed
+        rm -f "$DATA_DIR" && echo "  removed $DATA_DIR"
       else
-        # Recursive rm would only unlink a linked folder. Do not delete a database through it.
-        if [ -L "$DATA_DIR" ]; then main_db_gone || purge_incomplete
-        else remove_main_db; fi
-        rm -rf "$DATA_DIR" && echo "  removed $DATA_DIR"
+        if [ "$DATA_LINK" = 1 ]; then remove_main_db; fi
+        for e in ./* ./.[!.]* ./..?*; do
+          { [ -e "$e" ] || [ -L "$e" ]; } || continue
+          [ "$e" != "./$DB_NAME" ] || db_changed
+          [ "$e" = "./$KEEP_TOP" ] || rm -rf "$e"
+        done
+        [ . -ef "$DATA_DIR" ] || db_changed
+        if [ -n "$KEEP_TOP" ]; then echo "  removed $DATA_DIR, except $KEEP_TOP/ — it holds the backups ($BACKUP_DIR)"
+        else rmdir "$DATA_DIR" && echo "  removed $DATA_DIR"; fi
       fi ;;
     *) rm_db "the folder is not Hatchabot's own, so it stays"
        say_beside "the folder is not Hatchabot's own, so they may be yours too" "Delete those that are Hatchabot's if no other install keeps its database there" ;;
   esac
+  cd "$REPO" || exit 1
   DB_KEPT=""
-  if [ -n "$DB_LED_TO" ] && [ -e "$DB_LED_TO" ]; then
+  if [ -n "$DB_LED_TO" ]; then
     DB_KEPT="$DB_LED_TO"
     echo "  kept $DB_LED_TO, the database $DB_PATH was a link to, and whichever of its -wal, -shm and .lock are beside it: only the link was removed. Delete them if no install uses that database any more"
     echo "  Purge incomplete. Kept $ENV_DIR/.env for the database key."
+  elif [ "$DB_FOUND" = 0 ]; then
+    [ ! -f "$ENV_DIR/.env" ] || echo "  Kept $ENV_DIR/.env for the database key because no database was found at $DB_PATH."
+  elif [ "$DB_REMOVED" != 1 ]; then purge_incomplete
   elif [ -f "$ENV_DIR/.env" ]; then
     rm -f "$ENV_DIR/.env" && echo "  removed $ENV_DIR/.env"
   fi

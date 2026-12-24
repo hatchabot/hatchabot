@@ -222,10 +222,6 @@ if [ -d "$DIR/.git" ]; then MODE=native-existing
 elif [ -f "$DIR/BUNDLE.json" ] || [ -f "$DIR/.swapping" ]; then MODE=bundle-existing
 elif [ "${HATCHABOT_NATIVE:-0}" != 1 ] && [ -n "$PLATFORM" ]; then MODE=bundle
 fi
-if [ "${HATCHABOT_DRY_RUN:-0}" = "1" ]; then
-  echo "   channel $CHANNEL → release $TAG · ${PLATFORM:-no bundle for this machine} · $MODE  (dry run: nothing installed)"
-  exit 0
-fi
 
 # Is Hatchabot already installed, from somewhere else? Setting up here would
 # point the service at THIS directory — replacing a working install with one
@@ -259,6 +255,12 @@ elif [ "$OS" = Darwin ]; then
     [ -n "$INSTALLED" ] && break
   done
 fi
+# Set up already: it has its .env, and the service runs from here (INSTALLED,
+# read above). A first install whose setup stopped part-way (a runtime image
+# pull that failed) has no service yet, and re-running the installer, as it
+# says to, only upgraded it: "Already on", and the setup was never finished
+# (audit #041). Such an install goes on to the setup below instead.
+set_up() { [ -f "$DIR/.env" ] && [ "$INSTALLED" = "$DIR" ]; }
 if [ -n "$INSTALLED" ] && [ "$INSTALLED" != "$DIR" ]; then
   die "Hatchabot is already installed here, running from:
     $INSTALLED
@@ -269,8 +271,6 @@ Installing into $DIR would repoint the service at it and leave the other one dar
   Remove the existing one first:  cd $INSTALLED && ./scripts/uninstall.sh"
 fi
 
-# ---- 2/3 Hatchabot ----------------------------------------------------------------
-say "2/3 Hatchabot $TAG → $DIR"
 # ---- release manifest reader (the same text is in install.sh; test/releaseManifest.test.ts keeps them equal) ----
 # Read with awk, not node or python: the installer has neither when it checks a
 # bundle (the bundle's own Node is not run until the bundle is checked), and
@@ -374,6 +374,26 @@ mf_matches() {
   [ "$(wc -c < "$3" | tr -d ' ')" = "$size" ] && [ "$(mf_sha256 "$3")" = "$sum" ]
 }
 # ---- end of the release manifest reader ----
+FINISH_BUNDLE=0
+if [ "$MODE" = bundle-existing ] && [ ! -f "$DIR/.swapping" ] && ! set_up; then
+  FINISH_BUNDLE=1
+  if ! fields="$(mf_paths "$DIR/BUNDLE.json")" || ! BTAG="$(mf_value "$fields" tag)" || ! [[ "$BTAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$ ]]; then
+    die "Cannot determine the unpacked release from $DIR/BUNDLE.json. Restore that bundle's metadata before finishing setup."
+  fi
+  if [ "$BTAG" != "$TAG" ]; then
+    echo "   (on $BTAG, the release unpacked then; once it is set up, hatchabot upgrade takes it to $TAG)"
+    TAG="$BTAG"
+  fi
+fi
+if [ "${HATCHABOT_DRY_RUN:-0}" = "1" ]; then
+  PREVIEW="channel $CHANNEL → release $TAG"
+  if [ "$FINISH_BUNDLE" = 1 ]; then PREVIEW="finish setup of release $TAG"; fi
+  echo "   $PREVIEW · ${PLATFORM:-no bundle for this machine} · $MODE  (dry run: nothing installed)"
+  exit 0
+fi
+
+# ---- 2/3 Hatchabot ----------------------------------------------------------------
+say "2/3 Hatchabot $TAG → $DIR"
 # The prebuilt bundle: download, check its hash, unpack, and run its own
 # self-check (its Node opens a database with its driver) before it goes in.
 # Returns 1 when there is no bundle to use (the native install takes over),
@@ -496,12 +516,6 @@ Then re-run this installer. (Your .env, data/ and backups are untouched either w
   fi
 }
 
-# Set up already: it has its .env, and the service runs from here (INSTALLED,
-# read above). A first install whose setup stopped part-way (a runtime image
-# pull that failed) has no service yet, and re-running the installer, as it
-# says to, only upgraded it: "Already on", and the setup was never finished
-# (audit #041). Such an install goes on to the setup below instead.
-set_up() { [ -f "$DIR/.env" ] && [ "$INSTALLED" = "$DIR" ]; }
 # Before an upgrade: a channel is remembered here; a version is upgrade.sh's to
 # pin once that release is known to be there (HB-0428).
 remember_named() { case "$CHANNEL" in v[0-9]*) ;; *) remember_channel "$TAG" ;; esac; }
@@ -514,16 +528,13 @@ case "$MODE" in
       { grep -vxF 'in scripts' "$DIR/.swapping" || [ $? = 1 ]; } > "$DIR/.swapping.tmp" && mv -f "$DIR/.swapping.tmp" "$DIR/.swapping"
       mv "$DIR/.prev-release/scripts" "$DIR/"
     fi
-    if set_up || [ -f "$DIR/.swapping" ]; then
+    if [ "$FINISH_BUNDLE" = 0 ]; then
       # A bundle install already here: an upgrade, with its own rollback.
       remember_named
       cd "$DIR"
       exec ./scripts/with-docker.sh ./scripts/upgrade.sh "$CHANNEL"
     fi
-    # Its setup is finished on the release unpacked then; the upgrade after.
-    BTAG="$(sed -nE 's/.*"tag":"([^"]+)".*/\1/p' "$DIR/BUNDLE.json")"
-    echo "   the setup of the install in $DIR did not finish — finishing it now"
-    if [ -n "$BTAG" ] && [ "$BTAG" != "$TAG" ]; then echo "   (on $BTAG, the release unpacked then; once it is set up, hatchabot upgrade takes it to $TAG)"; TAG="$BTAG"; fi ;;
+    echo "   the setup of the install in $DIR did not finish — finishing it now" ;;
   native-existing)
     # A clone that is already set up: an upgrade, with upgrade.sh's lock and
     # rollback. Checking out the release and installing in place had neither —

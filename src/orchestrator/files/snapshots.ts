@@ -201,28 +201,41 @@ export async function writeFileInAgent(
   const small = b64.length <= ARGV_SAFE_B64;
   const files = provider.files;
   if (!small && !files) return { code: 1, stdout: '', stderr: 'this machine cannot write a file that large into the agent' };
+  const content = Buffer.from(b64, 'base64');
+  const expected = createHash('sha256').update(content).digest('hex');
   if (!ifUnchanged) {
     // A fixed .tmp (or the one-shot's repeated PID) may be an old link to
     // another core file. Reserve our own unpredictable name exclusively;
     // install cleanup only after that succeeds, so a collision is untouched.
     const suffix = `.tmp-${randomUUID().replaceAll('-', '')}`;
-    const qt = `${q}${suffix}`;
-    const prepare = `T=${qt}; (set -C; : > "$T") || exit 1; trap 'rm -f -- "$T"' EXIT; trap 'exit 1' HUP INT TERM; `;
-    if (small) return exec(`set -e; ${prepare}echo ${JSON.stringify(b64)} | base64 -d > ${qt} && mv -fT -- ${qt} ${q}`);
-    return files!.writeToVolume(runtimeRef, ['sh', '-c',
-      'set -e; T="$2"; (set -C; : > "$T") || exit 1; trap \'rm -f -- "$T"\' EXIT; trap \'exit 1\' HUP INT TERM; cat > "$T" && mv -fT -- "$T" "$1"',
-      'sh', path, `${path}${suffix}`], Buffer.from(b64, 'base64'));
+    const target = small ? q : '"$1"';
+    const stage = small ? `${q}${suffix}` : '"$2"';
+    // Keep the exclusive open through publication. Check both directory entries
+    // against that descriptor, including the destination after the rename.
+    const script = `set -e; T=${stage}; set -C; exec 3>"$T"; set +C; ` +
+      `ours() { [ ! -L "$1" ] && [ "$1" -ef /proc/self/fd/3 ]; }; ` +
+      `trap 'if ours "$T"; then rm -f -- "$T"; fi' EXIT; trap 'exit 1' HUP INT TERM; ` +
+      (small ? `echo ${JSON.stringify(b64)} | base64 -d` : 'cat') +
+      ` >&3; ours "$T"; mv -fT -- ${stage} ${target}; ours ${target}; ` +
+      `[ -f /proc/self/fd/3 ]; [ "$(wc -c < /proc/self/fd/3)" -eq ${content.length} ]; ` +
+      `[ "$(sha256sum < /proc/self/fd/3)" = "${expected}  -" ]; ours ${target}`;
+    if (small) return exec(script);
+    return files!.writeToVolume(runtimeRef, ['sh', '-c', script, 'sh', path, `${path}${suffix}`], content);
   }
   const tmp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
   const qt = JSON.stringify(tmp);
-  const swap = `[ "$(sha256sum < ${q} | cut -d' ' -f1)" = ${JSON.stringify(ifUnchanged.sha256)} ] || { echo 'it changed meanwhile' >&2; exit 3; }; mv -fT -- ${qt} ${q}`;
+  // A guarded large write stages and publishes in different shells. Check the
+  // requested bytes at the published path before acknowledging either size.
+  const checksum = `"$(sha256sum < ${q} | cut -d' ' -f1)"`;
+  const swap = `[ ${checksum} = ${JSON.stringify(ifUnchanged.sha256)} ] || { echo 'it changed meanwhile' >&2; exit 3; }; ` +
+    `mv -fT -- ${qt} ${q}; [ ! -L ${q} ] && [ -f ${q} ] && [ ${checksum} = "${expected}" ]`;
   const write = async (): Promise<ExecResult> => {
     let renamed = false;
     try {
       let done: ExecResult;
       if (small) done = await exec(`set -e; echo ${JSON.stringify(b64)} | base64 -d > ${qt}; ${swap}`);
       else {
-        const staged = await files!.writeToVolume(runtimeRef, ['sh', '-c', 'cat > "$1"', 'sh', tmp], Buffer.from(b64, 'base64'));
+        const staged = await files!.writeToVolume(runtimeRef, ['sh', '-c', 'cat > "$1"', 'sh', tmp], content);
         done = staged.code !== 0 ? staged : await exec(`set -e; ${swap}`);
       }
       renamed = done.code === 0;
@@ -414,6 +427,9 @@ export async function restoreSnapshot(
   const snapshot = store.getSnapshot(agentId, snapshotId);
   if (!snapshot) throw new SnapshotError('That snapshot no longer exists.');
 
+  const conflict = snapshotFieldConflict(agent.parameters, snapshot);
+  if (conflict) throw new SnapshotError(conflict);
+
   // Recorded as it goes (operations.ts): a restart part-way through the
   // files holds the agent for its owner — finish, or revert to the snapshot
   // taken just before (resumeSnapshotRestore).
@@ -536,6 +552,12 @@ function restoreParamLayer(store: Store, agentId: string, snapshot: StoredSnapsh
   }
 }
 
+function snapshotFieldConflict(fields: TemplateParam[] | undefined, snapshot: StoredSnapshot): string | undefined {
+  const saved = snapshot.fileFields ?? snapshot.params?.fields;
+  const conflict = fields?.find(f => !isFileField(f) && saved?.some(old => isFileField(old) && old.key === f.key));
+  if (conflict) return `The snapshot uses "${conflict.key}" as a file field. Rename the current ${conflict.target === 'env' ? 'environment' : 'data-source'} field with that key before restoring.`;
+}
+
 /** The {{keys}} a layer names (template.ts's placeholder pattern). */
 function placeholdersIn(text: string | undefined): Set<string> {
   return new Set(text ? [...text.matchAll(/\{\{\s*([a-z][a-z0-9_]{0,31})\s*\}\}/g)].map((m) => m[1]!) : []);
@@ -595,6 +617,11 @@ export async function resumeSnapshotRestore(deps: SnapshotRestoreDeps, opId: str
   if (now && snapshot) {
     // Every core file, so one the snapshot lacks must be gone too (#214).
     if (CORE_FILES.every((n) => now![n] === snapshot.files[n])) {
+      const conflict = snapshotFieldConflict(agent.parameters, snapshot);
+      if (conflict) {
+        op.hold(conflict, safety ? SNAPSHOT_CHOICES : { actions: [SNAPSHOT_CHOICES.actions[0]!], recommended: 'finish' });
+        return;
+      }
       restoreParamLayer(deps.store, agent.id, snapshot);
       op.done(`Restored its files from "${label}".`);
       return;
@@ -627,6 +654,8 @@ export async function recoverSnapshotRestore(deps: SnapshotRestoreDeps, opId: st
   if (action === 'revert') {
     const safety = p.safetySnapshotId ? deps.store.getSnapshot(agent.id, p.safetySnapshotId) : undefined;
     if (!safety) throw new SnapshotError('The snapshot taken before the restore is gone, so there is nothing to revert to. Finish instead.');
+    const conflict = snapshotFieldConflict(agent.parameters, safety);
+    if (conflict) throw new SnapshotError(conflict);
     await writeSnapshotFiles(deps, agent.runtimeRef, agent.slug, safety.files, via);
     restoreParamLayer(deps.store, agent.id, safety);
     op.rolledBack(`Reverted its files to how they were before restoring "${label}".`);
@@ -634,6 +663,8 @@ export async function recoverSnapshotRestore(deps: SnapshotRestoreDeps, opId: st
   }
   const snapshot = p.snapshotId ? deps.store.getSnapshot(agent.id, p.snapshotId) : undefined;
   if (!snapshot) throw new SnapshotError(`The snapshot "${label}" no longer exists, so the restore cannot be finished. Revert instead.`);
+  const conflict = snapshotFieldConflict(agent.parameters, snapshot);
+  if (conflict) throw new SnapshotError(conflict);
   await writeSnapshotFiles(deps, agent.runtimeRef, agent.slug, snapshot.files, via);
   restoreParamLayer(deps.store, agent.id, snapshot);
   op.step('written');

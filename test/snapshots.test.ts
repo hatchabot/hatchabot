@@ -14,12 +14,14 @@ import {
   workspacePath,
   restoreSnapshot,
   recoverSnapshotRestore,
+  resumeSnapshotRestore,
   SnapshotError,
 } from '../src/orchestrator/files/snapshots.js';
 import { setStepHookForTests, SimulatedCrash } from '../src/orchestrator/coordination/operations.js';
 import { MockProvider } from '../src/providers/mockProvider.js';
 import { Store } from '../src/store/store.js';
 import type { TemplateParam } from '../src/domain/types.js';
+import { fixtureShell, putPath } from './helpers/scriptEnv.js';
 import { quietOperations } from './helpers/quietOperations.js';
 
 /** MockProvider.execShell returns a canned 'sh' response; drive it per call. */
@@ -228,9 +230,11 @@ describe('restoreSnapshot', () => {
 function folderWorld() {
   const dir = mkdtempSync(join(tmpdir(), 'hb-snap-'));
   const w = fileWorld({});
+  const shell = fixtureShell(dir, ['bash', 'head', 'base64', 'mv', 'sha256sum', 'cut', 'wc', 'rm']);
   (w.provider as any).execShell = async (_ref: string, script: string) => {
-    const local = script.replaceAll(workspacePath('a1', ''), `${dir}/`);
-    const r = spawnSync('bash', ['-c', local], { encoding: 'utf8' });
+    const local = putPath(script, workspacePath('a1', ''), './');
+    const r = spawnSync('bash', ['-c', local], { ...shell, encoding: 'utf8' });
+    if (r.error) throw r.error;
     return { code: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
   };
   return { ...w, dir };
@@ -239,6 +243,12 @@ function folderWorld() {
 describe('reading the core files', () => {
   const dirs: string[] = [];
   afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+  it('runs workspace scripts with the fixture home, tool path and working directory', async () => {
+    const w = folderWorld(); dirs.push(w.dir);
+    const result = await w.provider.execShell('mock://a1', 'printf "%s\n" "$HOME" "$PATH" "$PWD" "$GIT_CONFIG_VALUE_0"');
+    expect(result.stdout.split('\n')).toEqual([w.dir, join(w.dir, 'bin'), w.dir, '/dev/null', '']);
+  });
 
   it('refuses a snapshot when one file is there but cannot be read, instead of leaving it out (#66)', async () => {
     const w = folderWorld(); dirs.push(w.dir);
@@ -308,6 +318,57 @@ describe('a core file that was not there when the snapshot was taken (#214)', ()
 });
 
 describe('a restore and the setup-values layer (#68)', () => {
+  it.each(['env', 'datasource'] as const)('refuses a saved file field reused for %s before changing files (HB-1916)', async target => {
+    const w = fileWorld(SEED);
+    const style: TemplateParam = { key: 'style', label: 'Style', type: 'text', required: false, target: 'soul' };
+    w.store.setAgentParameters('a1', [style]);
+    const snapshot = await captureSnapshot(w.deps, 'a1');
+    w.files['SOUL.md'] = 'New instructions';
+    const current = { ...style, target };
+    w.store.setAgentParameters('a1', [current]);
+    await expect(restoreSnapshot(w.deps, 'a1', snapshot.id)).rejects.toThrow(/style.*file field/);
+    expect(w.files).toEqual({ ...SEED, 'SOUL.md': 'New instructions' });
+    expect(w.store.getAgent('a1')!.parameters).toEqual([current]);
+    w.store.setAgentParameters('a1', [{ ...current, key: 'new_key' }]);
+    await restoreSnapshot(w.deps, 'a1', snapshot.id);
+    expect(w.files).toEqual(SEED);
+    expect(w.store.getAgent('a1')!.parameters).toEqual([style, { ...current, key: 'new_key' }]);
+  });
+
+  it.each(['restore', 'resume', 'finish', 'revert'])('%s preserves files and setup state on a layered field conflict', async action => {
+    const w = fileWorld({ 'SOUL.md': 'saved' });
+    const style: TemplateParam = { key: 'style', label: 'Style', type: 'text', required: false, target: 'soul' };
+    w.store.setAgentParameters('a1', [style]);
+    w.store.setAgentParamState('a1', { style: 'saved' }, { soul: '{{style}}' });
+    const snap = await captureSnapshot(w.deps, 'a1', { label: 'saved' });
+    expect(w.store.getSnapshot('a1', snap.id)?.fileFields).toBeUndefined();
+    if (action !== 'restore') {
+      Object.assign(w.files, { 'SOUL.md': 'before', 'MEMORY.md': 'later memory' });
+      setStepHookForTests((_op, key) => { if (key === 'file-written') throw new SimulatedCrash(); });
+      try { await expect(restoreSnapshot(w.deps, 'a1', snap.id)).rejects.toBeInstanceOf(SimulatedCrash); }
+      finally { setStepHookForTests(undefined); }
+      if (action === 'resume') delete w.files['MEMORY.md']; // files match, layer commit still pending
+    }
+    const fields = [{ ...style, target: 'env' as const }];
+    const values = { mood: 'current' }, layer = { soul: 'current {{mood}}' };
+    w.store.setAgentParameters('a1', fields);
+    w.store.setAgentParamState('a1', values, layer);
+    const before = { ...w.files };
+    w.provider.execLog.length = 0;
+    const op = w.store.listOperations(['a1'])[0];
+    if (action === 'resume') {
+      await resumeSnapshotRestore(w.deps, op!.id);
+      expect(w.store.getOperation(op!.id)).toMatchObject({ status: 'held', outcome: expect.stringMatching(/style.*file field/) });
+    } else {
+      const result = action === 'restore' ? restoreSnapshot(w.deps, 'a1', snap.id) : recoverSnapshotRestore(w.deps, op!.id, action);
+      await expect(result).rejects.toThrow(/style.*file field/);
+    }
+    expect(w.provider.execLog.every(([, script]) => script?.startsWith('head -c'))).toBe(true);
+    expect(w.provider.written).toEqual([]);
+    expect(w.files).toEqual(before);
+    expect(w.store.getAgent('a1')).toMatchObject({ parameters: fields, paramValues: values, paramFiles: layer });
+  });
+
   it('puts the layer and the values back with the files', async () => {
     const w = fileWorld({ ...SEED, 'SOUL.md': 'A calm cook.\n' });
     w.store.setAgentParamState('a1', { style: 'calm' }, { soul: 'A {{style}} cook.\n', persona: 'p {{style}}' });

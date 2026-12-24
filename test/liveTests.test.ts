@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fixtureBin, fixtureToolPath, scriptEnv } from './helpers/scriptEnv.js';
@@ -496,6 +496,59 @@ describe('a clean install must end on the release under test (HB-0378)', () => {
       expect(r.status, r.stderr).toBe(result === 'pass' ? 0 : 1);
     }
   });
+  it.each([
+    { scenario: 'phase A skipped', skip: 'A', result: 'skip', note: 'phase A skipped' },
+    { scenario: 'phase B skipped', skip: 'B', result: 'skip', note: 'phase B skipped' },
+    { scenario: 'both phases passed', skip: '', result: 'pass', note: '' },
+    { scenario: 'no summary', skip: 'A', result: 'fail', note: 'no confirmation that runner phases A and B passed' },
+  ])('records the runner ledger for $scenario', ({ scenario, skip, result, note }) => {
+    const root = mkdtempSync(join(tmpdir(), 'hb-runner-skip-')); dirs.push(root);
+    const bin = fixtureBin(root, dirs);
+    const env = scriptEnv(root, fixtureToolPath(bin, ['node']), {
+      FIXTURE_SKIP: skip, HATCHABOT_TOKEN: 'fixture', NODE_OPTIONS: '--require=' + join(root, 'runner.cjs'),
+    });
+    mkdirSync(join(root, 'docs')); mkdirSync(join(root, 'scripts'));
+    mkdirSync(join(root, 'src/openclaw'), { recursive: true });
+    for (const file of ['scripts/live.mjs', 'scripts/live-lib.mjs', 'scripts/gateway-tool.cjs', 'scripts/runner-scenarios.mjs', 'src/openclaw/releaseLabel.mjs']) {
+      writeFileSync(join(root, file), readFileSync(file));
+    }
+    mkdirSync(join(root, 'hatchabot-data/embed'), { recursive: true });
+    writeFileSync(join(root, 'runner.cjs'), readFileSync('test/fixtures/runner-phases.cjs'));
+    // A warning on stderr after the summary must not hide the confirmation.
+    if (scenario === 'both phases passed') appendFileSync(join(root, 'runner.cjs'), "\nprocess.on('exit', () => process.stderr.write('(node) a late warning\\n'));\n");
+    writeFileSync(join(bin, 'docker'), `#!/bin/sh
+version=2026.9.8
+if [ "$1" = -H ]; then
+  shift 2
+  read -r version < runner-version
+fi
+case "$*" in
+  "volume ls"*) echo fixture-embed-keys ;;
+  *"/v/keys.json") read -r keys < runner-keys; echo "$keys" ;;
+  *"openclaw --version") echo "$version" ;;
+  *"memory search"*) read -r note < "$2-note"; echo "$note" ;;
+  *"memory status"*) echo 'embeddings: ready' ;;
+esac
+`, { mode: 0o700 });
+    writeFileSync(join(bin, 'hbt'), `#!/bin/sh\nexec node -e 'console.log("x".repeat(25_000))'\n`, { mode: 0o700 });
+    if (scenario === 'no summary') writeFileSync(join(root, 'scripts/runner-scenarios.mjs'), '// exits successfully without a phase report\n');
+    const r = spawnSync(process.execPath, ['scripts/live.mjs', 'run', 'runner-scenarios', '--', ...(skip === 'B' ? ['--no-image'] : [])], { cwd: root, env, encoding: 'utf8' });
+    const row = readRuns(readFileSync(join(root, 'docs/live-test-runs.md'), 'utf8')).at(-1);
+    expect(row, r.stdout.slice(-2000) + r.stderr).toMatchObject({
+      test: 'runner-scenarios', release: 'v2.209.0', result, note,
+    });
+    expect(r.error).toBeUndefined();
+    expect(r.status, r.stderr).toBe(result === 'fail' ? 1 : 0);
+    if (scenario === 'no summary') return;
+    if (skip !== 'A') for (const phase of ['A0', 'A1', 'A2']) expect(r.stdout).toContain('PASS  ' + phase);
+    if (skip !== 'B') {
+      expect(r.stdout).toMatch(/x{20001}/);
+      expect(r.stdout).toMatch(/PASS  B2/);
+      expect(r.stdout).toMatch(/PASS  B3/);
+    }
+    if (result === 'pass') for (const phase of ['B1', 'B4']) expect(r.stdout).toContain('PASS  ' + phase);
+  });
+
   it('pins parallel and serial run-due children and rejects a serving release change before recording', () => {
     const root = mkdtempSync(join(tmpdir(), 'hb-batch-pin-')); dirs.push(root);
     const bin = fixtureBin(root, dirs);
@@ -812,7 +865,7 @@ exit 0
       const url = req.url ?? '';
       if (url === '/v1/hosts') return send([{ id: 'local', kind: 'local', name: 'This machine' }, { id: 'r1', kind: 'cloud', name: 'Test runner', settings: { dockerHost: 'ssh://runner.test' } }]);
       if (url === '/v1/agents' && req.method === 'GET') return send([]);
-      if (url === '/v1/security/posture') return send({ report: { limits: { agentCap: 10, liveAgents: 7 } } });
+      if (url === '/v1/security/posture') return send({ report: { limits: { agentCap: 10, liveAgents: 7, remainingAgents: 3 } } });
       if (url === '/v1/hosts/r1/ping') return send(ping(pings++));
       if (url === '/v1/ai-profiles') return send([{ id: 'p1', defaultSource: true }]);
       if (url === '/v1/agents' && req.method === 'POST') { onCreate?.(child!); return; } // never answers
@@ -861,11 +914,11 @@ describe('review of 2026-10-09: when a test is due', () => {
     const dir = mkdtempSync(join(tmpdir(), 'hb-live2-')); dirs.push(dir);
     const tools = mkdtempSync(join(tmpdir(), 'hb-git-tools-')); dirs.push(tools);
     const env = scriptEnv(dir, fixtureToolPath(fixtureBin(tools, dirs), ['git']));
-    const git = (...a: string[]) => { const r = spawnSync('git', a, { cwd: dir, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); };
+    const git = (...a: string[]) => { const r = spawnSync('git', a, { cwd: dir, env, encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
     git('init', '-q', '-b', 'main');
     mkdirSync(join(dir, 'src', 'api'), { recursive: true }); mkdirSync(join(dir, 'docs'));
     const commit = (file: string, body: string, tag?: string) => { writeFileSync(join(dir, file), body); git('add', '.'); git('commit', '-q', '-m', tag ?? 'change'); if (tag) git('tag', tag); };
-    return { dir, git, commit };
+    return { dir, env, git, commit };
   }
   /** A routes file: two handlers, the first with its path on the line after `app.post(`. */
   const routes = (moveBody: string, otherBody: string) => [
@@ -884,6 +937,38 @@ describe('review of 2026-10-09: when a test is due', () => {
   ].join('\n');
   const T = [{ name: 'alpha', cmd: ['node', 'a.mjs'], area: ['src/a.ts', { path: 'src/api/routes.ts', near: /move-host/ }] }];
   const pass = (release: string) => ({ date: '2026-10-08', test: 'alpha', result: 'pass', release, minutes: 1, note: '' });
+
+  it('refuses an unreadable earlier tree even when both tags and their ancestry are intact', () => {
+    const r = repo();
+    mkdirSync(join(r.dir, 'scripts'));
+    mkdirSync(join(r.dir, 'src/openclaw'));
+    for (const file of ['scripts/live.mjs', 'src/openclaw/releaseLabel.mjs']) {
+      writeFileSync(join(r.dir, file), readFileSync(file));
+    }
+    const ledger = tests.map(t => `| 2026-10-08 | ${t.name} | pass | ${t.name === 'transfer' ? 'v1' : 'v2'} | 1 | |`).join('\n');
+    r.commit('docs/live-test-runs.md', ledger, 'v1');
+    r.commit('docs/unrelated.md', 'docs only', 'v2');
+    const gate = () => spawnSync(process.execPath, ['scripts/live.mjs', 'gate', 'v2'], { cwd: r.dir, env: r.env, encoding: 'utf8' });
+    const complete = gate();
+    expect(complete.status, complete.error?.message ?? complete.stderr).toBe(0);
+
+    const tree = r.git('rev-parse', 'v1^{tree}');
+    rmSync(join(r.dir, '.git/objects', tree.slice(0, 2), tree.slice(2)));
+    r.git('merge-base', '--is-ancestor', 'v1', 'v2');
+    const incomplete = gate();
+    expect(incomplete.status).toBe(2);
+    expect(incomplete.stderr).toContain('Cannot check live-test history: git diff');
+    expect(incomplete.stdout).not.toContain('No live test');
+  });
+
+  it.each(['diff', 'a:file', 'b:file'])('refuses an incomplete scoped comparison at %s', (failure) => {
+    const git = (cmd: string, arg: string) => {
+      if (cmd === failure || (cmd === 'show' && arg === failure)) return { status: 128, stdout: '', stderr: 'unreadable' };
+      if (cmd === 'diff') return { status: 0, stdout: '@@ -1 +1 @@\n-old\n+new\n' };
+      return { status: 0, stdout: 'file' };
+    };
+    expect(() => touches(git, 'a', 'b', 'file', /tracked route/)).toThrow(/unreadable/);
+  });
 
   it('a big shared file counts only where the test uses it: a change inside its route, not elsewhere', () => {
     const r = repo();
@@ -999,6 +1084,7 @@ describe('review of 2026-10-09: when a test is due', () => {
 
   it.each([
     ['regress-autonomous', 'src/orchestrator/consult/answers.ts'],
+    ['regress-autonomous', 'src/domain/newTask.ts'],
     ['runner-scenarios', 'src/channels/notify.ts'],
     ['browser', 'src/orchestrator/lifecycle/sourceHolds.ts'],
     ['skills', 'src/orchestrator/skills/imageGenerationStatus.ts'],

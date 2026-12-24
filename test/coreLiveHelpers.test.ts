@@ -33,8 +33,10 @@ it('checks live-test room against the signed-in account’s limit, including the
   const home = mkdtempSync(join(tmpdir(), 'hb-live-room-'));
   vi.stubEnv('HOME', home);
   let status = 200;
-  let limits: Record<string, unknown> = { liveAgents: 7, agentCap: 10 };
+  let version = '2.210.0';
+  let limits: Record<string, unknown> = { liveAgents: 7, agentCap: 10, remainingAgents: 3 };
   vi.stubGlobal('fetch', async (url: string) => {
+    if (new URL(url).pathname === '/v1/diagnostics') return Response.json({ version });
     expect(new URL(url).pathname).toBe('/v1/security/posture');
     return Response.json({ report: { limits } }, { status });
   });
@@ -42,16 +44,28 @@ it('checks live-test room against the signed-in account’s limit, including the
     // @ts-expect-error a plain script module, no types
     const { requireRoom } = await import('../scripts/live-lib.mjs');
     await expect(requireRoom(3)).resolves.toBeUndefined();
-    await expect(requireRoom(4)).rejects.toThrow('Archive or delete 1');
-    limits.agentCap = 0;
+    await expect(requireRoom(4)).rejects.toThrow('Free at least 1');
+    limits = { agentCap: 10, liveAgents: 3, remainingAgents: 0 }; // tighter member limit
+    await expect(requireRoom(1)).rejects.toThrow('Current limits allow 0');
+    limits = { liveAgents: 1, agentCap: 0, remainingAgents: 0 }; // owner, server full
+    await expect(requireRoom(1)).rejects.toThrow('Current limits allow 0');
+    limits.remainingAgents = null;
     await expect(requireRoom(4)).resolves.toBeUndefined();
     status = 500;
     await expect(requireRoom(3)).rejects.toThrow('HTTP 500');
     status = 200;
-    for (limits of [{}, { agentCap: 0 }, { liveAgents: 0 }, { agentCap: '0', liveAgents: 0 },
-      { agentCap: -1, liveAgents: 0 }, { agentCap: 0, liveAgents: 1.5 }]) {
+    for (limits of [{}, { liveAgents: 7, agentCap: 10 }, { remainingAgents: '0' }, { remainingAgents: -1 }, { remainingAgents: 1.5 }]) {
       await expect(requireRoom(3)).rejects.toThrow('incomplete limits');
     }
+    limits = { liveAgents: 7, agentCap: 10 };
+    for (version of ['unknown', '2.209.1', '3.0.0']) {
+      await expect(requireRoom(3)).rejects.toThrow('incomplete limits');
+    }
+    version = 'v2.209.0';
+    await expect(requireRoom(3)).resolves.toBeUndefined();
+    await expect(requireRoom(4)).rejects.toThrow('Free at least 1');
+    limits.agentCap = 0;
+    await expect(requireRoom(4)).resolves.toBeUndefined();
   } finally {
     vi.unstubAllGlobals(); vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });

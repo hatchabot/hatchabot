@@ -249,3 +249,19 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Let any active operation finish and bring the named runner back online. If the volume is missing, restore access to the agent's files. Choose **Unlink Discord** again. Hatchabot keeps the unfinished work across restarts. Once unlink succeeds, a new explicit pairing can link the account again. For an Add known alias copied before this upgrade, unlink Discord from the account that received the alias. Older bindings did not record who supplied it.
 - **Fixed in:** — (unreleased, HB-1933).
 - **Code:** `src/orchestrator/members/roster.ts` — `forgetDiscord`; `src/store/memberStore.ts` — `beginUnlink`, `finishUnlink`.
+
+### Bot-name sync renames Telegram after a channel typo
+
+- **Check:** Inspect the `kind` sent to bot-name sync. It accepts `telegram`, `discord` and `slack`. Omitting it selects Telegram.
+- **Cause:** Older builds treated unknown kinds as Telegram.
+- **Fix:** Correct the spelling and sync the intended bot. Upgrade to get a 400 response before any rename when the kind is unknown.
+- **Fixed in:** — (unreleased, HB-1875).
+- **Code:** `src/api/chat/channelRoutes.ts`, `src/orchestrator/channels/knocks.ts` — `pairingKind`.
+
+### Re-check drops Slack rooms in a large workspace
+
+- **Check:** Open the Slack card and choose **Re-check**. The warning says whether Slack had more rooms after page 20, stopped answering partway through discovery, or refused permission to list rooms. For a permission warning, add the named scope under **OAuth & Permissions**, reinstall the Slack app and re-check.
+- **Cause:** Earlier builds saved the first 20 pages as the complete list. A rebuild then applied that shortened list.
+- **Fix:** Upgrade before re-checking. On first connection the picker offers the rooms found. Re-check keeps previously saved rooms until a check returns a complete list.
+- **Fixed in:** — (unreleased, HB-1880).
+- **Code:** `src/channels/slack.ts` — `slackConnector`. `src/orchestrator/channels/botChanges.ts` — `recheck`.

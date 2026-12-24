@@ -60,7 +60,7 @@ const ownerFields = [
 const sharedExtras = [
   'foreign', 'webChat', 'hostUnreachable', 'deepLink', 'botUsername',
   'lastActiveAt', 'lastActivityAt', 'queuedForRebuild', 'unread', 'openclawVersion',
-  'latestOpenclawVersion', 'updateAvailable', 'rebuiltAt', 'startedAt', 'restarts', 'lastExitCode',
+  'latestOpenclawVersion', 'updateAvailable', 'rebuiltAt', 'rebuildDueAt', 'startedAt', 'restarts', 'lastExitCode',
   'selfRestarts', 'memoryCapEffective', 'memoryPeakBytes', 'memoryCapHits', 'memoryKills',
   'swapAllowanceEffective', 'swapInEffect', 'swapBytes', 'rebuild',
 ] as const;

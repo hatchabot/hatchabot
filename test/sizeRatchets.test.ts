@@ -121,11 +121,13 @@ const CEILING = {
    * Maps of promises in src/ outside src/util/: a `Map<…, Promise<…>>` type written anywhere (a `new Map<…>`, a
    * declaration's or a field's type, a return type), once per declaration. A run under way per key, shared, is a
    * `coalescer()` (src/util/queues.ts, HB-1622); a memo of one call is a `cachedReads({ keepMs: Infinity })`. The
-   * remaining Map is a call's answer, not state: limitsAfterRestart's limits owed by agent, for the one pass at a start.
+   * remaining Maps are a call's answer, not state, each for the one pass at a start: limitsAfterRestart's limits
+   * owed by agent, and resumeBootOperations' owner Start handoffs, which the tools refresh waits on before it
+   * stops a manager whose owner's Start was cut off (HB-1790, HB-1869).
    * Also counts reassigned promise tails. The three left (HB-1663) are embedder's last key-copy result,
    * Telegram's boot-load barrier and peerUser's batched next-read handoff (docs/architecture.md).
    */
-  promiseMapsInSrc: 4,
+  promiseMapsInSrc: 5,
   /**
    * In-flight state written by hand in src/ outside src/util/ (HB-1622), once per name and file
    * (inFlightByHand): a Set, Map or variable kept beyond a request (a module's, a class field, the

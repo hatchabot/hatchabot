@@ -81,8 +81,10 @@ export interface RuntimeImages {
    */
   buildDerived(rec: { name: string; tag: string; base: string; dockerfile: string; createdBy: string; basePackages?: string[] }): string;
   readBuildPage(name: string, id: string, after: number): ReturnType<BuildLog['readPage']> | 'unopened' | undefined;
-  /** A derived image Docker has removed: its record forgotten, then its build logs, which were kept for ever (HB-1190; HB-1621: the route's). */
+  /** A derived image Docker has removed: drop the record after removing its build logs, which were kept for ever (HB-1190; HB-1621: the route's). */
   forgetDerived(name: string): Promise<void>;
+  /** Whether the temporary name a build of `tag` uses (checkTag) is one Hatchabot made: a derived record, or its build label. */
+  ownsCheckTag(tag: string, localHostId: string): Promise<boolean>;
   /** Docker's view of which images are held, or null when it cannot be asked. */
   readImagesInUse(localHost: Host | undefined): Promise<ImagesInUse | null>;
   /** Why a built default build may not move `latest` now (an engine-free image with the shared service off, agents it would strand), or nothing (HB-1450 review). */
@@ -94,7 +96,7 @@ export interface RuntimeImages {
    */
   derivedBase(localHost: Host | undefined): Promise<{ base: string; said?: string } | { problem: string }>;
   /** Everything that stops a tag being deleted, each with how to clear it. */
-  imageBlockers(tag: string, me: string, localHost: Host | undefined, inUse: ImagesInUse | null): ImageBlocker[];
+  imageBlockers(tag: string, me: string, localHost: Host | undefined, inUse: ImagesInUse | null, removeCheck?: boolean): ImageBlocker[];
   /** The base build: running, or how the last one ended. */
   baseBuildNow(): BaseBuild;
   /**
@@ -692,7 +694,7 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
    * A container counts only on the image's last tag: with another tag on the
    * same image Docker removes the name and the container keeps running.
    */
-  const imageBlockers = (tag: string, me: string, localHost: Host | undefined, inUse: ImagesInUse | null): ImageBlocker[] => {
+  const imageBlockers = (tag: string, me: string, localHost: Host | undefined, inUse: ImagesInUse | null, removeCheck = true): ImageBlocker[] => {
     const agents = store.listAllActiveAgents();
     const others = (mine: boolean) => (mine ? '' : ', another account');
     const pins: ImageBlocker[] = agents.filter((a) => a.image === tag).map((a) => {
@@ -710,10 +712,13 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
     });
     const built: ImageBlocker[] = store.listDerivedImages().filter((d) => d.base === tag).map((d) =>
       ({ kind: 'derived', name: d.name, label: 'derived image built on it', fix: 'Rebuild it on another base, or delete it.', mine: true }));
-    const imageId = inUse?.tags.find((t) => t.tag === tag)?.imageId;
-    // A name a build of it left (checkTag) is not another tag: Delete removes it too.
-    const lastTag = !!imageId && inUse!.tags.filter((t) => t.imageId === imageId && t.tag !== checkTag(tag)).length === 1;
-    const held = lastTag ? inUse!.containers.filter((c) => c.imageId === imageId) : [];
+    const check = removeCheck ? checkTag(tag) : undefined;
+    // An interrupted replacement can leave the final and temporary names on different images.
+    const lastNames = new Set(inUse?.tags.filter(t => t.tag === tag || t.tag === check).map(t => t.imageId));
+    for (const other of inUse?.tags ?? []) {
+      if (other.tag !== tag && other.tag !== check) lastNames.delete(other.imageId);
+    }
+    const held = inUse?.containers.filter(c => lastNames.has(c.imageId)) ?? [];
     const containerOf = (a: Agent) => (a.runtimeRef ? providerFor(a.hostId).containers?.containerName(a.runtimeRef) ?? a.runtimeRef : undefined);
     const containers: ImageBlocker[] = held.flatMap((c): ImageBlocker[] => {
       const a = localHost && agents.find((x) => x.hostId === localHost.id && containerOf(x) === c.name);
@@ -932,9 +937,17 @@ function createRuntimeImageService(deps: RuntimeImagesDeps): { api: RuntimeImage
       return entry?.id === id ? (entry.log?.readPage(after) ?? 'unopened') : undefined;
     },
     forgetDerived: async (name) => {
+      await removeBuildLogs(name, buildDataDir);
       store.deleteDerivedImage(name);
       buildLogs.delete(name);
-      await removeBuildLogs(name, buildDataDir).catch(() => {});
+    },
+    ownsCheckTag: async (tag, localHostId) => {
+      const name = tag.slice(RUNTIME_REPO.length + 1);
+      const derived = name.startsWith('derived-') ? name.slice('derived-'.length) : undefined;
+      if (derived && store.getDerivedImage(derived)?.tag === tag) return true;
+      const facts = await providerFor(localHostId).images?.inspectImage(checkTag(tag)).catch(() => undefined);
+      return facts?.labels['org.hatchabot.rebuilt-from-recipe'] === '1'
+        || (!!derived && facts?.labels['org.hatchabot.derived'] === derived);
     },
     readImagesInUse,
     defaultRefusal,

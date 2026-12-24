@@ -13,7 +13,7 @@ import { envSettings } from '../../config/envCatalog.js';
  */
 export interface AppConfig {
   /** The config as a request from the public address (`fromPublic`) or the private one may see it. */
-  view(fromPublic: boolean): Record<string, unknown>;
+  view(fromPublic: boolean, signedIn?: boolean): Record<string, unknown>;
 }
 
 export interface AppConfigDeps {
@@ -37,10 +37,10 @@ export interface AppConfigDeps {
  * that is anyone on the internet: the private address, the provider's notice
  * and the limits are left out; what the sign-in screen needs stays.
  */
-export const publicConfigView = <T extends Record<string, unknown>>(fromPublic: boolean, full: T): Partial<T> => {
+export const publicConfigView = <T extends Record<string, unknown>>(fromPublic: boolean, full: T, signedIn = false): Partial<T> => {
   if (!fromPublic) return full;
-  const { appUrl: _a, notice: _n, maxAgentsPerAccount: _m, rebuildConcurrency: _r, setupCodeRequired: _s, ...rest } = full as Record<string, unknown>;
-  return rest as Partial<T>;
+  const { appUrl: _a, notice: _n, maxAgentsPerAccount, rebuildConcurrency: _r, setupCodeRequired: _s, ...rest } = full as Record<string, unknown>;
+  return (signedIn ? { ...rest, maxAgentsPerAccount } : rest) as Partial<T>;
 };
 
 /** Who runs a hosted install, and their support link, or undefined at home. */
@@ -51,7 +51,7 @@ function managedBy(): { by: string; supportUrl: string | undefined } | undefined
 
 export function createAppConfig(deps: AppConfigDeps): AppConfig {
   return {
-    view: (fromPublic) => publicConfigView(fromPublic, {
+    view: (fromPublic, signedIn) => publicConfigView(fromPublic, {
       authMode: deps.authMode() ?? 'password',
       // The page is being read through the public address (decided by the
       // listener it arrived on): it hides what is not available there.
@@ -101,6 +101,6 @@ export function createAppConfig(deps: AppConfigDeps): AppConfig {
               googleClientId: envSettings.googleClientId.read(),
             }
           : undefined,
-    }),
+    }, signedIn),
   };
 }

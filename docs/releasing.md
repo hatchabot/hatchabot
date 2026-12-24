@@ -286,6 +286,7 @@ hbt promote          # stable ← what this machine runs     (hbt promote v2.32.
 hbt channels         # where everything points
 ```
 
+A forward promotion requires the committed contents of `scripts/live.mjs` in the checkout.
 It then refuses while a **live test** is due for the release
 ([live-tests.md](live-tests.md)): the tests that run against the real
 install and machines, which CI cannot. Once the release runs on the
@@ -495,17 +496,17 @@ among them. Anything else is "could not check".
 
 Before tagging, `scripts/release.sh` runs `release-check.sh --wait-ci` on
 the dev repo. It waits for CI to pass on the version commit's push to
-`main` (step 4 above).
+`main` (step 4 above). A hand-made dev tag bypasses this check. The publisher
+does not yet verify the tagged dev commit's CI before copying it.
 
 The public repo builds a separate release commit. Its **check** job runs
 `release-check.sh "${TAG#v}" --tagged --wait-ci` before building. The
-**publish** job asks again, before writing to the registry or changing a
-release: **Re-run failed jobs** reuses the check job's answer and the built
-artifacts, so a CI run rerun and failed since would otherwise not count. It
-asks with `gh` alone and does not wait (the check job waited), because a job
-that can write runs no project code. Both jobs use `GH_TOKEN` with
-`actions: read` to look up the public repo's `ci.yml` run for that
-commit's push to `main`.
+**prepare** job checks the same public SHA before it writes the versioned
+image or draft. The queued **publish** job reads CI again immediately before
+making the draft public. Each retry repeats its job's check. Both jobs query
+`ci.yml` with `gh`, using `actions: read` to confirm a successful push to
+`main` for that SHA. A failure, a pending rerun or an unreadable answer stops
+the job.
 
 The run has up to 180 seconds to appear (`HATCHABOT_CI_APPEAR_SECS`) and
 a pending run has up to 45 minutes to finish (`HATCHABOT_CI_WAIT_SECS`).
@@ -558,25 +559,29 @@ The publisher's push of `vX.Y.Z` starts the public repo's
    `.sha256` files and the manifest, then `gh attestation verify` on each.
    Anyone can check a download the same way:
    `gh attestation verify <file> --repo hatchabot/hatchabot`.
-5. **publish** first asks, with `gh`, that the public CI run for the
-   commit used for the artifacts still passed, a retry of the job too. The
-   job then pushes the image by its index digest and tags it `:vX.Y.Z` (refused if that tag
-   names another digest). It creates a **draft** release with the notes,
-   every bundle, their `.sha256` files and the manifest. It checks the asset
-   names, sizes and digests against the manifest and confirms that the tag
-   still names the checked commit before publishing.
-6. **latest**: when it is the newest release — asked again as **publish**
-   publishes it, since another tag's run may have come meanwhile — `:latest`
-   moves to its image (`promote-images.yml`). `:beta` and `:stable` move only when
-   `scripts/promote.sh` moves the channel; nothing else moves them, and never
-   to an older release unless it is a rollback.
+5. **prepare** runs independently for each tag. After rechecking CI, it
+   downloads the artifacts, pushes the image by index digest and tags it
+   `:vX.Y.Z`. An existing version tag must name that digest. It creates a
+   draft release with the notes, bundles, checksums and manifest, verifies
+   the uploaded asset names, sizes and available digests, and passes the
+   draft ID and a fingerprint of the verified asset list to **publish**.
+6. **publish** shares one queue across tags. It verifies that the draft is
+   still a draft for this tag, its uploaded assets match the verified list,
+   and the tag still names the checked commit.
+   It compares the candidate with every page of published full releases,
+   then rechecks public CI immediately before publishing. The newest eligible
+   full release becomes GitHub's latest. A higher tag with failed CI, a draft
+   or a prerelease cannot block it.
+7. **latest** uses the successful publication's decision to move the runtime
+   image's `:latest` alias through `promote-images.yml`. The separate
+   `:beta` and `:stable` aliases follow channel promotions.
 
-A failure before **publish** changes nothing on GitHub but the tag the
-publisher pushed. Inside it, the worst left behind is a draft (the next
-attempt deletes it) or an image pushed by digest with no tag. Fix the cause
-and re-run the failed jobs (Actions → the run → Re-run failed jobs): they
-use the same artifacts. A cause in the code itself is fixed by the next
-patch version: the tag is published, and release tags never move.
+A failure during **prepare** can leave a versioned image or a draft. Retrying
+preparation checks the digest and rebuilds the draft. If **publish** stops
+before making the draft public, **Re-run failed jobs** retries the final
+checks with the prepared draft ID, even if the build artifacts have since
+expired.
+A defect in tagged code requires a new patch version.
 
 There is no dry run of the release workflow: it runs only on the public
 repo, once the tag is published. `bundles.yml` can be started by hand in
@@ -618,7 +623,7 @@ The public repo `hatchabot/hatchabot`:
   `v0.*` never created;
 - immutable releases on (since 2026-10-10); secret scanning and push
   protection on; one deploy key, the publisher's;
-- the `release` environment (the publish job's): deployable from release
+- the `release` environment (used by **prepare** and **publish**): deployable from release
   tags (`v*.*.*`) only;
 - one Actions secret, `PRIVACY_FINGERPRINTS` (CI's `privacy` job and the
   privacy watch).
@@ -835,8 +840,8 @@ Every `uses:` in `.github/workflows/` names a full commit SHA with its
 release as a comment (`actions/checkout@<sha> # v7.0.1`), and the base
 images name a digest (`node:24-slim@sha256:…`). A tag can be moved by
 whoever controls it; a SHA or digest cannot. The jobs that build run with a
-read-only token; only the small jobs that attest, push or upload (`attest`
-and `publish` in release.yml, `publish` in runtime-image.yml, `move` in
+read-only token; only the small jobs that attest, push or upload (`attest`,
+`prepare` and `publish` in release.yml, `publish` in runtime-image.yml, `move` in
 promote-images.yml) can write, and they check out no code.
 `test/workflowPins.test.ts` fails CI when a `uses:` is not a SHA, a checkout
 keeps its git credentials, a job that installs or builds can write, or an

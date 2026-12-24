@@ -20,6 +20,7 @@ const VALUES_REFUSAL = 'values must be an object of setting names and their valu
 
 /** POST /v1/apps/inspect (HB-0814): the repo, its ref, and a new agent's name (anything but text is no name, as before). */
 const InspectApp = z.object({ source: z.string().nullish(), ref: z.string().nullish(), name: z.unknown().optional() });
+const SharedCheck = z.object({ app: z.string().min(1).max(200), connectionId: z.string().min(1).max(200), agentId: z.string().max(200).nullish() });
 
 /** POST /v1/agents/:id/app and …/app/pending (HB-0814): the repo, its ref, its settings, and the owner's yes to a second copy on one account. */
 const InstallApp = z.object({ fromCreation: z.boolean().optional(), requestId: z.string().optional(), source: z.string().nullish(), ref: z.string().nullish(), values: AppValues, allowShared: z.boolean().nullish() });
@@ -61,7 +62,7 @@ const SetAccess = z.object({ access: z.enum(['ro', 'rw']) });
 export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext, gate?: Pick<PublicAccessApi, 'stepUpRefusal'>): void {
   const { store, ownsLocalHost, refuseAgentWork, agentGone, publicAgent } = ctx;
   const ownedAgent = ownerReplyLookup(ctx.ownedAgent);
-  const { appView, dismissGuidance, settingsStatus, pendingView, inspect, installNow, retryPending, savePending, update, rollback, remove, cancelPending } = ctx.apps.installed;
+  const { appView, dismissGuidance, settingsStatus, pendingView, inspect, sharedAppCheck, installNow, retryPending, savePending, update, rollback, remove, cancelPending } = ctx.apps.installed;
   const { dataSources } = ctx.apps;
 
   // ---- apps in agents (docs/apps-in-agents.md) --------------------------------------
@@ -117,6 +118,20 @@ export function registerAppRoutes(app: FastifyInstance, ctx: RouteContext, gate?
       const name = typeof body.name === 'string' && body.name.trim() ? body.name : undefined;
       return await inspect(body.source ?? '', body.ref || 'HEAD', name);
     } catch (e) { return appFail(reply, e, 'Reading the app'); }
+  });
+
+  /**
+   * Before the install dialog asks "Install anyway?" (HB-0268): which other
+   * agents run this app on the account picked, as the install's own check
+   * will find them, read from their config files now. Nothing changes.
+   */
+  app.post('/v1/apps/shared-check', async (req, reply) => {
+    if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
+    const body = appBody(SharedCheck, req, reply); if (!body) return reply;
+    if (body.agentId && !ownedAgent(req, body.agentId)) return reply.code(404).send({ error: 'Not found' });
+    const found = await sharedAppCheck(ownerIdOf(req), body.agentId ?? undefined, body.app, body.connectionId);
+    if (!found) return reply.code(404).send({ error: 'No such account is connected.' });
+    return found;
   });
 
   app.get<{ Params: { id: string }; Querystring: { checkSettings?: string; showGuidance?: string } }>('/v1/agents/:id/app', async (req, reply) => {

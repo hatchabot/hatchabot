@@ -1,3 +1,4 @@
+import { taskIntervalMs } from '../../domain/newTask.js';
 import type { Agent } from '../../domain/types.js';
 import type { RuntimeProvider } from '../../providers/provider.js';
 import type { CronMarkStore } from '../../store/cronMarkStore.js';
@@ -118,7 +119,7 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
         name: task.name,
         message: task.message,
         cron: task.cron,
-        everyMs: task.everyMinutes ? Math.round(task.everyMinutes * 60_000) : undefined,
+        everyMs: task.everyMinutes ? taskIntervalMs(task.everyMinutes) : undefined,
         tz: task.tz,
         // The owner's chat, or — an agent in no chat app — its console
         // conversation. With neither (older OpenClaw, owner's id unknown) the
@@ -132,7 +133,7 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
         // looked for at once, and marked if there (HB-1660). Still "failed".
         if (out.quieted) {
           await markCutOffQuietAdd(store, providerFor(agent.hostId), agent.runtimeRef!, agent.slug, agent.id, {
-            name: task.name, message: task.message, cron: task.cron, everyMs: task.everyMinutes ? Math.round(task.everyMinutes * 60_000) : undefined, tz: task.tz,
+            name: task.name, message: task.message, cron: task.cron, everyMs: task.everyMinutes ? taskIntervalMs(task.everyMinutes) : undefined, tz: task.tz,
           });
         }
         return { refused: 'failed', error: out.error };
@@ -172,7 +173,7 @@ export function createScheduledTasks(deps: ScheduledTasksDeps): ScheduledTasks {
         name: fields.name,
         message: fields.message,
         cron: fields.cron,
-        everyMs: fields.everyMinutes ? Math.round(fields.everyMinutes * 60_000) : undefined,
+        everyMs: fields.everyMinutes ? taskIntervalMs(fields.everyMinutes) : undefined,
         tz,
       };
       const edited = Object.values(change).some((v) => v !== undefined);

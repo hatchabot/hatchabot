@@ -6,6 +6,22 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Moves, copies and adopts
 
+### A large agent copy exhausts memory in the command line
+
+- **Check:** Check whether Download, Restore or Import fails on the CLI machine with an out-of-memory or file-size error when handling a large copy.
+- **Cause:** The CLI collected the entire download or read the entire upload file before sending it.
+- **Fix:** Use a destination folder where the CLI can create and rename a file. Download stages the complete response before replacing a backup or writing to a pipe. With `--out /dev/stdout`, status goes to stderr. For Restore and Import, allow room in the CLI’s temporary folder for one private copy of the input. The setup preview and every image-choice attempt read that same copy, even for a FIFO.
+- **Fixed in:** — (unreleased, HB-1926)
+- **Code:** `src/cli.ts` — `saveTarget`, `uploadAgentFile`, `templateSetupFields`.
+
+### Download copy says healthy pairing data could not be read
+
+- **Check:** Check whether the archive helper’s temporary filesystem has space for the pairing database and the working copy SQLite creates during its rebuild.
+- **Cause:** The helper reported every failure while staging pairing data as a read error, including a full temporary disk.
+- **Fix:** Free space or increase the quota on the temporary filesystem named in the error, then retry. The helper uses that disk for the staged configuration and pairing data.
+- **Fixed in:** — (unreleased, HB-1927)
+- **Code:** `src/providers/portableArchive.cjs` — `stagePairing`, `archive`. `src/providers/portableConfig.ts` — `portableArchiveProblem`.
+
 ### Completing a second factor sends a copy from a draft you already closed
 
 - **Check:** See whether the first Send request asked for a second factor and whether the same agent and recipient received another Send request after you opened a different draft.
@@ -572,6 +588,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.164.2`
 - **Code:** `src/orchestrator/transfer/cronImport.ts` — `pathPattern`
 
+### An unreadable folder leaves old workspace paths in other files after an adopt
+
+- **Check:** A readable note still mentions the old workspace after the adopt. In **Activity → See all**, select the agent and look for “adopt path rewrite failed” around the time of the adopt. Check its details for a folder the agent could not read, for example a “permission denied” error.
+- **Cause:** The first directory the agent could not list stopped the rewrite before it could report the skipped paths.
+- **Fix:** After upgrading, the rewrite continues through readable folders. Open the agent’s **Setup log** and look for “Workspace paths left unchanged in” followed by the skipped path and the reason. If the agent should be able to read that folder, restore its permission to open and list it. Then correct the old paths in the affected files or adopt the source again.
+- **Fixed in:** — unreleased (HB-1951).
+- **Code:** `src/orchestrator/transfer/cronImport.ts` — `REWRITE_SCRIPT`, `rewriteWorkspaceFiles`.
+
 ### After adopting a workspace whose path has an apostrophe, none of its paths were rewritten
 - **Check:** the old workspace's path has a `'` in it (`/data/owner's workspace`); the adopted agent's files still name it; the agent's log has `adopt.path_rewrite_skipped` with `reason: quote in path`.
 - **Cause:** the rewrite runs a shell command in the agent's container, and a path with a single quote was skipped rather than quoted, with no word to the owner.
@@ -752,7 +776,7 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Cause:** Hatchabot restarted, or the copy failed, after the agent was stopped and while its workspace was being replaced. Before this release the agent started on a half-copied workspace as if it were whole.
 - **Fix:** choose Adopt again: the folder is copied in again, whole, and the agent started if it was running. If the folder is gone or can't be copied from, put it back and Adopt again, or choose Start it as it is. Deleting the agent also ends it.
 - **Fixed in:** `v2.191.0` (HB-0980).
-- **Code:** `src/orchestrator/transfer/adopt.ts` — `copyIn`, `holdCutOff`, `resumeAdoptWorkspace`, `recoverAdoptWorkspace`, `cannotCopyFrom`; `src/orchestrator/coordination/operations.ts` — `FILES_REPLACED_BY`, `settleOwedStart`, `startsStillOwed`, `settleStartsOwedOn`; `src/orchestrator/lifecycle/operationsResume.ts` — `runKind`, `startAsStartDoes`
+- **Code:** `src/orchestrator/transfer/adopt.ts` — `copyIn`, `holdCutOff`, `resumeAdoptWorkspace`, `recoverAdoptWorkspace`, `cannotCopyFrom`; `src/orchestrator/coordination/operations.ts` — `FILES_REPLACED_BY`, `settleOwedStart`, `settleStartsOwedOn`; `src/orchestrator/lifecycle/operationsResume.ts` — `runKind`, `startAsStartDoes`, `startsStillOwed`
 
 ### An adopted agent and its bot vanish when it fails to start
 - **Symptom:** after adopting with "Take over its bot" or a pasted token, "Could not start: …", and the new agent and its bot are gone.

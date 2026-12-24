@@ -6,6 +6,38 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 
 ## Releases, CI and live tests
 
+### A deploy interrupts a live-test batch
+
+- **Check:** Compare the tag printed by `run-due` with the requested release in the child log or the “serving release changed or unavailable” note in the ledger.
+- **Cause:** The serving release changed after the batch selected its tag. Older harnesses let each child select its own tag.
+- **Fix:** Run the due tests for the release you intend to promote while it is deployed. A child starting on another version refuses to run. A version mismatch at the final check records a failure against the selected tag.
+- **Fixed in:** `v2.209.0` (HB-1920).
+- **Code:** `scripts/live.mjs`. `test/liveTests.test.ts`.
+
+### Runner scenarios recorded a pass after skipping a phase
+
+- **Check:** Compare the ledger row with the run log. Look for `SKIP phase A` or `SKIP phase B` before a long stretch of output.
+- **Cause:** The runner omitted skipped phases from its summary. A later phase could push the original skip message out of the output retained by the ledger.
+- **Fix:** Run the updated harness with the required runner images and commit the new result. Its summary repeats each skipped phase and the ledger names it. A failed check or a missing final confirmation of both phases records a failure.
+- **Fixed in:** — pending release (HB-1895).
+- **Code:** `scripts/runner-scenarios.mjs` — `skipPhase`. `scripts/live.mjs` — `resultOf`.
+
+### A forward promotion reports that scripts/live.mjs is missing or differs from HEAD
+
+- **Check:** Run `git diff HEAD -- scripts/live.mjs` in the promotion checkout and check whether the file exists.
+- **Cause:** The checkout is incomplete. The file may be missing, truncated or locally modified. Older promotion scripts could accept a missing or empty checker.
+- **Fix:** Restore the checker from the checkout's commit and retry the promotion.
+- **Fixed in:** — pending release (HB-1894).
+- **Code:** `scripts/promote.sh` — `live_gate`.
+
+### The live gate reports “Cannot check live-test history”
+
+- **Check:** Run the Git comparison named in the error from the promotion checkout. Check that both release tags and the objects they reference can be read.
+- **Cause:** A missing tree or blob, or another failed Git read, leaves the test's changes unknown. Older checkers could reuse a previous pass after a failed diff.
+- **Fix:** Fetch the release tags and restore any missing objects from a complete checkout, then rerun the gate.
+- **Fixed in:** — pending release (HB-1894).
+- **Code:** `scripts/live.mjs` — `dueFor`, `touches`.
+
 ### The page/server UI gate refuses the container engine or its loopback
 
 - **Check:** The pilot reports that it requires a local Unix socket or must share the fixture loopback network namespace. Check the selected Docker context with `docker context inspect --format '{{.Endpoints.docker.Host}}'` and check whether `DOCKER_HOST` overrides it.
@@ -64,6 +96,14 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.204.0` (HB-1683).
 - **Code:** `scripts/land.sh` — `require_main_head`, `delete_checked_branch`
 
+### The release check stops with “Could not read origin's tags”
+
+- **Check:** Run `git ls-remote --tags origin refs/tags/vX.Y.Z` with the intended tag and check its exit status.
+- **Cause:** Git could fetch main but could not confirm whether the tag already exists. An empty response from a failed lookup used to pass the standalone check.
+- **Fix:** Restore access to origin and retry the release check.
+- **Fixed in:** — pending release (HB-1924).
+- **Code:** `scripts/release-check.sh`. `test/scriptsRelease.test.ts`.
+
 ### The release check cannot verify GitHub's CI answer
 - **Check:** Run `gh run list --repo <owner/repo> --workflow ci.yml --commit <full-sha> --event push --branch main --limit 1 --json headSha,status,conclusion` for the release commit. Check the returned SHA, status and conclusion.
 - **Cause:** A missing run, an unreadable answer, a pending run and a completed failure each stop the CI check. A pass for another commit also leaves this release unverified. A slow first lookup counts toward the appearance deadline, and a stalled poll can exhaust the time allowed for completion.
@@ -71,16 +111,32 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fixed in:** `v2.204.0` (HB-1683).
 - **Code:** `scripts/release-check.sh` — `ci_passed`, `read_ci`
 
+### The release workflow reports “the checked draft's assets changed before publication”
+
+- **Check:** Compare the **prepare** job's checked asset list with the files on the draft for this tag. Replacing an asset also changes its GitHub asset ID.
+- **Cause:** The draft changed after preparation, while waiting for publication or between attempts.
+- **Fix:** Inspect the change. Once its cause is resolved, rerun all jobs for the tag so preparation can rebuild and verify the draft before it enters the publication queue again.
+- **Fixed in:** — pending release (HB-1924).
+- **Code:** `.github/workflows/release.yml` (`prepare` and `publish`).
+
+### A release published successfully but latest still points to an older version
+
+- **Check:** Compare the public Releases list with the tags. Look for a higher tag whose **Release** workflow stopped at public CI and whose release never published.
+- **Cause:** The old workflow ranked all git tags when deciding whether to mark the passing release latest and move the image alias.
+- **Fix:** For a run using the corrected workflow, check the **publish** job's decision and the **latest** job. Preparation consumes the tag's artifacts before queueing. Under the shared queue the workflow compares all pages of published full releases, checks public CI once more and publishes.
+- **Fixed in:** — pending release (HB-1924).
+- **Code:** `.github/workflows/release.yml`. `scripts/release-check.sh`.
+
 ### A tag reaches the public repo but its release is never published, and the Release run stops at public CI
-- **Check:** Open the public repo's **Release** run for the tag and read the **check** or **publish** job. Set `TAG` to that tag and get the full public commit SHA with `sha=$(git ls-remote public "refs/tags/$TAG^{}" | cut -f1)`. Look up its run with `gh run list -R hatchabot/hatchabot --workflow ci.yml --commit "${sha:?public tag commit missing}" --event push --branch main --limit 1`.
-- **Cause:** The workflow requires public CI to pass on the tagged commit before it builds and again each time it tries to publish. CI in the dev repo ran on a different machine and commit.
+- **Check:** Open the public repo's **Release** run for the tag and read the **check**, **prepare** or **publish** job. Set `TAG` to that tag and get the full public commit SHA with `sha=$(git ls-remote public "refs/tags/$TAG^{}" | cut -f1)`. Look up its run with `gh run list -R hatchabot/hatchabot --workflow ci.yml --commit "${sha:?public tag commit missing}" --event push --branch main --limit 1`.
+- **Cause:** The workflow requires public CI to pass on the tagged commit before it builds, before preparing a draft, and immediately before making the draft public. CI in the dev repo ran on a different machine and commit.
 - **Fix:** Use the message from the job to choose the next step.
   - `No CI run for the push to main`: if the tagged commit was not the tip of a push to public `main`, it has no run of its own. Release a new version, or push nothing and ask the repository owner.
   - `No CI completion`: the run was still pending after 45 minutes. Once CI on that SHA is green, rerun the **Release** run.
-  - `does not read as passed now` (the **publish** job): the CI run for that commit was rerun since the check passed, and has failed or is still going. Once it is green, rerun the **Release** run; if it failed, treat it as `CI failed on`.
+  - `does not read as passed now` (**prepare** or **publish**): the CI run for that commit was rerun since the check passed, and has failed or is still going. Once it is green, rerun the **Release** run; if it failed, treat it as `CI failed on`.
   - `CI failed on`: read that CI run's log. For a transient failure or cancellation, rerun that CI run, wait for green, then rerun the **Release** run. Otherwise fix the failure in the dev repo and release a new version.
 - **Fixed in:** `v2.208.0` (HB-1640).
-- **Code:** `.github/workflows/release.yml` (`check` and `publish`); `scripts/release-check.sh` — `ci_passed`
+- **Code:** `.github/workflows/release.yml` (`check`, `prepare` and `publish`); `scripts/release-check.sh` — `ci_passed`
 
 ### `scripts/land.sh` says "Still waiting" though every check passed, and the waiting list names "unreadable"
 - **Check:** `gh api repos/cksci/hatchabot-dev/commits/<sha>/status` or `gh api 'repos/cksci/hatchabot-dev/actions/runs?head_sha=<sha>'` fails with the token `land.sh` uses (403, or no network).

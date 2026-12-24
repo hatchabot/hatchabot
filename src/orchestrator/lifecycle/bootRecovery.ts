@@ -1,6 +1,6 @@
 import type { Agent } from '../../domain/types.js';
 import type { Store } from '../../store/store.js';
-import { sixAtATimeWhenReady } from '../../util/queues.js';
+import { semaphore } from '../../util/queues.js';
 import type { UpWait } from '../coordination/afterRestart.js';
 import type { DocsSync } from '../files/docsSync.js';
 import type { AfterStart } from './afterStart.js';
@@ -41,7 +41,7 @@ export async function resumeBootOperations(
   marked: readonly string[] = [],
   restarting: (agentId: string) => boolean = () => false,
   restarted: (agentId: string) => Promise<boolean> = async () => true,
-  ownerStartsSettled?: () => void,
+  ownerStartsSettled?: (handoffs: ReadonlyMap<string, Promise<void>>) => void,
 ): Promise<void> {
   const { store, logError, bootUpWait } = deps;
   const holds = RECOVERY_AT_START.holds;
@@ -127,8 +127,6 @@ export async function resumeBootOperations(
       markedAtBoot.push(a);
     }
   } catch (err) { logError({ err: String(err) }, "owners' Starts cut off could not be settled"); } finally {
-    // A tools refresh that found an owner's Start outstanding can now read its settled state.
-    ownerStartsSettled?.();
     for (const [id, free] of settling) if (!left.has(id) && !markedAtBoot.some((x) => x.id === id) && !runningAtBoot.some((x) => x.id === id)) free();
   }
   // Owner Starts are settled. Record a cut-off pause before anything can
@@ -159,24 +157,36 @@ export async function resumeBootOperations(
   // A bot handover that stopped a running agent and never reached its rebuild: said on the agent (HB-1481).
   try { deps[holds['bot-handover'].resume](); } catch (err) { logError({ err: String(err) }, 'bot handovers cut off could not be looked for'); }
   // Six agents at a time, each once its own operations are settled.
+  const slots = semaphore(6);
+  const inSlot = async (work: () => Promise<void>) => {
+    await slots.acquire();
+    try { await work(); } finally { slots.release(); }
+  };
+  const resumeWhenReady = async (was: Agent, resume: AfterStart['resumeOwedStart']) => {
+    await settledFor(was.id);
+    await inSlot(() => resume(was, inSlot));
+  };
   const afterStartOwed = Promise.all([
-    sixAtATimeWhenReady(runningAtBoot, (was) => settledFor(was.id), deps.afterStart.resumeOwedStart),
-    sixAtATimeWhenReady(markedAtBoot, (was) => settledFor(was.id), deps.afterStart.resumeMarkedStart),
+    ...runningAtBoot.map(was => resumeWhenReady(was, deps.afterStart.resumeOwedStart)),
+    ...markedAtBoot.map(was => resumeWhenReady(was, deps.afterStart.resumeMarkedStart)),
   ]).catch((err: unknown) => { logError({ err: String(err) }, 'what follows a start could not be taken up'); });
   // One left to the start's restart: let go once the restart happened (it
   // handed the agent on), else handed on as above once its own operations
   // are settled, which lets it go at its last check (HB-1756). Not waited
   // for: the start says so after its refresh, which may end after this pass.
+  const ownerHandoffs = new Map<string, Promise<void>>();
   for (const [id, { was, owed }] of left) {
     const free = letGoLeft.get(id)!;
-    void restarted(id)
+    const handoff = restarted(id)
       .then(async (yes) => {
         if (yes) { free(); return; }
-        await settledFor(id);
-        await (owed ? deps.afterStart.resumeOwedStart(was) : deps.afterStart.resumeMarkedStart(was));
+        await resumeWhenReady(was, owed ? deps.afterStart.resumeOwedStart : deps.afterStart.resumeMarkedStart);
       })
       .catch((err: unknown) => { free(); logError({ agentId: id, err: String(err) }, 'what follows a start could not be taken up'); });
+    if (settling.has(id)) ownerHandoffs.set(id, handoff);
   }
+  // Publish the per-owner fallback before releasing either tools refresh.
+  ownerStartsSettled?.(ownerHandoffs);
   // One left to the start's restart that the pass hands nothing (neither
   // marked nor owed) has its app install, still waiting then, left to that
   // restart too, which hands it on (the last loop below skips it). Not
@@ -192,8 +202,10 @@ export async function resumeBootOperations(
       .then(async (yes) => {
         if (yes) return;
         await settledFor(id);
-        const a = store.getAgent(id);
-        if (a?.state === 'RUNNING' && store.listAppPendingAgents().includes(id)) await deps.afterStart.runWaitingAppWhenUp(a);
+        await inSlot(async () => {
+          const a = store.getAgent(id);
+          if (a?.state === 'RUNNING' && store.listAppPendingAgents().includes(id)) await deps.afterStart.runWaitingAppWhenUp(a);
+        });
       })
       .catch((err: unknown) => { logError({ agentId: id, err: String(err) }, 'a waiting app install could not be taken up'); });
   }

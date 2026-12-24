@@ -714,3 +714,27 @@ Part of the playbook: [docs/troubleshooting.md](../troubleshooting.md) says how 
 - **Fix:** Retry the move or import. On the same provider, Delete reports a conflict through cleanup of the temporary tag. If two installations share a Docker daemon, wait for builds on both to finish before deleting.
 - **Fixed in:** — (unreleased).
 - **Code:** `src/orchestrator/machines/imageRecipe.ts` (`imageTagTurn`), `src/api/machine/imageRoutes.ts`.
+
+### An imported derived image disappears from Derived images
+
+- **Check:** After an import reports success, look for its pinned tag in Runtime images and its recipe in Derived images. On affected releases the tag can exist with no recipe if Delete was already removing that name.
+- **Cause:** The import claimed the recipe row before waiting for Docker. Delete could erase the row while the import waited.
+- **Fix:** Upgrade and retry the import after Delete finishes. Retry a 409 once the other build or deletion finishes, even if the destination runner already has the image. If Delete reports a build-log removal error, correct the log directory’s permissions or filesystem error and retry Delete. The recipe stays available until cleanup succeeds. If the row was already lost, restore the original recipe before rebuilding.
+- **Fixed in:** — (HB-1942, unreleased).
+- **Code:** `src/orchestrator/transfer/transfer.ts` — `buildPinned`. `src/api/machine/imageRoutes.ts` — `registerImageRoutes`.
+
+### Docker has only the temporary tag from an interrupted image build
+
+- **Check:** After a restart, compare the intended tag in Runtime images with Docker’s tags. If the page marks the tag **interrupted build**, Hatchabot recognized its recipe record or build label on the temporary image. Another project can use the same check repository.
+- **Cause:** A first build can stop after Docker gives it the temporary name. Older releases omitted it from Runtime images and reported a conflict after successfully deleting its last name.
+- **Fix:** In Runtime images, find the intended tag marked **interrupted build** and choose Delete. This also works when the intended tag is the configured default. If a retry published the final tag while the dialog was open, cleanup returns a conflict and keeps the published image. Refresh the list. If a container holds the last name of either image, follow the instructions under **Used by** first. Retry the import or move to build a usable image.
+- **Fixed in:** — (HB-1945, unreleased).
+- **Code:** `src/api/machine/imageRoutes.ts` — `registerImageRoutes`. `src/orchestrator/machines/runtimeImages.ts` — `imageBlockers`.
+
+### Doctor still reports a pinned image missing after an image upgrade
+
+- **Check:** Compare the full `HATCHABOT_IMAGE` reference with the tag that the upgrade built. Inspect the configured reference as the service user on the service's Docker daemon.
+- **Cause:** The old repair command built the current release's image. A custom tag or digest could remain missing even when that build succeeded.
+- **Fix:** Run the printed `hatchabot doctor --repair-image` command as the service user. It reloads this install’s Docker settings and context and first looks again: an image that is there after all is left as it is (a newer `:latest` is never moved back). A missing one is fetched as setup fetches a missing image (`scripts/build-runtime-image.sh`): the default as this release’s pinned OpenClaw version, never npm’s newest, and a known OpenClaw version tag as that version alone, leaving `:latest` where it is. It needs no running service, and an agent pinned to the tag does not stop it. Other pins are pulled by their exact reference. It returns success only after inspecting that reference on the service daemon. If repair fails, restore the original image there and rerun doctor.
+- **Fixed in:** — (unreleased, HB-1909).
+- **Code:** `src/doctor.ts` — `doctorReport`, `repairRuntimeImage`

@@ -2,6 +2,49 @@
 
 All notable changes to Hatchabot are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [2.210.0] — 2026-12-22
+
+### Upgrading
+
+- No database steps and no new settings: a rollback to v2.209.0 runs on the database as it is.
+- **`uninstall.sh --purge` keeps `.env` unless it removed the database itself.** The key file goes only once purge has removed the database it identified at the start. When it found no database, when the database was a link to a file elsewhere (only the link is removed), or when anything about the database changed during the purge, `.env` stays and purge says where and why. Delete it yourself once you are sure nothing needs that key.
+- **`uninstall.sh --purge` refuses while `HATCHABOT_ENV_FILE` is set** in the shell, and removes nothing: that setting is for tests. `unset HATCHABOT_ENV_FILE` and run it again.
+- A new agent reached only through web chat is no longer told, in its instructions, that it is reachable over Telegram. Existing agents' files are unchanged.
+
+### Changed
+
+- **The App dialog asks Hatchabot which agents already use the connection you picked** before **Install anyway?**, instead of judging from the page alone. It says at once which agents are attached, then which of them really share that app's settings. At the public address, picking an account asks for no second factor; the install still asks.
+- **An agent's card says when its next automatic rebuild is due**: the first quiet hours after its image reaches the age limit. A stopped agent shows none.
+- **Security warns when an agent with a wide audience can consult other agents**, whose answers its audience may then see.
+- The **Shared** switch on an AI source says that you see how much the other accounts use it.
+- **Purge checks the database before every step it cannot undo**: before stopping the services, before removing the units, the CLI and the Docker resources, and before deleting local files. A refusal before the services stop changes nothing; one after says what was stopped and how to start it again.
+- **Startup runs at most six agent recoveries at once**, whichever path they come from: the work owed to running agents, agents marked to start, a restart handed back, a snapshot restore that finishes meanwhile, and a manager's waiting app install.
+- **The management chat checks a proposed scheduled task with the same rules as the app** before it shows the card. The card shows the interval as it is installed (0.26 minutes reads "every 16s"), and the chat now takes intervals up to 30 days, as the app does.
+- **`hatchabot download` writes the copy as it arrives** and replaces an earlier copy only with a complete one. Sent to a pipe or to standard output, the bytes go once the copy is complete, and messages go to standard error. `hatchabot restore` and `hatchabot import` read the file once, so the question about the image and every retry use the same bytes, and a named pipe works.
+
+### Fixed
+
+- Saving a file in an agent's workspace is reported only once the file holds what was saved; a save whose file was changed, cut short or never renamed into place says it failed.
+- Restoring a snapshot, or finishing or reverting an interrupted restore, names a saved file field whose key a current environment or data-source field now uses, before anything is written. A change to the agent's fields waits for a restore under way.
+- Staging a copy for pairing, inspection or export says the temporary disk is out of space or quota, instead of that the data cannot be read.
+- A manager whose owner's Start was cut off by a restart gets that Start's hand-off before its tools refresh restarts it.
+- An embedded start that fails lets go of its stop-signal listeners, so a retry in the same process does not add more.
+- A console connection whose compression setting quotes an escaped window size is accepted when the gateway's choice is within it.
+- A scheduled task with both a cron expression and an interval, or an interval out of range, is refused in the management chat before a card is shown; a proposal with an empty time zone uses the default zone.
+- Purge falls back to the other reading of the database path only when the service's path is confirmed absent inside a folder it could reach.
+- `hatchabot doctor`'s repair for a missing pinned image uses the install's own Docker settings, restores the exact image named, and checks it before saying it worked. An image that is there after all is left as it is. Hatchabot's default image is fetched as setup fetches it, at the OpenClaw version this release pins (not npm's newest), and a version tag as that version alone, even when an agent is pinned to it; other images are pulled.
+- The installer's dry run on a folder holding an unpacked bundle previews finishing that release, after the same check of which folder the service belongs to; an unreadable release tag is reported first.
+- `hatchabot folders` removes a shared folder by its path on this machine.
+- On a Mac, saving the sign-in mode or the public address updates the line the service loads (an `export` line too) and keeps a commented example. The start's tidy leaves the settings file as it is when a value uses shell expansion or a line is not one plain assignment, and reads Windows line endings and backslash escapes as the service does.
+- Stopping an agent for the night whose stop reply is lost keeps it asleep once the stop is confirmed, and the bedtime mark never passes a message that arrived after bedtime.
+- An image import and a Delete of the same tag take turns. A recipe build interrupted after its temporary tag was made shows in **Runtime images** as interrupted and can be deleted.
+- Re-pointing an adopted workspace names a folder it cannot read and carries on with the rest.
+- Bot-name sync refuses an unknown chat kind. A Slack room listing cut short by its page limit or a missing scope keeps the saved rooms and says so.
+- The room left for new agents is counted one way everywhere: admission, the Security report, the New agent dialog and the live tests' preflight.
+- A release is marked latest on GitHub only among published releases, and the public CI is asked again just before it is published.
+- The live tests that gate a release record a pass for the runner scenarios only when both phases ran and passed, and stop when git cannot compare the release history. Promoting refuses when the live-test checker is missing or has been changed.
+- The README's manual restore works with both backup layouts.
+
 ## [2.209.0] — 2026-12-21
 
 ### Upgrading

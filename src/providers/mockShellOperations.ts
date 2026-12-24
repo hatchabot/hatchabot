@@ -191,22 +191,30 @@ const homePath = /(?<=realpath -e ')\/home\/node(?:\/(?:[^']|'\\'')*)?(?=' 2>\/d
 // Unguarded writes quote the path before the suffix; guarded writes quote both together.
 function snapshotWrite(script: string): boolean {
   if (!script.startsWith('set -e; ')) return false;
-  const dest = / "(\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w./-]+)"$/.exec(script)?.[1];
+  const dest = /mv -fT -- \S+ "(\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w./-]+)"(?:;|$)/.exec(script)?.[1];
   if (!dest) return false;
   const q = JSON.stringify(dest);
-  const data = /echo ("[A-Za-z0-9+/=]*") \| base64 -d > /.exec(script)?.[1];
+  const data = /echo ("[A-Za-z0-9+/=]*") \| base64 -d >/.exec(script)?.[1];
   const suffix = /"\.tmp-([0-9a-f]{32});|\.tmp-([0-9a-f]{8})" (?=")/.exec(script);
   const nonce = suffix?.[1] ?? suffix?.[2];
   if (!nonce) return false;
   if (nonce.length === 32 && data) {
     const tmp = `${q}.tmp-${nonce}`;
-    return script === `set -e; T=${tmp}; (set -C; : > "$T") || exit 1; trap 'rm -f -- "$T"' EXIT; trap 'exit 1' HUP INT TERM; echo ${data} | base64 -d > ${tmp} && mv -fT -- ${tmp} ${q}`;
+    const content = Buffer.from(JSON.parse(data), 'base64');
+    const expected = createHash('sha256').update(content).digest('hex');
+    return script === `set -e; T=${tmp}; set -C; exec 3>"$T"; set +C; ` +
+      `ours() { [ ! -L "$1" ] && [ "$1" -ef /proc/self/fd/3 ]; }; ` +
+      `trap 'if ours "$T"; then rm -f -- "$T"; fi' EXIT; trap 'exit 1' HUP INT TERM; ` +
+      `echo ${data} | base64 -d >&3; ours "$T"; mv -fT -- ${tmp} ${q}; ours ${q}; ` +
+      `[ -f /proc/self/fd/3 ]; [ "$(wc -c < /proc/self/fd/3)" -eq ${content.length} ]; ` +
+      `[ "$(sha256sum < /proc/self/fd/3)" = "${expected}  -" ]; ours ${q}`;
   }
   const digest = / = "([0-9a-f]{64})" \]/.exec(script)?.[1];
-  if (nonce.length !== 8 || !digest) return false;
+  const expected = / = "([0-9a-f]{64})" \]$/.exec(script)?.[1];
+  if (nonce.length !== 8 || !digest || !expected) return false;
   const tmp = JSON.stringify(`${dest}.tmp-${nonce}`);
   const stage = data ? `echo ${data} | base64 -d > ${tmp}; ` : '';
-  return script === `set -e; ${stage}[ "$(sha256sum < ${q} | cut -d' ' -f1)" = "${digest}" ] || { echo 'it changed meanwhile' >&2; exit 3; }; mv -fT -- ${tmp} ${q}`;
+  return script === `set -e; ${stage}[ "$(sha256sum < ${q} | cut -d' ' -f1)" = "${digest}" ] || { echo 'it changed meanwhile' >&2; exit 3; }; mv -fT -- ${tmp} ${q}; [ ! -L ${q} ] && [ -f ${q} ] && [ "$(sha256sum < ${q} | cut -d' ' -f1)" = "${expected}" ]`;
 }
 
 // Each source is the literal path between pathPattern's two boundaries.
@@ -337,7 +345,7 @@ const operations = {
   readTimezone: operation('container', "node -e 'const c=JSON.parse(require(\"fs\").readFileSync(\"/home/node/.openclaw/openclaw.json\",\"utf8\"));process.stdout.write(String(c.agents?.defaults?.userTimezone||\"\"))'"),
   readChannelCaps: operation('container', record("node ", "c0c6718560b6134e716c6365", /(?<=\x27 )channels\.(telegram|slack|discord)\.mediaMaxMb \1(?: channels\.(telegram|slack|discord)\.mediaMaxMb \2)*$/g)),
   readCloneMemory: operation('container', record("node -e ", "bcf2331fd3b7e55215895e3b", agentSlugInPath)),
-  rewriteImportedPaths: operation('container', record("PAIRS=", "44e5299146a6882f3253434b", rewriteInputs)),
+  rewriteImportedPaths: operation('container', record("PAIRS=", "5de47dfe0baa5b12416178a9", rewriteInputs)),
   inspectWorkspace: operation('volume', record("if ", "d054d79f957db8c46d68320d", agentSlugInPath)),
   inspectFile: operation('volume', /^\[ -e '(\/home\/node\/\.openclaw\/agents\/[a-z0-9_-]+\/agent\/[\w.-]+)' \] \|\| exit 3; head -c \d+ '\1'$/),
   listHome: operation('volume', record("P=$(realpath ", "4a6296d61477f9f245cbcbb8", homePath)),

@@ -3,6 +3,8 @@ import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store/store.js';
+import { sourceSettings, systemdSetting } from './helpers/serviceSettings.js';
+import * as tailnet from '../src/ops/tailnet.js';
 import { testWorld } from './helpers/testWorld.js';
 
 /** What the store held each time the .env was written (HB-0063). */
@@ -48,6 +50,32 @@ async function world(authMode: 'password' | 'accounts' = 'password') {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('turning on family accounts', () => {
+  it.each(['darwin', 'linux'])('saves the invite address and sign-in mode that %s loads and keeps their examples (HB-1908)', async os => {
+    const w = await world();
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const url = 'https://box.example.org';
+    const probe = vi.spyOn(tailnet, 'tailnetInfo').mockResolvedValue({ installed: true, url });
+    try {
+      Object.defineProperty(process, 'platform', { value: os });
+      const authExample = '# HATCHABOT_AUTH=identity';
+      const urlExample = '# HATCHABOT_PUBLIC_URL=https://example.org';
+      const escaped = 'HATCHABOT_PASSWORD=two\\ words';
+      const path = join(process.cwd(), '.env');
+      const settings = [escaped, authExample, urlExample];
+      if (os === 'darwin') settings.push('export HATCHABOT_AUTH=password', 'export HATCHABOT_PUBLIC_URL=http://localhost');
+      writeFileSync(path, settings.join('\n') + '\n');
+      const links = await w.f.inject({ method: 'POST', url: '/v1/tailscale/use-for-links', headers: { 'x-hatchabot-owner': 'dev-owner' } });
+      expect(links.statusCode, links.body).toBe(200);
+      const r = await w.post({ username: 'casey', password: 'a-long-password' });
+      expect(r.statusCode, r.body).toBe(200);
+      const saved = w.env();
+      expect(saved.split('\n')).toEqual(expect.arrayContaining([authExample, urlExample, escaped]));
+      const read = os === 'darwin' ? sourceSettings : systemdSetting;
+      expect(read(path, 'HATCHABOT_AUTH')).toBe('accounts');
+      expect(read(path, 'HATCHABOT_PUBLIC_URL')).toBe(url);
+    } finally { probe.mockRestore(); Object.defineProperty(process, 'platform', platform); w.restore(); }
+  });
+
   it('makes account #1 the host owner, gives it everything, and writes the mode', async () => {
     const w = await world();
     try {
@@ -95,6 +123,24 @@ describe('turning on family accounts', () => {
       store.recordAccount(id);
       store.setLocalAccountRecovery(id, 'made-up-recovery-hash', 'made-up-recovery-salt');
     };
+
+    it.each([false, true])('refuses an unsupported Mac mode on its line and preserves account state (existing owner: %s)', async existing => {
+      const w = await world();
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      try {
+        Object.defineProperty(process, 'platform', { value: 'darwin' });
+        if (existing) halfMade(w.store);
+        const accounts = w.store.listLocalAccounts();
+        const original = '# sign-in mode\nPORT=8123\nexport "HATCHABOT_AUTH=password"\n';
+        writeFileSync('.env', original);
+        const response = await w.post({ username: 'sam', password: 'a-long-password' });
+        expect(response.statusCode).toBe(409);
+        expect(response.json().error).toMatch(/line 3\b/);
+        expect(w.env()).toBe(original);
+        expect(w.store.listLocalAccounts()).toEqual(accounts);
+        expect(w.store.getAgent('a1')!.ownerId).toBe('dev-owner');
+      } finally { Object.defineProperty(process, 'platform', platform); w.restore(); }
+    });
 
     it('trying again finishes the switch, with a new recovery code, under the same name or another', async () => {
       for (const username of ['robin', 'sam']) {

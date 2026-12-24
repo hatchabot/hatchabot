@@ -45,16 +45,18 @@ const RebuildImage = z.object({ base: z.string().optional(), withoutBasePackages
 export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const { deps, store, trace, providerFor, ownsLocalHost, memorySearch } = ctx;
   const { defaultBase: DEFAULT_BASE, runtimeRepo: RUNTIME_REPO, dataDir: buildDataDir } = ctx.machines.images;
-  const { isBuilding, localImageTurn, buildDerived, readBuildPage, forgetDerived, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
+  const { isBuilding, localImageTurn, ownsCheckTag, buildDerived, readBuildPage, forgetDerived, readImagesInUse, defaultRefusal, derivedBase, imageBlockers, baseBuildNow, startBaseBuild, distTags } = ctx.machines.images;
 
   /** Fleet runtime images: every tag on the local daemon, who is pinned where, what :latest points at. */
   app.get<{ Querystring: { runnerDefaults?: string } }>('/v1/runtime/images', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const localHost = store.listHosts(ownerIdOf(req)).find((h) => h.kind === 'local');
-    let tags: ImageTagInfo[] = [];
+    let tags: (ImageTagInfo & { checkOnly?: true })[] = [];
     const inUsePending = readImagesInUse(localHost);
     try { if (localHost) tags = await providerFor(localHost.id).listImageTags(); } catch { /* daemon hiccup: empty list, not a 500 */ }
     const inUse = await inUsePending;
+    const checkPrefix = checkTag(`${RUNTIME_REPO}:`);
+    tags = tags.filter(t => !t.tag.startsWith(checkPrefix));
     const base = withTag(DEFAULT_BASE);
     if (base.includes('@') && localHost) {
       const pinned = await providerFor(localHost.id).currentImageInfo(base).catch(() => undefined);
@@ -75,6 +77,20 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     const agentRow = (a: Agent) => ({ id: a.id, name: a.name, state: a.state, mine: a.ownerId === me, classId: a.classId ?? null, runner: localHost && a.hostId !== localHost.id ? store.getHost(a.hostId)?.name ?? 'a runner' : null });
     const everyAgent = store.listAllActiveAgents();
     const known = new Set(tags.map((t) => t.tag));
+    // Docker lists the check repository only in its all-daemon inventory. Show
+    // an interrupted first build under the intended name, which is deletable
+    // but cannot be used to run an agent until a build actually publishes it.
+    const daemonNames = new Set(inUse?.tags.map(t => t.tag));
+    const managedChecks = new Set<string>();
+    for (const name of daemonNames) {
+      if (!name.startsWith(checkPrefix)) continue;
+      const tag = `${RUNTIME_REPO}:${name.slice(checkPrefix.length)}`;
+      if (!localHost || !IMAGE_TAG_RE.test(tag) || !await ownsCheckTag(tag, localHost.id)) continue;
+      managedChecks.add(tag);
+      if (known.has(tag) || daemonNames.has(tag) || localImageTurn(tag).busy()) continue;
+      known.add(tag);
+      tags.push({ tag, imageId: '', checkOnly: true });
+    }
     // Pins to tags that don't exist (yet) still show, so a typo or an unbuilt candidate is visible.
     for (const a of active) if (a.image && !known.has(a.image)) { known.add(a.image); tags.push({ tag: a.image, imageId: '' }); }
     const relation = (t: { imageId: string; createdAt?: string; tag: string }) =>
@@ -101,7 +117,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
           derived: derived.get(t.tag) ? { name: derived.get(t.tag)!.name, status: derived.get(t.tag)!.status, base: derived.get(t.tag)!.base, summary: derived.get(t.tag)!.dockerfile.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).join(' ; ').slice(0, 160) } : null,
           pinned: everyAgent.filter((a) => a.image === t.tag).map(agentRow),
           classes: store.listAllAgentClasses().filter((c) => c.image === t.tag).map((c) => ({ id: c.id, name: c.name, mine: c.ownerId === me })),
-          blockers: imageBlockers(t.tag, me, localHost, inUse),
+          blockers: imageBlockers(t.tag, me, localHost, inUse, managedChecks.has(t.tag)),
         })),
     };
   });
@@ -117,11 +133,12 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
   });
 
   /** Remove a version/candidate tag. The default is refused, and so is anything imageBlockers lists; Docker refuses tags containers still use. */
-  app.delete<{ Params: { tag: string } }>('/v1/runtime/images/:tag', async (req, reply) => {
+  app.delete<{ Params: { tag: string }; Querystring: { checkOnly?: string } }>('/v1/runtime/images/:tag', async (req, reply) => {
     if (!ownsLocalHost(req)) return reply.code(403).send({ error: MACHINE_OWNER_ONLY });
     const tag = req.params.tag;
     if (!IMAGE_TAG_RE.test(tag) || !tag.startsWith(`${RUNTIME_REPO}:`)) return reply.code(400).send({ error: `Only ${RUNTIME_REPO}:* tags are managed here.` });
-    if (tag === withTag(DEFAULT_BASE)) {
+    const cleanup = req.query.checkOnly === '1';
+    if (tag === withTag(DEFAULT_BASE) && !cleanup) {
       // Under a pin of HATCHABOT_IMAGE Promote is off: the setting names the default (HB-1256).
       return reply.code(400).send({ error: promoteRefusal(DEFAULT_BASE)
         ? 'That is the fleet default, as HATCHABOT_IMAGE pins it: set HATCHABOT_IMAGE in .env to another image and restart Hatchabot first.'
@@ -133,7 +150,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
     // Dockerfile. But an image whose row is gone has no row to delete it from —
     // that was a dead end: the Derived images tab showed nothing and this route
     // refused (seen live 2026-09-19). A leftover like that is deletable here.
-    if (tag.includes(':derived-')) {
+    if (!cleanup && tag.includes(':derived-')) {
       const derivedName = tag.split(':derived-')[1] ?? '';
       if (store.getDerivedImage(derivedName)) {
         return reply.code(400).send({
@@ -146,25 +163,36 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const me = ownerIdOf(req);
       const localHost = store.listHosts(me).find((h) => h.kind === 'local');
       const inUse = await readImagesInUse(localHost);
-      const blockers = imageBlockers(tag, me, localHost, inUse);
-      if (blockers.length) return { status: 409, body: { error: blockedMessage(tag, blockers) } };
+      if (cleanup && (!inUse || inUse.tags.some(t => t.tag === tag))) {
+        return { status: 409, body: { error: 'Cannot confirm this is still an interrupted build. Refresh Runtime images.' } };
+      }
       if (!localHost) return { status: 400, body: { error: 'No local host.' } };
+      const check = checkTag(tag);
+      const removeCheck = (!inUse || inUse.tags.some(t => t.tag === check)) && await ownsCheckTag(tag, localHost.id);
+      const blockers = imageBlockers(tag, me, localHost, inUse, removeCheck);
+      if (blockers.length) return { status: 409, body: { error: blockedMessage(tag, blockers) } };
       // The name a stopped build of it left (checkTag) is not counted as
       // another of the image's tags, so it goes first, or the image lives on
       // under it in no list; one that is not there is gone (HB-1288 review).
-      const check = checkTag(tag);
-      if (!inUse || inUse.tags.some((t) => t.tag === check)) {
-        try { await providerFor(localHost.id).removeImageTag(check); }
-        catch (err) {
-          if (!/No such image|reference does not exist/i.test(String((err as Error).message))) {
+      const absent = (err: unknown) => /No such image|reference does not exist/i.test(String((err as Error).message));
+      let removedCheck = false;
+      if (removeCheck) {
+        try {
+          await providerFor(localHost.id).removeImageTag(check);
+          removedCheck = true;
+        } catch (err) {
+          if (!absent(err)) {
             return { status: 409, body: { error: err instanceof ProviderError ? err.userMessage : String((err as Error).message) } };
           }
         }
       }
+      if (cleanup) return removedCheck ? { status: 200, body: { removed: tag } }
+        : { status: 409, body: { error: 'The temporary image is gone. Refresh Runtime images.' } };
       try { await providerFor(localHost.id).removeImageTag(tag); }
       catch (err) {
+        if (removedCheck && absent(err)) return { status: 200, body: { removed: tag } };
         // Docker's refusal names no one: a look now can, when the first could not or the container is new.
-        const now = imageBlockers(tag, me, localHost, await readImagesInUse(localHost));
+        const now = imageBlockers(tag, me, localHost, await readImagesInUse(localHost), removeCheck);
         if (now.length) return { status: 409, body: { error: blockedMessage(tag, now) } };
         return { status: 409, body: { error: err instanceof ProviderError ? err.userMessage : String((err as Error).message) } };
       }
@@ -444,6 +472,7 @@ export function registerImageRoutes(app: FastifyInstance, ctx: RouteContext): vo
       const localHost = store.listHosts(me).find((h) => h.kind === 'local');
       const blockers = imageBlockers(rec.tag, me, localHost, await readImagesInUse(localHost));
       if (blockers.length) return { status: 409, body: { error: blockedMessage(rec.tag, blockers) } };
+      if (rec.status === 'BUILDING') return { status: 409, body: { error: 'Cannot delete while it is building.' } };
       // Take the image away FIRST, and only forget the row if that worked.
       // `docker rmi` resolves {ok:false} rather than throwing, and this ignored
       // it: a failed removal (a stopped container still referencing the image is

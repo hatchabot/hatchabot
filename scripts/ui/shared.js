@@ -157,6 +157,12 @@
     app: { app: 'demoapp', name: 'Demo App', source: '~/demoapp', ref: 'HEAD', sha: 'c0ffee0123456789c0ffee0123456789c0ffee01',
       previousSha: null, installedAt: new Date().toISOString(), testOk: null, tasks: [] }, test: null,
   });
+  // The App dialog's question before "Install anyway?" (HB-0268), answered as the scenario's connections list has it:
+  // the agents attached that run the app. A scenario whose server reads their settings otherwise scripts its own answer.
+  const sharedCheckReply = () => scenarioReply('POST /v1/apps/shared-check', ({ app, connectionId, agentId }) => {
+    const c = (window.__override['/v1/connections']?.connections || []).find((x) => x.id === connectionId);
+    return { email: c?.email, clashes: (c?.attachedTo || []).filter((x) => x.id !== agentId && x.app === app && x.state !== 'ARCHIVED' && x.state !== 'DELETED').map((x) => x.name) };
+  });
   const budgetReply = id => scenarioReply('PUT /v1/agents/' + id + '/budget', ({ usd, atLimit = 'warn' }) => ({
     budget: usd == null ? null : { scope: id, usd, atLimit, month: new Date().toISOString().slice(0, 7), spent: 0, pct: 0, level: 0, resetsOn: 'next 1st' },
     message: 'Budget saved.',

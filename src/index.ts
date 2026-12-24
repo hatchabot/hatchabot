@@ -130,11 +130,14 @@ async function startInstall(deps: StartDeps): Promise<StartedApp> {
   let lock: InstanceLock | undefined;
   const releaseLock = () => { lock?.release(); lock = undefined; };
   let db: Database.Database | undefined;
+  let stopFailedStart: (() => Promise<void>) | undefined;
   try {
     lock = holdInstanceLock(dbPath);
     db = new Database(dbPath);
-    return await startOnDatabase(deps, env, dbPath, port, db, lock, releaseLock);
+    return await startOnDatabase(deps, env, dbPath, port, db, lock, releaseLock, stop => { stopFailedStart = stop; });
   } catch (err) {
+    // Once installed, the shutdown owner also releases the boot signal listeners.
+    await stopFailedStart?.();
     // A failure can precede installation of the shutdown owner.
     try { if (db?.open) db.close(); } finally { releaseLock(); }
     if (err instanceof InstanceLockedError || err instanceof InstanceLockUnwritableError ||
@@ -147,7 +150,8 @@ async function startInstall(deps: StartDeps): Promise<StartedApp> {
 }
 
 async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: string, port: number,
-  db: Database.Database, instanceLock: InstanceLock, releaseLock: () => void): Promise<StartedApp> {
+  db: Database.Database, instanceLock: InstanceLock, releaseLock: () => void,
+  onFailure: (stop: () => Promise<void>) => void): Promise<StartedApp> {
   const envPath = envFilePath(env);
   const now = deps.now ?? Date.now;
   // The DB holds encrypted secrets AND cleartext gateway tokens — no other
@@ -281,6 +285,10 @@ async function startOnDatabase(deps: StartDeps, env: NodeJS.ProcessEnv, dbPath: 
     if (stamp) app.log.warn({ at: stamp }, 'holds.rollback_note_restamped');
   });
   shutdown.last('instance lock', releaseLock);
+  onFailure(() => {
+    startupFailed = true;
+    return shutdown.stop();
+  });
   // Every docker call of this process, its scripts' too, goes to the daemon
   // judged below (HB-1724): the context the last start wrote down beside the
   // database, where the agents are, while the client has it (HB-1732), else
